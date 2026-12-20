@@ -1,0 +1,241 @@
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -15,6 +15,7 @@
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/context_menu_controller.h"
++#include "ui/gfx/geometry/size.h"
+ #include "ui/views/layout/box_layout_view.h"
+ 
+ class BrowserWindowInterface;
+@@ -68,6 +69,14 @@ class SpacesBar : public views::BoxLayou
+   std::unique_ptr<views::MenuRunner> menu_runner_;
+ };
+ 
++// The ＋ that makes a new space (bottom-right corner of the sidebar).
++std::unique_ptr<views::View> CreateNewSpaceButton(
++    BrowserWindowInterface* browser,
++    const gfx::Size& size);
++
++// Moves to the next (+1) or previous (-1) space, if there is one.
++void SwitchSpaceBy(BrowserWindowInterface* browser, int step);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACES_BAR_H_
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -70,6 +70,7 @@ gfx::ImageSkia RenderGlyph(const std::u1
+   return gfx::Image(image).AsImageSkia();
+ }
+ constexpr int kButtonSize = 26;
++constexpr int kDotButton = 12;
+ 
+ enum Command {
+   kRename = 1,
+@@ -96,7 +97,10 @@ class SpaceBadge : public views::Button
+     initial_ = !icon.empty() ? icon
+                              : base::i18n::ToUpper(first.empty() ? u"S" : first);
+     glyph_ = RenderGlyph(initial_);
+-    SetPreferredSize(gfx::Size(kButtonSize, kRowHeight));
++    // Only the current space shows its icon; the others are small dots on
++    // the side they sit (earlier spaces left, later ones right).
++    SetPreferredSize(current_ ? gfx::Size(kButtonSize, kRowHeight)
++                              : gfx::Size(kDotButton, kRowHeight));
+     SetTooltipText(name);
+     GetViewAccessibility().SetName(current ? name + u", current space"
+                                            : u"Switch to " + name);
+@@ -108,6 +112,14 @@ class SpaceBadge : public views::Button
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+     const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
+     const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    if (!current_) {
++      cc::PaintFlags dot;
++      dot.setAntiAlias(true);
++      dot.setColor(SkColorSetA(ink, hot ? 0xCC : 0x73));
++      canvas->DrawCircle(gfx::PointF(width() / 2.0f, height() / 2.0f),
++                         hot ? 3.0f : 2.5f, dot);
++      return;
++    }
+     const gfx::Rect badge(
+         (width() - kBadgeSize) / 2, (height() - kBadgeSize) / 2, kBadgeSize,
+         kBadgeSize);
+@@ -163,7 +175,26 @@ void SpacesBar::Rebuild() {
+   RemoveAllChildViews();
+   SpacesController* spaces = SpacesController::Get();
+   const std::string current = spaces->GetSpaceOf(browser_);
+-  for (const Space& space : spaces->GetSpaces()) {
++  const std::vector<Space> list = spaces->GetSpaces();
++  size_t current_index = 0;
++  for (size_t i = 0; i < list.size(); ++i) {
++    if (list[i].id == current) {
++      current_index = i;
++    }
++  }
++  const size_t before = current_index;
++  const size_t after = list.empty() ? 0 : list.size() - 1 - current_index;
++  // Empty slots on the shorter side keep the current icon in the middle.
++  auto pad = [&](size_t count) {
++    for (size_t i = 0; i < count; ++i) {
++      AddChildView(std::make_unique<views::View>())
++          ->SetPreferredSize(gfx::Size(kDotButton, kRowHeight));
++    }
++  };
++  if (after > before) {
++    pad(after - before);
++  }
++  for (const Space& space : list) {
+     auto* badge = AddChildView(std::make_unique<SpaceBadge>(
+         base::BindRepeating(
+             [](BrowserWindowInterface* browser, std::string id) {
+@@ -174,22 +205,54 @@ void SpacesBar::Rebuild() {
+         base::UTF8ToUTF16(space.icon), space.id == current));
+     badge->set_context_menu_controller(this);
+   }
+-  auto* add = AddChildView(std::make_unique<views::ImageButton>(
+-      base::BindRepeating(
+-          [](BrowserWindowInterface* browser) {
+-            SpacesController::Get()->AddSpace(browser);
+-          },
+-          browser_.get())));
+-  views::ConfigureVectorImageButton(add);
++  if (before > after) {
++    pad(before - after);
++  }
++  PreferredSizeChanged();
++}
++
++std::unique_ptr<views::View> CreateNewSpaceButton(
++    BrowserWindowInterface* browser,
++    const gfx::Size& size) {
++  auto add = std::make_unique<views::ImageButton>(base::BindRepeating(
++      [](BrowserWindowInterface* browser) {
++        SpacesController::Get()->AddSpace(browser);
++      },
++      browser));
++  views::ConfigureVectorImageButton(add.get());
+   views::SetImageFromVectorIconWithColor(
+-      add, vector_icons::kAddWeight500CustomIcon, 12,
++      add.get(), vector_icons::kAddWeight500CustomIcon, 14,
+       views::IconColors(kColorToolbarButtonIcon,
+                         kColorToolbarButtonIconInactive));
+-  add->SetPreferredSize(gfx::Size(kButtonSize, kRowHeight));
++  add->SetPreferredSize(size);
+   add->GetViewAccessibility().SetName(u"New Space");
+   add->SetTooltipText(u"New Space");
+-  views::EnableBrowPressSpring(add);
+-  PreferredSizeChanged();
++  views::EnableBrowPressSpring(add.get());
++  Profile* profile = browser->GetProfile();
++  if (!profile || !profile->IsRegularProfile() ||
++      browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    add->SetVisible(false);
++  }
++  return add;
++}
++
++void SwitchSpaceBy(BrowserWindowInterface* browser, int step) {
++  SpacesController* spaces = SpacesController::Get();
++  const std::string current = spaces->GetSpaceOf(browser);
++  if (current.empty()) {
++    return;
++  }
++  const std::vector<Space> list = spaces->GetSpaces();
++  for (size_t i = 0; i < list.size(); ++i) {
++    if (list[i].id != current) {
++      continue;
++    }
++    const int target = static_cast<int>(i) + step;
++    if (target >= 0 && target < static_cast<int>(list.size())) {
++      spaces->SwitchTo(browser, list[target].id);
++    }
++    return;
++  }
+ }
+ 
+ void SpacesBar::ShowContextMenuForViewImpl(
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ 
++#include <cstdlib>
++
+ #include <algorithm>
+ #include <optional>
+ #include <utility>
+@@ -68,6 +70,7 @@
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
++#include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #endif
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+@@ -137,6 +140,7 @@ constexpr base::TimeDelta kVerticalTabsE
+ DEFINE_CLASS_CUSTOM_ELEMENT_EVENT_TYPE(VerticalTabStripRegionView,
+                                        kAnimationCompletedEvent);
+ 
++
+ VerticalTabStripRegionView::VerticalTabStripRegionView(
+     tabs::VerticalTabStripStateController* state_controller,
+     actions::ActionItem* root_action_item,
+@@ -226,8 +230,14 @@ VerticalTabStripRegionView::VerticalTabS
+           views::FlexSpecification(views::LayoutOrientation::kHorizontal,
+                                    views::MinimumFlexSizeRule::kScaleToZero,
+                                    views::MaximumFlexSizeRule::kUnbounded));
+-  corner_row->AddChildView(std::make_unique<views::View>())
+-      ->SetPreferredSize(brow_corner_button_->GetPreferredSize());
++  // ＋ (new space) in the bottom-right corner, as wide as the archive
++  // button on the left so the current space stays centred.
++  corner_row->AddChildView(brow::CreateNewSpaceButton(
++      browser_view->browser(), brow_corner_button_->GetPreferredSize()));
++  // Two-finger sideways swipe anywhere on the sidebar changes space, like
++  // Arc.
++  brow_space_swipe_ =
++      brow::CreateSpaceSwipeMonitor(this, browser_view->browser());
+ 
+   corner_row->SetProperty(
+       views::kMarginsKey,
+@@ -286,6 +296,9 @@ VerticalTabStripRegionView::VerticalTabS
+ }
+ 
+ VerticalTabStripRegionView::~VerticalTabStripRegionView() {
++#if BUILDFLAG(IS_MAC)
++  brow_space_swipe_.reset();
++#endif
+   for (const auto& lock : hover_locks_) {
+     lock->ClearRegionViewOnDestruction();
+   }
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -53,6 +53,7 @@ class View;
+ // Container for the vertical tabstrip and the other views sharing space with
+ // it, excluding the caption buttons.
+ namespace brow {
++class SpaceSwipeMonitor;
+ class DownloadsCornerButton;
+ }
+ 
+@@ -270,6 +271,9 @@ class VerticalTabStripRegionView final
+   raw_ptr<VerticalTabStripBottomContainer> bottom_button_container_ = nullptr;
+   raw_ptr<views::View> brow_corner_row_ = nullptr;
+   raw_ptr<brow::DownloadsCornerButton> brow_corner_button_ = nullptr;
++#if BUILDFLAG(IS_MAC)
++  std::unique_ptr<brow::SpaceSwipeMonitor> brow_space_swipe_;
++#endif
+   raw_ptr<views::View> gemini_button_ = nullptr;
+   raw_ptr<views::ResizeArea> resize_area_ = nullptr;
+   raw_ptr<ShadowFrameView> shadow_frame_ = nullptr;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -584,6 +584,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/sidebar_downloads_view.mm",
+       "../brow/sidebar_now_playing_view.h",
+       "../brow/sidebar_now_playing_view.mm",
++      "../brow/space_swipe_mac.h",
++      "../brow/space_swipe_mac.mm",
+       "../brow/spaces.cc",
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",

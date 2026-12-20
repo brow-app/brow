@@ -1,0 +1,332 @@
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -825,9 +825,18 @@ source_set("browser_view") {
+     "../helium/zen_mode_controller.cc",
+     "browser_view.cc",
+   ]
++  if (is_mac) {
++    # brow: split view's per-pane address bars.
++    sources += [
++      "../brow/split_pane_bar.cc",
++      "../brow/split_pane_bar.h",
++    ]
++  }
+   public_deps = [ ":browser_view_header" ]
+   deps = [
+     "//components/favicon/content",
++    "//components/url_formatter",
++    "//components/vector_icons",
+     ":app_menu_button",
+     ":browser_frame_view",
+     ":browser_native_widget",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -182,6 +182,9 @@
+ #include "chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h"
+ #include "chrome/browser/ui/views/frame/main_background_region_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/brow/split_pane_bar.h"
++#endif
+ #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
+ #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
+@@ -1858,6 +1861,72 @@ void BrowserView::OnToolbarTabStripState
+   InvalidateLayout();
+ }
+ 
++void BrowserView::UpdateBrowSplitBars() {
++#if BUILDFLAG(IS_MAC)
++  if (!vertical_tab_strip_region_view_ || !multi_contents_view_) {
++    return;
++  }
++  const bool split = multi_contents_view_->IsInSplitView() &&
++                     vertical_tab_strip_region_view_->HasAttachedToolbar();
++  ContentsContainerView* active =
++      multi_contents_view_->GetActiveContentsContainerView();
++  // Where the toolbar is now, if lent.
++  brow::SplitPaneBar* holder = nullptr;
++  for (ContentsContainerView* container :
++       multi_contents_view_->contents_container_views()) {
++    if (!container->brow_top_bar()) {
++      container->SetBrowTopBar(
++          std::make_unique<brow::SplitPaneBar>(browser()));
++      container->brow_top_bar()->SetVisible(false);
++    }
++    auto* bar = static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
++    if (bar->HasToolbar()) {
++      holder = bar;
++    }
++  }
++  std::unique_ptr<views::View> toolbar;
++  if (holder && (!split || holder->parent() != active)) {
++    toolbar = holder->TakeToolbar();
++  }
++  if (!split) {
++    if (toolbar) {
++      vertical_tab_strip_region_view_->ReturnBrowToolbar(std::move(toolbar));
++    }
++    for (ContentsContainerView* container :
++         multi_contents_view_->contents_container_views()) {
++      static_cast<brow::SplitPaneBar*>(container->brow_top_bar())
++          ->ShowAddressOf(nullptr);
++      container->brow_top_bar()->SetVisible(false);
++    }
++  } else {
++    if (!toolbar && !vertical_tab_strip_region_view_->IsBrowToolbarLent()) {
++      toolbar = vertical_tab_strip_region_view_->LendBrowToolbar();
++    }
++    for (ContentsContainerView* container :
++         multi_contents_view_->contents_container_views()) {
++      auto* bar = static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
++      bar->SetVisible(container->GetVisible());
++      if (container == active) {
++        if (toolbar) {
++          bar->HostToolbar(std::move(toolbar));
++        }
++      } else {
++        bar->ShowAddressOf(container->contents_view()->web_contents());
++      }
++    }
++  }
++  if (toolbar_) {
++    toolbar_->UpdateToolbarLayout();
++  }
++  for (ContentsContainerView* container :
++       multi_contents_view_->contents_container_views()) {
++    container->InvalidateLayout();
++  }
++  vertical_tab_strip_region_view_->InvalidateLayout();
++  InvalidateLayout();
++#endif
++}
++
+ bool BrowserView::IsBrowToolbarInSidebar() const {
+   return vertical_tab_strip_region_view_ &&
+          vertical_tab_strip_region_view_->HasAttachedToolbar();
+@@ -2039,6 +2108,27 @@ void BrowserView::UpdateBrowToolbarPlace
+   if (!toolbar_ || !vertical_tab_strip_region_view_ || !top_container_) {
+     return;
+   }
++#if BUILDFLAG(IS_MAC)
++  // Take the address bar back from a split pane before moving it anywhere.
++  const bool was_lent = vertical_tab_strip_region_view_->IsBrowToolbarLent();
++  if (was_lent) {
++    for (ContentsContainerView* container :
++         multi_contents_view_->contents_container_views()) {
++      auto* bar = static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
++      if (bar && bar->HasToolbar()) {
++        vertical_tab_strip_region_view_->ReturnBrowToolbar(bar->TakeToolbar());
++        break;
++      }
++    }
++  }
++  base::ScopedClosureRunner relend(base::BindOnce(
++      [](base::WeakPtr<BrowserView> self) {
++        if (self) {
++          self->UpdateBrowSplitBars();
++        }
++      },
++      weak_ptr_factory_.GetWeakPtr()));
++#endif
+ 
+   // The sidebar holds the toolbar only for normal browser windows in the
+   // vertical, Zen (no top toolbar) layout. Popups, apps and the horizontal
+@@ -4080,6 +4170,7 @@ void BrowserView::OnSplitTabChanged(cons
+ 
+       if (active_tab->GetSplit() == change.split_id) {
+         multi_contents_view_->SwapContentsInSplitView();
++        UpdateBrowSplitBars();
+       }
+       break;
+     }
+@@ -4973,10 +5064,12 @@ void BrowserView::ShowSplitView(bool foc
+       multi_contents_view_->GetActiveContentsView()->RequestFocus();
+     }
+   }
++  UpdateBrowSplitBars();
+ }
+ 
+ void BrowserView::HideSplitView() {
+   multi_contents_view_->CloseSplitView();
++  UpdateBrowSplitBars();
+ }
+ 
+ void BrowserView::UpdateActiveTabInSplitView() {
+@@ -5003,6 +5096,7 @@ void BrowserView::UpdateActiveTabInSplit
+       multi_contents_view_->GetInactiveContentsView()->HasFocus()) {
+     multi_contents_view_->GetActiveContentsView()->RequestFocus();
+   }
++  UpdateBrowSplitBars();
+ }
+ 
+ bool BrowserView::IsTabChangeInSplitView(content::WebContents* old_contents,
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -944,6 +944,10 @@ class BrowserView : public BrowserWindow
+   // the vertical tab strip when the window uses the sidebar-only layout, and
+   // back to the top container otherwise.
+   void UpdateBrowToolbarPlacement();
++  // brow: in split view the address bar leaves the sidebar for the top of
++  // the active pane, and the other pane shows its own address; back out of
++  // split view it returns to the sidebar.
++  void UpdateBrowSplitBars();
+ 
+  public:
+   // brow: true when the toolbar lives at the top of the sidebar.
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -371,6 +371,13 @@ void ContentsContainerView::ChildVisibil
+   }
+ }
+ 
++void ContentsContainerView::SetBrowTopBar(std::unique_ptr<views::View> bar) {
++  CHECK(!brow_top_bar_);
++  // Lowest in z-order: the outline and capture border still draw over it.
++  brow_top_bar_ = AddChildViewAt(std::move(bar), 0);
++  InvalidateLayout();
++}
++
+ void ContentsContainerView::Layout(PassKey pass_key) {
+   LayoutSuperclass<views::View>(this);
+ 
+@@ -532,6 +539,16 @@ views::ProposedLayout ContentsContainerV
+   }
+ 
+   gfx::Rect full_contents_bounds = GetContentsBounds();
++  if (brow_top_bar_) {
++    const bool shown = brow_top_bar_->GetVisible();
++    const int bar_height =
++        shown ? brow_top_bar_->GetPreferredSize().height() : 0;
++    layouts.child_layouts.emplace_back(
++        brow_top_bar_.get(), shown,
++        gfx::Rect(full_contents_bounds.x(), full_contents_bounds.y(),
++                  full_contents_bounds.width(), bar_height));
++    full_contents_bounds.Inset(gfx::Insets().set_top(bar_height));
++  }
+   gfx::Rect devtools_bounds;
+   // The area contents excluding devtools is drawn (ie |contents_view_|,
+   // |new_tab_footer_view_|, etc).
+--- a/chrome/browser/ui/views/frame/contents_container_view.h
++++ b/chrome/browser/ui/views/frame/contents_container_view.h
+@@ -71,6 +71,10 @@ class ContentsContainerView : public vie
+   std::vector<views::View*> GetAccessiblePanes();
+ 
+   ContentsWebView* contents_view() { return contents_view_; }
++  // brow: a bar laid out across the top of this pane (split view's per-pane
++  // address bar); the page starts below it while it's visible.
++  void SetBrowTopBar(std::unique_ptr<views::View> bar);
++  views::View* brow_top_bar() { return brow_top_bar_; }
+   ScrimView* contents_scrim_view() { return contents_scrim_view_; }
+   views::WebView* devtools_web_view() { return devtools_web_view_; }
+   ScrimView* devtools_scrim_view() { return devtools_scrim_view_; }
+@@ -227,6 +231,7 @@ class ContentsContainerView : public vie
+   raw_ptr<glic::ContextSharingBorderView> glic_border_ = nullptr;
+ 
+   raw_ptr<ContentsContainerOutline> container_outline_ = nullptr;
++  raw_ptr<views::View> brow_top_bar_ = nullptr;
+ 
+   raw_ptr<ContentsCaptureBorderView> capture_contents_border_view_ = nullptr;
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -587,9 +587,41 @@ void VerticalTabStripRegionView::OnBound
+   browser_view()->UpdateBrowTrafficLights();
+ }
+ 
++std::unique_ptr<views::View> VerticalTabStripRegionView::LendBrowToolbar() {
++  CHECK(attached_toolbar_);
++  CHECK(!brow_toolbar_lent_);
++  brow_toolbar_lent_ = true;
++  auto owned = content_area_view_->RemoveChildViewT(attached_toolbar_.get());
++  // A little breathing room between the traffic-light row and the tabs
++  // while the address bar is away.
++  if (brow_nav_row_) {
++    gfx::Insets margins = *brow_nav_row_->GetProperty(views::kMarginsKey);
++    brow_nav_row_saved_margins_ = margins;
++    margins.set_bottom(margins.bottom() + kBrowSplitGap);
++    brow_nav_row_->SetProperty(views::kMarginsKey, margins);
++  }
++  InvalidateLayout();
++  return owned;
++}
++
++void VerticalTabStripRegionView::ReturnBrowToolbar(
++    std::unique_ptr<views::View> toolbar) {
++  CHECK(brow_toolbar_lent_);
++  CHECK_EQ(toolbar.get(), attached_toolbar_.get());
++  brow_toolbar_lent_ = false;
++  if (brow_nav_row_) {
++    brow_nav_row_->SetProperty(views::kMarginsKey,
++                               brow_nav_row_saved_margins_);
++  }
++  content_area_view_->AddChildViewAt(std::move(toolbar),
++                                     brow_nav_row_ ? 1 : 0);
++  InvalidateLayout();
++}
++
+ std::unique_ptr<views::View> VerticalTabStripRegionView::DetachToolbar(
+     std::vector<std::unique_ptr<views::View>>* nav_buttons) {
+   CHECK(attached_toolbar_);
++  CHECK(!brow_toolbar_lent_);
+   if (brow_nav_row_) {
+     for (auto& button : brow_nav_buttons_) {
+       nav_buttons->push_back(brow_nav_row_->RemoveChildViewT(button.get()));
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -102,6 +102,11 @@ class VerticalTabStripRegionView final
+   std::unique_ptr<views::View> DetachToolbar(
+       std::vector<std::unique_ptr<views::View>>* nav_buttons);
+   bool HasAttachedToolbar() const { return attached_toolbar_ != nullptr; }
++  // brow: split view borrows the address bar for the active pane; the
++  // sidebar keeps its nav row and counts the toolbar as still its own.
++  std::unique_ptr<views::View> LendBrowToolbar();
++  void ReturnBrowToolbar(std::unique_ptr<views::View> toolbar);
++  bool IsBrowToolbarLent() const { return brow_toolbar_lent_; }
+   // brow: the sidebar moves as it floats in and out; keep the traffic lights
+   // in step with it.
+   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+@@ -257,6 +262,9 @@ class VerticalTabStripRegionView final
+   // brow: the browser toolbar while it lives at the top of the sidebar.
+   raw_ptr<views::View> attached_toolbar_ = nullptr;
+   raw_ptr<views::View> brow_nav_row_ = nullptr;
++  bool brow_toolbar_lent_ = false;
++  gfx::Insets brow_nav_row_saved_margins_;
++  static constexpr int kBrowSplitGap = 10;
+   std::vector<raw_ptr<views::View>> brow_nav_buttons_;
+   // Whether a leading exclusion exists due to window controls.
+   bool has_leading_exclusion_ = false;
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -16,7 +16,6 @@
+ #include "components/url_formatter/url_formatter.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/web_contents.h"
+-#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
+@@ -147,11 +146,6 @@ void SplitPaneBar::DidStopLoading() {
+ void SplitPaneBar::TitleWasSet(content::NavigationEntry* entry) {
+   Refresh();
+ }
+-void SplitPaneBar::DidUpdateFaviconURL(
+-    content::RenderFrameHost* render_frame_host,
+-    const std::vector<blink::mojom::FaviconURLPtr>& candidates) {
+-  Refresh();
+-}
+ 
+ void SplitPaneBar::Refresh() {
+   content::WebContents* contents = web_contents();
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -53,9 +53,6 @@ class SplitPaneBar : public views::View,
+   void DidFinishNavigation(content::NavigationHandle* handle) override;
+   void DidStopLoading() override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
+-  void DidUpdateFaviconURL(
+-      content::RenderFrameHost* render_frame_host,
+-      const std::vector<blink::mojom::FaviconURLPtr>& candidates) override;
+ 
+  private:
+   class AddressField;

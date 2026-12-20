@@ -1,0 +1,166 @@
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -33,6 +33,14 @@
+ namespace brow {
+ 
+ namespace {
++SpaceArrivalHook g_arrival_hook = nullptr;
++}  // namespace
++
++void SetSpaceArrivalHook(SpaceArrivalHook hook) {
++  g_arrival_hook = hook;
++}
++
++namespace {
+ 
+ // Registered in browser_ui_prefs.cc (Local State).
+ constexpr char kSpacesPref[] = "brow.spaces.list";
+@@ -322,6 +330,10 @@ void SpacesController::OpenWindow(const
+                         chrome::AddTabAt(browser, urls[i], -1, i == 0);
+                       }
+                       if (show) {
++                        if (g_arrival_hook) {
++                          g_arrival_hook(browser,
++                                               self->pending_direction_);
++                        }
+                         browser->GetWindow()->Show();
+                         if (hide_after) {
+                           self->HideIfStillOpen(hide_after);
+@@ -344,9 +356,30 @@ void SpacesController::SwitchTo(BrowserW
+     return;
+   }
+   const gfx::Rect bounds = from->GetWindow()->GetBounds();
++  // Which way the new space slides in: later spaces from the right.
++  int direction = 1;
++  {
++    const std::vector<Space> list = GetSpaces();
++    const std::string current = GetSpaceOf(from);
++    int from_index = -1;
++    int to_index = -1;
++    for (size_t i = 0; i < list.size(); ++i) {
++      if (list[i].id == current) {
++        from_index = static_cast<int>(i);
++      }
++      if (list[i].id == id) {
++        to_index = static_cast<int>(i);
++      }
++    }
++    direction = to_index >= from_index ? 1 : -1;
++  }
++  pending_direction_ = direction;
+   if (BrowserWindowInterface* target = FindWindow(id, from)) {
+     // Same spot, same size: it feels like one window changing its tabs.
+     target->GetWindow()->SetBounds(bounds);
++    if (g_arrival_hook) {
++      g_arrival_hook(target, direction);
++    }
+     target->GetWindow()->Show();
+     target->GetWindow()->Activate();
+     from->GetWindow()->Hide();
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -37,6 +37,12 @@ struct Space {
+   base::FilePath profile_dir;
+ };
+ 
++// Set by the browser window code: plays the arrival of a space in `browser`
++// (+1: it comes in from the right, -1: from the left).
++using SpaceArrivalHook = void (*)(BrowserWindowInterface* browser,
++                                  int direction);
++void SetSpaceArrivalHook(SpaceArrivalHook hook);
++
+ class SpacesController {
+  public:
+   static SpacesController* Get();
+@@ -73,6 +79,7 @@ class SpacesController {
+       base::RepeatingClosure callback);
+ 
+  private:
++  int pending_direction_ = 1;
+   friend class base::NoDestructor<SpacesController>;
+   SpacesController();
+   ~SpacesController();
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -184,6 +184,9 @@
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/compositor/scoped_layer_animation_settings.h"
+ #endif
+ #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
+@@ -1861,6 +1864,44 @@ void BrowserView::OnToolbarTabStripState
+   InvalidateLayout();
+ }
+ 
++void BrowserView::PlayBrowSpaceArrival(int direction) {
++#if BUILDFLAG(IS_MAC)
++  if (gfx::Animation::PrefersReducedMotion()) {
++    return;
++  }
++  auto slide_in = [](views::View* view, float distance, float from_opacity,
++                     base::TimeDelta duration) {
++    if (!view) {
++      return;
++    }
++    if (!view->layer()) {
++      view->SetPaintToLayer();
++      view->layer()->SetFillsBoundsOpaquely(false);
++    }
++    ui::Layer* layer = view->layer();
++    layer->GetAnimator()->StopAnimating();
++    gfx::Transform start;
++    start.Translate(distance, 0);
++    layer->SetTransform(start);
++    layer->SetOpacity(from_opacity);
++    ui::ScopedLayerAnimationSettings settings(layer->GetAnimator());
++    settings.SetTransitionDuration(duration);
++    // Quick start, long soft landing, like Arc's space swipe.
++    settings.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN_3);
++    settings.SetPreemptionStrategy(
++        ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET);
++    layer->SetTransform(gfx::Transform());
++    layer->SetOpacity(1.0f);
++  };
++  if (vertical_tab_strip_region_view_) {
++    slide_in(vertical_tab_strip_region_view_->GetTabStripView(),
++             direction * 70.0f, 0.0f, base::Milliseconds(380));
++  }
++  slide_in(multi_contents_view_, direction * 28.0f, 0.25f,
++           base::Milliseconds(300));
++#endif
++}
++
+ void BrowserView::UpdateBrowSplitBars() {
+ #if BUILDFLAG(IS_MAC)
+   if (!vertical_tab_strip_region_view_ || !multi_contents_view_) {
+@@ -5738,6 +5779,14 @@ void BrowserView::ViewHierarchyChanged(
+ }
+ 
+ void BrowserView::AddedToWidget() {
++#if BUILDFLAG(IS_MAC)
++  brow::SetSpaceArrivalHook([](BrowserWindowInterface* browser,
++                                int direction) {
++    if (BrowserView* view = BrowserView::GetBrowserViewForBrowser(browser)) {
++      view->PlayBrowSpaceArrival(direction);
++    }
++  });
++#endif
+   // BrowserView may be added to a widget more than once if the user changes
+   // themes after starting the browser. Do not re-initialize BrowserView in
+   // this case.
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -948,6 +948,9 @@ class BrowserView : public BrowserWindow
+   // the active pane, and the other pane shows its own address; back out of
+   // split view it returns to the sidebar.
+   void UpdateBrowSplitBars();
++  // brow: the space this window shows just arrived (switched to): its tabs
++  // slide in from `direction` (+1 right, -1 left) and the page fades up.
++  void PlayBrowSpaceArrival(int direction);
+ 
+  public:
+   // brow: true when the toolbar lives at the top of the sidebar.
