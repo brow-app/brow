@@ -1,0 +1,218 @@
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1868,12 +1868,17 @@ void BrowserView::UpdateBrowToolbarPlace
+   }
+ 
+   if (want_in_sidebar) {
++    std::vector<std::unique_ptr<views::View>> nav_buttons =
++        toolbar_->TakeBrowNavButtons();
+     vertical_tab_strip_region_view_->AttachToolbar(
+-        top_container_->RemoveChildViewT(toolbar_.get()));
++        top_container_->RemoveChildViewT(toolbar_.get()),
++        std::move(nav_buttons));
+   } else {
++    std::vector<std::unique_ptr<views::View>> nav_buttons;
+     std::unique_ptr<views::View> owned =
+-        vertical_tab_strip_region_view_->DetachToolbar();
++        vertical_tab_strip_region_view_->DetachToolbar(&nav_buttons);
+     top_container_->AddChildViewAt(std::move(owned), 0);
++    toolbar_->RestoreBrowNavButtons(std::move(nav_buttons));
+   }
+   toolbar_->UpdateToolbarLayout();
+   InvalidateLayout();
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -37,7 +37,12 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/animations/tab_strip_animations.h"
+ #include "chrome/browser/ui/views/frame/base_tab_strip_region_view.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_button.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/vector_icons.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/frame/custom_corners_background.h"
+ #include "chrome/browser/ui/views/frame/frame_separator.h"
+@@ -351,15 +356,56 @@ void VerticalTabStripRegionView::SetHasL
+ }
+ 
+ void VerticalTabStripRegionView::AttachToolbar(
+-    std::unique_ptr<views::View> toolbar) {
++    std::unique_ptr<views::View> toolbar,
++    std::vector<std::unique_ptr<views::View>> nav_buttons) {
+   CHECK(!attached_toolbar_);
+   CHECK(content_area_view_);
+-  // Leave a row at the top for the window's traffic-light buttons, like Arc
+-  // and Safari's sidebar do, then the toolbar, then the tabs.
+-  constexpr int kTrafficLightRowHeight = 30;
++  // Like Arc: the top row holds the traffic lights, then a sidebar toggle,
++  // then back / forward / reload at the far end. The address bar sits below.
++  // Sizes are in points and line the buttons up with the traffic lights.
++  constexpr int kNavRowTop = 3;
++  constexpr int kTrafficLightsWidth = 80;
++  constexpr int kNavButtonSpacing = 2;
++  constexpr int kToolbarTopGap = 2;
+   constexpr int kToolbarBottomGap = 6;
+   const int horizontal_padding =
+       GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
++
++  auto row = std::make_unique<views::View>();
++  auto* row_layout = row->SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kHorizontal, gfx::Insets(),
++      kNavButtonSpacing));
++  row_layout->set_cross_axis_alignment(
++      views::BoxLayout::CrossAxisAlignment::kCenter);
++
++  auto* toggle = row->AddChildView(std::make_unique<ToolbarButton>(
++      base::BindRepeating(
++          [](VerticalTabStripRegionView* region) {
++            if (region->browser_view()) {
++              chrome::ExecuteCommand(region->browser_view()->browser(),
++                                     IDC_CTRL_S_SHORTCUT);
++            }
++          },
++          base::Unretained(this))));
++  toggle->SetVectorIcon(views::kSidebarLeftIcon);
++  toggle->SetTooltipText(u"Show or hide the sidebar (\u2318S)");
++  toggle->GetViewAccessibility().SetName(u"Show or hide the sidebar");
++
++  auto* spacer = row->AddChildView(std::make_unique<views::View>());
++  row_layout->SetFlexForView(spacer, 1);
++
++  brow_nav_buttons_.clear();
++  for (auto& button : nav_buttons) {
++    brow_nav_buttons_.push_back(row->AddChildView(std::move(button)));
++  }
++
++  row->SetProperty(views::kCrossAxisAlignmentKey,
++                   views::LayoutAlignment::kStretch);
++  row->SetProperty(views::kMarginsKey,
++                   gfx::Insets::TLBR(kNavRowTop, kTrafficLightsWidth, 0,
++                                     horizontal_padding));
++  brow_nav_row_ = content_area_view_->AddChildViewAt(std::move(row), 0);
++
+   toolbar->SetProperty(
+       views::kFlexBehaviorKey,
+       views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
+@@ -369,9 +415,9 @@ void VerticalTabStripRegionView::AttachT
+                        views::LayoutAlignment::kStretch);
+   toolbar->SetProperty(
+       views::kMarginsKey,
+-      gfx::Insets::TLBR(kTrafficLightRowHeight, horizontal_padding,
+-                        kToolbarBottomGap, horizontal_padding));
+-  attached_toolbar_ = content_area_view_->AddChildViewAt(std::move(toolbar), 0);
++      gfx::Insets::TLBR(kToolbarTopGap, horizontal_padding, kToolbarBottomGap,
++                        horizontal_padding));
++  attached_toolbar_ = content_area_view_->AddChildViewAt(std::move(toolbar), 1);
+   InvalidateLayout();
+ }
+ 
+@@ -384,8 +430,18 @@ void VerticalTabStripRegionView::OnBound
+   browser_view()->UpdateBrowTrafficLights();
+ }
+ 
+-std::unique_ptr<views::View> VerticalTabStripRegionView::DetachToolbar() {
++std::unique_ptr<views::View> VerticalTabStripRegionView::DetachToolbar(
++    std::vector<std::unique_ptr<views::View>>* nav_buttons) {
+   CHECK(attached_toolbar_);
++  if (brow_nav_row_) {
++    for (auto& button : brow_nav_buttons_) {
++      nav_buttons->push_back(brow_nav_row_->RemoveChildViewT(button.get()));
++    }
++    brow_nav_buttons_.clear();
++    views::View* const row = brow_nav_row_.get();
++    brow_nav_row_ = nullptr;
++    content_area_view_->RemoveChildViewT(row);
++  }
+   views::View* const toolbar = attached_toolbar_.get();
+   attached_toolbar_ = nullptr;
+   toolbar->ClearProperty(views::kMarginsKey);
+@@ -969,7 +1025,9 @@ void VerticalTabStripRegionView::UpdateI
+       LayoutConstant::kVerticalTabStripUncollapsedVerticalPadding);
+   int top_padding = 0;
+   BrowserView* const browser = browser_view();
+-  if (browser && browser->zen_mode().IsEnabled()) {
++  // brow: the top row belongs to the traffic lights and the nav buttons, so
++  // no extra top padding (and none that changes as the mouse nears the top).
++  if (browser && browser->zen_mode().IsEnabled() && !attached_toolbar_) {
+     const float ratio = browser->zen_mode().IsSideChromePinned()
+                             ? 1.0f - browser->zen_mode().GetTopChromeRevealRatio()
+                             : 1.0f;
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -84,8 +84,13 @@ class VerticalTabStripRegionView final
+   // brow: the sidebar is the whole interface, so it hosts the browser toolbar
+   // (back/forward/reload and the address bar) above the tabs. These move the
+   // toolbar view in and out of the sidebar; BrowserView owns the decision.
+-  void AttachToolbar(std::unique_ptr<views::View> toolbar);
+-  std::unique_ptr<views::View> DetachToolbar();
++  // brow: `nav_buttons` (back, forward, reload) go in a row next to the
++  // traffic lights, with a sidebar toggle; the rest of the toolbar (address
++  // bar and friends) goes below it.
++  void AttachToolbar(std::unique_ptr<views::View> toolbar,
++                     std::vector<std::unique_ptr<views::View>> nav_buttons);
++  std::unique_ptr<views::View> DetachToolbar(
++      std::vector<std::unique_ptr<views::View>>* nav_buttons);
+   bool HasAttachedToolbar() const { return attached_toolbar_ != nullptr; }
+   // brow: the sidebar moves as it floats in and out; keep the traffic lights
+   // in step with it.
+@@ -241,6 +246,8 @@ class VerticalTabStripRegionView final
+   raw_ptr<views::View> content_area_view_ = nullptr;
+   // brow: the browser toolbar while it lives at the top of the sidebar.
+   raw_ptr<views::View> attached_toolbar_ = nullptr;
++  raw_ptr<views::View> brow_nav_row_ = nullptr;
++  std::vector<raw_ptr<views::View>> brow_nav_buttons_;
+   // Whether a leading exclusion exists due to window controls.
+   bool has_leading_exclusion_ = false;
+   FloatingStyle floating_style_ = FloatingStyle::kNone;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2156,6 +2156,32 @@ void ToolbarView::AttachTabStripRegionVi
+   InvalidateLayout();
+ }
+ 
++std::vector<std::unique_ptr<views::View>> ToolbarView::TakeBrowNavButtons() {
++  std::vector<std::unique_ptr<views::View>> buttons;
++  for (views::View* button :
++       std::array<views::View*, 3>{back_, forward_, reload_}) {
++    if (button && button->parent() == this) {
++      buttons.push_back(RemoveChildViewT(button));
++    }
++  }
++  InvalidateLayout();
++  return buttons;
++}
++
++void ToolbarView::RestoreBrowNavButtons(
++    std::vector<std::unique_ptr<views::View>> buttons) {
++  // They go back where they came from: right after the collapse button.
++  size_t index = 0;
++  if (vertical_tabs_collapse_button_ &&
++      vertical_tabs_collapse_button_->parent() == this) {
++    index = GetIndexOf(vertical_tabs_collapse_button_).value() + 1;
++  }
++  for (auto& button : buttons) {
++    AddChildViewAt(std::move(button), index++);
++  }
++  InvalidateLayout();
++}
++
+ void ToolbarView::UpdateToolbarLayout() {
+   if (!location_bar_) {
+     return;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -185,6 +185,11 @@ class ToolbarView : public views::Access
+   // Updates the toolbar for the current browser layout.
+   void UpdateToolbarLayout();
+ 
++  // brow: back, forward and reload move up next to the traffic lights while
++  // the toolbar lives in the sidebar. These hand them out and take them back.
++  std::vector<std::unique_ptr<views::View>> TakeBrowNavButtons();
++  void RestoreBrowNavButtons(std::vector<std::unique_ptr<views::View>> buttons);
++
+   // Attaches the tab strip region view when compact layout is enabled.
+   void AttachTabStripRegionView(TabStripRegionView* view);
+ 

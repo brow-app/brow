@@ -1,0 +1,146 @@
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1782,6 +1782,7 @@ void BrowserView::OnVerticalTabStripMode
+     horizontal_tab_strip_region_view_->InitializeTabStrip();
+   }
+   zen_mode_.UpdateTabStripCollapse();
++  UpdateBrowToolbarPlacement();
+ 
+   GetFrameView()->OnTabStripStateChanged();
+ 
+@@ -1812,10 +1813,40 @@ void BrowserView::OnToolbarTabStripState
+   }
+ 
+   zen_mode_.UpdateState();
++  UpdateBrowToolbarPlacement();
+   UpdateTabSearchBubbleHost();
+   InvalidateLayout();
+ }
+ 
++void BrowserView::UpdateBrowToolbarPlacement() {
++  if (!toolbar_ || !vertical_tab_strip_region_view_ || !top_container_) {
++    return;
++  }
++
++  // The sidebar holds the toolbar only for normal browser windows in the
++  // vertical, Zen (no top toolbar) layout. Popups, apps and the horizontal
++  // layouts keep the toolbar at the top.
++  const bool want_in_sidebar =
++      GetIsNormalType() && zen_mode_.IsEnabled() &&
++      vertical_tab_strip_region_view_->GetTabStripView() != nullptr;
++  const bool is_in_sidebar =
++      vertical_tab_strip_region_view_->HasAttachedToolbar();
++  if (want_in_sidebar == is_in_sidebar) {
++    return;
++  }
++
++  if (want_in_sidebar) {
++    vertical_tab_strip_region_view_->AttachToolbar(
++        top_container_->RemoveChildViewT(toolbar_.get()));
++  } else {
++    std::unique_ptr<views::View> owned =
++        vertical_tab_strip_region_view_->DetachToolbar();
++    top_container_->AddChildViewAt(std::move(owned), 0);
++  }
++  toolbar_->UpdateToolbarLayout();
++  InvalidateLayout();
++}
++
+ ///////////////////////////////////////////////////////////////////////////////
+ // BrowserView, BrowserWindow implementation:
+ 
+@@ -5555,6 +5586,8 @@ void BrowserView::AddedToWidget() {
+       horizontal_tab_strip_region_view_->InitializeTabStrip();
+     }
+   }
++  // brow: the tab strip now exists, so the toolbar can move into the sidebar.
++  UpdateBrowToolbarPlacement();
+ 
+   dialog_anchor_ = std::make_unique<views::ViewSubregionAnchor>(
+       kBrowserDialogAnchorElementId, *this);
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -936,6 +936,11 @@ class BrowserView : public BrowserWindow
+ 
+   void OnToolbarTabStripStateChanged(HeliumLayoutStateController* controller);
+ 
++  // brow: moves the toolbar (address bar, back/forward/reload) to the top of
++  // the vertical tab strip when the window uses the sidebar-only layout, and
++  // back to the top container otherwise.
++  void UpdateBrowToolbarPlacement();
++
+   // Callback for the loading animation(s) associated with this view.
+   void LoadingAnimationTimerCallback();
+   void LoadingAnimationCallback(base::TimeTicks timestamp);
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -350,6 +350,44 @@ void VerticalTabStripRegionView::SetHasL
+   UpdateInteriorMargin();
+ }
+ 
++void VerticalTabStripRegionView::AttachToolbar(
++    std::unique_ptr<views::View> toolbar) {
++  CHECK(!attached_toolbar_);
++  CHECK(content_area_view_);
++  // Leave a row at the top for the window's traffic-light buttons, like Arc
++  // and Safari's sidebar do, then the toolbar, then the tabs.
++  constexpr int kTrafficLightRowHeight = 30;
++  constexpr int kToolbarBottomGap = 6;
++  const int horizontal_padding =
++      GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
++  toolbar->SetProperty(
++      views::kFlexBehaviorKey,
++      views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
++                               views::MaximumFlexSizeRule::kPreferred));
++  // Exactly as wide as the sidebar; the address bar takes the spare width.
++  toolbar->SetProperty(views::kCrossAxisAlignmentKey,
++                       views::LayoutAlignment::kStretch);
++  toolbar->SetProperty(
++      views::kMarginsKey,
++      gfx::Insets::TLBR(kTrafficLightRowHeight, horizontal_padding,
++                        kToolbarBottomGap, horizontal_padding));
++  attached_toolbar_ = content_area_view_->AddChildViewAt(std::move(toolbar), 0);
++  InvalidateLayout();
++}
++
++std::unique_ptr<views::View> VerticalTabStripRegionView::DetachToolbar() {
++  CHECK(attached_toolbar_);
++  views::View* const toolbar = attached_toolbar_.get();
++  attached_toolbar_ = nullptr;
++  toolbar->ClearProperty(views::kMarginsKey);
++  toolbar->ClearProperty(views::kFlexBehaviorKey);
++  toolbar->ClearProperty(views::kCrossAxisAlignmentKey);
++  std::unique_ptr<views::View> owned =
++      content_area_view_->RemoveChildViewT(toolbar);
++  InvalidateLayout();
++  return owned;
++}
++
+ void VerticalTabStripRegionView::SetFloatingStyleForLayout(FloatingStyle style,
+                                                            int corner_radius,
+                                                            bool below_toolbar) {
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -80,6 +80,13 @@ class VerticalTabStripRegionView final
+   bool IsPositionInWindowCaption(const gfx::Point& point) override;
+ 
+   void SetHasLeadingExclusionForLayout(bool has_leading_exclusion);
++
++  // brow: the sidebar is the whole interface, so it hosts the browser toolbar
++  // (back/forward/reload and the address bar) above the tabs. These move the
++  // toolbar view in and out of the sidebar; BrowserView owns the decision.
++  void AttachToolbar(std::unique_ptr<views::View> toolbar);
++  std::unique_ptr<views::View> DetachToolbar();
++  bool HasAttachedToolbar() const { return attached_toolbar_ != nullptr; }
+   // How the tab strip is drawn while it floats over the contents.
+   enum class FloatingStyle {
+     kNone,
+@@ -229,6 +236,8 @@ class VerticalTabStripRegionView final
+   double organizer_panel_show_percent_ = 0.0;
+ 
+   raw_ptr<views::View> content_area_view_ = nullptr;
++  // brow: the browser toolbar while it lives at the top of the sidebar.
++  raw_ptr<views::View> attached_toolbar_ = nullptr;
+   // Whether a leading exclusion exists due to window controls.
+   bool has_leading_exclusion_ = false;
+   FloatingStyle floating_style_ = FloatingStyle::kNone;
