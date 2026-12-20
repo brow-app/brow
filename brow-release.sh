@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# brow: an optimised release build, for daily use.
+#
+# Builds into build/src/out/Release, next to the developer build
+# (out/Default), and never touches the sources or the developer build.
+# (Helium's own build.sh starts by deleting build/src/out: don't use it.)
+#
+#   ./brow-release.sh configure   write the settings (gn gen)
+#   ./brow-release.sh build [-j N] build brow.app (hours)
+#   ./brow-release.sh package     sign it for this Mac and make a .dmg
+#   ./brow-release.sh             all three
+set -euo pipefail
+
+_root_dir="$(dirname "$(greadlink -f "$0")")"
+source "$_root_dir/devutils/shared.sh"
+_out_dir="$_src_dir/out/Release"
+_app="$_out_dir/brow.app"
+
+brow_configure() {
+  # Helium's release settings (official build, speed-tuning profile), and:
+  write_gn_args arm64 release
+  # brow: no debug symbols (faster, smaller; crash dumps stay local anyway).
+  # (Chromium sizes the number of parallel links by memory by itself.)
+  sed -i '' 's/^symbol_level=1$/symbol_level=0/' "$_out_dir/args.gn"
+  gn_gen
+}
+
+brow_build() {
+  cd "$_src_dir"
+  SISO_PATH="${SISO_PATH:-$_siso_path}" \
+    python3 "$_depot_tools_dir/autoninja.py" -C "$_out_dir" chrome "$@"
+}
+
+brow_package() {
+  cd "$_src_dir"
+  # Signed for this Mac only (no Apple developer account).
+  codesign --force --deep --sign - "$_app"
+  local version dmg
+  version="$(cat "$_root_dir/helium-chromium/chromium_version.txt")"
+  dmg="$_root_dir/build/brow_${version}_$(date +%Y-%m-%d).dmg"
+  rm -f "$dmg"
+  chrome/installer/mac/pkg-dmg \
+    --sourcefile --source "$_app" \
+    --target "$dmg" \
+    --volname brow --format ULMO \
+    --icon "$_app/Contents/Resources/app.icns" \
+    --symlink /Applications:/Applications \
+    --verbosity 1
+  echo "brow: $dmg"
+}
+
+case "${1:-all}" in
+  configure) brow_configure ;;
+  build) shift; brow_build "$@" ;;
+  package) brow_package ;;
+  all) brow_configure && brow_build && brow_package ;;
+  *) sed -n 2,12p "$0" >&2; exit 2 ;;
+esac

@@ -1,0 +1,799 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
+@@ -0,0 +1,101 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_NOW_PLAYING_VIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_NOW_PLAYING_VIEW_H_
++
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "components/global_media_controls/public/media_dialog_delegate.h"
++#include "components/global_media_controls/public/media_item_manager_observer.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_observer.h"
++
++class BrowserWindowInterface;
++
++namespace global_media_controls {
++class MediaItemManager;
++}
++
++namespace brow {
++
++class NowPlayingCard;
++
++// Arc-style "now playing" in the sidebar, just above the bottom row: one
++// card per playing tab (site icon, title, ✕; picture in picture, back,
++// play/pause, forward, sound). With more than one, the cards stack and the
++// ones behind peek out above; click the peeking edge to bring the next one
++// forward. Fed by Chromium's own media tracking (the global media controls,
++// whose toolbar button brow hides). Only the front window shows the cards.
++class SidebarNowPlayingView : public views::View,
++                              public global_media_controls::MediaDialogDelegate,
++                              public global_media_controls::
++                                  MediaItemManagerObserver,
++                              public views::WidgetObserver {
++  METADATA_HEADER(SidebarNowPlayingView, views::View)
++
++ public:
++  explicit SidebarNowPlayingView(BrowserWindowInterface* browser);
++  SidebarNowPlayingView(const SidebarNowPlayingView&) = delete;
++  SidebarNowPlayingView& operator=(const SidebarNowPlayingView&) = delete;
++  ~SidebarNowPlayingView() override;
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++  void Layout(PassKey) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  void AddedToWidget() override;
++  void RemovedFromWidget() override;
++  void OnThemeChanged() override;
++
++  // global_media_controls::MediaDialogDelegate:
++  global_media_controls::MediaItemUI* ShowMediaItem(
++      const std::string& id,
++      base::WeakPtr<media_message_center::MediaNotificationItem> item)
++      override;
++  void HideMediaItem(const std::string& id) override;
++  void RefreshMediaItem(
++      const std::string& id,
++      base::WeakPtr<media_message_center::MediaNotificationItem> item)
++      override;
++  void HideMediaDialog() override;
++  void Focus() override;
++
++  // global_media_controls::MediaItemManagerObserver:
++  void OnItemListChanged() override;
++  void OnMediaDialogOpened() override {}
++  void OnMediaDialogClosed() override {}
++
++  // views::WidgetObserver:
++  void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
++
++ private:
++  // Takes the media feed for this window (only one window has it).
++  void Claim();
++  void Release();
++  void UpdateCards();
++  int StackPeek() const;
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<global_media_controls::MediaItemManager> manager_ = nullptr;
++  std::map<std::string, raw_ptr<NowPlayingCard>> cards_;
++  // Front card first.
++  std::vector<std::string> order_;
++  base::ScopedObservation<views::Widget, views::WidgetObserver>
++      widget_observation_{this};
++  base::WeakPtrFactory<SidebarNowPlayingView> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_NOW_PLAYING_VIEW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
+@@ -0,0 +1,595 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <array>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_muted_utils.h"
++#include "content/public/browser/media_session.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "chrome/browser/ui/global_media_controls/media_notification_service.h"
++#include "chrome/browser/ui/global_media_controls/media_notification_service_factory.h"
++#include "components/global_media_controls/public/media_item_manager.h"
++#include "components/media_message_center/media_notification_item.h"
++#include "components/media_message_center/media_notification_view.h"
++#include "services/media_session/public/cpp/media_metadata.h"
++#include "services/media_session/public/mojom/media_session.mojom.h"
++#include "skia/ext/skia_utils_mac.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/image/image_skia_operations.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/animation/ink_drop.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++
++namespace brow {
++
++namespace {
++
++using media_session::mojom::MediaSessionAction;
++
++constexpr int kCardHeight = 74;
++constexpr int kCardRadius = 12;
++constexpr int kPadding = 12;
++constexpr int kIconSize = 18;
++constexpr int kButtonSize = 28;
++// How much of each card behind the front one shows above it.
++constexpr int kPeek = 6;
++constexpr int kMaxPeeking = 2;
++constexpr int kBottomGap = 6;
++
++// The front window's view for each profile's media feed.
++std::map<global_media_controls::MediaItemManager*, SidebarNowPlayingView*>&
++Owners() {
++  static base::NoDestructor<std::map<global_media_controls::MediaItemManager*,
++                                     SidebarNowPlayingView*>>
++      owners;
++  return *owners;
++}
++
++// An SF Symbol in `color`.
++gfx::ImageSkia Symbol(NSString* name, CGFloat point_size, SkColor color) {
++  NSImage* base = [NSImage imageWithSystemSymbolName:name
++                            accessibilityDescription:nil];
++  if (!base) {
++    return gfx::ImageSkia();
++  }
++  NSImageSymbolConfiguration* config = [[NSImageSymbolConfiguration
++      configurationWithPointSize:point_size
++                          weight:NSFontWeightRegular]
++      configurationByApplyingConfiguration:
++          [NSImageSymbolConfiguration configurationWithPaletteColors:@[
++            skia::SkColorToSRGBNSColor(color)
++          ]]];
++  return gfx::Image([base imageWithSymbolConfiguration:config]).AsImageSkia();
++}
++
++SkColor CardColor(const ui::ColorProvider* provider) {
++  const bool dark = color_utils::IsDark(provider->GetColor(ui::kColorSysBase));
++  return dark ? SkColorSetA(SK_ColorWHITE, 0x22)
++              : SkColorSetA(SK_ColorWHITE, 0xD8);
++}
++
++}  // namespace
++
++// One playing tab.
++class NowPlayingCard : public media_message_center::MediaNotificationView,
++                       public content::WebContentsObserver {
++  METADATA_HEADER(NowPlayingCard,
++                  media_message_center::MediaNotificationView)
++
++ public:
++  NowPlayingCard(const std::string& id,
++                 base::WeakPtr<media_message_center::MediaNotificationItem>
++                     item)
++      : id_(id) {
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
++    icon_->SetCanProcessEventsWithinSubtree(false);
++    title_ = AddChildView(std::make_unique<views::Label>());
++    title_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    title_->SetElideBehavior(gfx::ELIDE_TAIL);
++    title_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
++    title_->SetCanProcessEventsWithinSubtree(false);
++    close_ = AddButton(u"Close", base::BindRepeating(
++                                     &NowPlayingCard::Dismiss,
++                                     base::Unretained(this)));
++    pip_ = AddButton(u"Picture in Picture",
++                     base::BindRepeating(&NowPlayingCard::TogglePictureInPicture,
++                                         base::Unretained(this)));
++    previous_ = AddButton(u"Previous",
++                          base::BindRepeating(&NowPlayingCard::Previous,
++                                              base::Unretained(this)));
++    play_pause_ = AddButton(u"Play or Pause",
++                            base::BindRepeating(&NowPlayingCard::PlayPause,
++                                                base::Unretained(this)));
++    next_ = AddButton(u"Next", base::BindRepeating(&NowPlayingCard::Next,
++                                                   base::Unretained(this)));
++    mute_ = AddButton(u"Mute", base::BindRepeating(&NowPlayingCard::ToggleMute,
++                                                   base::Unretained(this)));
++    GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
++    // The tab this media plays in: its mute (the tab's speaker) and ours are
++    // one and the same.
++    Observe(content::MediaSession::GetWebContentsFromRequestId(id_));
++    SetItem(item);
++  }
++
++  ~NowPlayingCard() override {
++    if (item_) {
++      item_->SetView(nullptr);
++    }
++  }
++
++  const std::string& id() const { return id_; }
++
++  void SetItem(base::WeakPtr<media_message_center::MediaNotificationItem> item) {
++    if (item_ && item_.get() != item.get()) {
++      item_->SetView(nullptr);
++    }
++    item_ = item;
++    if (item_) {
++      item_->SetView(this);  // Sends the current state.
++    }
++  }
++
++  // views::View:
++  void Layout(PassKey) override {
++    const int top_row = kPadding - 2;
++    icon_->SetBounds(kPadding, top_row + 1, kIconSize, kIconSize);
++    close_->SetBounds(width() - kPadding - kButtonSize + 6, top_row - 4,
++                      kButtonSize, kButtonSize);
++    // No site icon or artwork yet: the title starts at the edge.
++    const bool has_icon = !artwork_.isNull() || !favicon_.isNull();
++    icon_->SetVisible(has_icon);
++    const int title_x = has_icon ? kPadding + kIconSize + 8 : kPadding;
++    title_->SetBounds(title_x, top_row, close_->x() - title_x, 20);
++    // Five controls spread across the card, the outer ones flush with the
++    // text above.
++    const std::array<views::View*, 5> row = {pip_, previous_, play_pause_,
++                                             next_, mute_};
++    const int row_y = height() - kPadding - kButtonSize + 4;
++    const int span = width() - 2 * kPadding + 12 - kButtonSize;
++    for (size_t i = 0; i < row.size(); ++i) {
++      row[i]->SetBounds(kPadding - 6 + span * static_cast<int>(i) / 4, row_y,
++                        kButtonSize, kButtonSize);
++    }
++  }
++
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(CardColor(GetColorProvider()));
++    canvas->DrawRoundRect(GetLocalBounds(), kCardRadius, flags);
++  }
++
++  void OnThemeChanged() override {
++    media_message_center::MediaNotificationView::OnThemeChanged();
++    title_->SetEnabledColor(
++        GetColorProvider()->GetColor(ui::kColorLabelForeground));
++    UpdateButtons();
++  }
++
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    // The title (or icon) takes you to the tab.
++    return event.IsOnlyLeftMouseButton() && event.y() < kPadding + 22;
++  }
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (HitTestPoint(event.location())) {
++      Perform(MediaSessionAction::kRaise);
++    }
++  }
++
++  // media_message_center::MediaNotificationView:
++  void SetForcedExpandedState(bool* forced_expanded_state) override {}
++  void SetExpanded(bool expanded) override {}
++  void UpdateCornerRadius(int top_radius, int bottom_radius) override {}
++  void UpdateWithMediaSessionInfo(
++      const media_session::mojom::MediaSessionInfoPtr& session_info) override {
++    playing_ = session_info && session_info->playback_state ==
++                                   media_session::mojom::
++                                       MediaPlaybackState::kPlaying;
++    if (session_info) {
++      session_muted_ = session_info->muted;
++      in_picture_in_picture_ =
++          session_info->picture_in_picture_state ==
++          media_session::mojom::MediaPictureInPictureState::kInPictureInPicture;
++    }
++    UpdateTitle();
++    UpdateButtons();
++  }
++  void UpdateWithMediaMetadata(
++      const media_session::MediaMetadata& metadata) override {
++    title_text_ = !metadata.title.empty() ? metadata.title
++                                          : metadata.source_title;
++    UpdateTitle();
++  }
++  void UpdateWithMediaActions(
++      const base::flat_set<MediaSessionAction>& actions) override {
++    actions_ = actions;
++    UpdateButtons();
++  }
++  void UpdateWithMediaPosition(
++      const media_session::MediaPosition& position) override {}
++  void UpdateWithMediaArtwork(const gfx::ImageSkia& image) override {
++    artwork_ = image;
++    UpdateIcon();
++  }
++  void UpdateWithChapterArtwork(int index,
++                                const gfx::ImageSkia& image) override {}
++  void UpdateWithFavicon(const gfx::ImageSkia& icon) override {
++    favicon_ = icon;
++    UpdateIcon();
++  }
++  void UpdateWithVectorIcon(const gfx::VectorIcon* vector_icon) override {}
++  void UpdateWithMuteStatus(bool mute) override {
++    session_muted_ = mute;
++    UpdateButtons();
++  }
++
++  // content::WebContentsObserver: the tab was muted or unmuted (its speaker,
++  // a menu, or our button).
++  void DidUpdateAudioMutingState(bool muted) override { UpdateButtons(); }
++  void UpdateWithVolume(float volume) override {}
++  void UpdateDeviceSelectorVisibility(bool visible) override {}
++  void UpdateDeviceSelectorAvailability(bool has_devices) override {}
++
++ private:
++  views::ImageButton* AddButton(const std::u16string& name,
++                                views::Button::PressedCallback callback) {
++    auto* button = AddChildView(
++        std::make_unique<views::ImageButton>(std::move(callback)));
++    button->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
++    button->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
++    button->SetTooltipText(name);
++    button->GetViewAccessibility().SetName(name);
++    views::InstallCircleHighlightPathGenerator(button);
++    views::InkDrop::Get(button)->SetMode(views::InkDropHost::InkDropMode::ON);
++    views::InkDrop::Get(button)->SetBaseColorCallback(base::BindRepeating(
++        [](views::View* host) {
++          return host->GetColorProvider()
++                     ? host->GetColorProvider()->GetColor(
++                           ui::kColorLabelForeground)
++                     : gfx::kPlaceholderColor;
++        },
++        button));
++    views::EnableBrowPressSpring(button);
++    return button;
++  }
++
++  bool Has(MediaSessionAction action) const {
++    return actions_.contains(action);
++  }
++
++  void Perform(MediaSessionAction action) {
++    if (item_) {
++      item_->OnMediaSessionActionButtonPressed(action);
++    }
++  }
++  void PlayPause() {
++    Perform(playing_ ? MediaSessionAction::kPause : MediaSessionAction::kPlay);
++  }
++  void Previous() {
++    Perform(Has(MediaSessionAction::kPreviousTrack)
++                ? MediaSessionAction::kPreviousTrack
++                : MediaSessionAction::kSeekBackward);
++  }
++  void Next() {
++    Perform(Has(MediaSessionAction::kNextTrack)
++                ? MediaSessionAction::kNextTrack
++                : MediaSessionAction::kSeekForward);
++  }
++  bool IsMuted() const {
++    return session_muted_ || (web_contents() && web_contents()->IsAudioMuted());
++  }
++  void ToggleMute() {
++    const bool mute = !IsMuted();
++    if (web_contents()) {
++      // Mute the whole tab, as its speaker does, so both stay in step.
++      SetTabAudioMuted(web_contents(), mute, TabMutedReason::kAudioIndicator,
++                       std::string());
++      if (!mute && session_muted_ && item_) {
++        item_->SetMute(false);
++      }
++    } else if (item_) {
++      item_->SetMute(mute);
++    }
++  }
++  void TogglePictureInPicture() {
++    Perform(in_picture_in_picture_
++                ? MediaSessionAction::kExitPictureInPicture
++                : MediaSessionAction::kEnterPictureInPicture);
++  }
++  void Dismiss() {
++    if (item_) {
++      item_->Dismiss();  // Pauses it; the manager then removes this card.
++    }
++  }
++
++  void UpdateTitle() {
++    title_->SetText((playing_ ? u"\u25B6 " : u"") + title_text_);
++    title_->SetTooltipText(title_text_);
++  }
++
++  void UpdateIcon() {
++    const gfx::ImageSkia& image = !artwork_.isNull() ? artwork_ : favicon_;
++    InvalidateLayout();
++    if (image.isNull()) {
++      return;
++    }
++    icon_->SetImage(ui::ImageModel::FromImageSkia(
++        gfx::ImageSkiaOperations::CreateResizedImage(
++            image, skia::ImageOperations::RESIZE_BEST,
++            gfx::Size(kIconSize, kIconSize))));
++  }
++
++  void SetSymbol(views::ImageButton* button,
++                 NSString* symbol,
++                 CGFloat size,
++                 bool enabled) {
++    if (!GetColorProvider()) {
++      return;
++    }
++    SkColor color = GetColorProvider()->GetColor(ui::kColorLabelForeground);
++    if (!enabled) {
++      color = SkColorSetA(color, 0x55);
++    }
++    button->SetImageModel(views::Button::STATE_NORMAL,
++                          ui::ImageModel::FromImageSkia(
++                              Symbol(symbol, size, color)));
++    button->SetEnabled(enabled);
++  }
++
++  void UpdateButtons() {
++    SetSymbol(close_, @"xmark", 14, true);
++    SetSymbol(pip_, in_picture_in_picture_ ? @"pip.exit" : @"pip.enter", 15,
++              in_picture_in_picture_ ||
++                  Has(MediaSessionAction::kEnterPictureInPicture));
++    pip_->SetTooltipText(in_picture_in_picture_ ? u"Exit Picture in Picture"
++                                                : u"Picture in Picture");
++    SetSymbol(previous_, @"backward.fill", 14,
++              Has(MediaSessionAction::kPreviousTrack) ||
++                  Has(MediaSessionAction::kSeekBackward));
++    SetSymbol(play_pause_, playing_ ? @"pause.fill" : @"play.fill", 15, true);
++    SetSymbol(next_, @"forward.fill", 14,
++              Has(MediaSessionAction::kNextTrack) ||
++                  Has(MediaSessionAction::kSeekForward));
++    const bool muted = IsMuted();
++    SetSymbol(mute_, muted ? @"speaker.slash.fill" : @"speaker.wave.3.fill",
++              14, true);
++    play_pause_->SetTooltipText(playing_ ? u"Pause" : u"Play");
++    mute_->SetTooltipText(muted ? u"Unmute" : u"Mute");
++  }
++
++  const std::string id_;
++  base::WeakPtr<media_message_center::MediaNotificationItem> item_;
++  raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> title_;
++  raw_ptr<views::ImageButton> close_;
++  raw_ptr<views::ImageButton> pip_;
++  raw_ptr<views::ImageButton> previous_;
++  raw_ptr<views::ImageButton> play_pause_;
++  raw_ptr<views::ImageButton> next_;
++  raw_ptr<views::ImageButton> mute_;
++  std::u16string title_text_;
++  gfx::ImageSkia artwork_;
++  gfx::ImageSkia favicon_;
++  base::flat_set<MediaSessionAction> actions_;
++  bool playing_ = false;
++  bool session_muted_ = false;
++  bool in_picture_in_picture_ = false;
++};
++
++BEGIN_METADATA(NowPlayingCard)
++END_METADATA
++
++SidebarNowPlayingView::SidebarNowPlayingView(
++    BrowserWindowInterface* browser)
++    : browser_(browser) {
++  if (auto* service =
++          MediaNotificationServiceFactory::GetForProfile(browser->GetProfile())) {
++    manager_ = service->media_item_manager();
++  }
++  if (manager_) {
++    manager_->AddObserver(this);
++  }
++}
++
++SidebarNowPlayingView::~SidebarNowPlayingView() {
++  Release();
++  if (manager_) {
++    manager_->RemoveObserver(this);
++  }
++}
++
++void SidebarNowPlayingView::Claim() {
++  if (!manager_) {
++    return;
++  }
++  auto& owners = Owners();
++  auto it = owners.find(manager_);
++  if (it != owners.end()) {
++    if (it->second == this) {
++      return;
++    }
++    it->second->Release();
++  }
++  owners[manager_] = this;
++  manager_->SetDialogDelegate(this);  // Shows every playing item here.
++}
++
++void SidebarNowPlayingView::Release() {
++  if (!manager_) {
++    return;
++  }
++  auto& owners = Owners();
++  auto it = owners.find(manager_);
++  if (it == owners.end() || it->second != this) {
++    return;
++  }
++  owners.erase(it);
++  manager_->SetDialogDelegate(nullptr);
++  order_.clear();
++  cards_.clear();
++  RemoveAllChildViews();
++  UpdateCards();
++}
++
++void SidebarNowPlayingView::AddedToWidget() {
++  widget_observation_.Reset();
++  widget_observation_.Observe(GetWidget());
++  if (GetWidget()->IsActive()) {
++    Claim();
++  }
++}
++
++void SidebarNowPlayingView::RemovedFromWidget() {
++  widget_observation_.Reset();
++}
++
++void SidebarNowPlayingView::OnWidgetActivationChanged(views::Widget* widget,
++                                                      bool active) {
++  if (active) {
++    Claim();
++  }
++}
++
++void SidebarNowPlayingView::OnItemListChanged() {
++  // Nobody shows the media yet (e.g. it started in a background window):
++  // the front window takes it.
++  if (manager_ && !Owners().contains(manager_) && GetWidget() &&
++      GetWidget()->IsActive()) {
++    Claim();
++  }
++}
++
++global_media_controls::MediaItemUI* SidebarNowPlayingView::ShowMediaItem(
++    const std::string& id,
++    base::WeakPtr<media_message_center::MediaNotificationItem> item) {
++  auto it = cards_.find(id);
++  if (it != cards_.end()) {
++    it->second->SetItem(item);
++  } else {
++    cards_[id] = AddChildView(std::make_unique<NowPlayingCard>(id, item));
++  }
++  std::erase(order_, id);
++  order_.insert(order_.begin(), id);  // The newest goes in front.
++  UpdateCards();
++  return nullptr;
++}
++
++void SidebarNowPlayingView::HideMediaItem(const std::string& id) {
++  auto it = cards_.find(id);
++  if (it == cards_.end()) {
++    return;
++  }
++  NowPlayingCard* card = it->second;
++  cards_.erase(it);
++  std::erase(order_, id);
++  RemoveChildViewT(card);
++  UpdateCards();
++}
++
++void SidebarNowPlayingView::RefreshMediaItem(
++    const std::string& id,
++    base::WeakPtr<media_message_center::MediaNotificationItem> item) {
++  auto it = cards_.find(id);
++  if (it != cards_.end()) {
++    it->second->SetItem(item);
++  }
++}
++
++void SidebarNowPlayingView::HideMediaDialog() {}
++
++void SidebarNowPlayingView::Focus() {}
++
++void SidebarNowPlayingView::UpdateCards() {
++  for (size_t i = 0; i < order_.size(); ++i) {
++    cards_[order_[i]]->SetVisible(i == 0);
++  }
++  PreferredSizeChanged();
++  SchedulePaint();
++}
++
++int SidebarNowPlayingView::StackPeek() const {
++  return kPeek *
++         std::min<int>(kMaxPeeking, std::max<int>(0, order_.size() - 1));
++}
++
++gfx::Size SidebarNowPlayingView::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  if (order_.empty()) {
++    return gfx::Size();
++  }
++  return gfx::Size(0, StackPeek() + kCardHeight + kBottomGap);
++}
++
++void SidebarNowPlayingView::Layout(PassKey) {
++  if (order_.empty()) {
++    return;
++  }
++  cards_[order_.front()]->SetBounds(0, StackPeek(), width(), kCardHeight);
++}
++
++void SidebarNowPlayingView::OnPaint(gfx::Canvas* canvas) {
++  // The cards behind the front one: their top edges peek out above it,
++  // each a little narrower and fainter.
++  const int peeking =
++      std::min<int>(kMaxPeeking, std::max<int>(0, order_.size() - 1));
++  if (!peeking || !GetColorProvider()) {
++    return;
++  }
++  const SkColor card = CardColor(GetColorProvider());
++  for (int i = peeking; i >= 1; --i) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(card, SkColorGetA(card) * (3 - i) / 4));
++    const int inset = 8 * i;
++    canvas->DrawRoundRect(
++        gfx::Rect(inset, StackPeek() - kPeek * i, width() - 2 * inset,
++                  kCardHeight),
++        kCardRadius, flags);
++  }
++}
++
++bool SidebarNowPlayingView::OnMousePressed(const ui::MouseEvent& event) {
++  // A click on the peeking edges brings the next card forward.
++  if (order_.size() > 1 && event.y() < StackPeek()) {
++    std::rotate(order_.begin(), order_.begin() + 1, order_.end());
++    UpdateCards();
++    InvalidateLayout();
++    return true;
++  }
++  return false;
++}
++
++void SidebarNowPlayingView::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  SchedulePaint();
++}
++
++BEGIN_METADATA(SidebarNowPlayingView)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -582,6 +582,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/downloads_corner_button.mm",
+       "../brow/sidebar_downloads_view.h",
+       "../brow/sidebar_downloads_view.mm",
++      "../brow/sidebar_now_playing_view.h",
++      "../brow/sidebar_now_playing_view.mm",
+       "../brow/spaces.cc",
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",
+@@ -597,6 +599,12 @@ source_set("vertical_tab_strip_region_vi
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/sessions",
+       "//chrome/browser/ui/views/profiles:profile_menu_coordinator_impl",
++      "//chrome/browser/ui/global_media_controls",
++      "//chrome/browser/ui/tabs:utils",
++      "//components/global_media_controls",
++      "//components/media_message_center",
++      "//services/media_session/public/cpp",
++      "//services/media_session/public/mojom",
+       "//chrome/browser/ui/profiles",
+       "//components/download/content/public",
+       "//chrome/browser/history",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -67,6 +67,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
++#include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #endif
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+@@ -195,6 +196,15 @@ VerticalTabStripRegionView::VerticalTabS
+ #if BUILDFLAG(IS_MAC)
+   // brow: Arc-style archive + downloads corner. Its own row, last in the sidebar, so
+   // it sits in the bottom-left corner (the bar above it grows to fill).
++  // Now playing (Arc-style media cards), just above the downloads.
++  auto* now_playing = content_area_view_->AddChildView(
++      std::make_unique<brow::SidebarNowPlayingView>(browser_view->browser()));
++  now_playing->SetProperty(views::kMarginsKey,
++                           gfx::Insets::VH(0, region_horizontal_padding));
++  now_playing->SetProperty(
++      views::kFlexBehaviorKey,
++      views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
++                               views::MaximumFlexSizeRule::kPreferred));
+   auto* downloads_list = content_area_view_->AddChildView(
+       std::make_unique<brow::SidebarDownloadsView>(browser_view->browser()));
+   downloads_list->SetProperty(
+--- a/chrome/browser/ui/views/toolbar/overflow_menu.cc
++++ b/chrome/browser/ui/views/toolbar/overflow_menu.cc
+@@ -199,6 +199,8 @@ OverflowMenu::GetDefaultResponsiveElemen
+                          kToolbarBatterySaverBubbleElementId),
+            /*is_section_end=*/false),
+ #endif
++#if !BUILDFLAG(IS_MAC)
++  // brow: media plays in the sidebar's now-playing cards on Mac.
+        ResponsiveElementInfo(
+            ElementIdInfo(kToolbarMediaButtonElementId,
+                          IDS_OVERFLOW_MENU_ITEM_TEXT_MEDIA_CONTROLS,
+@@ -208,6 +210,7 @@ OverflowMenu::GetDefaultResponsiveElemen
+                          kToolbarMediaButtonElementId,
+                          kToolbarMediaBubbleElementId),
+            /*is_section_end=*/true),
++#endif
+        ResponsiveElementInfo(
+            ElementIdInfo(
+                kToolbarAvatarButtonElementId,
+--- a/chrome/browser/ui/views/toolbar/toolbar_controller.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_controller.cc
+@@ -201,7 +201,10 @@ ToolbarController::~ToolbarController()
+ std::vector<ui::ElementIdentifier>
+ ToolbarController::GetDefaultOverflowOrder() {
+   std::vector<ui::ElementIdentifier> order = {
++#if !BUILDFLAG(IS_MAC)
++      // brow: media plays in the sidebar's now-playing cards on Mac.
+       kToolbarMediaButtonElementId,
++#endif
+ #if !BUILDFLAG(IS_MAC)
+       // brow: lives in the sidebar's top row on Mac, never in the » menu.
+       kToolbarBatterySaverButtonElementId,
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2685,7 +2685,12 @@ void ToolbarView::OnShowMenuButtonChange
+ 
+ void ToolbarView::OnShowMediaButtonChanged() {
+   media_button_->GetController()->SetCanShowToolbarButton(
++#if BUILDFLAG(IS_MAC)
++      // brow: never next to the extensions; the sidebar shows what's playing.
++      false);
++#else
+       show_media_button_.GetValue());
++#endif
+   InvalidateLayout();
+ }
+ 

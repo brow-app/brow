@@ -1,0 +1,206 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -5,12 +5,14 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
+ 
++#include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "components/download/content/public/all_download_item_notifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
+@@ -112,6 +114,12 @@ class DownloadsCornerButton
+   std::unique_ptr<TabArchiver> archiver_;
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+   std::unique_ptr<views::MenuRunner> menu_runner_;
++  // The last finished download, shown on the button (Quick Look preview).
++  void RefreshPreview();
++  void PaintPreview(gfx::Canvas* canvas);
++  base::FilePath preview_path_;
++  gfx::ImageSkia preview_;
++
+   base::WeakPtrFactory<DownloadsCornerButton> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -12,6 +12,14 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#import <QuickLookThumbnailing/QuickLookThumbnailing.h>
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "base/strings/sys_string_conversions.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -137,6 +145,7 @@ void DownloadsCornerButton::SetDownloads
+ void DownloadsCornerButton::AddedToWidget() {
+   views::ImageButton::AddedToWidget();
+   Register();
++  RefreshPreview();
+   // The window's downloads controller may be created after the sidebar:
+   // introduce ourselves again once start-up has settled.
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+@@ -315,6 +324,7 @@ void DownloadsCornerButton::OnDownloadCr
+     download::DownloadItem* item) {
+   Register();
+   UpdateProgress();
++  RefreshPreview();
+   if (item->GetDownloadCreationType() !=
+           download::DownloadItem::TYPE_HISTORY_IMPORT &&
+       item->GetState() == download::DownloadItem::IN_PROGRESS &&
+@@ -346,12 +356,121 @@ void DownloadsCornerButton::OnDownloadUp
+     content::DownloadManager* manager,
+     download::DownloadItem* item) {
+   UpdateProgress();
++  if (item->GetState() == download::DownloadItem::COMPLETE) {
++    RefreshPreview();
++  }
+ }
+ 
+ void DownloadsCornerButton::OnDownloadRemoved(
+     content::DownloadManager* manager,
+     download::DownloadItem* item) {
+   UpdateProgress();
++  RefreshPreview();
++}
++
++void DownloadsCornerButton::RefreshPreview() {
++  content::DownloadManager* manager =
++      download_notifier_ ? download_notifier_->GetManager() : nullptr;
++  if (!manager) {
++    return;
++  }
++  // The newest finished download from the last 30 days whose file is
++  // still there.
++  download::SimpleDownloadManager::DownloadVector all;
++  manager->GetAllDownloads(&all);
++  download::DownloadItem* latest = nullptr;
++  const base::Time cutoff = base::Time::Now() - base::Days(30);
++  for (download::DownloadItem* item : all) {
++    if (item->GetState() != download::DownloadItem::COMPLETE ||
++        item->IsTemporary() || item->IsTransient() ||
++        item->GetFileExternallyRemoved() ||
++        item->GetTargetFilePath().empty() || item->GetEndTime() < cutoff) {
++      continue;
++    }
++    if (!latest || item->GetEndTime() > latest->GetEndTime()) {
++      latest = item;
++    }
++  }
++  const base::FilePath path =
++      latest ? latest->GetTargetFilePath() : base::FilePath();
++  if (path == preview_path_) {
++    return;
++  }
++  preview_path_ = path;
++  preview_ = gfx::ImageSkia();
++  SchedulePaint();
++  if (path.empty()) {
++    return;
++  }
++  // Quick Look makes the picture (a photo's thumbnail, a disk image's
++  // icon, a PDF's first page) off the main thread.
++  QLThumbnailGenerationRequest* request = [[QLThumbnailGenerationRequest alloc]
++        initWithFileAtURL:[NSURL fileURLWithPath:base::SysUTF8ToNSString(
++                                                     path.value())]
++                     size:CGSizeMake(44, 44)
++                    scale:2.0
++      representationTypes:QLThumbnailGenerationRequestRepresentationTypeAll];
++  base::WeakPtr<DownloadsCornerButton> weak = weak_factory_.GetWeakPtr();
++  [QLThumbnailGenerator.sharedGenerator
++      generateBestRepresentationForRequest:request
++                         completionHandler:^(
++                             QLThumbnailRepresentation* thumbnail,
++                             NSError* error) {
++                           NSImage* image = thumbnail.NSImage;
++                           if (!image) {
++                             return;
++                           }
++                           dispatch_async(dispatch_get_main_queue(), ^{
++                             if (!weak || weak->preview_path_ != path) {
++                               return;
++                             }
++                             weak->preview_ = gfx::Image(image).AsImageSkia();
++                             weak->SchedulePaint();
++                           });
++                         }];
++}
++
++void DownloadsCornerButton::PaintPreview(gfx::Canvas* canvas) {
++  // Two little cards: a blank one behind, the preview in front, like a
++  // stack of files.
++  constexpr int kCard = 21;
++  constexpr float kRadius = 4.0f;
++  const gfx::Rect bounds = GetLocalBounds();
++  const gfx::Rect front((bounds.width() - kCard) / 2 - 2,
++                        (bounds.height() - kCard) / 2 + 2, kCard, kCard);
++  const gfx::Rect back = front + gfx::Vector2d(4, -4);
++  const bool dark = color_utils::IsDark(
++      GetColorProvider()->GetColor(ui::kColorSysBase));
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  // A soft shadow under each card.
++  for (const gfx::Rect& card : {back, front}) {
++    flags.setColor(SkColorSetA(SK_ColorBLACK, dark ? 0x40 : 0x1C));
++    canvas->DrawRoundRect(card + gfx::Vector2d(0, 1), kRadius, flags);
++  }
++  flags.setColor(dark ? SkColorSetRGB(0x5A, 0x5A, 0x5E)
++                      : SkColorSetRGB(0xE8, 0xE8, 0xEC));
++  canvas->DrawRoundRect(back, kRadius, flags);
++  flags.setColor(dark ? SkColorSetRGB(0x6E, 0x6E, 0x73) : SK_ColorWHITE);
++  canvas->DrawRoundRect(front, kRadius, flags);
++  // The preview, fitted inside the front card with a thin white edge.
++  gfx::RectF inner(front);
++  inner.Inset(1.5f);
++  const float scale = std::min(inner.width() / preview_.width(),
++                               inner.height() / preview_.height());
++  const float w = preview_.width() * scale;
++  const float h = preview_.height() * scale;
++  const gfx::RectF picture(inner.x() + (inner.width() - w) / 2,
++                           inner.y() + (inner.height() - h) / 2, w, h);
++  gfx::ScopedCanvas scoped(canvas);
++  canvas->ClipPath(SkPath::RRect(SkRRect::MakeRectXY(gfx::RectFToSkRect(inner),
++                                                     kRadius - 1.5f,
++                                                     kRadius - 1.5f)),
++                   true);
++  canvas->DrawImageInt(preview_, 0, 0, preview_.width(), preview_.height(),
++                       std::round(picture.x()), std::round(picture.y()),
++                       std::round(picture.width()),
++                       std::round(picture.height()), true);
+ }
+ 
+ void DownloadsCornerButton::UpdateProgress() {
+@@ -404,6 +523,10 @@ void DownloadsCornerButton::UpdateProgre
+ }
+ 
+ void DownloadsCornerButton::PaintButtonContents(gfx::Canvas* canvas) {
++  if (!downloading_ && !preview_.isNull()) {
++    PaintPreview(canvas);
++    return;
++  }
+   views::ImageButton::PaintButtonContents(canvas);
+   if (!downloading_) {
+     return;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -621,6 +621,7 @@ source_set("vertical_tab_strip_region_vi
+     ]
+     frameworks = [
+       "AppKit.framework",
++      "QuickLookThumbnailing.framework",
+       "UniformTypeIdentifiers.framework",
+     ]
+   }

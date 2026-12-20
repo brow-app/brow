@@ -1,0 +1,367 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/spaces_toolbar_button.h
+@@ -0,0 +1,75 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACES_TOOLBAR_BUTTON_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACES_TOOLBAR_BUTTON_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/context_menu_controller.h"
++#include "ui/views/controls/button/button.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class MenuRunner;
++}
++
++namespace brow {
++
++class NativeProfileMenu;
++
++// With tabs on top, this takes the profile picture's place in the toolbar:
++// the current space's emoji. Click = your spaces (switch, or make a new
++// one); right-click = your profiles.
++class SpacesToolbarButton : public views::Button,
++                            public views::ContextMenuController,
++                            public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(SpacesToolbarButton, views::Button)
++
++ public:
++  explicit SpacesToolbarButton(BrowserWindowInterface* browser);
++  SpacesToolbarButton(const SpacesToolbarButton&) = delete;
++  SpacesToolbarButton& operator=(const SpacesToolbarButton&) = delete;
++  ~SpacesToolbarButton() override;
++
++  // views::Button:
++  void PaintButtonContents(gfx::Canvas* canvas) override;
++  void AddedToWidget() override;
++
++  // views::ContextMenuController:
++  void ShowContextMenuForViewImpl(
++      views::View* source,
++      const gfx::Point& point,
++      ui::mojom::MenuSourceType source_type) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override;
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++ private:
++  void OnPressed();
++  void Refresh();
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  std::string current_;
++  gfx::ImageSkia glyph_;
++  std::vector<std::string> menu_ids_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++  std::unique_ptr<NativeProfileMenu> profile_menu_;
++  base::CallbackListSubscription spaces_changed_;
++  base::WeakPtrFactory<SpacesToolbarButton> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACES_TOOLBAR_BUTTON_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
+@@ -0,0 +1,182 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
++
++#import <AppKit/AppKit.h>
++
++#include "base/functional/bind.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/views/brow/native_profile_menu.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/image/image.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kButtonSize = 28;
++constexpr int kCircleSize = 26;
++constexpr int kEmojiBox = 18;
++constexpr int kNewSpace = 1;
++constexpr int kFirstSpace = 100;
++
++// The emoji drawn by macOS, centred by the shape of the glyph.
++gfx::ImageSkia RenderGlyph(const std::string& text) {
++  NSString* string = base::SysUTF8ToNSString(text);
++  NSDictionary* attributes =
++      @{NSFontAttributeName : [NSFont systemFontOfSize:15]};
++  NSImage* image = [NSImage
++       imageWithSize:NSMakeSize(kEmojiBox, kEmojiBox)
++             flipped:NO
++      drawingHandler:^BOOL(NSRect rect) {
++        const NSRect glyph =
++            [string boundingRectWithSize:NSMakeSize(100, 100)
++                                 options:NSStringDrawingUsesDeviceMetrics
++                              attributes:attributes];
++        const NSPoint origin = NSMakePoint(
++            rect.size.width / 2 - NSMinX(glyph) - NSWidth(glyph) / 2,
++            rect.size.height / 2 - NSMinY(glyph) - NSHeight(glyph) / 2);
++        [string drawWithRect:NSMakeRect(origin.x, origin.y, 100, 100)
++                     options:NSStringDrawingUsesDeviceMetrics
++                  attributes:attributes];
++        return YES;
++      }];
++  return gfx::Image(image).AsImageSkia();
++}
++
++}  // namespace
++
++SpacesToolbarButton::SpacesToolbarButton(BrowserWindowInterface* browser)
++    : views::Button(base::BindRepeating(&SpacesToolbarButton::OnPressed,
++                                        base::Unretained(this))),
++      browser_(browser) {
++  SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
++  set_context_menu_controller(this);
++  GetViewAccessibility().SetRole(ax::mojom::Role::kPopUpButton);
++  views::EnableBrowPressSpring(this);
++  spaces_changed_ = SpacesController::Get()->AddChangedCallback(
++      base::BindRepeating(&SpacesToolbarButton::Refresh,
++                          base::Unretained(this)));
++  Refresh();
++}
++
++SpacesToolbarButton::~SpacesToolbarButton() = default;
++
++void SpacesToolbarButton::AddedToWidget() {
++  Refresh();
++}
++
++void SpacesToolbarButton::Refresh() {
++  current_ = SpacesController::Get()->GetSpaceOf(browser_);
++  std::optional<Space> space = SpacesController::Get()->FindSpace(current_);
++  glyph_ = RenderGlyph(space ? space->icon : "🏠");
++  const std::u16string name =
++      space ? base::UTF8ToUTF16(space->name) : u"Spaces";
++  SetTooltipText(name + u" (right-click for profiles)");
++  GetViewAccessibility().SetName(name);
++  SchedulePaint();
++}
++
++void SpacesToolbarButton::PaintButtonContents(gfx::Canvas* canvas) {
++  if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
++    const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(ink, GetState() == STATE_PRESSED ? 0x26 : 0x14));
++    canvas->DrawCircle(gfx::PointF(GetLocalBounds().CenterPoint()),
++                       kCircleSize / 2.0f, flags);
++  }
++  canvas->DrawImageInt(glyph_, (width() - kEmojiBox) / 2,
++                       (height() - kEmojiBox) / 2);
++}
++
++void SpacesToolbarButton::OnPressed() {
++  if (menu_runner_ && menu_runner_->IsRunning()) {
++    return;
++  }
++  // Every space (✓ on this one), then New Space.
++  menu_ids_.clear();
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  for (const Space& space : SpacesController::Get()->GetSpaces()) {
++    menu_model_->AddCheckItem(
++        kFirstSpace + static_cast<int>(menu_ids_.size()),
++        base::UTF8ToUTF16(space.icon + "  " + space.name));
++    menu_ids_.push_back(space.id);
++  }
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_model_->AddItem(kNewSpace, u"New Space");
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(), views::MenuRunner::HAS_MNEMONICS |
++                             views::MenuRunner::BROW_NATIVE_DROPDOWN);
++  menu_runner_->RunMenuAt(GetWidget(), /*button_controller=*/nullptr,
++                          GetAnchorBoundsInScreen(),
++                          views::MenuAnchorPosition::kTopRight,
++                          ui::mojom::MenuSourceType::kMouse);
++}
++
++void SpacesToolbarButton::ShowContextMenuForViewImpl(
++    views::View* source,
++    const gfx::Point& point,
++    ui::mojom::MenuSourceType source_type) {
++  if (profile_menu_ && profile_menu_->IsRunning()) {
++    return;
++  }
++  profile_menu_ = std::make_unique<NativeProfileMenu>(browser_);
++  // May not return before the window is gone: nothing after this.
++  profile_menu_->RunMenuAt(this);
++}
++
++bool SpacesToolbarButton::IsCommandIdChecked(int command_id) const {
++  const size_t index = static_cast<size_t>(command_id - kFirstSpace);
++  return command_id >= kFirstSpace && index < menu_ids_.size() &&
++         menu_ids_[index] == current_;
++}
++
++void SpacesToolbarButton::ExecuteCommand(int command_id, int event_flags) {
++  std::string target;
++  if (command_id >= kFirstSpace &&
++      static_cast<size_t>(command_id - kFirstSpace) < menu_ids_.size()) {
++    target = menu_ids_[command_id - kFirstSpace];
++    if (target == current_) {
++      return;
++    }
++  } else if (command_id != kNewSpace) {
++    return;
++  }
++  // After the menu has fully closed: switching hides this window.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<SpacesToolbarButton> self,
++                        std::string id) {
++                       if (!self) {
++                         return;
++                       }
++                       if (id.empty()) {
++                         SpacesController::Get()->AddSpace(self->browser_);
++                       } else {
++                         SpacesController::Get()->SwitchTo(self->browser_, id);
++                       }
++                     },
++                     weak_factory_.GetWeakPtr(), target));
++}
++
++BEGIN_METADATA(SpacesToolbarButton)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -586,6 +586,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",
+       "../brow/spaces_bar.mm",
++      "../brow/spaces_toolbar_button.h",
++      "../brow/spaces_toolbar_button.mm",
+       "../brow/tab_archive.cc",
+       "../brow/tab_archive.h",
+     ]
+@@ -594,6 +596,7 @@ source_set("vertical_tab_strip_region_vi
+       "//chrome/browser/favicon",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/sessions",
++      "//chrome/browser/ui/views/profiles:profile_menu_coordinator_impl",
+       "//chrome/browser/ui/profiles",
+       "//components/download/content/public",
+       "//chrome/browser/history",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -36,6 +36,7 @@
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -2075,6 +2076,14 @@ void BrowserView::UpdateBrowCornerPlacem
+   }
+   const bool want_in_toolbar =
+       GetIsNormalType() && !ShouldDrawVerticalTabStrip();
++  // The spaces button stands in for the sidebar's spaces bar (tabs on top).
++  if (GetIsNormalType() && browser_->GetProfile()->IsRegularProfile()) {
++    if (!toolbar_->brow_spaces_button()) {
++      toolbar_->AddBrowSpacesButton(
++          std::make_unique<brow::SpacesToolbarButton>(browser_.get()));
++    }
++    toolbar_->brow_spaces_button()->SetVisible(want_in_toolbar);
++  }
+   if (want_in_toolbar == toolbar_->HasBrowCornerButton()) {
+     return;
+   }
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2176,6 +2176,21 @@ std::vector<std::unique_ptr<views::View>
+   return buttons;
+ }
+ 
++void ToolbarView::AddBrowSpacesButton(std::unique_ptr<views::View> button) {
++  if (!button || brow_spaces_button_) {
++    return;
++  }
++  // Where the profile picture sits (just before the app menu).
++  size_t index = children().size();
++  if (avatar_ && avatar_->parent() == this) {
++    index = GetIndexOf(avatar_).value() + 1;
++  } else if (app_menu_button_ && app_menu_button_->parent() == this) {
++    index = GetIndexOf(app_menu_button_).value();
++  }
++  brow_spaces_button_ = AddChildViewAt(std::move(button), index);
++  InvalidateLayout();
++}
++
+ void ToolbarView::AddBrowCornerButton(std::unique_ptr<views::View> button) {
+   if (!button) {
+     return;
+@@ -2642,11 +2657,10 @@ void ToolbarView::OnShowAvatarButtonChan
+ 
+ bool ToolbarView::ShouldShowBrowAvatarButton(bool shown_otherwise) const {
+ #if BUILDFLAG(IS_MAC)
+-  // brow: in the sidebar, profiles belong to spaces (right-click a space at
+-  // the bottom of the sidebar), so the address field takes the room.
+-  // Private and guest windows keep their badge.
+-  if (browser_view_->IsBrowToolbarInSidebar() &&
+-      browser_->GetProfile()->IsRegularProfile()) {
++  // brow: profiles belong to spaces (right-click a space at the bottom of
++  // the sidebar, or the spaces button with tabs on top), so the address
++  // field takes the room. Private and guest windows keep their badge.
++  if (browser_->GetProfile()->IsRegularProfile()) {
+     return false;
+   }
+ #endif
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -192,6 +192,9 @@ class ToolbarView : public views::Access
+   void AddBrowCornerButton(std::unique_ptr<views::View> button);
+   std::unique_ptr<views::View> TakeBrowCornerButton();
+   bool HasBrowCornerButton() const { return !!brow_corner_button_; }
++  // brow: the spaces button, in the profile picture's place (tabs on top).
++  void AddBrowSpacesButton(std::unique_ptr<views::View> button);
++  views::View* brow_spaces_button() { return brow_spaces_button_; }
+   void RestoreBrowNavButtons(std::vector<std::unique_ptr<views::View>> buttons);
+ 
+   // Attaches the tab strip region view when compact layout is enabled.
+@@ -471,6 +474,7 @@ class ToolbarView : public views::Access
+   // brow: where the energy saver button sat before it moved to the sidebar.
+   size_t brow_battery_saver_index_ = 0;
+   raw_ptr<views::View> brow_corner_button_ = nullptr;
++  raw_ptr<views::View> brow_spaces_button_ = nullptr;
+   raw_ptr<PerformanceInterventionButton> performance_intervention_button_ =
+       nullptr;
+   raw_ptr<PinnedToolbarActionsContainer> pinned_toolbar_actions_container_ =
