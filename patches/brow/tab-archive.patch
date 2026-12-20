@@ -1,0 +1,1057 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "chrome/browser/ui/browser_ui_prefs.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/brow/tab_archive.h"
++#endif
++
+ #include <memory>
+ #include <string>
+ #include <utility>
+@@ -119,6 +124,9 @@ void RegisterBrowserPrefs(PrefRegistrySi
+ }
+ 
+ void RegisterBrowserUserPrefs(user_prefs::PrefRegistrySyncable* registry) {
++#if BUILDFLAG(IS_MAC)
++  brow::RegisterTabArchivePrefs(registry);
++#endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+ #else
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/tab_archive.cc
+@@ -0,0 +1,197 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/tab_archive.h"
++
++#include "base/auto_reset.h"
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/json/values_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/tab_list/tab_removed_reason.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/pref_registry/pref_registry_syncable.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/window_open_disposition.h"
++
++namespace brow {
++
++namespace {
++
++constexpr base::TimeDelta kFirstRunDelay = base::Minutes(1);
++constexpr base::TimeDelta kRunInterval = base::Minutes(5);
++
++// For testing: --brow-archive-test-seconds=N archives tabs unseen for N
++// seconds and checks every 5 seconds.
++std::optional<int> TestSeconds() {
++  int seconds = 0;
++  const std::string value =
++      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++          "brow-archive-test-seconds");
++  if (!value.empty() && base::StringToInt(value, &seconds) && seconds > 0) {
++    return seconds;
++  }
++  return std::nullopt;
++}
++
++bool ShouldKeepInArchive(const GURL& url) {
++  // New tab pages and blank pages are just closed, not archived.
++  return url.is_valid() && !url.SchemeIs("about") &&
++         url.spec() != "chrome://newtab/" &&
++         url.spec() != "chrome://new-tab-page/";
++}
++
++}  // namespace
++
++void RegisterTabArchivePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterIntegerPref(kArchiveAfterHoursPref,
++                                kDefaultArchiveAfterHours);
++  registry->RegisterListPref(kArchiveEntriesPref);
++}
++
++std::vector<ArchivedTab> GetArchivedTabs(PrefService* prefs) {
++  std::vector<ArchivedTab> tabs;
++  for (const base::Value& value : prefs->GetList(kArchiveEntriesPref)) {
++    const base::DictValue* dict = value.GetIfDict();
++    if (!dict) {
++      continue;
++    }
++    const std::string* url = dict->FindString("url");
++    const std::string* title = dict->FindString("title");
++    const std::optional<base::Time> time =
++        base::ValueToTime(dict->Find("time"));
++    if (!url || !time) {
++      continue;
++    }
++    tabs.push_back({GURL(*url),
++                    title ? base::UTF8ToUTF16(*title) : std::u16string(),
++                    *time});
++  }
++  return tabs;
++}
++
++void AddArchivedTab(PrefService* prefs, const ArchivedTab& tab) {
++  ScopedListPrefUpdate update(prefs, kArchiveEntriesPref);
++  update->EraseIf([&tab](const base::Value& value) {
++    const base::DictValue* dict = value.GetIfDict();
++    const std::string* url = dict ? dict->FindString("url") : nullptr;
++    return url && *url == tab.url.spec();
++  });
++  base::DictValue dict;
++  dict.Set("url", tab.url.spec());
++  dict.Set("title", base::UTF16ToUTF8(tab.title));
++  dict.Set("time", base::TimeToValue(tab.archived_at));
++  update->Insert(update->begin(), base::Value(std::move(dict)));
++  while (update->size() > kMaxArchiveEntries) {
++    update->erase(update->end() - 1);
++  }
++}
++
++void RemoveArchivedTab(PrefService* prefs, const ArchivedTab& tab) {
++  ScopedListPrefUpdate update(prefs, kArchiveEntriesPref);
++  for (auto it = update->begin(); it != update->end(); ++it) {
++    const base::DictValue* dict = it->GetIfDict();
++    if (!dict) {
++      continue;
++    }
++    const std::string* url = dict->FindString("url");
++    const std::optional<base::Time> time =
++        base::ValueToTime(dict->Find("time"));
++    if (url && *url == tab.url.spec() && time && *time == tab.archived_at) {
++      update->erase(it);
++      return;
++    }
++  }
++}
++
++TabArchiver::TabArchiver(BrowserWindowInterface* browser) : browser_(browser) {
++  if (TabStripModel* model = browser_->GetTabStripModel()) {
++    model->AddObserver(this);
++  }
++  const bool test = TestSeconds().has_value();
++  first_run_timer_.Start(
++      FROM_HERE, test ? base::Seconds(5) : kFirstRunDelay,
++      base::BindOnce(&TabArchiver::Run, base::Unretained(this)));
++  timer_.Start(FROM_HERE, test ? base::Seconds(5) : kRunInterval,
++               base::BindRepeating(&TabArchiver::Run, base::Unretained(this)));
++}
++
++TabArchiver::~TabArchiver() = default;
++
++void TabArchiver::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (change.type() != TabStripModelChange::kRemoved || auto_archiving_ ||
++      tab_strip_model->closing_all()) {
++    return;
++  }
++  Profile* profile = browser_->GetProfile();
++  if (!profile || profile->IsOffTheRecord()) {
++    return;
++  }
++  for (const auto& removed : change.GetRemove()->contents) {
++    if (removed.remove_reason != TabRemovedReason::kDeleted ||
++        !removed.contents) {
++      continue;
++    }
++    const GURL url = removed.contents->GetLastCommittedURL();
++    if (ShouldKeepInArchive(url)) {
++      AddArchivedTab(profile->GetPrefs(),
++                     {url, removed.contents->GetTitle(), base::Time::Now()});
++    }
++  }
++}
++
++void TabArchiver::Run() {
++  Profile* profile = browser_->GetProfile();
++  if (!profile || profile->IsOffTheRecord()) {
++    return;
++  }
++  PrefService* prefs = profile->GetPrefs();
++  const int hours = prefs->GetInteger(kArchiveAfterHoursPref);
++  if (hours <= 0) {
++    return;
++  }
++  const base::Time now = base::Time::Now();
++  const std::optional<int> test_seconds = TestSeconds();
++  const base::Time cutoff =
++      now - (test_seconds ? base::Seconds(*test_seconds) : base::Hours(hours));
++  TabStripModel* model = browser_->GetTabStripModel();
++  if (!model) {
++    return;
++  }
++  base::AutoReset<bool> auto_archiving(&auto_archiving_, true);
++  // Back to front, so closing a tab doesn't shift the ones still to check.
++  for (int i = model->count() - 1; i >= 0; --i) {
++    if (i == model->active_index() || model->IsTabPinned(i) ||
++        model->GetTabGroupForTab(i).has_value()) {
++      continue;
++    }
++    tabs::TabInterface* tab = model->GetTabAtIndex(i);
++    if (!tab || tab->IsSplit()) {
++      continue;
++    }
++    content::WebContents* contents = model->GetWebContentsAt(i);
++    if (!contents || contents->IsCurrentlyAudible() ||
++        contents->GetLastActiveTime() > cutoff) {
++      continue;
++    }
++    const GURL url = contents->GetLastCommittedURL();
++    if (ShouldKeepInArchive(url)) {
++      AddArchivedTab(prefs, {url, contents->GetTitle(), now});
++    }
++    model->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/tab_archive.h
+@@ -0,0 +1,84 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_TAB_ARCHIVE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_TAB_ARCHIVE_H_
++
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "url/gurl.h"
++
++class BrowserWindowInterface;
++class PrefService;
++class Profile;
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}  // namespace user_prefs
++
++namespace brow {
++
++// brow: Arc-style auto-archive. Unpinned tabs you haven't looked at for a set
++// time close themselves and land in a searchable archive (stored in the
++// profile's preferences, on this Mac only).
++
++// Profile prefs.
++inline constexpr char kArchiveAfterHoursPref[] = "brow.archive.after_hours";
++inline constexpr char kArchiveEntriesPref[] = "brow.archive.entries";
++inline constexpr int kDefaultArchiveAfterHours = 12;
++inline constexpr size_t kMaxArchiveEntries = 300;
++
++void RegisterTabArchivePrefs(user_prefs::PrefRegistrySyncable* registry);
++
++struct ArchivedTab {
++  GURL url;
++  std::u16string title;
++  base::Time archived_at;
++};
++
++// Newest first.
++std::vector<ArchivedTab> GetArchivedTabs(PrefService* prefs);
++void AddArchivedTab(PrefService* prefs, const ArchivedTab& tab);
++// Adding a URL that is already archived moves it to the top.
++// Removes the first entry with this URL and archive time.
++void RemoveArchivedTab(PrefService* prefs, const ArchivedTab& tab);
++
++// One per window. Archives every tab you close yourself (not tabs closed by
++// closing the window or quitting: session restore brings those back), and
++// every few minutes closes and archives tabs not looked at for the set time.
++// Auto-archive never touches the
++// active tab, pinned tabs, tabs in groups or splits, tabs playing sound, or
++// anything in a private window.
++class TabArchiver : public TabStripModelObserver {
++ public:
++  explicit TabArchiver(BrowserWindowInterface* browser);
++  TabArchiver(const TabArchiver&) = delete;
++  TabArchiver& operator=(const TabArchiver&) = delete;
++  ~TabArchiver() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* tab_strip_model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++
++ private:
++  void Run();
++
++  // True while Run() closes tabs (it archives them itself).
++  bool auto_archiving_ = false;
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  base::OneShotTimer first_run_timer_;
++  base::RepeatingTimer timer_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_TAB_ARCHIVE_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -576,10 +576,23 @@ source_set("vertical_tab_strip_region_vi
+   if (is_mac) {
+     # brow: the downloads corner button.
+     sources += [
++      "../brow/archive_panel.h",
++      "../brow/archive_panel.mm",
+       "../brow/downloads_corner_button.h",
+       "../brow/downloads_corner_button.mm",
++      "../brow/tab_archive.cc",
++      "../brow/tab_archive.h",
+     ]
+     deps += [
++      "//chrome/browser/favicon",
++      "//chrome/browser/history",
++      "//components/history/core/browser",
++      "//chrome/browser/ui/navigator",
++      "//chrome/browser/ui/views/controls",
++      "//components/favicon/core",
++      "//components/pref_registry",
++      "//components/prefs",
++      "//components/url_formatter",
+       "//chrome/browser/ui/color:color_headers",
+       "//chrome/browser/ui/views/download",
+       "//components/vector_icons",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -190,13 +190,14 @@ VerticalTabStripRegionView::VerticalTabS
+       content_area_view_->AddChildView(std::make_unique<views::View>());
+ 
+ #if BUILDFLAG(IS_MAC)
+-  // brow: Arc-style downloads corner. Its own row, last in the sidebar, so
++  // brow: Arc-style archive + downloads corner. Its own row, last in the sidebar, so
+   // it sits in the bottom-left corner (the bar above it grows to fill).
+   auto corner_row = std::make_unique<views::FlexLayoutView>();
+   corner_row->SetOrientation(views::LayoutOrientation::kHorizontal);
+   corner_row->SetMainAxisAlignment(views::LayoutAlignment::kStart);
+   corner_row->AddChildView(
+       std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()));
++
+   corner_row->SetProperty(
+       views::kMarginsKey,
+       gfx::Insets::TLBR(2, region_horizontal_padding, 6,
+--- /dev/null
++++ b/chrome/browser/ui/brow_archive_hook.h
+@@ -0,0 +1,22 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_ARCHIVE_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_ARCHIVE_HOOK_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// brow: the archive replaces History. Set by the sidebar's corner button;
++// History > Show Full History (⌘Y) calls it to open the archive panel. It
++// returns false when that window has no visible corner button, and the
++// command then falls back to Chromium's history page.
++using ShowArchiveHook = bool (*)(BrowserWindowInterface* browser);
++// Defined in browser_command_controller.cc.
++extern ShowArchiveHook g_show_archive_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_ARCHIVE_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -4,6 +4,12 @@
+ 
+ #include "chrome/browser/ui/browser_command_controller.h"
+ 
++#include "chrome/browser/ui/brow_archive_hook.h"
++
++// brow: see brow_archive_hook.h.
++brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
++
++
+ #include <stddef.h>
+ 
+ #include <algorithm>
+@@ -1350,6 +1356,12 @@ void BrowserCommandController::HandleCom
+       ShowAvatarMenu(browser_);
+       break;
+     case IDC_SHOW_HISTORY:
++#if BUILDFLAG(IS_MAC)
++      // brow: the archive panel is brow's history.
++      if (brow::g_show_archive_hook && brow::g_show_archive_hook(browser_)) {
++        break;
++      }
++#endif
+       ShowHistory(webui::GetBrowserForOpeningWebUi(browser_));
+       break;
+     case IDC_SHOW_HISTORY_CLUSTERS_SIDE_PANEL:
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/archive_panel.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_ARCHIVE_PANEL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_ARCHIVE_PANEL_H_
++
++#include "base/memory/weak_ptr.h"
++
++class BrowserWindowInterface;
++
++namespace gfx {
++struct VectorIcon;
++}  // namespace gfx
++
++namespace views {
++class View;
++class Widget;
++}  // namespace views
++
++namespace brow {
++
++// brow: the archive box icon (drawn as Apple's "archivebox" SF Symbol).
++const gfx::VectorIcon& GetArchiveIcon();
++
++// brow's history: a glass panel, popping up from `anchor`, with a search field,
++// your closed and auto-archived tabs (newest first; a click reopens one and
++// takes it out of the archive), your browsing history below them (search
++// covers both), and the "Archive tabs after" choice.
++base::WeakPtr<views::Widget> ShowArchivePanel(BrowserWindowInterface* browser,
++                                              views::View* anchor);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_ARCHIVE_PANEL_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/archive_panel.mm
+@@ -0,0 +1,362 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/archive_panel.h"
++
++#include <algorithm>
++#include <array>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/i18n/case_conversion.h"
++#include "base/memory/raw_ptr.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
++#include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/views/brow/tab_archive.h"
++#include "chrome/browser/ui/views/controls/hover_button.h"
++#include "components/favicon/core/favicon_service.h"
++#include "components/history/core/browser/history_service.h"
++#include "components/history/core/browser/history_types.h"
++#include "components/keyed_service/core/service_access_type.h"
++#include "components/prefs/pref_service.h"
++#include "components/url_formatter/elide_url.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/base/l10n/time_format.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/combobox_model.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/gfx/vector_icon_types.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/bubble/bubble_dialog_model_host.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/combobox/combobox.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/box_layout_view.h"
++#include "ui/views/style/typography.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kIconSize = 16;
++constexpr int kPanelWidth = 320;
++constexpr int kListMaxHeight = 360;
++
++// A plain box; drawn as Apple's "archivebox" SF Symbol (see
++// ui/gfx/brow_sf_symbols_mac.mm), this box is only the fallback.
++constexpr gfx::PathElement kArchivePath[] = {
++    gfx::CANVAS_DIMENSIONS, 16, gfx::MOVE_TO, 2, 3, gfx::H_LINE_TO, 14,
++    gfx::V_LINE_TO, 6, gfx::H_LINE_TO, 2, gfx::CLOSE, gfx::MOVE_TO, 3, 7,
++    gfx::H_LINE_TO, 13, gfx::V_LINE_TO, 13, gfx::H_LINE_TO, 3, gfx::CLOSE};
++constexpr gfx::VectorIconRep kArchiveRep[] = {{kArchivePath}};
++constexpr gfx::VectorIcon kBrowArchiveIcon(kArchiveRep,
++                                           std::size(kArchiveRep),
++                                           "kBrowArchiveIcon");
++
++struct TimingChoice {
++  int hours;
++  const char16_t* label;
++};
++constexpr std::array<TimingChoice, 5> kTimings = {{
++    {12, u"12 hours"},
++    {24, u"24 hours"},
++    {24 * 7, u"7 days"},
++    {24 * 30, u"30 days"},
++    {0, u"Never"},
++}};
++
++class TimingModel : public ui::ComboboxModel {
++ public:
++  size_t GetItemCount() const override { return kTimings.size(); }
++  std::u16string GetItemAt(size_t index) const override {
++    return kTimings[index].label;
++  }
++};
++
++// The panel's contents: search field, list of archived tabs, timing choice.
++class ArchiveListView : public views::BoxLayoutView,
++                        public views::TextfieldController {
++  METADATA_HEADER(ArchiveListView, views::BoxLayoutView)
++
++ public:
++  ArchiveListView(BrowserWindowInterface* browser,
++                  base::RepeatingClosure close_panel)
++      : browser_(browser), close_panel_(std::move(close_panel)) {
++    SetOrientation(views::BoxLayout::Orientation::kVertical);
++    SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStretch);
++    SetBetweenChildSpacing(8);
++
++    search_ = AddChildView(std::make_unique<views::Textfield>());
++    search_->SetPlaceholderText(u"Search Archive");
++    search_->GetViewAccessibility().SetName(u"Search Archive");
++    search_->set_controller(this);
++
++    scroll_ = AddChildView(std::make_unique<views::ScrollView>());
++    scroll_->SetHorizontalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kDisabled);
++    scroll_->ClipHeightTo(0, kListMaxHeight);
++    scroll_->SetBackgroundColor(std::nullopt);
++    list_ = scroll_->SetContents(std::make_unique<views::BoxLayoutView>());
++    list_->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    list_->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kStretch);
++
++    auto* timing_row = AddChildView(std::make_unique<views::BoxLayoutView>());
++    timing_row->SetBetweenChildSpacing(8);
++    timing_row->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    auto* timing_label = timing_row->AddChildView(
++        std::make_unique<views::Label>(u"Archive tabs after"));
++    timing_row->SetFlexForView(timing_label, 1);
++    timing_label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    auto* combobox = timing_row->AddChildView(
++        std::make_unique<views::Combobox>(std::make_unique<TimingModel>()));
++    combobox->GetViewAccessibility().SetName(u"Archive tabs after");
++    const int hours = prefs()->GetInteger(kArchiveAfterHoursPref);
++    for (size_t i = 0; i < kTimings.size(); ++i) {
++      if (kTimings[i].hours == hours) {
++        combobox->SetSelectedIndex(i);
++      }
++    }
++    combobox->SetCallback(base::BindRepeating(
++        [](ArchiveListView* self, views::Combobox* combobox) {
++          if (auto index = combobox->GetSelectedIndex()) {
++            self->prefs()->SetInteger(kArchiveAfterHoursPref,
++                                      kTimings[*index].hours);
++          }
++        },
++        base::Unretained(this), base::Unretained(combobox)));
++
++    Rebuild();
++  }
++
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    return gfx::Size(kPanelWidth,
++                     views::BoxLayoutView::CalculatePreferredSize(
++                         views::SizeBounds(kPanelWidth, {}))
++                         .height());
++  }
++
++  views::Textfield* search() { return search_; }
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override {
++    Rebuild();
++  }
++
++ private:
++  PrefService* prefs() { return browser_->GetProfile()->GetPrefs(); }
++
++  void Rebuild() {
++    favicon_tracker_.TryCancelAll();
++    history_tracker_.TryCancelAll();
++    list_->RemoveAllChildViews();
++    shown_urls_.clear();
++    const std::u16string query =
++        base::i18n::ToLower(search_->GetText());
++    AddHeader(u"Closed Tabs");
++    int shown = 0;
++    for (const ArchivedTab& tab : GetArchivedTabs(prefs())) {
++      const std::u16string host = url_formatter::FormatUrlForSecurityDisplay(
++          tab.url, url_formatter::SchemeDisplay::OMIT_HTTP_AND_HTTPS);
++      if (!query.empty() &&
++          base::i18n::ToLower(tab.title).find(query) == std::u16string::npos &&
++          base::i18n::ToLower(host).find(query) == std::u16string::npos) {
++        continue;
++      }
++      AddRow(tab.url, tab.title, tab.archived_at,
++             base::BindRepeating(&ArchiveListView::Restore,
++                                 base::Unretained(this), tab));
++      shown_urls_.insert(tab.url);
++      ++shown;
++    }
++    if (!shown) {
++      AddNote(query.empty() ? u"Tabs you close show up here" : u"No matches");
++    }
++    QueryHistory(std::u16string(search_->GetText()));
++    Relayout();
++  }
++
++  void Relayout() {
++    list_->InvalidateLayout();
++    if (GetWidget()) {
++      PreferredSizeChanged();
++    }
++  }
++
++  void AddHeader(const std::u16string& text) {
++    auto* header = list_->AddChildView(std::make_unique<views::Label>(
++        text, views::style::CONTEXT_LABEL, views::style::STYLE_EMPHASIZED));
++    header->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    header->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++    header->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(8, 4, 4, 4)));
++  }
++
++  void AddNote(const std::u16string& text) {
++    auto* note = list_->AddChildView(std::make_unique<views::Label>(text));
++    note->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    note->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++    note->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(6, 4)));
++  }
++
++  // Browsing history below the archive: the most recent pages, or matches
++  // for the search text.
++  void QueryHistory(const std::u16string& text) {
++    auto* history = HistoryServiceFactory::GetForProfile(
++        browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
++    if (!history) {
++      return;
++    }
++    history::QueryOptions options;
++    options.max_count = text.empty() ? 30 : 60;
++    options.duplicate_policy = history::QueryOptions::REMOVE_ALL_DUPLICATES;
++    history->QueryHistory(
++        text, options,
++        base::BindOnce(&ArchiveListView::OnHistory, base::Unretained(this)),
++        &history_tracker_);
++  }
++
++  void OnHistory(history::QueryResults results) {
++    bool added_header = false;
++    for (const history::URLResult& result : results) {
++      if (shown_urls_.contains(result.url())) {
++        continue;
++      }
++      if (!added_header) {
++        AddHeader(u"History");
++        added_header = true;
++      }
++      AddRow(result.url(), result.title(), result.visit_time(),
++             base::BindRepeating(&ArchiveListView::Open,
++                                 base::Unretained(this), result.url()));
++      shown_urls_.insert(result.url());
++    }
++    Relayout();
++  }
++
++  void AddRow(const GURL& url,
++              const std::u16string& title,
++              base::Time time,
++              views::Button::PressedCallback callback) {
++    const std::u16string host = url_formatter::FormatUrlForSecurityDisplay(
++        url, url_formatter::SchemeDisplay::OMIT_HTTP_AND_HTTPS);
++    auto icon = std::make_unique<views::ImageView>(ui::ImageModel::FromVectorIcon(
++        vector_icons::kGlobeIcon, ui::kColorIcon, kIconSize));
++    icon->SetImageSize(gfx::Size(kIconSize, kIconSize));
++    views::ImageView* icon_view = icon.get();
++    const std::u16string subtitle =
++        host + u" · " +
++        ui::TimeFormat::Simple(ui::TimeFormat::FORMAT_ELAPSED,
++                               ui::TimeFormat::LENGTH_SHORT,
++                               base::Time::Now() - time);
++    auto row = std::make_unique<HoverButton>(
++        std::move(callback), std::move(icon), title.empty() ? host : title,
++        subtitle);
++    row->SetTooltipText(base::UTF8ToUTF16(url.spec()));
++    list_->AddChildView(std::move(row));
++
++    if (auto* favicons = FaviconServiceFactory::GetForProfile(
++            browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS)) {
++      favicons->GetFaviconImageForPageURL(
++          url,
++          base::BindOnce(
++              [](views::ImageView* view,
++                 const favicon_base::FaviconImageResult& result) {
++                if (!result.image.IsEmpty()) {
++                  view->SetImage(
++                      ui::ImageModel::FromImage(result.image));
++                }
++              },
++              base::Unretained(icon_view)),
++          &favicon_tracker_);
++    }
++  }
++
++  void Restore(ArchivedTab tab) {
++    RemoveArchivedTab(prefs(), tab);
++    Open(tab.url);
++  }
++
++  void Open(GURL url) {
++    NavigateParams params(browser_, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++    params.disposition = WindowOpenDisposition::kNewForegroundTab;
++    Navigate(&params);
++    close_panel_.Run();
++  }
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  base::RepeatingClosure close_panel_;
++  raw_ptr<views::Textfield> search_;
++  raw_ptr<views::ScrollView> scroll_;
++  raw_ptr<views::BoxLayoutView> list_;
++  // Cancels favicon look-ups (whose callbacks hold row icons) on rebuild and
++  // when the panel goes away.
++  base::CancelableTaskTracker favicon_tracker_;
++  base::CancelableTaskTracker history_tracker_;
++  std::set<GURL> shown_urls_;
++};
++
++BEGIN_METADATA(ArchiveListView)
++END_METADATA
++
++}  // namespace
++
++const gfx::VectorIcon& GetArchiveIcon() {
++  return kBrowArchiveIcon;
++}
++
++base::WeakPtr<views::Widget> ShowArchivePanel(BrowserWindowInterface* browser,
++                                              views::View* anchor) {
++  auto panel = std::make_unique<base::WeakPtr<views::Widget>>();
++  base::WeakPtr<views::Widget>* panel_ptr = panel.get();
++  base::RepeatingClosure close_panel = base::BindRepeating(
++      [](base::WeakPtr<views::Widget>* widget) {
++        if (*widget) {
++          (*widget)->Close();
++        }
++      },
++      base::Owned(std::move(panel)));
++  auto contents = std::make_unique<ArchiveListView>(browser, close_panel);
++  views::Textfield* search = contents->search();
++  auto model =
++      ui::DialogModel::Builder()
++          .SetTitle(u"Archive")
++          .OverrideShowCloseButton(false)
++          .AddCustomField(
++              std::make_unique<views::BubbleDialogModelHost::CustomView>(
++                  std::move(contents),
++                  views::BubbleDialogModelHost::FieldType::kControl, search))
++          .Build();
++  auto host = std::make_unique<views::BubbleDialogModelHost>(
++      std::move(model), anchor, views::BubbleBorder::BOTTOM_LEFT);
++  views::Widget* widget = views::BubbleDialogDelegate::CreateBubbleDeprecated(
++      std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
++  *panel_ptr = widget->GetWeakPtr();
++  widget->Show();
++  search->RequestFocus();
++  return widget->GetWeakPtr();
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -10,6 +10,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
+ class BrowserWindowInterface;
+@@ -19,15 +20,24 @@ namespace views {
+ class Widget;
+ }  // namespace views
+ 
++namespace views {
++class MenuRunner;
++}  // namespace views
++
+ namespace brow {
+ 
+-// brow: the downloads button in the sidebar's bottom-left corner, like Arc.
++class TabArchiver;
++
++// brow: the archive + downloads button in the sidebar's bottom-left corner, like Arc.
+ // Resting the pointer on it pops Chromium's recent-downloads list (last 30
+ // days) up from the corner; it closes again once the pointer leaves both
+ // (never during a drag). Rows can be dragged out into web pages or any app.
+-// A click toggles the list. With nothing to list, a small "Files you download
+-// appear here" panel with a link to the full history shows instead.
+-class DownloadsCornerButton : public views::ImageButton {
++// With nothing to list, a small "Files you download appear here" panel shows
++// instead. A click opens a small menu: Tabs (the archive panel, which is
++// brow's history) or Downloads. The button also owns the window's
++// TabArchiver.
++class DownloadsCornerButton : public views::ImageButton,
++                              public ui::SimpleMenuModel::Delegate {
+   METADATA_HEADER(DownloadsCornerButton, views::ImageButton)
+ 
+  public:
+@@ -41,12 +51,18 @@ class DownloadsCornerButton : public vie
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+   void OnMouseExited(const ui::MouseEvent& event) override;
+ 
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++  // Opens the archive panel (brow's history). False if not drawn.
++  bool ShowArchive();
++
+  private:
+   DownloadToolbarUIController* GetController();
+   void Register();
+   void OnPressed();
+   void OpenFromHover();
+-  void Open();
++  void Open(bool from_hover);
+   void ShowEmptyPanel();
+   views::Widget* GetOpenPopup();
+   void ClosePopup();
+@@ -57,6 +73,10 @@ class DownloadsCornerButton : public vie
+   base::RepeatingTimer pointer_timer_;
+   base::TimeTicks outside_since_;
+   base::WeakPtr<views::Widget> empty_panel_;
++  base::WeakPtr<views::Widget> archive_panel_;
++  std::unique_ptr<TabArchiver> archiver_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
+   base::WeakPtrFactory<DownloadsCornerButton> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -4,18 +4,28 @@
+ 
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ 
++#include <map>
++
+ #import <AppKit/AppKit.h>
+ 
+ #include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/views/brow/archive_panel.h"
++#include "chrome/browser/ui/views/brow/tab_archive.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "base/no_destructor.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
+ #include "ui/display/screen.h"
++#include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/base/models/dialog_model.h"
+@@ -32,25 +42,50 @@ constexpr base::TimeDelta kHoverDelay =
+ constexpr base::TimeDelta kPointerCheck = base::Milliseconds(100);
+ constexpr base::TimeDelta kCloseDelay = base::Milliseconds(350);
+ 
++enum MenuCommand { kShowTabs = 1, kShowDownloads = 2 };
++
++// One corner button per window, for the ⌘Y hook.
++std::map<BrowserWindowInterface*, DownloadsCornerButton*>& Buttons() {
++  static base::NoDestructor<
++      std::map<BrowserWindowInterface*, DownloadsCornerButton*>>
++      buttons;
++  return *buttons;
++}
++
++bool ShowArchiveFor(BrowserWindowInterface* browser) {
++  auto it = Buttons().find(browser);
++  return it != Buttons().end() && it->second->ShowArchive();
++}
++
+ }  // namespace
+ 
+ DownloadsCornerButton::DownloadsCornerButton(BrowserWindowInterface* browser)
+     : views::ImageButton(base::BindRepeating(&DownloadsCornerButton::OnPressed,
+                                              base::Unretained(this))),
+-      browser_(browser) {
++      browser_(browser),
++      archiver_(std::make_unique<TabArchiver>(browser)) {
++  Buttons()[browser_] = this;
++  g_show_archive_hook = &ShowArchiveFor;
+   views::ConfigureVectorImageButton(this);
+   views::SetImageFromVectorIconWithColor(
+-      this, vector_icons::kDownloadIcon, kIconSize,
++      this, GetArchiveIcon(), kIconSize,
+       views::IconColors(kColorToolbarButtonIcon,
+                         kColorToolbarButtonIconInactive));
+   SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
+-  const std::u16string name =
+-      l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_HEADER_LABEL);
++  const std::u16string name = u"Archive and Downloads";
+   GetViewAccessibility().SetName(name);
+   SetTooltipText(name);
+ }
+ 
+-DownloadsCornerButton::~DownloadsCornerButton() = default;
++DownloadsCornerButton::~DownloadsCornerButton() {
++  auto it = Buttons().find(browser_);
++  if (it != Buttons().end() && it->second == this) {
++    Buttons().erase(it);
++  }
++  if (archive_panel_) {
++    archive_panel_->CloseNow();
++  }
++}
+ 
+ DownloadToolbarUIController* DownloadsCornerButton::GetController() {
+   return browser_ ? DownloadToolbarUIController::From(browser_) : nullptr;
+@@ -81,21 +116,62 @@ void DownloadsCornerButton::OnMouseExite
+ 
+ void DownloadsCornerButton::OnPressed() {
+   hover_timer_.Stop();
+-  if (GetOpenPopup()) {
+-    ClosePopup();
+-    return;
++  ClosePopup();
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddItemWithIcon(
++      kShowTabs, u"Tabs",
++      ui::ImageModel::FromVectorIcon(GetArchiveIcon(), ui::kColorMenuIcon, 16));
++  menu_model_->AddItemWithIcon(
++      kShowDownloads, u"Downloads",
++      ui::ImageModel::FromVectorIcon(vector_icons::kDownloadIcon,
++                                     ui::kColorMenuIcon, 16));
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(), views::MenuRunner::HAS_MNEMONICS |
++                             views::MenuRunner::BROW_NATIVE_DROPDOWN);
++  menu_runner_->RunMenuAt(GetWidget(), nullptr, GetAnchorBoundsInScreen(),
++                          views::MenuAnchorPosition::kTopLeft,
++                          ui::mojom::MenuSourceType::kMouse);
++}
++
++void DownloadsCornerButton::ExecuteCommand(int command_id, int event_flags) {
++  // Run after the menu has fully closed.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<DownloadsCornerButton> self, int command) {
++                       if (!self) {
++                         return;
++                       }
++                       if (command == kShowTabs) {
++                         self->ShowArchive();
++                       } else {
++                         self->Open(/*from_hover=*/false);
++                       }
++                     },
++                     weak_factory_.GetWeakPtr(), command_id));
++}
++
++bool DownloadsCornerButton::ShowArchive() {
++  if (!IsDrawn()) {
++    return false;
+   }
+-  Open();
++  hover_timer_.Stop();
++  ClosePopup();
++  if (archive_panel_) {
++    archive_panel_->Close();
++  }
++  archive_panel_ = ShowArchivePanel(browser_, this);
++  return true;
+ }
+ 
+ void DownloadsCornerButton::OpenFromHover() {
+-  if (GetOpenPopup()) {
++  if (GetOpenPopup() || (archive_panel_ && archive_panel_->IsVisible()) ||
++      (menu_runner_ && menu_runner_->IsRunning())) {
+     return;
+   }
+-  Open();
++  Open(/*from_hover=*/true);
+ }
+ 
+-void DownloadsCornerButton::Open() {
++void DownloadsCornerButton::Open(bool from_hover) {
+   auto* controller = GetController();
+   if (!controller) {
+     return;
+@@ -104,10 +180,14 @@ void DownloadsCornerButton::Open() {
+   if (!controller->BrowShowList()) {
+     ShowEmptyPanel();
+   }
+-  outside_since_ = base::TimeTicks();
+-  pointer_timer_.Start(FROM_HERE, kPointerCheck,
+-                       base::BindRepeating(&DownloadsCornerButton::CheckPointer,
+-                                           base::Unretained(this)));
++  pointer_timer_.Stop();
++  if (from_hover) {
++    outside_since_ = base::TimeTicks();
++    pointer_timer_.Start(
++        FROM_HERE, kPointerCheck,
++        base::BindRepeating(&DownloadsCornerButton::CheckPointer,
++                            base::Unretained(this)));
++  }
+ }
+ 
+ void DownloadsCornerButton::ShowEmptyPanel() {

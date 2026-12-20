@@ -1,0 +1,463 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/controls/button/image_button.h"
++
++class BrowserWindowInterface;
++class DownloadToolbarUIController;
++
++namespace views {
++class Widget;
++}  // namespace views
++
++namespace brow {
++
++// brow: the downloads button in the sidebar's bottom-left corner, like Arc.
++// Resting the pointer on it pops Chromium's recent-downloads list (last 30
++// days) up from the corner; it closes again once the pointer leaves both
++// (never during a drag). Rows can be dragged out into web pages or any app.
++// A click toggles the list. With nothing to list, a small "Files you download
++// appear here" panel with a link to the full history shows instead.
++class DownloadsCornerButton : public views::ImageButton {
++  METADATA_HEADER(DownloadsCornerButton, views::ImageButton)
++
++ public:
++  explicit DownloadsCornerButton(BrowserWindowInterface* browser);
++  DownloadsCornerButton(const DownloadsCornerButton&) = delete;
++  DownloadsCornerButton& operator=(const DownloadsCornerButton&) = delete;
++  ~DownloadsCornerButton() override;
++
++  // views::ImageButton:
++  void AddedToWidget() override;
++  void OnMouseEntered(const ui::MouseEvent& event) override;
++  void OnMouseExited(const ui::MouseEvent& event) override;
++
++ private:
++  DownloadToolbarUIController* GetController();
++  void Register();
++  void OnPressed();
++  void OpenFromHover();
++  void Open();
++  void ShowEmptyPanel();
++  views::Widget* GetOpenPopup();
++  void ClosePopup();
++  void CheckPointer();
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  base::OneShotTimer hover_timer_;
++  base::RepeatingTimer pointer_timer_;
++  base::TimeTicks outside_since_;
++  base::WeakPtr<views::Widget> empty_panel_;
++  base::WeakPtrFactory<DownloadsCornerButton> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -0,0 +1,189 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/downloads_corner_button.h"
++
++#import <AppKit/AppKit.h>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/display/screen.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/views/bubble/bubble_dialog_model_host.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++constexpr int kButtonSize = 28;
++constexpr int kIconSize = 16;
++constexpr base::TimeDelta kHoverDelay = base::Milliseconds(150);
++constexpr base::TimeDelta kPointerCheck = base::Milliseconds(100);
++constexpr base::TimeDelta kCloseDelay = base::Milliseconds(350);
++
++}  // namespace
++
++DownloadsCornerButton::DownloadsCornerButton(BrowserWindowInterface* browser)
++    : views::ImageButton(base::BindRepeating(&DownloadsCornerButton::OnPressed,
++                                             base::Unretained(this))),
++      browser_(browser) {
++  views::ConfigureVectorImageButton(this);
++  views::SetImageFromVectorIconWithColor(
++      this, vector_icons::kDownloadIcon, kIconSize,
++      views::IconColors(kColorToolbarButtonIcon,
++                        kColorToolbarButtonIconInactive));
++  SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
++  const std::u16string name =
++      l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_HEADER_LABEL);
++  GetViewAccessibility().SetName(name);
++  SetTooltipText(name);
++}
++
++DownloadsCornerButton::~DownloadsCornerButton() = default;
++
++DownloadToolbarUIController* DownloadsCornerButton::GetController() {
++  return browser_ ? DownloadToolbarUIController::From(browser_) : nullptr;
++}
++
++void DownloadsCornerButton::Register() {
++  if (auto* controller = GetController()) {
++    controller->SetBrowCornerAnchor(this);
++  }
++}
++
++void DownloadsCornerButton::AddedToWidget() {
++  views::ImageButton::AddedToWidget();
++  Register();
++}
++
++void DownloadsCornerButton::OnMouseEntered(const ui::MouseEvent& event) {
++  views::ImageButton::OnMouseEntered(event);
++  hover_timer_.Start(FROM_HERE, kHoverDelay,
++                     base::BindOnce(&DownloadsCornerButton::OpenFromHover,
++                                    base::Unretained(this)));
++}
++
++void DownloadsCornerButton::OnMouseExited(const ui::MouseEvent& event) {
++  views::ImageButton::OnMouseExited(event);
++  hover_timer_.Stop();
++}
++
++void DownloadsCornerButton::OnPressed() {
++  hover_timer_.Stop();
++  if (GetOpenPopup()) {
++    ClosePopup();
++    return;
++  }
++  Open();
++}
++
++void DownloadsCornerButton::OpenFromHover() {
++  if (GetOpenPopup()) {
++    return;
++  }
++  Open();
++}
++
++void DownloadsCornerButton::Open() {
++  auto* controller = GetController();
++  if (!controller) {
++    return;
++  }
++  Register();
++  if (!controller->BrowShowList()) {
++    ShowEmptyPanel();
++  }
++  outside_since_ = base::TimeTicks();
++  pointer_timer_.Start(FROM_HERE, kPointerCheck,
++                       base::BindRepeating(&DownloadsCornerButton::CheckPointer,
++                                           base::Unretained(this)));
++}
++
++void DownloadsCornerButton::ShowEmptyPanel() {
++  auto model =
++      ui::DialogModel::Builder()
++          .OverrideShowCloseButton(false)
++          .AddParagraph(ui::DialogModelLabel(IDS_DOWNLOAD_NO_DOWNLOADS))
++          .AddOkButton(
++              base::BindOnce(
++                  [](base::WeakPtr<DownloadsCornerButton> self) {
++                    if (self) {
++                      chrome::ShowDownloads(self->browser_);
++                    }
++                  },
++                  weak_factory_.GetWeakPtr()),
++              ui::DialogModel::Button::Params().SetLabel(
++                  l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_FOOTER_LABEL)))
++          .Build();
++  auto host = std::make_unique<views::BubbleDialogModelHost>(
++      std::move(model), this, views::BubbleBorder::BOTTOM_LEFT);
++  views::Widget* widget = views::BubbleDialogDelegate::CreateBubbleDeprecated(
++      std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
++  widget->Show();
++  empty_panel_ = widget->GetWeakPtr();
++}
++
++views::Widget* DownloadsCornerButton::GetOpenPopup() {
++  if (empty_panel_ && empty_panel_->IsVisible()) {
++    return empty_panel_.get();
++  }
++  auto* controller = GetController();
++  views::Widget* list = controller ? controller->brow_bubble_widget() : nullptr;
++  return list && list->IsVisible() ? list : nullptr;
++}
++
++void DownloadsCornerButton::ClosePopup() {
++  pointer_timer_.Stop();
++  if (empty_panel_) {
++    empty_panel_->Close();
++  }
++  if (auto* controller = GetController()) {
++    controller->HideDetails();
++  }
++}
++
++void DownloadsCornerButton::CheckPointer() {
++  views::Widget* popup = GetOpenPopup();
++  if (!popup) {
++    // The list is put together asynchronously: allow one tick for it.
++    if (!outside_since_.is_null()) {
++      pointer_timer_.Stop();
++    }
++    outside_since_ = base::TimeTicks::Now();
++    return;
++  }
++  // Never close while a button is held: a download may be being dragged out.
++  if (NSEvent.pressedMouseButtons != 0) {
++    outside_since_ = base::TimeTicks();
++    return;
++  }
++  const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
++  gfx::Rect popup_bounds = popup->GetWindowBoundsInScreen();
++  popup_bounds.Outset(8);
++  if (GetBoundsInScreen().Contains(cursor) || popup_bounds.Contains(cursor)) {
++    outside_since_ = base::TimeTicks();
++    return;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (outside_since_.is_null()) {
++    outside_since_ = now;
++  } else if (now - outside_since_ >= kCloseDelay) {
++    ClosePopup();
++  }
++}
++
++BEGIN_METADATA(DownloadsCornerButton)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -142,7 +142,35 @@ void DownloadToolbarUIController::TearDo
+   browser_view_ = nullptr;
+ }
+ 
++void DownloadToolbarUIController::SetBrowCornerAnchor(views::View* view) {
++  brow_corner_.SetView(view);
++}
++
++views::View* DownloadToolbarUIController::GetBrowCornerAnchor() {
++  views::View* corner = brow_corner_.view();
++  return corner && corner->IsDrawn() ? corner : nullptr;
++}
++
++bool DownloadToolbarUIController::BrowShowList() {
++  if (bubble_delegate_ || pending_bubble_) {
++    return true;
++  }
++  if (bubble_controller_->GetMainView().empty()) {
++    return false;
++  }
++  ShowBubble(DownloadBubbleMode::kComplete);
++  return true;
++}
++
++views::Widget* DownloadToolbarUIController::brow_bubble_widget() {
++  return bubble_delegate_ ? bubble_delegate_->GetWidget() : nullptr;
++}
++
+ void DownloadToolbarUIController::Show() {
++  // brow: downloads live in the sidebar corner, not in the toolbar.
++  if (GetBrowCornerAnchor()) {
++    return;
++  }
+   auto* container = GetPinnedToolbarActions(browser_view_);
+   if (!container) {
+     return;
+@@ -608,6 +636,13 @@ void DownloadToolbarUIController::ShowBu
+     return;
+   }
+ 
++  // brow: pop up from the sidebar's downloads corner when it is there.
++  if (views::View* corner = GetBrowCornerAnchor()) {
++    pending_bubble_ = true;
++    OnBubbleAnchorAssembled(views::BubbleAnchor(corner));
++    return;
++  }
++
+   auto* container = GetPinnedToolbarActions(browser_view_);
+   if (!container) {
+     return;
+@@ -644,7 +679,11 @@ void DownloadToolbarUIController::OnBubb
+     }
+   }
+   auto bubble_delegate = std::make_unique<views::BubbleDialogDelegate>(
+-      anchor.value(), views::BubbleBorder::TOP_RIGHT,
++      anchor.value(),
++      anchor.value().GetIfView() &&
++              anchor.value().GetIfView() == GetBrowCornerAnchor()
++          ? views::BubbleBorder::BOTTOM_LEFT
++          : views::BubbleBorder::TOP_RIGHT,
+       views::BubbleBorder::DIALOG_SHADOW,
+       /*autosize=*/true);
+   bubble_delegate->SetOwnedByWidget(
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
+@@ -25,6 +25,7 @@
+ #include "ui/base/unowned_user_data/scoped_unowned_user_data.h"
+ #include "ui/events/event_observer.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/view_tracker.h"
+ #include "ui/views/widget/widget_observer.h"
+ 
+ namespace offline_items_collection {
+@@ -108,6 +109,15 @@ class DownloadToolbarUIController
+   // Deactivates the automatic closing of the partial bubble.
+   void DeactivateAutoClose();
+ 
++  // brow: the sidebar's downloads corner button. While it is drawn, the
++  // downloads list pops up from it (upwards) and the toolbar button is not
++  // shown.
++  void SetBrowCornerAnchor(views::View* view);
++  views::Widget* brow_bubble_widget();
++  // Shows the full downloads list. Returns false (showing nothing) when there
++  // are no downloads to list.
++  bool BrowShowList();
++
+   // Invoke download UI.  If the download bubble isn't showing, this will show
+   // it, otherwise it will open chrome://downloads.
+   void InvokeUI();
+@@ -309,6 +319,10 @@ class DownloadToolbarUIController
+   ui::ScopedUnownedUserData<DownloadToolbarUIController>
+       scoped_unowned_user_data_;
+ 
++  // brow: see SetBrowCornerAnchor().
++  views::View* GetBrowCornerAnchor();
++  views::ViewTracker brow_corner_;
++
+   base::WeakPtrFactory<DownloadToolbarUIController> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/download/bubble/download_bubble_update_service.cc
++++ b/chrome/browser/download/bubble/download_bubble_update_service.cc
+@@ -8,6 +8,7 @@
+ #include <optional>
+ #include <tuple>
+ 
++#include "build/build_config.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
+@@ -73,7 +74,13 @@ constexpr size_t kDefaultMaxNumItemsToSh
+ constexpr size_t kDefaultExtraItemsToCache = 30u;
+ // Amount of time to show an item in the bubble. Items older than this duration
+ // ago will be pruned.
++#if BUILDFLAG(IS_MAC)
++// brow: the sidebar's downloads corner lists the last 30 days (still capped
++// at kDefaultMaxNumItemsToShow items), like Arc.
++constexpr base::TimeDelta kShowItemInBubbleDuration = base::Days(30);
++#else
+ constexpr base::TimeDelta kShowItemInBubbleDuration = base::Hours(24);
++#endif
+ // Don't send the "download started" notification for an extension or theme
+ // (crx) download until 2 seconds after it has begun. If it is a small download
+ // that finishes in under 2 seconds, the download UI does not show at all. If it
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -573,6 +573,20 @@ source_set("vertical_tab_strip_region_vi
+     "//ui/compositor",
+     "//ui/display",
+   ]
++  if (is_mac) {
++    # brow: the downloads corner button.
++    sources += [
++      "../brow/downloads_corner_button.h",
++      "../brow/downloads_corner_button.mm",
++    ]
++    deps += [
++      "//chrome/browser/ui/color:color_headers",
++      "//chrome/browser/ui/views/download",
++      "//components/vector_icons",
++      "//ui/display",
++    ]
++    frameworks = [ "AppKit.framework" ]
++  }
+ }
+ 
+ source_set("app_menu_button_observer") {
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -8,6 +8,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "build/build_config.h"
+ #include "base/callback_list.h"
+ #include "base/functional/bind.h"
+ #include "base/i18n/number_formatting.h"
+@@ -60,6 +61,11 @@
+ #include "chrome/browser/ui/views/tabs/organizer/organizer_panel_view.h"
+ #include "chrome/browser/ui/views/tabs/shared/drop_arrow.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h"
++#include "ui/views/layout/flex_layout_view.h"
++
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/brow/downloads_corner_button.h"
++#endif
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -183,6 +189,21 @@ VerticalTabStripRegionView::VerticalTabS
+   gemini_button_ =
+       content_area_view_->AddChildView(std::make_unique<views::View>());
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: Arc-style downloads corner. Its own row, last in the sidebar, so
++  // it sits in the bottom-left corner (the bar above it grows to fill).
++  auto corner_row = std::make_unique<views::FlexLayoutView>();
++  corner_row->SetOrientation(views::LayoutOrientation::kHorizontal);
++  corner_row->SetMainAxisAlignment(views::LayoutAlignment::kStart);
++  corner_row->AddChildView(
++      std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()));
++  corner_row->SetProperty(
++      views::kMarginsKey,
++      gfx::Insets::TLBR(2, region_horizontal_padding, 6,
++                        region_horizontal_padding));
++  brow_corner_row_ = content_area_view_->AddChildView(std::move(corner_row));
++#endif
++
+   // Views that go into the content area above
+   // --------------
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -258,6 +258,7 @@ class VerticalTabStripRegionView final
+   gfx::Insets interior_margin_;
+ 
+   raw_ptr<VerticalTabStripBottomContainer> bottom_button_container_ = nullptr;
++  raw_ptr<views::View> brow_corner_row_ = nullptr;
+   raw_ptr<views::View> gemini_button_ = nullptr;
+   raw_ptr<views::ResizeArea> resize_area_ = nullptr;
+   raw_ptr<ShadowFrameView> shadow_frame_ = nullptr;
