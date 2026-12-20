@@ -1,0 +1,331 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -25,6 +25,11 @@ namespace views {
+ class MenuRunner;
+ }  // namespace views
+ 
++namespace views {
++class BubbleDialogDelegate;
++class Widget;
++}  // namespace views
++
+ namespace brow {
+ 
+ class SidebarDownloadsView;
+@@ -80,6 +85,8 @@ class DownloadsCornerButton
+   void OnPressed();
+   void Expand();
+   void Collapse();
++  // Tabs on top: the list as a glass drop-down under the button.
++  bool ShowDropDown();
+   void OnNewDownload();
+   void CheckPointer();
+   // Recomputes the progress ring from all downloads in progress.
+@@ -92,6 +99,9 @@ class DownloadsCornerButton
+   base::RepeatingTimer pointer_timer_;
+   base::TimeTicks outside_since_;
+   raw_ptr<SidebarDownloadsView> list_ = nullptr;
++  std::unique_ptr<views::BubbleDialogDelegate> drop_down_delegate_;
++  std::unique_ptr<views::Widget> drop_down_;
++  raw_ptr<SidebarDownloadsView> drop_down_list_ = nullptr;
+   std::unique_ptr<download::AllDownloadItemNotifier> download_notifier_;
+   // Progress ring: shown while anything downloads. 0..1, or -1 if unknown.
+   bool downloading_ = false;
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -4,6 +4,10 @@
+ 
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ 
++#include "ui/base/mojom/dialog_button.mojom.h"
++
++#include "ui/views/layout/fill_layout.h"
++
+ #include <map>
+ 
+ #import <AppKit/AppKit.h>
+@@ -108,6 +112,9 @@ DownloadsCornerButton::~DownloadsCornerB
+   if (archive_panel_) {
+     archive_panel_->CloseNow();
+   }
++  drop_down_list_ = nullptr;
++  drop_down_.reset();
++  drop_down_delegate_.reset();
+ }
+ 
+ DownloadToolbarUIController* DownloadsCornerButton::GetController() {
+@@ -200,11 +207,14 @@ bool DownloadsCornerButton::ShowArchive(
+ 
+ void DownloadsCornerButton::Expand() {
+   Register();
+-  if (!list_ || !IsDrawn() ||
+-      (menu_runner_ && menu_runner_->IsRunning())) {
++  if (!IsDrawn() || (menu_runner_ && menu_runner_->IsRunning())) {
++    return;
++  }
++  if (list_ && list_->IsDrawn()) {
++    list_->SetExpanded(true);
++  } else if (!ShowDropDown()) {
+     return;
+   }
+-  list_->SetExpanded(true);
+   outside_since_ = base::TimeTicks();
+   pointer_timer_.Start(FROM_HERE, kPointerCheck,
+                        base::BindRepeating(&DownloadsCornerButton::CheckPointer,
+@@ -217,6 +227,51 @@ void DownloadsCornerButton::Collapse() {
+   if (list_) {
+     list_->SetExpanded(false);
+   }
++  if (drop_down_) {
++    drop_down_->Close();
++  }
++}
++
++bool DownloadsCornerButton::ShowDropDown() {
++  // Tabs on top: no sidebar to unfold into, so the same list drops down
++  // from the button over the page, on glass.
++  if (drop_down_) {
++    return true;
++  }
++  drop_down_delegate_ = std::make_unique<views::BubbleDialogDelegate>(
++      this, views::BubbleBorder::TOP_RIGHT);
++  drop_down_delegate_->SetButtons(
++      static_cast<int>(ui::mojom::DialogButton::kNone));
++  drop_down_delegate_->SetShowCloseButton(false);
++  drop_down_delegate_->SetShowTitle(false);
++  drop_down_delegate_->SetCanActivate(false);
++  drop_down_delegate_->set_margins(gfx::Insets(6));
++  auto list = std::make_unique<SidebarDownloadsView>(browser_);
++  list->SetExpanded(true);
++  drop_down_list_ = list.get();
++  auto holder = std::make_unique<views::View>();
++  holder->SetLayoutManager(std::make_unique<views::FillLayout>());
++  holder->AddChildView(std::move(list));
++  holder->SetPreferredSize(gfx::Size(
++      320, drop_down_list_->GetPreferredSize({320, {}}).height()));
++  drop_down_delegate_->SetContentsView(std::move(holder));
++  drop_down_ = views::BubbleDialogDelegate::CreateBubble(
++      drop_down_delegate_.get(),
++      base::BindOnce(
++          [](base::WeakPtr<DownloadsCornerButton> self,
++             views::Widget::ClosedReason) {
++            if (self) {
++              self->drop_down_list_ = nullptr;
++              // Deleted later: this runs inside the widget's own close.
++              base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++                  FROM_HERE, std::move(self->drop_down_));
++              base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++                  FROM_HERE, std::move(self->drop_down_delegate_));
++            }
++          },
++          weak_factory_.GetWeakPtr()));
++  drop_down_->ShowInactive();
++  return true;
+ }
+ 
+ void DownloadsCornerButton::OnNewDownload() {
+@@ -225,7 +280,8 @@ void DownloadsCornerButton::OnNewDownloa
+ }
+ 
+ void DownloadsCornerButton::CheckPointer() {
+-  if (!list_ || !list_->expanded()) {
++  const bool inline_open = list_ && list_->expanded();
++  if (!inline_open && !drop_down_) {
+     pointer_timer_.Stop();
+     return;
+   }
+@@ -236,7 +292,8 @@ void DownloadsCornerButton::CheckPointer
+     return;
+   }
+   const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+-  gfx::Rect list_bounds = list_->GetBoundsInScreen();
++  gfx::Rect list_bounds = inline_open ? list_->GetBoundsInScreen()
++                                      : drop_down_->GetWindowBoundsInScreen();
+   list_bounds.Outset(6);
+   if (GetBoundsInScreen().Contains(cursor) || list_bounds.Contains(cursor)) {
+     outside_since_ = base::TimeTicks();
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1984,6 +1984,7 @@ void BrowserView::UpdateBrowToolbarPlace
+   const bool is_in_sidebar =
+       vertical_tab_strip_region_view_->HasAttachedToolbar();
+   if (want_in_sidebar == is_in_sidebar) {
++    UpdateBrowCornerPlacement();
+     return;
+   }
+ 
+@@ -2002,6 +2003,30 @@ void BrowserView::UpdateBrowToolbarPlace
+   }
+   toolbar_->UpdateToolbarLayout();
+   InvalidateLayout();
++  UpdateBrowCornerPlacement();
++}
++
++void BrowserView::UpdateBrowCornerPlacement() {
++#if BUILDFLAG(IS_MAC)
++  // brow: with tabs on top (no sidebar), the archive/downloads button sits in
++  // the top toolbar; otherwise in the sidebar's bottom-left corner.
++  if (!toolbar_ || !vertical_tab_strip_region_view_) {
++    return;
++  }
++  const bool want_in_toolbar =
++      GetIsNormalType() && !ShouldDrawVerticalTabStrip();
++  if (want_in_toolbar == toolbar_->HasBrowCornerButton()) {
++    return;
++  }
++  if (want_in_toolbar) {
++    toolbar_->AddBrowCornerButton(
++        vertical_tab_strip_region_view_->TakeBrowCornerButton());
++  } else {
++    vertical_tab_strip_region_view_->RestoreBrowCornerButton(
++        toolbar_->TakeBrowCornerButton());
++  }
++  toolbar_->InvalidateLayout();
++#endif
+ }
+ 
+ ///////////////////////////////////////////////////////////////////////////////
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -966,6 +966,8 @@ class BrowserView : public BrowserWindow
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
+   void UpdateBrowTrafficLights();
++  // brow: puts the archive/downloads button in the sidebar or the toolbar.
++  void UpdateBrowCornerPlacement();
+ 
+  private:
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -202,9 +202,9 @@ VerticalTabStripRegionView::VerticalTabS
+   auto corner_row = std::make_unique<views::FlexLayoutView>();
+   corner_row->SetOrientation(views::LayoutOrientation::kHorizontal);
+   corner_row->SetMainAxisAlignment(views::LayoutAlignment::kStart);
+-  corner_row->AddChildView(
+-      std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()))
+-      ->SetDownloadsList(downloads_list);
++  brow_corner_button_ = corner_row->AddChildView(
++      std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()));
++  brow_corner_button_->SetDownloadsList(downloads_list);
+ 
+   corner_row->SetProperty(
+       views::kMarginsKey,
+@@ -459,6 +459,26 @@ void VerticalTabStripRegionView::AttachT
+   InvalidateLayout();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++std::unique_ptr<views::View>
++VerticalTabStripRegionView::TakeBrowCornerButton() {
++  if (!brow_corner_button_ || brow_corner_button_->parent() != brow_corner_row_) {
++    return nullptr;
++  }
++  auto owned = brow_corner_row_->RemoveChildViewT(brow_corner_button_.get());
++  InvalidateLayout();
++  return owned;
++}
++
++void VerticalTabStripRegionView::RestoreBrowCornerButton(
++    std::unique_ptr<views::View> button) {
++  if (button && brow_corner_row_) {
++    brow_corner_row_->AddChildViewAt(std::move(button), 0);
++    InvalidateLayout();
++  }
++}
++#endif
++
+ void VerticalTabStripRegionView::OnBoundsChanged(
+     const gfx::Rect& previous_bounds) {
+   BaseTabStripRegionView::OnBoundsChanged(previous_bounds);
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -52,6 +52,10 @@ class View;
+ 
+ // Container for the vertical tabstrip and the other views sharing space with
+ // it, excluding the caption buttons.
++namespace brow {
++class DownloadsCornerButton;
++}
++
+ class VerticalTabStripRegionView final
+     : public BaseTabStripRegionView,
+       public views::ResizeAreaDelegate,
+@@ -89,6 +93,12 @@ class VerticalTabStripRegionView final
+   // bar and friends) goes below it.
+   void AttachToolbar(std::unique_ptr<views::View> toolbar,
+                      std::vector<std::unique_ptr<views::View>> nav_buttons);
++#if BUILDFLAG(IS_MAC)
++  // brow: the archive/downloads button moves to the top toolbar when the
++  // sidebar isn't shown (tabs on top), and comes back.
++  std::unique_ptr<views::View> TakeBrowCornerButton();
++  void RestoreBrowCornerButton(std::unique_ptr<views::View> button);
++#endif
+   std::unique_ptr<views::View> DetachToolbar(
+       std::vector<std::unique_ptr<views::View>>* nav_buttons);
+   bool HasAttachedToolbar() const { return attached_toolbar_ != nullptr; }
+@@ -259,6 +269,7 @@ class VerticalTabStripRegionView final
+ 
+   raw_ptr<VerticalTabStripBottomContainer> bottom_button_container_ = nullptr;
+   raw_ptr<views::View> brow_corner_row_ = nullptr;
++  raw_ptr<brow::DownloadsCornerButton> brow_corner_button_ = nullptr;
+   raw_ptr<views::View> gemini_button_ = nullptr;
+   raw_ptr<views::ResizeArea> resize_area_ = nullptr;
+   raw_ptr<ShadowFrameView> shadow_frame_ = nullptr;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -2175,6 +2175,33 @@ std::vector<std::unique_ptr<views::View>
+   return buttons;
+ }
+ 
++void ToolbarView::AddBrowCornerButton(std::unique_ptr<views::View> button) {
++  if (!button) {
++    return;
++  }
++  // Just left of the extensions (puzzle) button, where Chromium's own
++  // downloads button would sit.
++  size_t index = children().size();
++  if (extensions_container_ && extensions_container_->parent() == this) {
++    index = GetIndexOf(extensions_container_).value();
++  } else if (app_menu_button_ && app_menu_button_->parent() == this) {
++    index = GetIndexOf(app_menu_button_).value();
++  }
++  brow_corner_button_ = AddChildViewAt(std::move(button), index);
++  InvalidateLayout();
++}
++
++std::unique_ptr<views::View> ToolbarView::TakeBrowCornerButton() {
++  if (!brow_corner_button_ || brow_corner_button_->parent() != this) {
++    return nullptr;
++  }
++  views::View* const button = brow_corner_button_.get();
++  brow_corner_button_ = nullptr;
++  auto owned = RemoveChildViewT(button);
++  InvalidateLayout();
++  return owned;
++}
++
+ void ToolbarView::RestoreBrowNavButtons(
+     std::vector<std::unique_ptr<views::View>> buttons) {
+   // They go back where they came from: right after the collapse button.
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -188,6 +188,10 @@ class ToolbarView : public views::Access
+   // brow: back, forward and reload move up next to the traffic lights while
+   // the toolbar lives in the sidebar. These hand them out and take them back.
+   std::vector<std::unique_ptr<views::View>> TakeBrowNavButtons();
++  // brow: hosts the archive/downloads button while tabs are on top.
++  void AddBrowCornerButton(std::unique_ptr<views::View> button);
++  std::unique_ptr<views::View> TakeBrowCornerButton();
++  bool HasBrowCornerButton() const { return !!brow_corner_button_; }
+   void RestoreBrowNavButtons(std::vector<std::unique_ptr<views::View>> buttons);
+ 
+   // Attaches the tab strip region view when compact layout is enabled.
+@@ -464,6 +468,7 @@ class ToolbarView : public views::Access
+   raw_ptr<BatterySaverButton> battery_saver_button_ = nullptr;
+   // brow: where the energy saver button sat before it moved to the sidebar.
+   size_t brow_battery_saver_index_ = 0;
++  raw_ptr<views::View> brow_corner_button_ = nullptr;
+   raw_ptr<PerformanceInterventionButton> performance_intervention_button_ =
+       nullptr;
+   raw_ptr<PinnedToolbarActionsContainer> pinned_toolbar_actions_container_ =

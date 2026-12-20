@@ -1,0 +1,298 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -126,6 +126,8 @@ void RegisterBrowserPrefs(PrefRegistrySi
+ void RegisterBrowserUserPrefs(user_prefs::PrefRegistrySyncable* registry) {
+ #if BUILDFLAG(IS_MAC)
+   brow::RegisterTabArchivePrefs(registry);
++  // brow: window takes the page's colour (true) or is plain glass (false).
++  registry->RegisterBooleanPref("brow.window.page_colour", true);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/liquid_glass_mac.h
++++ b/chrome/browser/ui/views/brow/liquid_glass_mac.h
+@@ -10,6 +10,10 @@
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/color/color_provider_key.h"
+ 
++#include <optional>
++
++#include "third_party/skia/include/core/SkColor.h"
++
+ namespace brow {
+ 
+ // Creates the window background that shows through the transparent parts of
+@@ -24,6 +28,13 @@ void UpdateWindowBackgroundView(NSView*
+                                 ui::ColorProviderKey::ColorMode color_mode,
+                                 SkColor theme_color);
+ 
++// brow: lays an opaque colour over the window's glass, just above it and
++// below everything brow draws, so the sidebar and top bar take that colour
++// instead of showing the desktop. nullopt removes it (plain glass again).
++void SetWindowTint(NSView* background_view,
++                   std::optional<SkColor> tint,
++                   bool animate);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIQUID_GLASS_MAC_H_
+--- a/chrome/browser/ui/views/brow/liquid_glass_mac.mm
++++ b/chrome/browser/ui/views/brow/liquid_glass_mac.mm
+@@ -6,6 +6,8 @@
+ 
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ 
++#import <QuartzCore/QuartzCore.h>
++
+ // Like Helium's material view, the glass view sits below the browser's own
+ // views and must never take clicks from them.
+ API_AVAILABLE(macos(26.0))
+@@ -18,6 +20,16 @@ API_AVAILABLE(macos(26.0))
+ }
+ @end
+ 
++// The page-colour layer over the glass. Never takes clicks either.
++@interface BrowWindowTintView : NSView
++@end
++
++@implementation BrowWindowTintView
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++@end
++
+ namespace brow {
+ 
+ NSView* CreateWindowBackgroundView(NSRect frame) {
+@@ -56,4 +68,48 @@ void UpdateWindowBackgroundView(NSView*
+                                                   theme_color);
+ }
+ 
++void SetWindowTint(NSView* background_view,
++                   std::optional<SkColor> tint,
++                   bool animate) {
++  // Inside the glass view, so it stays under everything brow draws.
++  NSView* parent = background_view;
++  BrowWindowTintView* tint_view = nil;
++  for (NSView* view in parent.subviews) {
++    if ([view isKindOfClass:[BrowWindowTintView class]]) {
++      tint_view = static_cast<BrowWindowTintView*>(view);
++      break;
++    }
++  }
++  if (!tint) {
++    [tint_view removeFromSuperview];
++    return;
++  }
++  if (!tint_view) {
++    tint_view = [[BrowWindowTintView alloc] initWithFrame:parent.bounds];
++    tint_view.wantsLayer = YES;
++    tint_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [parent addSubview:tint_view];
++    animate = false;
++  }
++  CALayer* layer = tint_view.layer;
++  CGColorRef old_color = layer.backgroundColor;
++  CGColorRef new_color = CGColorCreateSRGB(
++      SkColorGetR(*tint) / 255.0, SkColorGetG(*tint) / 255.0,
++      SkColorGetB(*tint) / 255.0, 1.0);
++  if (animate && old_color &&
++      !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    // A soft cross-fade when you switch tabs or the page changes colour.
++    CABasicAnimation* fade =
++        [CABasicAnimation animationWithKeyPath:@"backgroundColor"];
++    fade.fromValue = (__bridge id)old_color;
++    fade.toValue = (__bridge id)new_color;
++    fade.duration = 0.28;
++    fade.timingFunction = [CAMediaTimingFunction
++        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++    [layer addAnimation:fade forKey:@"brow_tint"];
++  }
++  layer.backgroundColor = new_color;
++  CGColorRelease(new_color);
++}
++
+ }  // namespace brow
+--- a/chrome/browser/ui/views/frame/browser_native_widget.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget.h
+@@ -5,6 +5,10 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_FRAME_BROWSER_NATIVE_WIDGET_H_
+ #define CHROME_BROWSER_UI_VIEWS_FRAME_BROWSER_NATIVE_WIDGET_H_
+ 
++#include "third_party/skia/include/core/SkColor.h"
++
++#include <optional>
++
+ #include "build/build_config.h"
+ #include "content/public/browser/keyboard_event_processing_result.h"
+ #include "ui/base/mojom/window_show_state.mojom-forward.h"
+@@ -72,6 +76,10 @@ class BrowserNativeWidget {
+   // Called when the tab drag kind for this frame changes.
+   virtual void TabDraggingKindChanged(TabDragKind tab_drag_kind) {}
+ 
++  // brow: an opaque colour laid over the window's glass (the current page's
++  // colour), or nullopt for the plain glass. macOS only.
++  virtual void SetBrowPageTint(std::optional<SkColor> tint) {}
++
+ #if BUILDFLAG(IS_MAC)
+   // Causes the screen reader to announce |text| against the remote window. If
+   // the current user is not using a screen reader or if there is no remote
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+@@ -104,6 +104,7 @@ class BrowserNativeWidgetMac : public vi
+   void UpdateGlassEligibility(bool is_glass_eligible);
+   void UpdateBackgroundColor();
+   void OnNativeFrameMaterialsPrefChanged();
++  void SetBrowPageTint(std::optional<SkColor> tint) override;
+   // Called when the window's first frame is on screen. Posts
+   // EndInputContextDeferral().
+   void OnFirstFramePresented(
+@@ -114,6 +115,7 @@ class BrowserNativeWidgetMac : public vi
+   raw_ptr<BrowserView> browser_view_;  // Weak. Our ClientView.
+   BrowserWindowTouchBarViewsDelegate* __strong touch_bar_delegate_;
+   NSView* __strong background_view_;
++  std::optional<SkColor> brow_page_tint_;
+   PrefChangeRegistrar pref_change_registrar_;
+   std::optional<ui::ColorProviderKey::ColorMode> last_color_mode_;
+   std::optional<SkColor> last_theme_color_;
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -896,6 +896,17 @@ void BrowserNativeWidgetMac::UpdateGlass
+     [content_view addSubview:background_view_
+                   positioned:NSWindowBelow
+                   relativeTo:nil];
++    brow::SetWindowTint(background_view_, brow_page_tint_, /*animate=*/false);
++  }
++}
++
++void BrowserNativeWidgetMac::SetBrowPageTint(std::optional<SkColor> tint) {
++  if (brow_page_tint_ == tint) {
++    return;
++  }
++  brow_page_tint_ = tint;
++  if (background_view_) {
++    brow::SetWindowTint(background_view_, tint, /*animate=*/true);
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1925,6 +1925,55 @@ void BrowserView::EndBrowPopupHold() {
+ }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
++void BrowserView::DidChangeThemeColor() {
++  UpdateBrowPageTint();
++}
++
++void BrowserView::OnBackgroundColorChanged() {
++  UpdateBrowPageTint();
++}
++
++void BrowserView::UpdateBrowPageTint() {
++#if BUILDFLAG(IS_MAC)
++  // brow: the sidebar (pinned) and the top bar (tabs on top) take the
++  // current page's colour, like Safari, instead of showing the desktop
++  // through the glass. Mixed with the system's neutral backdrop in the same
++  // amounts as the floating sidebar, so text on it stays readable.
++  // Pref brow.window.page_colour off = plain glass (the future setting).
++  if (!browser_widget() || !browser_widget()->browser_native_widget() ||
++      !GetWidget() || !GetColorProvider()) {
++    return;
++  }
++  std::optional<SkColor> tint;
++  if (browser_->GetProfile()->GetPrefs()->GetBoolean(
++          "brow.window.page_colour")) {
++    const SkColor neutral = GetColorProvider()->GetColor(ui::kColorSysBase);
++    std::optional<SkColor> page;
++    if (content::WebContents* contents = GetActiveWebContents()) {
++      page = contents->GetThemeColor();
++      if (!page) {
++        page = contents->GetBackgroundColor();
++      }
++    }
++    if (page) {
++      // Keep the page's hue, but set its brightness by the system appearance
++      // (deep in Dark Mode, pale in Light Mode), so brow's text stays
++      // readable on it whatever the page looks like.
++      const bool dark = color_utils::IsDark(neutral);
++      color_utils::HSL hsl;
++      color_utils::SkColorToHSL(SkColorSetA(*page, 0xFF), &hsl);
++      hsl.s = std::min(hsl.s, 0.55);
++      hsl.l = dark ? std::clamp(hsl.l, 0.10, 0.20)
++                   : std::clamp(hsl.l, 0.88, 0.96);
++      tint = color_utils::HSLToSkColor(hsl, 0xFF);
++    } else {
++      tint = neutral;
++    }
++  }
++  browser_widget()->browser_native_widget()->SetBrowPageTint(tint);
++#endif
++}
++
+ void BrowserView::UpdateBrowTrafficLights() {
+   if (auto* frame_view = GetFrameView()) {
+     // The value is recomputed from the sidebar's state on macOS.
+@@ -2357,6 +2406,7 @@ void BrowserView::OnActiveTabChanged(con
+   }
+ 
+   WebContentsObserver::Observe(new_contents);
++  UpdateBrowPageTint();
+ 
+   // If |contents_web_view| already has the correct WebContents, we can save
+   // some work.  This also prevents extra events from being reported by the
+@@ -5777,6 +5827,7 @@ void BrowserView::OnThemeChanged() {
+   SchedulePaintInRect(GetContentsTopEdgeBounds(this, multi_contents_view_));
+ 
+   zen_mode_.OnThemeChanged();
++  UpdateBrowPageTint();
+ }
+ 
+ bool BrowserView::GetDropFormats(
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -741,6 +741,8 @@ class BrowserView : public BrowserWindow
+ 
+   // content::WebContentsObserver:
+   void TitleWasSet(content::NavigationEntry* entry) override;
++  void DidChangeThemeColor() override;
++  void OnBackgroundColorChanged() override;
+   void DidFinishNavigation(
+       content::NavigationHandle* navigation_handle) override;
+ 
+@@ -961,6 +963,8 @@ class BrowserView : public BrowserWindow
+   void MaybeStartBrowPopupHold();
+   void EndBrowPopupHold();
+ #endif
++  // brow: gives the window's glass the current page's colour.
++  void UpdateBrowPageTint();
+   void UpdateBrowTrafficLights();
+ 
+  private:
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
++#include "ui/color/color_id.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -554,9 +555,13 @@ void VerticalTabStripRegionView::SetFloa
+   // The blur only costs anything while the floating sidebar is on screen.
+   constexpr float kFloatingGlassOpacity = 0.62f;
+   constexpr float kFloatingGlassBlurRadius = 32.0f;
+-  background->SetPrimaryColor(CustomCornersBackground::ColorChoiceWithAlpha(
+-      CustomCornersBackground::FrameTheme(),
+-      floating ? kFloatingGlassOpacity : 1.0f));
++  // A neutral light/dark fill, not the frame (profile) colour: the page
++  // underneath gives it its colour.
++  background->SetPrimaryColor(
++      floating ? CustomCornersBackground::ColorChoiceWithAlpha(
++                     ui::ColorId(ui::kColorSysBase), kFloatingGlassOpacity)
++               : CustomCornersBackground::ColorChoiceWithAlpha(
++                     CustomCornersBackground::FrameTheme(), 1.0f));
+   if (layer()) {
+     layer()->SetBackgroundBlur(floating ? kFloatingGlassBlurRadius : 0.0f);
+   }

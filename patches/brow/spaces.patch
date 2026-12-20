@@ -1,0 +1,1157 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -42,6 +42,9 @@
+ #endif
+ 
+ void RegisterBrowserPrefs(PrefRegistrySimple* registry) {
++  // brow: the spaces list and the last space used (all profiles share them).
++  registry->RegisterListPref("brow.spaces.list");
++  registry->RegisterStringPref("brow.spaces.current", std::string());
+   registry->RegisterBooleanPref(prefs::kAllowFileSelectionDialogs, true);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -0,0 +1,478 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/spaces.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/uuid.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/ui/browser_init_state.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/base_window.h"
++
++namespace brow {
++
++namespace {
++
++// Registered in browser_ui_prefs.cc (Local State).
++constexpr char kSpacesPref[] = "brow.spaces.list";
++constexpr char kCurrentSpacePref[] = "brow.spaces.current";
++constexpr char kWorkspacePrefix[] = "brow-space:";
++
++// Icons new spaces start with, in turn (the user can pick any emoji).
++constexpr const char* kDefaultIcons[] = {"🏠", "💼", "🌿", "🎨", "📚",
++                                         "🚀", "🎧", "☕️", "🌊", "⭐️"};
++
++std::string DefaultIcon(size_t index) {
++  return kDefaultIcons[index % std::size(kDefaultIcons)];
++}
++
++PrefService* LocalState() {
++  return g_browser_process ? g_browser_process->local_state() : nullptr;
++}
++
++bool IsSpaceWindow(BrowserWindowInterface* browser) {
++  return browser &&
++         browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         browser->GetProfile() && browser->GetProfile()->IsRegularProfile();
++}
++
++base::FilePath ProfileDirOf(BrowserWindowInterface* browser) {
++  return browser->GetProfile()->GetPath().BaseName();
++}
++
++bool IsOpen(BrowserWindowInterface* browser) {
++  bool open = false;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* b) {
++        open = b == browser;
++        return !open;
++      });
++  return open;
++}
++
++}  // namespace
++
++// static
++SpacesController* SpacesController::Get() {
++  static base::NoDestructor<SpacesController> instance;
++  return instance.get();
++}
++
++SpacesController::SpacesController() = default;
++SpacesController::~SpacesController() = default;
++
++std::vector<Space> SpacesController::GetSpaces() const {
++  std::vector<Space> spaces;
++  PrefService* prefs = LocalState();
++  if (!prefs) {
++    return spaces;
++  }
++  for (const base::Value& value : prefs->GetList(kSpacesPref)) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const std::string* id = value.GetDict().FindString("id");
++    const std::string* name = value.GetDict().FindString("name");
++    const std::string* profile = value.GetDict().FindString("profile");
++    if (id && name && profile) {
++      const std::string* icon = value.GetDict().FindString("icon");
++      spaces.push_back({*id, *name,
++                        icon && !icon->empty() ? *icon
++                                               : DefaultIcon(spaces.size()),
++                        base::FilePath::FromUTF8Unsafe(*profile)});
++    }
++  }
++  return spaces;
++}
++
++std::optional<Space> SpacesController::FindSpace(const std::string& id) const {
++  for (const Space& space : GetSpaces()) {
++    if (space.id == id) {
++      return space;
++    }
++  }
++  return std::nullopt;
++}
++
++void SpacesController::SaveSpaces(const std::vector<Space>& spaces) {
++  PrefService* prefs = LocalState();
++  if (!prefs) {
++    return;
++  }
++  base::ListValue list;
++  for (const Space& space : spaces) {
++    list.Append(base::DictValue()
++                    .Set("id", space.id)
++                    .Set("name", space.name)
++                    .Set("icon", space.icon)
++                    .Set("profile", space.profile_dir.AsUTF8Unsafe()));
++  }
++  prefs->SetList(kSpacesPref, std::move(list));
++  NotifyChanged();
++}
++
++void SpacesController::SetCurrent(const std::string& id) {
++  if (PrefService* prefs = LocalState()) {
++    prefs->SetString(kCurrentSpacePref, id);
++  }
++}
++
++std::string SpacesController::NewSpace(const base::FilePath& profile_dir) {
++  std::vector<Space> spaces = GetSpaces();
++  Space space;
++  space.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  space.name = "Space " + base::NumberToString(spaces.size() + 1);
++  space.icon = DefaultIcon(spaces.size());
++  space.profile_dir = profile_dir;
++  spaces.push_back(space);
++  SaveSpaces(spaces);
++  return space.id;
++}
++
++std::string SpacesController::GetSpaceOf(
++    BrowserWindowInterface* browser) const {
++  auto it = windows_.find(browser);
++  return it == windows_.end() ? std::string() : it->second;
++}
++
++std::string SpacesController::GetWorkspaceTag(
++    BrowserWindowInterface* browser) const {
++  const std::string id = GetSpaceOf(browser);
++  return id.empty() ? std::string() : kWorkspacePrefix + id;
++}
++
++void SpacesController::Tag(BrowserWindowInterface* browser,
++                           const std::string& id) {
++  windows_[browser] = id;
++  // Saved with the window, so the space comes back after a restart.
++  if (SessionService* session =
++          SessionServiceFactory::GetForProfile(browser->GetProfile())) {
++    session->SetWindowWorkspace(browser->GetSessionID(), kWorkspacePrefix + id);
++  }
++  NotifyChanged();
++}
++
++void SpacesController::OnWindowCreated(BrowserWindowInterface* browser) {
++  if (!IsSpaceWindow(browser) || windows_.contains(browser)) {
++    return;
++  }
++  const base::FilePath profile_dir = ProfileDirOf(browser);
++
++  // 1. A window brought back from the last session knows its space.
++  const std::string& workspace =
++      BrowserInitState::From(browser)->initial_workspace();
++  if (base::StartsWith(workspace, kWorkspacePrefix)) {
++    const std::string id = workspace.substr(strlen(kWorkspacePrefix));
++    std::optional<Space> space = FindSpace(id);
++    if (space && space->profile_dir == profile_dir) {
++      Tag(browser, id);
++      const bool restored =
++          BrowserInitState::From(browser)->create_params().creation_source ==
++          BrowserWindowCreateParams::CreationSource::kSessionRestore;
++      PrefService* prefs = LocalState();
++      if (restored && prefs &&
++          prefs->GetString(kCurrentSpacePref) != id) {
++        // Only the space you were last in shows; the others wait hidden.
++        // Session restore shows the window after this, so hide it later.
++        base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++            FROM_HERE,
++            base::BindOnce(&SpacesController::HideRestoredWindow,
++                           base::Unretained(this), browser),
++            base::Milliseconds(400));
++      }
++      return;
++    }
++  }
++
++  // 2. Any other new window (⌘N, links...): the current space if it uses
++  // this profile, else the first space that does, else a new space.
++  std::string id;
++  PrefService* prefs = LocalState();
++  if (prefs) {
++    std::optional<Space> current = FindSpace(prefs->GetString(kCurrentSpacePref));
++    if (current && current->profile_dir == profile_dir) {
++      id = current->id;
++    }
++  }
++  if (id.empty()) {
++    for (const Space& space : GetSpaces()) {
++      if (space.profile_dir == profile_dir) {
++        id = space.id;
++        break;
++      }
++    }
++  }
++  if (id.empty()) {
++    id = NewSpace(profile_dir);
++  }
++  Tag(browser, id);
++  if (prefs && prefs->GetString(kCurrentSpacePref).empty()) {
++    SetCurrent(id);
++  }
++}
++
++void SpacesController::HideRestoredWindow(BrowserWindowInterface* browser) {
++  if (!IsOpen(browser)) {
++    return;
++  }
++  PrefService* prefs = LocalState();
++  const std::string current = prefs ? prefs->GetString(kCurrentSpacePref) : "";
++  // Hide only if the current space has a window to show instead.
++  BrowserWindowInterface* shown = FindWindow(current, browser);
++  if (!shown) {
++    SetCurrent(GetSpaceOf(browser));
++    NotifyChanged();
++    return;
++  }
++  browser->GetWindow()->Hide();
++}
++
++void SpacesController::OnWindowDestroyed(BrowserWindowInterface* browser) {
++  if (windows_.erase(browser)) {
++    NotifyChanged();
++  }
++}
++
++void SpacesController::OnWindowActivated(BrowserWindowInterface* browser) {
++  const std::string id = GetSpaceOf(browser);
++  if (!id.empty()) {
++    SetCurrent(id);
++  }
++}
++
++BrowserWindowInterface* SpacesController::FindWindow(
++    const std::string& id,
++    BrowserWindowInterface* except) const {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* b) {
++        if (b != except && GetSpaceOf(b) == id) {
++          found = b;
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
++void SpacesController::HideIfStillOpen(BrowserWindowInterface* browser) {
++  if (IsOpen(browser)) {
++    browser->GetWindow()->Hide();
++  }
++}
++
++void SpacesController::OpenWindow(const std::string& id,
++                                  const gfx::Rect& bounds,
++                                  std::vector<GURL> urls,
++                                  bool show,
++                                  BrowserWindowInterface* hide_after) {
++  std::optional<Space> space = FindSpace(id);
++  ProfileManager* manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!space || !manager) {
++    return;
++  }
++  const base::FilePath path = manager->user_data_dir().Append(space->profile_dir);
++  manager->LoadProfileByPath(
++      path, /*incognito=*/false,
++      base::BindOnce(
++          [](SpacesController* self, std::string id, gfx::Rect bounds,
++             std::vector<GURL> urls, bool show,
++             BrowserWindowInterface* hide_after, Profile* profile) {
++            if (!profile) {
++              return;
++            }
++            BrowserWindowCreateParams params(*profile, /*user_gesture=*/true);
++            params.initial_bounds = bounds;
++            params.initial_workspace = kWorkspacePrefix + id;
++            CreateBrowserWindow(
++                std::move(params),
++                base::BindOnce(
++                    [](SpacesController* self, std::vector<GURL> urls,
++                       bool show, BrowserWindowInterface* hide_after,
++                       BrowserWindowInterface* browser) {
++                      if (!browser) {
++                        return;
++                      }
++                      if (urls.empty()) {
++                        urls.push_back(GURL());
++                      }
++                      for (size_t i = 0; i < urls.size(); ++i) {
++                        chrome::AddTabAt(browser, urls[i], -1, i == 0);
++                      }
++                      if (show) {
++                        browser->GetWindow()->Show();
++                        if (hide_after) {
++                          self->HideIfStillOpen(hide_after);
++                        }
++                        self->SetCurrent(self->GetSpaceOf(browser));
++                      } else {
++                        browser->GetWindow()->Hide();
++                      }
++                      self->NotifyChanged();
++                    },
++                    self, std::move(urls), show, hide_after));
++          },
++          base::Unretained(this), id, bounds, std::move(urls), show,
++          hide_after));
++}
++
++void SpacesController::SwitchTo(BrowserWindowInterface* from,
++                                const std::string& id) {
++  if (!from || id == GetSpaceOf(from) || !FindSpace(id)) {
++    return;
++  }
++  const gfx::Rect bounds = from->GetWindow()->GetBounds();
++  if (BrowserWindowInterface* target = FindWindow(id, from)) {
++    // Same spot, same size: it feels like one window changing its tabs.
++    target->GetWindow()->SetBounds(bounds);
++    target->GetWindow()->Show();
++    target->GetWindow()->Activate();
++    from->GetWindow()->Hide();
++    SetCurrent(id);
++    NotifyChanged();
++    return;
++  }
++  OpenWindow(id, bounds, {}, /*show=*/true, from);
++}
++
++void SpacesController::AddSpace(BrowserWindowInterface* from) {
++  if (!IsSpaceWindow(from)) {
++    return;
++  }
++  SwitchTo(from, NewSpace(ProfileDirOf(from)));
++}
++
++void SpacesController::RenameSpace(const std::string& id,
++                                   const std::string& name) {
++  std::vector<Space> spaces = GetSpaces();
++  for (Space& space : spaces) {
++    if (space.id == id && !name.empty()) {
++      space.name = name;
++    }
++  }
++  SaveSpaces(spaces);
++}
++
++void SpacesController::SetSpaceIcon(const std::string& id,
++                                    const std::string& icon) {
++  std::vector<Space> spaces = GetSpaces();
++  for (Space& space : spaces) {
++    if (space.id == id && !icon.empty()) {
++      space.icon = icon;
++    }
++  }
++  SaveSpaces(spaces);
++}
++
++void SpacesController::SetSpaceProfile(BrowserWindowInterface* from,
++                                       const std::string& id,
++                                       const base::FilePath& profile_dir) {
++  std::vector<Space> spaces = GetSpaces();
++  bool changed = false;
++  for (Space& space : spaces) {
++    if (space.id == id && space.profile_dir != profile_dir) {
++      space.profile_dir = profile_dir;
++      changed = true;
++    }
++  }
++  if (!changed) {
++    return;
++  }
++  SaveSpaces(spaces);
++
++  // The space's tabs move to one window of the new profile (they reload
++  // there, signed in as that profile). Its old windows close.
++  std::vector<BrowserWindowInterface*> old_windows;
++  for (const auto& [browser, space_id] : windows_) {
++    if (space_id == id) {
++      old_windows.push_back(browser);
++    }
++  }
++  if (old_windows.empty()) {
++    return;
++  }
++  std::vector<GURL> urls;
++  bool visible = false;
++  gfx::Rect bounds = from->GetWindow()->GetBounds();
++  for (BrowserWindowInterface* browser : old_windows) {
++    TabStripModel* tabs = browser->GetTabStripModel();
++    for (int i = 0; tabs && i < tabs->count(); ++i) {
++      const GURL& url = tabs->GetWebContentsAt(i)->GetVisibleURL();
++      if (url.is_valid() && !url.is_empty()) {
++        urls.push_back(url);
++      }
++    }
++    if (browser->GetWindow()->IsVisible()) {
++      visible = true;
++      bounds = browser->GetWindow()->GetBounds();
++    }
++  }
++  for (BrowserWindowInterface* browser : old_windows) {
++    windows_.erase(browser);
++    browser->GetWindow()->Close();
++  }
++  OpenWindow(id, bounds, std::move(urls), visible, nullptr);
++}
++
++void SpacesController::DeleteSpace(BrowserWindowInterface* from,
++                                   const std::string& id) {
++  std::vector<Space> spaces = GetSpaces();
++  if (spaces.size() <= 1) {
++    return;
++  }
++  std::erase_if(spaces, [&](const Space& s) { return s.id == id; });
++  if (from && GetSpaceOf(from) == id) {
++    // Move to another space first, so a window stays on screen.
++    SwitchTo(from, spaces.front().id);
++  }
++  std::vector<BrowserWindowInterface*> to_close;
++  for (const auto& [browser, space_id] : windows_) {
++    if (space_id == id && browser != from) {
++      to_close.push_back(browser);
++    }
++  }
++  for (BrowserWindowInterface* browser : to_close) {
++    windows_.erase(browser);
++    browser->GetWindow()->Close();
++  }
++  SaveSpaces(spaces);
++  if (from && GetSpaceOf(from) == id) {
++    // `from` hides once the other space's window is up; close it then.
++    windows_.erase(from);
++    from->GetWindow()->Close();
++  }
++}
++
++base::CallbackListSubscription SpacesController::AddChangedCallback(
++    base::RepeatingClosure callback) {
++  return callbacks_.Add(std::move(callback));
++}
++
++void SpacesController::NotifyChanged() {
++  callbacks_.Notify();
++}
++
++}  // namespace brow
++
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -0,0 +1,104 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACES_H_
++
++#include <map>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "ui/gfx/geometry/rect.h"
++#include "url/gurl.h"
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// brow: Arc-style spaces (basic). A space is its own set of tabs; each space
++// uses one profile (its logins and cookies), which the user picks. Chromium
++// ties every window to one profile, so each space lives in its own window:
++// switching shows the space's window in the same spot and hides the current
++// one (its tabs stay alive). A window's space is saved in the window's
++// session "workspace" (unused on Mac), so spaces come back after a restart.
++struct Space {
++  std::string id;
++  std::string name;
++  // An emoji, shown as the space's icon at the bottom of the sidebar.
++  std::string icon;
++  // Profile folder name, inside the user data folder (e.g. "Default").
++  base::FilePath profile_dir;
++};
++
++class SpacesController {
++ public:
++  static SpacesController* Get();
++
++  SpacesController(const SpacesController&) = delete;
++  SpacesController& operator=(const SpacesController&) = delete;
++
++  std::vector<Space> GetSpaces() const;
++  std::optional<Space> FindSpace(const std::string& id) const;
++  // The space shown in this window, or "" (private windows, popups, apps).
++  std::string GetSpaceOf(BrowserWindowInterface* browser) const;
++  // "brow-space:<id>" for the session file, or "".
++  std::string GetWorkspaceTag(BrowserWindowInterface* browser) const;
++
++  // Called by every browser window when it's set up / goes away / is
++  // focused.
++  void OnWindowCreated(BrowserWindowInterface* browser);
++  void OnWindowDestroyed(BrowserWindowInterface* browser);
++  void OnWindowActivated(BrowserWindowInterface* browser);
++
++  void SwitchTo(BrowserWindowInterface* from, const std::string& id);
++  // A new space with `from`'s profile, switched to at once.
++  void AddSpace(BrowserWindowInterface* from);
++  void RenameSpace(const std::string& id, const std::string& name);
++  void SetSpaceIcon(const std::string& id, const std::string& icon);
++  // Moves the space's open tabs to a window of the new profile.
++  void SetSpaceProfile(BrowserWindowInterface* from,
++                       const std::string& id,
++                       const base::FilePath& profile_dir);
++  // Closes the space's windows and forgets it (never the last space).
++  void DeleteSpace(BrowserWindowInterface* from, const std::string& id);
++
++  base::CallbackListSubscription AddChangedCallback(
++      base::RepeatingClosure callback);
++
++ private:
++  friend class base::NoDestructor<SpacesController>;
++  SpacesController();
++  ~SpacesController();
++
++  void SaveSpaces(const std::vector<Space>& spaces);
++  void SetCurrent(const std::string& id);
++  std::string NewSpace(const base::FilePath& profile_dir);
++  void Tag(BrowserWindowInterface* browser, const std::string& id);
++  // Most recently used window of the space, if any is open.
++  BrowserWindowInterface* FindWindow(const std::string& id,
++                                     BrowserWindowInterface* except) const;
++  // Opens a window for `id` at `bounds` with `urls` (a new tab if empty),
++  // then hides `hide_after` (if still open) when `show` is true.
++  void OpenWindow(const std::string& id,
++                  const gfx::Rect& bounds,
++                  std::vector<GURL> urls,
++                  bool show,
++                  BrowserWindowInterface* hide_after);
++  void HideIfStillOpen(BrowserWindowInterface* browser);
++  void HideRestoredWindow(BrowserWindowInterface* browser);
++  void NotifyChanged();
++
++  std::map<BrowserWindowInterface*, std::string> windows_;
++  base::RepeatingClosureList callbacks_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -0,0 +1,73 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACES_BAR_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACES_BAR_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/files/file_path.h"
++#include "base/memory/raw_ptr.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/context_menu_controller.h"
++#include "ui/views/layout/box_layout_view.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class MenuRunner;
++}
++
++namespace brow {
++
++// brow: the spaces switcher, centred at the bottom of the sidebar. One
++// round badge per space (its initial; the current one filled), then ＋ for
++// a new space. Click to switch; right-click a badge to rename it, pick its
++// profile or delete it. Hidden in private and guest windows.
++class SpacesBar : public views::BoxLayoutView,
++                  public views::ContextMenuController,
++                  public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(SpacesBar, views::BoxLayoutView)
++
++ public:
++  explicit SpacesBar(BrowserWindowInterface* browser);
++  SpacesBar(const SpacesBar&) = delete;
++  SpacesBar& operator=(const SpacesBar&) = delete;
++  ~SpacesBar() override;
++
++  // views::ContextMenuController:
++  void ShowContextMenuForViewImpl(
++      views::View* source,
++      const gfx::Point& point,
++      ui::mojom::MenuSourceType source_type) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override;
++  bool IsCommandIdEnabled(int command_id) const override;
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++ private:
++  void Rebuild();
++  void Rename();
++  void ChooseIcon();
++  void ConfirmDelete();
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  base::CallbackListSubscription changed_subscription_;
++  // The space a context menu is open for, and its profile choices.
++  std::string menu_space_;
++  base::FilePath menu_space_profile_;
++  std::vector<base::FilePath> menu_profiles_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<ui::SimpleMenuModel> profile_menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACES_BAR_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -0,0 +1,371 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
++
++#import <AppKit/AppKit.h>
++
++#include <utility>
++
++#include "base/i18n/case_conversion.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/profiles/profile_picker.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/font_list.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/view_utils.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kBadgeSize = 22;
++// As tall as the archive button, so both sit on one line.
++constexpr int kRowHeight = 32;
++constexpr int kEmojiBox = 16;
++
++// The emoji drawn by macOS itself and centred by the shape of the glyph,
++// not by the line of text it sits on (emoji sit high or low otherwise).
++gfx::ImageSkia RenderGlyph(const std::u16string& text) {
++  NSString* string = base::SysUTF16ToNSString(text);
++  NSDictionary* attributes =
++      @{NSFontAttributeName : [NSFont systemFontOfSize:13]};
++  NSImage* image = [NSImage
++       imageWithSize:NSMakeSize(kEmojiBox, kEmojiBox)
++             flipped:NO
++      drawingHandler:^BOOL(NSRect rect) {
++        const NSRect glyph =
++            [string boundingRectWithSize:NSMakeSize(100, 100)
++                                 options:NSStringDrawingUsesDeviceMetrics
++                              attributes:attributes];
++        const NSPoint origin = NSMakePoint(
++            rect.size.width / 2 - NSMinX(glyph) - NSWidth(glyph) / 2,
++            rect.size.height / 2 - NSMinY(glyph) - NSHeight(glyph) / 2);
++        [string drawWithRect:NSMakeRect(origin.x, origin.y, 100, 100)
++                     options:NSStringDrawingUsesDeviceMetrics
++                  attributes:attributes];
++        return YES;
++      }];
++  return gfx::Image(image).AsImageSkia();
++}
++constexpr int kButtonSize = 26;
++
++enum Command {
++  kRename = 1,
++  kNewSpace = 2,
++  kDelete = 3,
++  kManageProfiles = 4,
++  kIcon = 6,
++  kProfileFirst = 100,
++};
++
++// One space: its emoji on a round badge. The current space's badge is
++// filled; the others are dimmed until hovered.
++class SpaceBadge : public views::Button {
++  METADATA_HEADER(SpaceBadge, views::Button)
++
++ public:
++  SpaceBadge(PressedCallback callback,
++             const std::string& id,
++             const std::u16string& name,
++             const std::u16string& icon,
++             bool current)
++      : views::Button(std::move(callback)), id_(id), current_(current) {
++    const std::u16string first = name.substr(0, 1);
++    initial_ = !icon.empty() ? icon
++                             : base::i18n::ToUpper(first.empty() ? u"S" : first);
++    glyph_ = RenderGlyph(initial_);
++    SetPreferredSize(gfx::Size(kButtonSize, kRowHeight));
++    SetTooltipText(name);
++    GetViewAccessibility().SetName(current ? name + u", current space"
++                                           : u"Switch to " + name);
++    views::EnableBrowPressSpring(this);
++  }
++
++  const std::string& id() const { return id_; }
++
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++    const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    const gfx::Rect badge(
++        (width() - kBadgeSize) / 2, (height() - kBadgeSize) / 2, kBadgeSize,
++        kBadgeSize);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (current_ || hot) {
++      flags.setColor(SkColorSetA(ink, current_ ? 0x38 : 0x1A));
++      canvas->DrawCircle(gfx::PointF(badge.CenterPoint()), kBadgeSize / 2.0f,
++                         flags);
++    }
++    // Colour emoji ignore the text colour, so dim the whole drawing instead.
++    gfx::ScopedCanvas scoped(canvas);
++    if (!current_ && !hot) {
++      canvas->SaveLayerAlpha(0x8C);
++    }
++    canvas->DrawImageInt(glyph_, badge.x() + (badge.width() - kEmojiBox) / 2,
++                         badge.y() + (badge.height() - kEmojiBox) / 2);
++  }
++
++ private:
++  const std::string id_;
++  const bool current_;
++  std::u16string initial_;
++  gfx::ImageSkia glyph_;
++};
++
++BEGIN_METADATA(SpaceBadge)
++END_METADATA
++
++}  // namespace
++
++SpacesBar::SpacesBar(BrowserWindowInterface* browser) : browser_(browser) {
++  SetOrientation(views::BoxLayout::Orientation::kHorizontal);
++  SetMainAxisAlignment(views::BoxLayout::MainAxisAlignment::kCenter);
++  SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++  SetBetweenChildSpacing(2);
++  GetViewAccessibility().SetRole(ax::mojom::Role::kToolbar);
++  GetViewAccessibility().SetName(u"Spaces");
++  Profile* profile = browser_->GetProfile();
++  if (!profile || !profile->IsRegularProfile() ||
++      browser_->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    SetVisible(false);
++    return;
++  }
++  changed_subscription_ = SpacesController::Get()->AddChangedCallback(
++      base::BindRepeating(&SpacesBar::Rebuild, base::Unretained(this)));
++  Rebuild();
++}
++
++SpacesBar::~SpacesBar() = default;
++
++void SpacesBar::Rebuild() {
++  RemoveAllChildViews();
++  SpacesController* spaces = SpacesController::Get();
++  const std::string current = spaces->GetSpaceOf(browser_);
++  for (const Space& space : spaces->GetSpaces()) {
++    auto* badge = AddChildView(std::make_unique<SpaceBadge>(
++        base::BindRepeating(
++            [](BrowserWindowInterface* browser, std::string id) {
++              SpacesController::Get()->SwitchTo(browser, id);
++            },
++            browser_.get(), space.id),
++        space.id, base::UTF8ToUTF16(space.name),
++        base::UTF8ToUTF16(space.icon), space.id == current));
++    badge->set_context_menu_controller(this);
++  }
++  auto* add = AddChildView(std::make_unique<views::ImageButton>(
++      base::BindRepeating(
++          [](BrowserWindowInterface* browser) {
++            SpacesController::Get()->AddSpace(browser);
++          },
++          browser_.get())));
++  views::ConfigureVectorImageButton(add);
++  views::SetImageFromVectorIconWithColor(
++      add, vector_icons::kAddWeight500CustomIcon, 12,
++      views::IconColors(kColorToolbarButtonIcon,
++                        kColorToolbarButtonIconInactive));
++  add->SetPreferredSize(gfx::Size(kButtonSize, kRowHeight));
++  add->GetViewAccessibility().SetName(u"New Space");
++  add->SetTooltipText(u"New Space");
++  views::EnableBrowPressSpring(add);
++  PreferredSizeChanged();
++}
++
++void SpacesBar::ShowContextMenuForViewImpl(
++    views::View* source,
++    const gfx::Point& point,
++    ui::mojom::MenuSourceType source_type) {
++  auto* badge = views::IsViewClass<SpaceBadge>(source)
++                    ? static_cast<SpaceBadge*>(source)
++                    : nullptr;
++  if (!badge) {
++    return;
++  }
++  std::optional<Space> space = SpacesController::Get()->FindSpace(badge->id());
++  if (!space) {
++    return;
++  }
++  menu_space_ = space->id;
++  menu_space_profile_ = space->profile_dir;
++
++  // Profile: which logins and cookies this space uses.
++  profile_menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_profiles_.clear();
++  if (ProfileManager* manager = g_browser_process->profile_manager()) {
++    for (ProfileAttributesEntry* entry :
++         manager->GetProfileAttributesStorage()
++             .GetAllProfilesAttributesSortedForDisplay()) {
++      profile_menu_model_->AddCheckItem(
++          kProfileFirst + static_cast<int>(menu_profiles_.size()),
++          entry->GetName());
++      menu_profiles_.push_back(entry->GetPath().BaseName());
++    }
++  }
++  profile_menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  profile_menu_model_->AddItem(kManageProfiles, u"Manage Profiles…");
++
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddItem(kRename, u"Rename Space…");
++  menu_model_->AddItem(kIcon, u"Icon…");
++  menu_model_->AddSubMenu(5, u"Profile", profile_menu_model_.get());
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_model_->AddItem(kNewSpace, u"New Space");
++  menu_model_->AddItem(kDelete, u"Delete Space…");
++
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++  menu_runner_->RunMenuAt(GetWidget(), nullptr,
++                          gfx::Rect(point, gfx::Size()),
++                          views::MenuAnchorPosition::kTopLeft, source_type);
++}
++
++bool SpacesBar::IsCommandIdChecked(int command_id) const {
++  const int index = command_id - kProfileFirst;
++  return index >= 0 && static_cast<size_t>(index) < menu_profiles_.size() &&
++         menu_profiles_[index] == menu_space_profile_;
++}
++
++bool SpacesBar::IsCommandIdEnabled(int command_id) const {
++  if (command_id == kDelete) {
++    return SpacesController::Get()->GetSpaces().size() > 1;
++  }
++  return true;
++}
++
++void SpacesBar::ExecuteCommand(int command_id, int event_flags) {
++  SpacesController* spaces = SpacesController::Get();
++  switch (command_id) {
++    case kRename:
++      Rename();
++      return;
++    case kIcon:
++      ChooseIcon();
++      return;
++    case kNewSpace:
++      spaces->AddSpace(browser_);
++      return;
++    case kDelete:
++      ConfirmDelete();
++      return;
++    case kManageProfiles:
++      ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
++          ProfilePicker::EntryPoint::kProfileMenuManageProfiles));
++      return;
++  }
++  const int index = command_id - kProfileFirst;
++  if (index >= 0 && static_cast<size_t>(index) < menu_profiles_.size()) {
++    spaces->SetSpaceProfile(browser_, menu_space_, menu_profiles_[index]);
++  }
++}
++
++void SpacesBar::Rename() {
++  std::optional<Space> space = SpacesController::Get()->FindSpace(menu_space_);
++  if (!space) {
++    return;
++  }
++  // A plain macOS alert with a text field, like Finder's rename prompts.
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = @"Rename Space";
++  [alert addButtonWithTitle:@"Rename"];
++  [alert addButtonWithTitle:@"Cancel"];
++  NSTextField* field =
++      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
++  field.stringValue = base::SysUTF8ToNSString(space->name);
++  alert.accessoryView = field;
++  alert.window.initialFirstResponder = field;
++  const std::string id = space->id;
++  if ([alert runModal] == NSAlertFirstButtonReturn) {
++    std::string name = base::SysNSStringToUTF8(field.stringValue);
++    if (!name.empty()) {
++      SpacesController::Get()->RenameSpace(id, name);
++    }
++  }
++}
++
++void SpacesBar::ChooseIcon() {
++  std::optional<Space> space = SpacesController::Get()->FindSpace(menu_space_);
++  if (!space) {
++    return;
++  }
++  // A small prompt with the system emoji picker opened next to it: pick an
++  // emoji (or type any character) and press Choose.
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = [NSString
++      stringWithFormat:@"Icon for “%@”", base::SysUTF8ToNSString(space->name)];
++  alert.informativeText = @"Pick an emoji.";
++  [alert addButtonWithTitle:@"Choose"];
++  [alert addButtonWithTitle:@"Cancel"];
++  NSTextField* field =
++      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, 32)];
++  field.font = [NSFont systemFontOfSize:22];
++  field.alignment = NSTextAlignmentCenter;
++  field.stringValue = base::SysUTF8ToNSString(space->icon);
++  alert.accessoryView = field;
++  alert.window.initialFirstResponder = field;
++  NSWindow* alert_window = alert.window;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [alert_window makeFirstResponder:field];
++    [field selectText:nil];
++    [NSApp orderFrontCharacterPalette:field];
++  });
++  const std::string id = space->id;
++  if ([alert runModal] != NSAlertFirstButtonReturn) {
++    return;
++  }
++  NSString* text = [field.stringValue
++      stringByTrimmingCharactersInSet:NSCharacterSet
++                                          .whitespaceAndNewlineCharacterSet];
++  if (text.length == 0) {
++    return;
++  }
++  // Keep the last character picked (an emoji can be several code units).
++  NSRange last = [text rangeOfComposedCharacterSequenceAtIndex:text.length - 1];
++  SpacesController::Get()->SetSpaceIcon(
++      id, base::SysNSStringToUTF8([text substringWithRange:last]));
++}
++
++void SpacesBar::ConfirmDelete() {
++  std::optional<Space> space = SpacesController::Get()->FindSpace(menu_space_);
++  if (!space) {
++    return;
++  }
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = [NSString
++      stringWithFormat:@"Delete “%@”?", base::SysUTF8ToNSString(space->name)];
++  alert.informativeText = @"Its tabs will close. This can't be undone.";
++  NSButton* button = [alert addButtonWithTitle:@"Delete"];
++  button.hasDestructiveAction = YES;
++  [alert addButtonWithTitle:@"Cancel"];
++  const std::string id = space->id;
++  BrowserWindowInterface* browser = browser_;
++  if ([alert runModal] == NSAlertFirstButtonReturn) {
++    // This bar may be gone by now (its window can close), so use copies.
++    SpacesController::Get()->DeleteSpace(browser, id);
++  }
++}
++
++BEGIN_METADATA(SpacesBar)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -582,12 +582,19 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/downloads_corner_button.mm",
+       "../brow/sidebar_downloads_view.h",
+       "../brow/sidebar_downloads_view.mm",
++      "../brow/spaces.cc",
++      "../brow/spaces.h",
++      "../brow/spaces_bar.h",
++      "../brow/spaces_bar.mm",
+       "../brow/tab_archive.cc",
+       "../brow/tab_archive.h",
+     ]
+     deps += [
+       "//chrome/browser/download",
+       "//chrome/browser/favicon",
++      "//chrome/browser/profiles:profile",
++      "//chrome/browser/sessions",
++      "//chrome/browser/ui/profiles",
+       "//components/download/content/public",
+       "//chrome/browser/history",
+       "//components/history/core/browser",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -35,6 +35,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -1260,6 +1261,9 @@ BrowserView::BrowserView(BrowserWindowIn
+ }
+ 
+ BrowserView::~BrowserView() {
++#if BUILDFLAG(IS_MAC)
++  brow::SpacesController::Get()->OnWindowDestroyed(browser_.get());
++#endif
+   if (browser_shortcut_service_) {
+     browser_shortcut_service_->RemoveObserver(this);
+     browser_shortcut_service_ = nullptr;
+@@ -4727,6 +4731,9 @@ void BrowserView::OnWidgetActivationChan
+ 
+   if (active) {
+     UpdatePlatformAccelerators();
++#if BUILDFLAG(IS_MAC)
++    brow::SpacesController::Get()->OnWindowActivated(browser_.get());
++#endif
+   }
+ }
+ 
+@@ -5583,6 +5590,11 @@ void BrowserView::AddedToWidget() {
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: every window belongs to a space.
++  brow::SpacesController::Get()->OnWindowCreated(browser_.get());
++#endif
++
+   views::ClientView::AddedToWidget();
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -6628,6 +6640,14 @@ ExclusiveAccessContext* BrowserView::Get
+ }
+ 
+ std::string BrowserView::GetWorkspace() const {
++#if BUILDFLAG(IS_MAC)
++  // brow: macOS has no use for this; it carries the window's space.
++  const std::string space_tag =
++      brow::SpacesController::Get()->GetWorkspaceTag(browser_.get());
++  if (!space_tag.empty()) {
++    return space_tag;
++  }
++#endif
+   return browser_widget_->GetWorkspace();
+ }
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -67,6 +67,7 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #endif
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+@@ -205,6 +206,17 @@ VerticalTabStripRegionView::VerticalTabS
+   brow_corner_button_ = corner_row->AddChildView(
+       std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()));
+   brow_corner_button_->SetDownloadsList(downloads_list);
++  // Spaces in the middle of the bottom edge, like Arc. An empty box as wide
++  // as the corner button on the right keeps them centred.
++  corner_row->SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
++  corner_row->AddChildView(
++                std::make_unique<brow::SpacesBar>(browser_view->browser()))
++      ->SetProperty(
++          views::kFlexBehaviorKey,
++          views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToZero,
++                                   views::MaximumFlexSizeRule::kUnbounded));
++  corner_row->AddChildView(std::make_unique<views::View>())
++      ->SetPreferredSize(brow_corner_button_->GetPreferredSize());
+ 
+   corner_row->SetProperty(
+       views::kMarginsKey,

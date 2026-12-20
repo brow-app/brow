@@ -1,0 +1,1206 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -9,6 +9,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "components/download/content/public/all_download_item_notifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/controls/button/image_button.h"
+@@ -26,18 +27,20 @@ class MenuRunner;
+ 
+ namespace brow {
+ 
++class SidebarDownloadsView;
+ class TabArchiver;
+ 
+-// brow: the archive + downloads button in the sidebar's bottom-left corner, like Arc.
+-// Resting the pointer on it pops Chromium's recent-downloads list (last 30
+-// days) up from the corner; it closes again once the pointer leaves both
+-// (never during a drag). Rows can be dragged out into web pages or any app.
+-// With nothing to list, a small "Files you download appear here" panel shows
+-// instead. A click opens a small menu: Tabs (the archive panel, which is
+-// brow's history) or Downloads. The button also owns the window's
+-// TabArchiver.
+-class DownloadsCornerButton : public views::ImageButton,
+-                              public ui::SimpleMenuModel::Delegate {
++// brow: the archive + downloads button in the sidebar's bottom-left corner,
++// like Arc. Resting the pointer on it grows the sidebar's own downloads list
++// (SidebarDownloadsView) up out of the corner; it folds away again once the
++// pointer has left both (never during a drag). A new download also shows it
++// for a few seconds. A click opens a small menu: Tabs (the archive panel,
++// which is brow's history) or Downloads (the full downloads page). The
++// button also owns the window's TabArchiver.
++class DownloadsCornerButton
++    : public views::ImageButton,
++      public ui::SimpleMenuModel::Delegate,
++      public download::AllDownloadItemNotifier::Observer {
+   METADATA_HEADER(DownloadsCornerButton, views::ImageButton)
+ 
+  public:
+@@ -54,25 +57,47 @@ class DownloadsCornerButton : public vie
+   // ui::SimpleMenuModel::Delegate:
+   void ExecuteCommand(int command_id, int event_flags) override;
+ 
++  // views::ImageButton:
++  void PaintButtonContents(gfx::Canvas* canvas) override;
++
++  // download::AllDownloadItemNotifier::Observer:
++  void OnDownloadCreated(content::DownloadManager* manager,
++                         download::DownloadItem* item) override;
++  void OnDownloadUpdated(content::DownloadManager* manager,
++                         download::DownloadItem* item) override;
++  void OnDownloadRemoved(content::DownloadManager* manager,
++                         download::DownloadItem* item) override;
++
+   // Opens the archive panel (brow's history). False if not drawn.
+   bool ShowArchive();
+ 
++  // The sidebar's inline downloads list this button unfolds.
++  void SetDownloadsList(SidebarDownloadsView* list);
++
+  private:
+   DownloadToolbarUIController* GetController();
+   void Register();
+   void OnPressed();
+-  void OpenFromHover();
+-  void Open(bool from_hover);
+-  void ShowEmptyPanel();
+-  views::Widget* GetOpenPopup();
+-  void ClosePopup();
++  void Expand();
++  void Collapse();
++  void OnNewDownload();
+   void CheckPointer();
++  // Recomputes the progress ring from all downloads in progress.
++  void UpdateProgress();
++  // The "download started" arrow flying from the page into this box.
++  void PlayStartedAnimation();
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   base::OneShotTimer hover_timer_;
+   base::RepeatingTimer pointer_timer_;
+   base::TimeTicks outside_since_;
+-  base::WeakPtr<views::Widget> empty_panel_;
++  raw_ptr<SidebarDownloadsView> list_ = nullptr;
++  std::unique_ptr<download::AllDownloadItemNotifier> download_notifier_;
++  // Progress ring: shown while anything downloads. 0..1, or -1 if unknown.
++  bool downloading_ = false;
++  double progress_ = 0.0;
++  // A new download keeps the list open at least until then.
++  base::TimeTicks hold_until_;
+   base::WeakPtr<views::Widget> archive_panel_;
+   std::unique_ptr<TabArchiver> archiver_;
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -9,11 +9,25 @@
+ #import <AppKit/AppKit.h>
+ 
+ #include "base/functional/bind.h"
++#include "base/strings/string_number_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/gfx/animation/animation.h"
++#include "components/download/public/common/download_item.h"
++#include "content/public/browser/download_manager.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include <algorithm>
++#include <cmath>
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/chrome_pages.h"
+ #include "chrome/browser/ui/views/brow/archive_panel.h"
++#include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
+@@ -42,6 +56,7 @@ constexpr int kIconSize = 16;
+ constexpr base::TimeDelta kHoverDelay = base::Milliseconds(150);
+ constexpr base::TimeDelta kPointerCheck = base::Milliseconds(100);
+ constexpr base::TimeDelta kCloseDelay = base::Milliseconds(350);
++constexpr base::TimeDelta kNewDownloadHold = base::Seconds(4);
+ 
+ enum MenuCommand { kShowTabs = 1, kShowDownloads = 2 };
+ 
+@@ -67,6 +82,12 @@ DownloadsCornerButton::DownloadsCornerBu
+       archiver_(std::make_unique<TabArchiver>(browser)) {
+   Buttons()[browser_] = this;
+   g_show_archive_hook = &ShowArchiveFor;
++  if (Profile* profile = browser_->GetProfile()) {
++    if (content::DownloadManager* manager = profile->GetDownloadManager()) {
++      download_notifier_ =
++          std::make_unique<download::AllDownloadItemNotifier>(manager, this);
++    }
++  }
+   views::ConfigureVectorImageButton(this);
+   views::EnableBrowPressSpring(this);
+   views::SetImageFromVectorIconWithColor(
+@@ -94,20 +115,32 @@ DownloadToolbarUIController* DownloadsCo
+ }
+ 
+ void DownloadsCornerButton::Register() {
+-  if (auto* controller = GetController()) {
+-    controller->SetBrowCornerAnchor(this);
++  auto* controller = GetController();
++  if (controller && controller->brow_corner() != this) {
++    controller->SetBrowCornerAnchor(
++        this, base::BindRepeating(&DownloadsCornerButton::OnNewDownload,
++                                  weak_factory_.GetWeakPtr()));
+   }
+ }
+ 
++void DownloadsCornerButton::SetDownloadsList(SidebarDownloadsView* list) {
++  list_ = list;
++}
++
+ void DownloadsCornerButton::AddedToWidget() {
+   views::ImageButton::AddedToWidget();
+   Register();
++  // The window's downloads controller may be created after the sidebar:
++  // introduce ourselves again once start-up has settled.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&DownloadsCornerButton::Register,
++                                weak_factory_.GetWeakPtr()));
+ }
+ 
+ void DownloadsCornerButton::OnMouseEntered(const ui::MouseEvent& event) {
+   views::ImageButton::OnMouseEntered(event);
+   hover_timer_.Start(FROM_HERE, kHoverDelay,
+-                     base::BindOnce(&DownloadsCornerButton::OpenFromHover,
++                     base::BindOnce(&DownloadsCornerButton::Expand,
+                                     base::Unretained(this)));
+ }
+ 
+@@ -118,7 +151,7 @@ void DownloadsCornerButton::OnMouseExite
+ 
+ void DownloadsCornerButton::OnPressed() {
+   hover_timer_.Stop();
+-  ClosePopup();
++  Collapse();
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+   menu_model_->AddItemWithIcon(
+       kShowTabs, u"Tabs",
+@@ -146,7 +179,7 @@ void DownloadsCornerButton::ExecuteComma
+                        if (command == kShowTabs) {
+                          self->ShowArchive();
+                        } else {
+-                         self->Open(/*from_hover=*/false);
++                         chrome::ShowDownloads(self->browser_);
+                        }
+                      },
+                      weak_factory_.GetWeakPtr(), command_id));
+@@ -157,7 +190,7 @@ bool DownloadsCornerButton::ShowArchive(
+     return false;
+   }
+   hover_timer_.Stop();
+-  ClosePopup();
++  Collapse();
+   if (archive_panel_) {
+     archive_panel_->Close();
+   }
+@@ -165,95 +198,47 @@ bool DownloadsCornerButton::ShowArchive(
+   return true;
+ }
+ 
+-void DownloadsCornerButton::OpenFromHover() {
+-  if (GetOpenPopup() || (archive_panel_ && archive_panel_->IsVisible()) ||
++void DownloadsCornerButton::Expand() {
++  Register();
++  if (!list_ || !IsDrawn() ||
+       (menu_runner_ && menu_runner_->IsRunning())) {
+     return;
+   }
+-  Open(/*from_hover=*/true);
++  list_->SetExpanded(true);
++  outside_since_ = base::TimeTicks();
++  pointer_timer_.Start(FROM_HERE, kPointerCheck,
++                       base::BindRepeating(&DownloadsCornerButton::CheckPointer,
++                                           base::Unretained(this)));
+ }
+ 
+-void DownloadsCornerButton::Open(bool from_hover) {
+-  auto* controller = GetController();
+-  if (!controller) {
+-    return;
+-  }
+-  Register();
+-  if (!controller->BrowShowList()) {
+-    ShowEmptyPanel();
+-  }
++void DownloadsCornerButton::Collapse() {
+   pointer_timer_.Stop();
+-  if (from_hover) {
+-    outside_since_ = base::TimeTicks();
+-    pointer_timer_.Start(
+-        FROM_HERE, kPointerCheck,
+-        base::BindRepeating(&DownloadsCornerButton::CheckPointer,
+-                            base::Unretained(this)));
++  hold_until_ = base::TimeTicks();
++  if (list_) {
++    list_->SetExpanded(false);
+   }
+ }
+ 
+-void DownloadsCornerButton::ShowEmptyPanel() {
+-  auto model =
+-      ui::DialogModel::Builder()
+-          .OverrideShowCloseButton(false)
+-          .AddParagraph(ui::DialogModelLabel(IDS_DOWNLOAD_NO_DOWNLOADS))
+-          .AddOkButton(
+-              base::BindOnce(
+-                  [](base::WeakPtr<DownloadsCornerButton> self) {
+-                    if (self) {
+-                      chrome::ShowDownloads(self->browser_);
+-                    }
+-                  },
+-                  weak_factory_.GetWeakPtr()),
+-              ui::DialogModel::Button::Params().SetLabel(
+-                  l10n_util::GetStringUTF16(IDS_DOWNLOAD_BUBBLE_FOOTER_LABEL)))
+-          .Build();
+-  auto host = std::make_unique<views::BubbleDialogModelHost>(
+-      std::move(model), this, views::BubbleBorder::BOTTOM_LEFT);
+-  views::Widget* widget = views::BubbleDialogDelegate::CreateBubbleDeprecated(
+-      std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+-  widget->Show();
+-  empty_panel_ = widget->GetWeakPtr();
+-}
+-
+-views::Widget* DownloadsCornerButton::GetOpenPopup() {
+-  if (empty_panel_ && empty_panel_->IsVisible()) {
+-    return empty_panel_.get();
+-  }
+-  auto* controller = GetController();
+-  views::Widget* list = controller ? controller->brow_bubble_widget() : nullptr;
+-  return list && list->IsVisible() ? list : nullptr;
+-}
+-
+-void DownloadsCornerButton::ClosePopup() {
+-  pointer_timer_.Stop();
+-  if (empty_panel_) {
+-    empty_panel_->Close();
+-  }
+-  if (auto* controller = GetController()) {
+-    controller->HideDetails();
+-  }
++void DownloadsCornerButton::OnNewDownload() {
++  hold_until_ = base::TimeTicks::Now() + kNewDownloadHold;
++  Expand();
+ }
+ 
+ void DownloadsCornerButton::CheckPointer() {
+-  views::Widget* popup = GetOpenPopup();
+-  if (!popup) {
+-    // The list is put together asynchronously: allow one tick for it.
+-    if (!outside_since_.is_null()) {
+-      pointer_timer_.Stop();
+-    }
+-    outside_since_ = base::TimeTicks::Now();
++  if (!list_ || !list_->expanded()) {
++    pointer_timer_.Stop();
+     return;
+   }
+-  // Never close while a button is held: a download may be being dragged out.
+-  if (NSEvent.pressedMouseButtons != 0) {
++  // Never fold away while a button is held: a file may be being dragged out.
++  if (NSEvent.pressedMouseButtons != 0 ||
++      base::TimeTicks::Now() < hold_until_) {
+     outside_since_ = base::TimeTicks();
+     return;
+   }
+   const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
+-  gfx::Rect popup_bounds = popup->GetWindowBoundsInScreen();
+-  popup_bounds.Outset(8);
+-  if (GetBoundsInScreen().Contains(cursor) || popup_bounds.Contains(cursor)) {
++  gfx::Rect list_bounds = list_->GetBoundsInScreen();
++  list_bounds.Outset(6);
++  if (GetBoundsInScreen().Contains(cursor) || list_bounds.Contains(cursor)) {
+     outside_since_ = base::TimeTicks();
+     return;
+   }
+@@ -261,8 +246,127 @@ void DownloadsCornerButton::CheckPointer
+   if (outside_since_.is_null()) {
+     outside_since_ = now;
+   } else if (now - outside_since_ >= kCloseDelay) {
+-    ClosePopup();
++    Collapse();
++  }
++}
++
++void DownloadsCornerButton::OnDownloadCreated(
++    content::DownloadManager* manager,
++    download::DownloadItem* item) {
++  Register();
++  UpdateProgress();
++  if (item->GetDownloadCreationType() !=
++          download::DownloadItem::TYPE_HISTORY_IMPORT &&
++      item->GetState() == download::DownloadItem::IN_PROGRESS &&
++      !item->IsTemporary() && !item->IsTransient()) {
++    PlayStartedAnimation();
++  }
++}
++
++void DownloadsCornerButton::PlayStartedAnimation() {
++  // Only in the window you're using, and only while the box is on screen.
++  if (!browser_->IsActive() || !IsDrawn() ||
++      !gfx::Animation::ShouldRenderRichAnimation()) {
++    return;
++  }
++  tabs::TabInterface* tab = browser_->GetActiveTabInterface();
++  content::WebContents* contents = tab ? tab->GetContents() : nullptr;
++  if (!contents) {
++    return;
++  }
++  // A white arrow on the system accent colour flies from the middle of the
++  // page into this box. It cleans itself up when done.
++  new DownloadBubbleStartedAnimationViews(
++      contents, GetBoundsInScreen(), SK_ColorWHITE,
++      GetColorProvider()->GetColor(ui::kColorAccent),
++      /*brow_fly_to_corner=*/true);
++}
++
++void DownloadsCornerButton::OnDownloadUpdated(
++    content::DownloadManager* manager,
++    download::DownloadItem* item) {
++  UpdateProgress();
++}
++
++void DownloadsCornerButton::OnDownloadRemoved(
++    content::DownloadManager* manager,
++    download::DownloadItem* item) {
++  UpdateProgress();
++}
++
++void DownloadsCornerButton::UpdateProgress() {
++  content::DownloadManager* manager =
++      download_notifier_ ? download_notifier_->GetManager() : nullptr;
++  if (!manager) {
++    return;
++  }
++  download::SimpleDownloadManager::DownloadVector all;
++  manager->GetAllDownloads(&all);
++  bool downloading = false;
++  bool unknown = false;
++  int64_t received = 0;
++  int64_t total = 0;
++  for (download::DownloadItem* item : all) {
++    if (item->GetState() != download::DownloadItem::IN_PROGRESS ||
++        item->IsTemporary() || item->IsTransient() || item->IsPaused()) {
++      continue;
++    }
++    downloading = true;
++    if (item->GetTotalBytes() <= 0) {
++      unknown = true;
++    } else {
++      received += item->GetReceivedBytes();
++      total += item->GetTotalBytes();
++    }
++  }
++  const double progress =
++      !downloading ? 0.0
++      : unknown || total <= 0
++          ? -1.0
++          : std::clamp(static_cast<double>(received) / total, 0.0, 1.0);
++  // Repaint only for a visible change (about every half percent).
++  if (downloading == downloading_ && std::abs(progress - progress_) < 0.005) {
++    return;
++  }
++  downloading_ = downloading;
++  progress_ = progress;
++  const std::u16string name =
++      downloading_ ? (progress_ >= 0
++                          ? u"Downloading, " +
++                                base::NumberToString16(
++                                    static_cast<int>(progress_ * 100)) +
++                                u"%"
++                          : std::u16string(u"Downloading"))
++                   : std::u16string(u"Archive and Downloads");
++  GetViewAccessibility().SetName(name);
++  SetTooltipText(name);
++  SchedulePaint();
++}
++
++void DownloadsCornerButton::PaintButtonContents(gfx::Canvas* canvas) {
++  views::ImageButton::PaintButtonContents(canvas);
++  if (!downloading_) {
++    return;
+   }
++  // A thin ring around the box, filled clockwise from the top in the
++  // system accent colour, like a download in Finder or Safari.
++  const gfx::RectF bounds(GetLocalBounds());
++  const float stroke = 2.0f;
++  const float radius = std::min(bounds.width(), bounds.height()) / 2 - stroke;
++  const SkRect ring = SkRect::MakeXYWH(bounds.CenterPoint().x() - radius,
++                                       bounds.CenterPoint().y() - radius,
++                                       radius * 2, radius * 2);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(stroke);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  const SkColor icon = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++  flags.setColor(SkColorSetA(icon, 0x33));
++  canvas->sk_canvas()->drawOval(ring, flags);
++  flags.setColor(GetColorProvider()->GetColor(ui::kColorAccent));
++  const float sweep = progress_ >= 0 ? 360.0f * progress_ : 90.0f;
++  canvas->sk_canvas()->drawArc(ring, -90.0f, std::max(sweep, 4.0f), flags);
+ }
+ 
+ BEGIN_METADATA(DownloadsCornerButton)
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.h
+@@ -0,0 +1,70 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_DOWNLOADS_VIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_DOWNLOADS_VIEW_H_
++
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++class SidebarDownloadRow;
++
++// brow: Arc-style downloads, drawn inside the sidebar itself (no popup):
++// a short list of recent downloads that grows up out of the sidebar's
++// bottom edge, right above the corner button. Newest at the bottom. Each row
++// shows the file's icon, name and "3 hours ago" or live progress; in-progress
++// rows have a ✕ to cancel. Click a finished file to open it, or drag it
++// into a page or any app.
++class SidebarDownloadsView : public views::View,
++                             public views::AnimationDelegateViews {
++  METADATA_HEADER(SidebarDownloadsView, views::View)
++
++ public:
++  explicit SidebarDownloadsView(BrowserWindowInterface* browser);
++  SidebarDownloadsView(const SidebarDownloadsView&) = delete;
++  SidebarDownloadsView& operator=(const SidebarDownloadsView&) = delete;
++  ~SidebarDownloadsView() override;
++
++  void SetExpanded(bool expanded, bool animate = true);
++  bool expanded() const { return expanded_; }
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++  void Layout(PassKey) override;
++
++  // views::AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++ private:
++  // Rebuilds the rows if the set of downloads changed, else updates their
++  // text (progress) in place, so a row being hovered or dragged stays put.
++  void Refresh();
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<views::View> content_;
++  std::vector<std::string> guids_;
++  std::vector<raw_ptr<SidebarDownloadRow>> rows_;
++  bool expanded_ = false;
++  gfx::SlideAnimation animation_{this};
++  base::RepeatingTimer refresh_timer_;
++  base::WeakPtrFactory<SidebarDownloadsView> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_DOWNLOADS_VIEW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
+@@ -0,0 +1,405 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
++
++#include "base/memory/weak_ptr.h"
++
++#include "ui/compositor/layer_animator.h"
++
++#include "ui/views/animation/animation_builder.h"
++
++#import <AppKit/AppKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++
++#include <algorithm>
++#include <memory>
++#include <utility>
++
++#include "base/byte_size.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/download/drag_download_item.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "components/download/public/common/download_item.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/download_manager.h"
++#include "ui/base/l10n/time_format.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/text/bytes_formatting.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/image/image.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/box_layout_view.h"
++#include "ui/views/style/typography.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr size_t kMaxRows = 5;
++constexpr int kRowHeight = 44;
++constexpr int kFileIconSize = 28;
++constexpr base::TimeDelta kRefreshInterval = base::Seconds(1);
++constexpr base::TimeDelta kExpandDuration = base::Milliseconds(260);
++constexpr base::TimeDelta kListWindow = base::Days(30);
++
++content::DownloadManager* GetManager(BrowserWindowInterface* browser) {
++  Profile* profile = browser ? browser->GetProfile() : nullptr;
++  return profile ? profile->GetDownloadManager() : nullptr;
++}
++
++// Recent downloads to show, oldest first (the newest sits at the bottom,
++// next to the corner button).
++std::vector<download::DownloadItem*> RecentDownloads(
++    content::DownloadManager* manager) {
++  std::vector<download::DownloadItem*> items;
++  if (!manager) {
++    return items;
++  }
++  download::SimpleDownloadManager::DownloadVector all;
++  manager->GetAllDownloads(&all);
++  const base::Time cutoff = base::Time::Now() - kListWindow;
++  for (download::DownloadItem* item : all) {
++    if (item->IsTemporary() || item->IsTransient() ||
++        item->GetState() == download::DownloadItem::CANCELLED ||
++        item->GetFileExternallyRemoved() || item->GetStartTime() < cutoff ||
++        item->GetTargetFilePath().empty()) {
++      continue;
++    }
++    items.push_back(item);
++  }
++  std::sort(items.begin(), items.end(), [](auto* a, auto* b) {
++    return a->GetStartTime() < b->GetStartTime();
++  });
++  if (items.size() > kMaxRows) {
++    items.erase(items.begin(), items.end() - kMaxRows);
++  }
++  return items;
++}
++
++// The file's Finder icon: of the file itself when it exists, else of its type.
++gfx::Image FileIcon(const base::FilePath& path) {
++  NSString* ns_path = base::SysUTF8ToNSString(path.value());
++  NSImage* icon = nil;
++  if ([NSFileManager.defaultManager fileExistsAtPath:ns_path]) {
++    icon = [NSWorkspace.sharedWorkspace iconForFile:ns_path];
++  } else {
++    UTType* type =
++        [UTType typeWithFilenameExtension:ns_path.pathExtension] ?: UTTypeData;
++    icon = [NSWorkspace.sharedWorkspace iconForContentType:type];
++  }
++  if (!icon) {
++    return gfx::Image();
++  }
++  icon = [icon copy];
++  icon.size = NSMakeSize(kFileIconSize, kFileIconSize);
++  return gfx::Image(icon);
++}
++
++std::u16string StatusText(download::DownloadItem* item) {
++  switch (item->GetState()) {
++    case download::DownloadItem::COMPLETE:
++      return ui::TimeFormat::Simple(
++          ui::TimeFormat::FORMAT_ELAPSED, ui::TimeFormat::LENGTH_SHORT,
++          base::Time::Now() - item->GetEndTime());
++    case download::DownloadItem::INTERRUPTED:
++      return u"Failed";
++    case download::DownloadItem::CANCELLED:
++      return u"Cancelled";
++    case download::DownloadItem::IN_PROGRESS:
++    default:
++      break;
++  }
++  if (item->IsPaused()) {
++    return u"Paused";
++  }
++  const int64_t received = item->GetReceivedBytes();
++  const int64_t total = item->GetTotalBytes();
++  std::u16string text =
++      total > 0 ? ui::FormatBytes(base::ByteSize(static_cast<uint64_t>(std::max<int64_t>(received, 0)))) + u"/" +
++                      ui::FormatBytes(base::ByteSize(static_cast<uint64_t>(total)))
++                : ui::FormatBytes(base::ByteSize(static_cast<uint64_t>(std::max<int64_t>(received, 0))));
++  base::TimeDelta remaining;
++  if (item->TimeRemaining(&remaining)) {
++    text += u" · " + ui::TimeFormat::Simple(ui::TimeFormat::FORMAT_REMAINING,
++                                             ui::TimeFormat::LENGTH_SHORT,
++                                             remaining);
++  }
++  return text;
++}
++
++}  // namespace
++
++// One download. A plain row on the sidebar glass with a soft hover fill.
++class SidebarDownloadRow : public views::Button {
++  METADATA_HEADER(SidebarDownloadRow, views::Button)
++
++ public:
++  SidebarDownloadRow(BrowserWindowInterface* browser, std::string guid)
++      : views::Button(base::BindRepeating(&SidebarDownloadRow::Open,
++                                          base::Unretained(this))),
++        browser_(browser),
++        guid_(std::move(guid)) {
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 6), 8));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetPreferredSize(gfx::Size(0, kRowHeight));
++
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(kFileIconSize, kFileIconSize));
++    icon_->SetCanProcessEventsWithinSubtree(false);
++
++    auto* texts = AddChildView(std::make_unique<views::BoxLayoutView>());
++    texts->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    texts->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStart);
++    texts->SetCanProcessEventsWithinSubtree(false);
++    layout->SetFlexForView(texts, 1);
++    name_ = texts->AddChildView(std::make_unique<views::Label>());
++    name_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    name_->SetElideBehavior(gfx::ELIDE_MIDDLE);
++    status_ = texts->AddChildView(std::make_unique<views::Label>(
++        std::u16string(), views::style::CONTEXT_LABEL,
++        views::style::STYLE_SECONDARY));
++    status_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    status_->SetFontList(status_->font_list().DeriveWithSizeDelta(-2));
++
++    cancel_ = AddChildView(std::make_unique<views::ImageButton>(
++        base::BindRepeating(&SidebarDownloadRow::Cancel,
++                            base::Unretained(this))));
++    views::ConfigureVectorImageButton(cancel_);
++    views::SetImageFromVectorIconWithColor(
++        cancel_, vector_icons::kCloseChromeRefreshOldIcon, 14,
++        views::IconColors(ui::kColorIcon, ui::kColorIconDisabled));
++    cancel_->SetPreferredSize(gfx::Size(22, 22));
++    cancel_->GetViewAccessibility().SetName(u"Cancel download");
++    cancel_->SetTooltipText(u"Cancel download");
++    views::EnableBrowPressSpring(cancel_);
++
++    // Click and drag are handled here; the label/icon children don't take
++    // events.
++    SetNotifyEnterExitOnChild(true);
++  }
++
++  const std::string& guid() const { return guid_; }
++
++  void Update() {
++    download::DownloadItem* item = GetItem();
++    if (!item) {
++      return;
++    }
++    const std::u16string name =
++        item->GetFileNameToReportUser().LossyDisplayName();
++    name_->SetText(name);
++    status_->SetText(StatusText(item));
++    const bool in_progress =
++        item->GetState() == download::DownloadItem::IN_PROGRESS;
++    cancel_->SetVisible(in_progress);
++    const base::FilePath path = item->GetTargetFilePath();
++    const bool complete = item->GetState() == download::DownloadItem::COMPLETE;
++    if (path != icon_path_ || complete != icon_was_complete_) {
++      icon_path_ = path;
++      icon_was_complete_ = complete;
++      icon_image_ = FileIcon(path);
++      if (icon_image_.IsEmpty()) {
++        icon_->SetImage(ui::ImageModel::FromVectorIcon(
++            vector_icons::kDownloadIcon, ui::kColorIcon, kFileIconSize));
++      } else {
++        icon_->SetImage(ui::ImageModel::FromImage(icon_image_));
++      }
++    }
++    GetViewAccessibility().SetName(name + u", " +
++                                   std::u16string(status_->GetText()));
++    SetTooltipText(name);
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (GetState() != STATE_HOVERED && GetState() != STATE_PRESSED) {
++      return;
++    }
++    const SkColor text = GetColorProvider()->GetColor(ui::kColorLabelForeground);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(
++        SkColorSetA(text, GetState() == STATE_PRESSED ? 0x1A : 0x0D));
++    canvas->DrawRoundRect(GetLocalBounds(), 8, flags);
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    press_point_ = event.location();
++    dragging_ = false;
++    return views::Button::OnMousePressed(event);
++  }
++  bool OnMouseDragged(const ui::MouseEvent& event) override {
++    download::DownloadItem* item = GetItem();
++    if (!dragging_ && item &&
++        item->GetState() == download::DownloadItem::COMPLETE &&
++        ExceededDragThreshold(event.location() - press_point_)) {
++      dragging_ = true;
++      SetState(STATE_NORMAL);
++      DragDownloadItem(item, icon_image_.IsEmpty() ? nullptr : &icon_image_,
++                       GetWidget()->GetNativeView());
++      return true;
++    }
++    return views::Button::OnMouseDragged(event);
++  }
++
++ private:
++  download::DownloadItem* GetItem() {
++    content::DownloadManager* manager = GetManager(browser_);
++    return manager ? manager->GetDownloadByGuid(guid_) : nullptr;
++  }
++
++  void Open() {
++    if (dragging_) {
++      return;
++    }
++    download::DownloadItem* item = GetItem();
++    if (item && item->GetState() == download::DownloadItem::COMPLETE) {
++      item->OpenDownload();
++    }
++  }
++
++  void Cancel() {
++    if (download::DownloadItem* item = GetItem()) {
++      item->Cancel(/*user_cancel=*/true);
++    }
++  }
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  std::string guid_;
++  raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> name_;
++  raw_ptr<views::Label> status_;
++  raw_ptr<views::ImageButton> cancel_;
++  base::FilePath icon_path_;
++  bool icon_was_complete_ = false;
++  gfx::Image icon_image_;
++  gfx::Point press_point_;
++  bool dragging_ = false;
++};
++
++BEGIN_METADATA(SidebarDownloadRow)
++END_METADATA
++
++SidebarDownloadsView::SidebarDownloadsView(BrowserWindowInterface* browser)
++    : AnimationDelegateViews(this), browser_(browser) {
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  layer()->SetMasksToBounds(true);
++  layer()->SetOpacity(0.0f);
++  animation_.SetSlideDuration(kExpandDuration);
++  animation_.SetTweenType(gfx::Tween::EASE_OUT_3);
++  content_ = AddChildView(std::make_unique<views::BoxLayoutView>());
++  static_cast<views::BoxLayoutView*>(content_.get())
++      ->SetOrientation(views::BoxLayout::Orientation::kVertical);
++  static_cast<views::BoxLayoutView*>(content_.get())
++      ->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStretch);
++  GetViewAccessibility().SetRole(ax::mojom::Role::kList);
++  GetViewAccessibility().SetName(u"Downloads");
++}
++
++SidebarDownloadsView::~SidebarDownloadsView() = default;
++
++void SidebarDownloadsView::SetExpanded(bool expanded, bool animate) {
++  if (expanded == expanded_) {
++    return;
++  }
++  expanded_ = expanded;
++  if (expanded) {
++    Refresh();
++    refresh_timer_.Start(FROM_HERE, kRefreshInterval,
++                         base::BindRepeating(&SidebarDownloadsView::Refresh,
++                                             base::Unretained(this)));
++    animation_.Show();
++  } else {
++    refresh_timer_.Stop();
++    animation_.Hide();
++  }
++  // The list grows out of the corner, in the sidebar itself (height and
++  // opacity together), like Arc. Straight to the end with Reduce Motion, or
++  // when it's shown in a popup (tabs on top).
++  if (!animate || gfx::Animation::PrefersReducedMotion()) {
++    animation_.Reset(expanded ? 1.0 : 0.0);
++    AnimationProgressed(&animation_);
++  }
++}
++
++gfx::Size SidebarDownloadsView::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  const int full = content_->GetPreferredSize(available_size).height();
++  return gfx::Size(
++      0, gfx::Tween::IntValueBetween(animation_.GetCurrentValue(), 0, full));
++}
++
++void SidebarDownloadsView::Layout(PassKey) {
++  // Pinned to the bottom, so the list grows upward out of the corner.
++  const int full = content_->GetPreferredSize({width(), {}}).height();
++  content_->SetBounds(0, height() - full, width(), full);
++}
++
++void SidebarDownloadsView::AnimationProgressed(
++    const gfx::Animation* animation) {
++  layer()->SetOpacity(static_cast<float>(animation->GetCurrentValue()));
++  PreferredSizeChanged();
++}
++
++void SidebarDownloadsView::AnimationEnded(const gfx::Animation* animation) {
++  AnimationProgressed(animation);
++}
++
++void SidebarDownloadsView::Refresh() {
++  std::vector<download::DownloadItem*> items =
++      RecentDownloads(GetManager(browser_));
++  std::vector<std::string> guids;
++  for (auto* item : items) {
++    guids.push_back(item->GetGuid());
++  }
++  if (guids != guids_) {
++    guids_ = std::move(guids);
++    rows_.clear();
++    content_->RemoveAllChildViews();
++    if (guids_.empty()) {
++      auto* empty = content_->AddChildView(std::make_unique<views::Label>(
++          u"Files you download appear here", views::style::CONTEXT_LABEL,
++          views::style::STYLE_SECONDARY));
++      empty->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++      empty->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(10, 8)));
++    }
++    for (const std::string& guid : guids_) {
++      rows_.push_back(content_->AddChildView(
++          std::make_unique<SidebarDownloadRow>(browser_, guid)));
++    }
++    PreferredSizeChanged();
++  }
++  for (auto& row : rows_) {
++    row->Update();
++  }
++}
++
++BEGIN_METADATA(SidebarDownloadsView)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.cc
+@@ -52,6 +52,7 @@ DEFINE_USER_DATA(DownloadToolbarUIContro
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/compositor.h"
+ #include "ui/gfx/animation/animation.h"
+@@ -142,8 +143,16 @@ void DownloadToolbarUIController::TearDo
+   browser_view_ = nullptr;
+ }
+ 
+-void DownloadToolbarUIController::SetBrowCornerAnchor(views::View* view) {
++void DownloadToolbarUIController::SetBrowCornerAnchor(
++    views::View* view,
++    base::RepeatingClosure on_new_download) {
+   brow_corner_.SetView(view);
++  brow_on_new_download_ = std::move(on_new_download);
++  // Downloads live in the sidebar corner: take them out of the toolbar (and
++  // so out of the extensions overflow menu).
++  if (auto* container = GetPinnedToolbarActions(browser_view_)) {
++    container->ShowActionEphemerallyInToolbar(kActionShowDownloads, false);
++  }
+ }
+ 
+ views::View* DownloadToolbarUIController::GetBrowCornerAnchor() {
+@@ -167,8 +176,9 @@ views::Widget* DownloadToolbarUIControll
+ }
+ 
+ void DownloadToolbarUIController::Show() {
+-  // brow: downloads live in the sidebar corner, not in the toolbar.
+-  if (GetBrowCornerAnchor()) {
++  // brow: downloads live in the sidebar corner, never in the toolbar, even
++  // while the sidebar is tucked away.
++  if (brow_corner_.view()) {
+     return;
+   }
+   auto* container = GetPinnedToolbarActions(browser_view_);
+@@ -205,7 +215,12 @@ void DownloadToolbarUIController::Update
+   // Whether to update the icon after processing any changes.
+   bool update_icon = false;
+ 
+-  if (updates.show_animation && show_download_started_animation_) {
++  // brow: the "download started" animation flies into the sidebar's corner
++  // box (none while the sidebar is tucked away).
++  // brow: the sidebar's corner box plays its own "download started"
++  // animation (DownloadsCornerButton), for every new download.
++  if (updates.show_animation && show_download_started_animation_ &&
++      !brow_corner_.view()) {
+     has_pending_download_started_animation_ = true;
+     if (auto* container = GetPinnedToolbarActions(browser_view_)) {
+       container->PostOrQueueActionAfterAnimation(base::BindOnce(
+@@ -313,6 +328,14 @@ void DownloadToolbarUIController::OpenSe
+ // we do not show the partial view. If the partial view is already showing,
+ // there is nothing to do here, the controller should update the partial view.
+ void DownloadToolbarUIController::ShowDetails() {
++  // brow: a new download unfolds the sidebar's own list instead of a popup
++  // (and shows nothing extra while the sidebar is tucked away).
++  if (brow_corner_.view()) {
++    if (GetBrowCornerAnchor() && brow_on_new_download_) {
++      brow_on_new_download_.Run();
++    }
++    return;
++  }
+   if (bubble_delegate_ || pending_bubble_) {
+     return;
+   }
+--- a/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
++++ b/chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h
+@@ -112,8 +112,10 @@ class DownloadToolbarUIController
+   // brow: the sidebar's downloads corner button. While it is drawn, the
+   // downloads list pops up from it (upwards) and the toolbar button is not
+   // shown.
+-  void SetBrowCornerAnchor(views::View* view);
++  void SetBrowCornerAnchor(views::View* view,
++                           base::RepeatingClosure on_new_download);
+   views::Widget* brow_bubble_widget();
++  views::View* brow_corner() { return brow_corner_.view(); }
+   // Shows the full downloads list. Returns false (showing nothing) when there
+   // are no downloads to list.
+   bool BrowShowList();
+@@ -322,6 +324,7 @@ class DownloadToolbarUIController
+   // brow: see SetBrowCornerAnchor().
+   views::View* GetBrowCornerAnchor();
+   views::ViewTracker brow_corner_;
++  base::RepeatingClosure brow_on_new_download_;
+ 
+   base::WeakPtrFactory<DownloadToolbarUIController> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -580,11 +580,15 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/archive_panel.mm",
+       "../brow/downloads_corner_button.h",
+       "../brow/downloads_corner_button.mm",
++      "../brow/sidebar_downloads_view.h",
++      "../brow/sidebar_downloads_view.mm",
+       "../brow/tab_archive.cc",
+       "../brow/tab_archive.h",
+     ]
+     deps += [
++      "//chrome/browser/download",
+       "//chrome/browser/favicon",
++      "//components/download/content/public",
+       "//chrome/browser/history",
+       "//components/history/core/browser",
+       "//chrome/browser/ui/navigator",
+@@ -598,7 +602,10 @@ source_set("vertical_tab_strip_region_vi
+       "//components/vector_icons",
+       "//ui/display",
+     ]
+-    frameworks = [ "AppKit.framework" ]
++    frameworks = [
++      "AppKit.framework",
++      "UniformTypeIdentifiers.framework",
++    ]
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -65,6 +65,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
++#include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #endif
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+@@ -192,11 +193,17 @@ VerticalTabStripRegionView::VerticalTabS
+ #if BUILDFLAG(IS_MAC)
+   // brow: Arc-style archive + downloads corner. Its own row, last in the sidebar, so
+   // it sits in the bottom-left corner (the bar above it grows to fill).
++  auto* downloads_list = content_area_view_->AddChildView(
++      std::make_unique<brow::SidebarDownloadsView>(browser_view->browser()));
++  downloads_list->SetProperty(
++      views::kMarginsKey,
++      gfx::Insets::VH(0, region_horizontal_padding));
+   auto corner_row = std::make_unique<views::FlexLayoutView>();
+   corner_row->SetOrientation(views::LayoutOrientation::kHorizontal);
+   corner_row->SetMainAxisAlignment(views::LayoutAlignment::kStart);
+   corner_row->AddChildView(
+-      std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()));
++      std::make_unique<brow::DownloadsCornerButton>(browser_view->browser()))
++      ->SetDownloadsList(downloads_list);
+ 
+   corner_row->SetProperty(
+       views::kMarginsKey,
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
+ 
++#include "ui/gfx/animation/tween.h"
++
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/views/download/download_started_animation_views.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -94,24 +96,47 @@ DownloadBubbleStartedAnimationViews::Dow
+     content::WebContents* web_contents,
+     const gfx::Rect& toolbar_icon_bounds,
+     SkColor image_foreground_color,
+-    SkColor image_background_color)
++    SkColor image_background_color,
++    bool brow_fly_to_corner)
+     : DownloadStartedAnimationViews(
+           web_contents,
+-          kAnimationDuration,
++          brow_fly_to_corner ? base::Milliseconds(700) : kAnimationDuration,
+           GetDownloadIconImageModel(image_foreground_color,
+                                     image_background_color)),
+-      toolbar_icon_bounds_(toolbar_icon_bounds) {}
++      toolbar_icon_bounds_(toolbar_icon_bounds),
++      brow_fly_to_corner_(brow_fly_to_corner) {}
++
++namespace {
++// brow: eased progress along the straight path into the corner box.
++double BrowPathProgress(double value) {
++  return gfx::Tween::CalculateValue(gfx::Tween::EASE_IN_OUT, value);
++}
++}  // namespace
+ 
+ DownloadBubbleStartedAnimationViews::~DownloadBubbleStartedAnimationViews() =
+     default;
+ 
+ int DownloadBubbleStartedAnimationViews::GetX() const {
++  if (brow_fly_to_corner_) {
++    const int start = web_contents_bounds().CenterPoint().x();
++    const int end = toolbar_icon_bounds_.CenterPoint().x();
++    return static_cast<int>(start + (end - start) *
++                                        BrowPathProgress(GetCurrentValue())) -
++           GetPreferredSize().width() / 2;
++  }
+   // Align the centers of the animation and the toolbar icon.
+   return toolbar_icon_bounds_.CenterPoint().x() -
+          GetPreferredSize().width() / 2;
+ }
+ 
+ int DownloadBubbleStartedAnimationViews::GetY() const {
++  if (brow_fly_to_corner_) {
++    const int start = web_contents_bounds().CenterPoint().y();
++    const int end = toolbar_icon_bounds_.CenterPoint().y();
++    return static_cast<int>(start + (end - start) *
++                                        BrowPathProgress(GetCurrentValue())) -
++           GetPreferredSize().height() / 2;
++  }
+   if (GetCurrentValue() <= kAnimationPhaseSwitchProgress) {
+     return GetYForPhaseOne(GetPhaseOneProgress(GetCurrentValue()),
+                            web_contents_bounds(), toolbar_icon_bounds_,
+@@ -123,6 +148,13 @@ int DownloadBubbleStartedAnimationViews:
+ }
+ 
+ float DownloadBubbleStartedAnimationViews::GetOpacity() const {
++  if (brow_fly_to_corner_) {
++    // Fade in quickly, travel, fade out as it lands on the box.
++    const double value = GetCurrentValue();
++    return static_cast<float>(value < 0.2    ? value / 0.2
++                              : value > 0.75 ? (1.0 - value) / 0.25
++                                             : 1.0);
++  }
+   if (GetCurrentValue() <= kAnimationPhaseSwitchProgress) {
+     return GetOpacityForPhaseOne(GetPhaseOneProgress(GetCurrentValue()));
+   }
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h
+@@ -33,7 +33,8 @@ class DownloadBubbleStartedAnimationView
+   DownloadBubbleStartedAnimationViews(content::WebContents* web_contents,
+                                       const gfx::Rect& toolbar_icon_bounds,
+                                       SkColor image_foreground_color,
+-                                      SkColor image_background_color);
++                                      SkColor image_background_color,
++                                      bool brow_fly_to_corner = false);
+   DownloadBubbleStartedAnimationViews(
+       const DownloadBubbleStartedAnimationViews&) = delete;
+   DownloadBubbleStartedAnimationViews& operator=(
+@@ -49,6 +50,8 @@ class DownloadBubbleStartedAnimationView
+ 
+   // Bounds of the download bubble icon in the screen coordinate system.
+   gfx::Rect toolbar_icon_bounds_;
++  // brow: fly diagonally into the sidebar's bottom-left corner box.
++  const bool brow_fly_to_corner_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_DOWNLOAD_BUBBLE_DOWNLOAD_BUBBLE_STARTED_ANIMATION_VIEWS_H_
+--- a/chrome/browser/ui/views/toolbar/toolbar_controller.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_controller.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/toolbar/toolbar_controller.h"
+ 
++#include "build/build_config.h"
++
+ #include <algorithm>
+ #include <array>
+ #include <optional>
+@@ -256,7 +258,11 @@ std::string ToolbarController::GetAction
+           {kActionShowAddressesBubbleOrPage,
+            "PinnedShowAddressesBubbleOrPageButton"},
+           {kActionShowChromeLabs, "PinnedShowChromeLabsButton"},
++#if !BUILDFLAG(IS_MAC)
++          // brow: on Mac downloads live in the sidebar corner, never in the
++          // toolbar's overflow menu.
+           {kActionShowDownloads, "PinnedShowDownloadsButton"},
++#endif
+           {kActionShowPasswordManager, "PinnedShowPasswordsBubbleOrPageButton"},
+           {kActionShowPasswordsBubbleOrPage,
+            "PinnedShowPasswordsBubbleOrPageButton"},

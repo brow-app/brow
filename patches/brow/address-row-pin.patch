@@ -1,0 +1,186 @@
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_actions.h"
++#include "build/build_config.h"
+ 
+ #include <array>
+ #include <memory>
+@@ -1507,6 +1508,20 @@ void BrowserActions::InitializeChromeMen
+                           page_action_trigger));
+                 }
+ 
++#if BUILDFLAG(IS_MAC)
++                // brow: the address bar's star is a pin: clicking it pins
++                // or unpins this tab. ⌘D and the menus still bookmark.
++                if (page_action_trigger !=
++                    page_actions::kInvalidPageActionTrigger) {
++                  TabStripModel* model = bwi->GetTabStripModel();
++                  const int index = model ? model->active_index()
++                                          : TabStripModel::kNoTab;
++                  if (index != TabStripModel::kNoTab) {
++                    model->SetTabPinned(index, !model->IsTabPinned(index));
++                  }
++                  return;
++                }
++#endif
+                 chrome::BookmarkCurrentTab(bwi);
+               },
+               bwi))
+--- a/chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.cc
++++ b/chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "build/build_config.h"
+ 
+ #include "base/functional/bind.h"
+ #include "chrome/browser/defaults.h"
+@@ -53,6 +55,14 @@ BookmarkPageActionController::BookmarkPa
+           base::Unretained(this)));
+   UpdatePageActionVisibility();
+   ObserveBookmarkTabHelper(tab.GetContents());
++#if BUILDFLAG(IS_MAC)
++  brow_pinned_subscription_ = tab.RegisterPinnedStateChanged(
++      base::BindRepeating(
++          [](BookmarkPageActionController* self, tabs::TabInterface*,
++             bool pinned) { self->UpdateBrowPin(); },
++          base::Unretained(this)));
++  UpdateBrowPin();
++#endif
+ }
+ 
+ BookmarkPageActionController::~BookmarkPageActionController() = default;
+@@ -113,8 +123,31 @@ bool BookmarkPageActionController::Shoul
+          edit_bookmarks_enabled_.GetValue() && url.is_valid() && !IsNTPUrl(url);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void BookmarkPageActionController::UpdateBrowPin() {
++  // brow: a pin (filled and in the accent colour when this tab is pinned).
++  static const gfx::VectorIcon kBrowPinFilledIcon(
++      kKeepIcon.reps.data(), kKeepIcon.reps.size(), "kBrowPinFilledIcon");
++  const bool pinned = tab().IsPinned();
++  const std::u16string name = pinned ? u"Unpin Tab" : u"Pin Tab";
++  page_action_controller_->OverrideAccessibleName(kActionBookmarkThisTab, name);
++  page_action_controller_->OverrideTooltip(kActionBookmarkThisTab, name);
++  page_action_controller_->OverrideImage(
++      kActionBookmarkThisTab,
++      ui::ImageModel::FromVectorIcon(pinned ? kBrowPinFilledIcon : kKeepIcon),
++      pinned ? page_actions::PageActionColorSource::kCascadingAccent
++             : page_actions::PageActionColorSource::kForeground,
++      std::nullopt);
++}
++#endif
++
+ void BookmarkPageActionController::SetStarred(bool starred,
+                                               bool should_animate) {
++#if BUILDFLAG(IS_MAC)
++  // brow: the star is a pin; bookmark state doesn't change it.
++  UpdateBrowPin();
++  return;
++#else
+   const std::u16string name = l10n_util::GetStringUTF16(
+       starred ? IDS_TOOLTIP_STARRED : IDS_TOOLTIP_STAR);
+   page_action_controller_->OverrideAccessibleName(kActionBookmarkThisTab, name);
+@@ -140,4 +173,5 @@ void BookmarkPageActionController::SetSt
+                  .duration = starred ? base::Milliseconds(400)
+                                      : base::Milliseconds(250)})
+           : std::nullopt);
++#endif  // BUILDFLAG(IS_MAC)
+ }
+--- a/chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.h
++++ b/chrome/browser/ui/views/bookmarks/bookmark_page_action_controller.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BOOKMARKS_BOOKMARK_PAGE_ACTION_CONTROLLER_H_
+ #define CHROME_BROWSER_UI_VIEWS_BOOKMARKS_BOOKMARK_PAGE_ACTION_CONTROLLER_H_
+ 
++#include "base/callback_list.h"
++#include "build/build_config.h"
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_tab_helper.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_tab_helper_observer.h"
+@@ -53,6 +55,11 @@ class BookmarkPageActionController : pub
+                          bool is_bookmark_added_or_removed) override;
+ 
+  private:
++#if BUILDFLAG(IS_MAC)
++  // brow: shows the pin's state for this tab.
++  void UpdateBrowPin();
++  base::CallbackListSubscription brow_pinned_subscription_;
++#endif
+   // content::WebContentsObserver:
+   void PrimaryPageChanged(content::Page& page) override;
+   void OnVisibilityChanged(content::Visibility visibility) override;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -752,7 +752,7 @@ void ToolbarView::Init() {
+     else if (sab_value == "never")
+       show_avatar_toolbar_button = false;
+ 
+-    avatar_->SetVisible(show_avatar_toolbar_button);
++    avatar_->SetVisible(ShouldShowBrowAvatarButton(show_avatar_toolbar_button));
+   }
+ 
+   // Only manage the overflow button when there are at least some views
+@@ -854,7 +854,8 @@ void ToolbarView::Init() {
+   if (browser_->GetProfile()->IsRegularProfile() &&
+       !base::CommandLine::ForCurrentProcess()->HasSwitch(
+           "show-avatar-button")) {
+-    avatar_->SetVisible(show_avatar_button_.GetValue());
++    avatar_->SetVisible(
++        ShouldShowBrowAvatarButton(show_avatar_button_.GetValue()));
+   }
+ 
+   if (extensions_container_) {
+@@ -2235,6 +2236,12 @@ void ToolbarView::UpdateToolbarLayout()
+   if (app_menu_button_) {
+     app_menu_button_->SetVisible(ShouldShowBrowMenuButton());
+   }
++  if (avatar_ && browser_->GetProfile()->IsRegularProfile() &&
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "show-avatar-button")) {
++    avatar_->SetVisible(
++        ShouldShowBrowAvatarButton(show_avatar_button_.GetValue()));
++  }
+ 
+   if (vertical_tabs_collapse_button_) {
+     const size_t target_index =
+@@ -2629,7 +2636,21 @@ void ToolbarView::OnShowReloadButtonChan
+ }
+ 
+ void ToolbarView::OnShowAvatarButtonChanged() {
+-  avatar_->SetVisible(show_avatar_button_.GetValue());
++  avatar_->SetVisible(
++      ShouldShowBrowAvatarButton(show_avatar_button_.GetValue()));
++}
++
++bool ToolbarView::ShouldShowBrowAvatarButton(bool shown_otherwise) const {
++#if BUILDFLAG(IS_MAC)
++  // brow: in the sidebar, profiles belong to spaces (right-click a space at
++  // the bottom of the sidebar), so the address field takes the room.
++  // Private and guest windows keep their badge.
++  if (browser_view_->IsBrowToolbarInSidebar() &&
++      browser_->GetProfile()->IsRegularProfile()) {
++    return false;
++  }
++#endif
++  return shown_otherwise;
+ }
+ 
+ void ToolbarView::OnShowExtensionsButtonChanged() {
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -397,6 +397,8 @@ class ToolbarView : public views::Access
+ 
+   void OnShowMenuButtonChanged();
+   bool ShouldShowBrowMenuButton() const;
++  // brow: whether the profile button shows, given what it would otherwise do.
++  bool ShouldShowBrowAvatarButton(bool shown_otherwise) const;
+ 
+   void OnShowMediaButtonChanged();
+ 

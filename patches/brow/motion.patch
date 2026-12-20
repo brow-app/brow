@@ -1,0 +1,460 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -25,6 +25,7 @@
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+ #include "ui/display/screen.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+@@ -67,6 +68,7 @@ DownloadsCornerButton::DownloadsCornerBu
+   Buttons()[browser_] = this;
+   g_show_archive_hook = &ShowArchiveFor;
+   views::ConfigureVectorImageButton(this);
++  views::EnableBrowPressSpring(this);
+   views::SetImageFromVectorIconWithColor(
+       this, GetArchiveIcon(), kIconSize,
+       views::IconColors(kColorToolbarButtonIcon,
+--- a/chrome/browser/ui/views/location_bar/icon_label_bubble_view.cc
++++ b/chrome/browser/ui/views/location_bar/icon_label_bubble_view.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/location_bar/icon_label_bubble_view.h"
+ 
++#include "build/build_config.h"
++#include "ui/views/animation/brow_motion.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -163,6 +166,10 @@ IconLabelBubbleView::IconLabelBubbleView
+       separator_view_(AddChildView(std::make_unique<SeparatorView>(this))),
+       animation_layout_strategy_(
+           std::make_unique<StandardIconLabelBubbleAnimationLayoutStrategy>(*this)) {
++#if BUILDFLAG(IS_MAC)
++  // brow: Apple-style press spring.
++  views::EnableBrowPressSpring(this);
++#endif
+   CHECK(delegate_, base::NotFatalUntil::M162);
+ 
+   SetFontList(font_list);
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -579,14 +579,18 @@ std::optional<SkColor> TabView::GetBackg
+   // up to ~5% while hovered, nothing otherwise.
+   if (ShouldUseNativeFrameMaterials()) {
+     const SkColor text = tab_styling()->CalculateTargetColors().foreground_color;
+-    if (active_ || selected_) {
+-      return SkColorSetA(text, 0x1A);
+-    }
++    // The active row's highlight fades in while the previous one fades out;
++    // other selected rows (multi-select) are filled at once.
++    double fill = (selected_ && !active_) ? 1.0
++                  : brow_active_fade_   ? brow_active_fade_->value()
++                  : (active_ ? 1.0 : 0.0);
+     if (hover_animation_active) {
+-      return SkColorSetA(
+-          text, static_cast<U8CPU>(0x0D * GetHoverAnimationValue()));
++      fill = std::max(fill, 0.5 * GetHoverAnimationValue());
++    }
++    if (fill <= 0.0) {
++      return std::nullopt;
+     }
+-    return std::nullopt;
++    return SkColorSetA(text, static_cast<U8CPU>(0x1A * fill));
+   }
+ #endif
+   if (ShouldUseNativeFrameMaterials() &&
+@@ -1244,7 +1248,17 @@ void TabView::OnTabStateChanged() {
+   int index = tab_strip_model->GetIndexOfTab(tab);
+   CHECK(index != TabStripModel::kNoTab);
+ 
++  const bool was_active = active_;
+   active_ = tab_strip_model->IsTabInForeground(index);
++#if BUILDFLAG(IS_MAC)
++  if (!brow_active_fade_) {
++    brow_active_fade_ =
++        std::make_unique<views::BrowFade>(this, base::Milliseconds(180));
++    brow_active_fade_->SetOn(active_, /*animate=*/false);
++  } else if (was_active != active_) {
++    brow_active_fade_->SetOn(active_, /*animate=*/true);
++  }
++#endif
+   split_ = tab->IsSplit();
+   pinned_ = tab->IsPinned();
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -29,6 +29,7 @@
+ #include "ui/views/context_menu_controller.h"
+ #include "ui/views/layout/layout_manager_base.h"
+ #include "ui/views/masked_targeter_delegate.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_observer.h"
+ 
+@@ -254,6 +255,8 @@ class TabView : public views::View,
+   bool should_fill_background_tab_color_ = false;
+ 
+   std::unique_ptr<GlowHoverController> hover_controller_;
++  // brow: cross-fades the selected row's highlight on Mac.
++  std::unique_ptr<views::BrowFade> brow_active_fade_;
+   std::unique_ptr<ContainerTabAccent> container_accent_;
+   float hover_opacity_min_;
+   float hover_opacity_max_;
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ 
++#include "build/build_config.h"
++#include "ui/views/animation/brow_motion.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -114,6 +117,10 @@ ToolbarButton::ToolbarButton(PressedCall
+       tab_strip_model_(tab_strip_model),
+       trigger_menu_on_long_press_(trigger_menu_on_long_press),
+       highlight_color_animation_(this) {
++#if BUILDFLAG(IS_MAC)
++  // brow: Apple-style press spring.
++  views::EnableBrowPressSpring(this);
++#endif
+   ConfigureInkDrop(
+       this, std::make_unique<ToolbarButtonHighlightPathGenerator>(this));
+ 
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -140,6 +140,7 @@ component("views") {
+     "animation/ink_drop_highlight.h",
+     "animation/ink_drop_highlight_observer.h",
+     "animation/ink_drop_host.h",
++    "animation/brow_motion.h",
+     "animation/ink_drop_impl.h",
+     "animation/ink_drop_mask.h",
+     "animation/ink_drop_observer.h",
+@@ -411,6 +412,7 @@ component("views") {
+     "animation/ink_drop_event_handler.cc",
+     "animation/ink_drop_highlight.cc",
+     "animation/ink_drop_host.cc",
++    "animation/brow_motion.cc",
+     "animation/ink_drop_impl.cc",
+     "animation/ink_drop_mask.cc",
+     "animation/ink_drop_painted_layer_delegates.cc",
+--- /dev/null
++++ b/ui/views/animation/brow_motion.cc
+@@ -0,0 +1,163 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/views/animation/brow_motion.h"
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <numbers>
++
++#include "base/functional/bind.h"
++#include "ui/base/class_property.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/view.h"
++
++namespace views {
++
++namespace {
++
++constexpr float kPressedScale = 0.94f;
++
++// Press: quick and without bounce. Release: a soft spring with a little
++// overshoot (Apple's "response"/"damping" spring parameters).
++constexpr double kPressResponse = 0.16;
++constexpr double kPressDamping = 1.0;
++constexpr double kReleaseResponse = 0.42;
++constexpr double kReleaseDamping = 0.55;
++
++// Value of a damped spring moving from `from` to `to`, `t` seconds in.
++double SpringValue(double from,
++                   double to,
++                   double t,
++                   double response,
++                   double damping) {
++  const double omega = 2 * std::numbers::pi / response;
++  const double delta = from - to;
++  if (damping >= 1.0) {
++    return to + delta * (1 + omega * t) * std::exp(-omega * t);
++  }
++  const double omega_d = omega * std::sqrt(1 - damping * damping);
++  return to + delta * std::exp(-damping * omega * t) *
++                  (std::cos(omega_d * t) +
++                   damping * omega / omega_d * std::sin(omega_d * t));
++}
++
++}  // namespace
++
++class BrowPressSpring : public AnimationDelegateViews {
++ public:
++  explicit BrowPressSpring(Button* button)
++      : AnimationDelegateViews(button), button_(button) {
++    subscription_ = button->AddStateChangedCallback(base::BindRepeating(
++        &BrowPressSpring::OnStateChanged, base::Unretained(this)));
++  }
++  BrowPressSpring(const BrowPressSpring&) = delete;
++  BrowPressSpring& operator=(const BrowPressSpring&) = delete;
++  ~BrowPressSpring() override = default;
++
++  // AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    const double t =
++        animation->GetCurrentValue() * duration_.InSecondsF();
++    Apply(static_cast<float>(
++        SpringValue(from_, target_, t, response_, damping_)));
++  }
++  void AnimationEnded(const gfx::Animation* animation) override {
++    Apply(target_);
++  }
++
++ private:
++  void OnStateChanged() {
++    if (gfx::Animation::PrefersReducedMotion()) {
++      Apply(1.0f);
++      return;
++    }
++    const bool pressed = button_->GetState() == Button::STATE_PRESSED;
++    const float target = pressed ? kPressedScale : 1.0f;
++    if (target == target_) {
++      return;
++    }
++    from_ = scale_;
++    target_ = target;
++    response_ = pressed ? kPressResponse : kReleaseResponse;
++    damping_ = pressed ? kPressDamping : kReleaseDamping;
++    duration_ = base::Seconds(pressed ? 0.3 : 0.9);
++    animation_.Stop();
++    animation_.SetDuration(duration_);
++    animation_.Start();
++  }
++
++  void Apply(float scale) {
++    scale_ = scale;
++    if (std::abs(scale - 1.0f) < 0.001f) {
++      button_->SetTransform(gfx::Transform());
++      return;
++    }
++    const gfx::Size size = button_->size();
++    gfx::Transform transform;
++    transform.Translate(size.width() / 2.0f, size.height() / 2.0f);
++    transform.Scale(scale, scale);
++    transform.Translate(-size.width() / 2.0f, -size.height() / 2.0f);
++    button_->SetTransform(transform);
++  }
++
++  raw_ptr<Button> button_;
++  base::CallbackListSubscription subscription_;
++  gfx::LinearAnimation animation_{this};
++  base::TimeDelta duration_;
++  float scale_ = 1.0f;
++  float from_ = 1.0f;
++  float target_ = 1.0f;
++  double response_ = kReleaseResponse;
++  double damping_ = kReleaseDamping;
++};
++
++}  // namespace views
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(views::BrowPressSpring*)
++
++namespace views {
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(BrowPressSpring, kBrowPressSpringKey)
++
++void EnableBrowPressSpring(Button* button) {
++  if (!button->GetProperty(kBrowPressSpringKey)) {
++    button->SetProperty(kBrowPressSpringKey,
++                        std::make_unique<BrowPressSpring>(button));
++  }
++}
++
++BrowFade::BrowFade(View* view, base::TimeDelta duration)
++    : AnimationDelegateViews(view), view_(view) {
++  animation_.SetSlideDuration(duration);
++  animation_.SetTweenType(gfx::Tween::EASE_OUT);
++}
++
++BrowFade::~BrowFade() = default;
++
++void BrowFade::SetOn(bool on, bool animate) {
++  if (!animate || gfx::Animation::PrefersReducedMotion()) {
++    animation_.Reset(on ? 1.0 : 0.0);
++    view_->SchedulePaint();
++    return;
++  }
++  if (on) {
++    animation_.Show();
++  } else {
++    animation_.Hide();
++  }
++}
++
++void BrowFade::AnimationProgressed(const gfx::Animation* animation) {
++  view_->SchedulePaint();
++}
++
++void BrowFade::AnimationEnded(const gfx::Animation* animation) {
++  view_->SchedulePaint();
++}
++
++}  // namespace views
+--- /dev/null
++++ b/ui/views/animation/brow_motion.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_VIEWS_ANIMATION_BROW_MOTION_H_
++#define UI_VIEWS_ANIMATION_BROW_MOTION_H_
++
++#include "base/callback_list.h"
++#include "base/memory/raw_ptr.h"
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/views_export.h"
++
++namespace views {
++
++class Button;
++class View;
++
++// brow: Apple-style motion shared by brow's buttons and sidebar rows.
++
++// Gives `button` a press response like macOS: while pressed it dips to ~94%,
++// and on release it springs back with a small bounce (a real damped spring,
++// not a fixed curve). Off when the user asks for reduced motion.
++VIEWS_EXPORT void EnableBrowPressSpring(Button* button);
++
++// A 0..1 value that eases between off and on and repaints `view` as it goes;
++// used to cross-fade the selected sidebar row.
++class VIEWS_EXPORT BrowFade : public AnimationDelegateViews {
++ public:
++  BrowFade(View* view, base::TimeDelta duration);
++  BrowFade(const BrowFade&) = delete;
++  BrowFade& operator=(const BrowFade&) = delete;
++  ~BrowFade() override;
++
++  void SetOn(bool on, bool animate);
++  double value() const { return animation_.GetCurrentValue(); }
++
++  // AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++ private:
++  raw_ptr<View> view_;
++  gfx::SlideAnimation animation_{this};
++};
++
++}  // namespace views
++
++#endif  // UI_VIEWS_ANIMATION_BROW_MOTION_H_
+--- a/ui/views/animation/ink_drop_impl.cc
++++ b/ui/views/animation/ink_drop_impl.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "ui/views/animation/ink_drop_impl.h"
+ 
++#include "build/build_config.h"
++
+ #include <utility>
+ 
+ #include "base/auto_reset.h"
+@@ -22,7 +24,12 @@ namespace {
+ 
+ // The duration for the highlight state fade in/out animations when they are
+ // triggered by a hover changed event.
++#if BUILDFLAG(IS_MAC)
++// brow: hover highlights come in quickly and leave softly, like macOS.
++constexpr auto kHighlightFadeInOnHoverChangeDuration = base::Milliseconds(100);
++#else
+ constexpr auto kHighlightFadeInOnHoverChangeDuration = base::Milliseconds(250);
++#endif
+ constexpr auto kHighlightFadeOutOnHoverChangeDuration = base::Milliseconds(250);
+ 
+ // The duration for the highlight state fade in/out animations when they are
+--- a/ui/views/bubble/bubble_glass_mac.mm
++++ b/ui/views/bubble/bubble_glass_mac.mm
+@@ -5,9 +5,13 @@
+ #include "ui/views/bubble/bubble_glass_mac.h"
+ 
+ #import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
+ 
++#include "base/memory/raw_ptr.h"
++#include "base/scoped_observation.h"
+ #include "components/remote_cocoa/browser/window.h"
+ #include "ui/views/widget/widget.h"
++#include "ui/views/widget/widget_observer.h"
+ 
+ API_AVAILABLE(macos(26.0))
+ @interface BrowBubbleGlassView : NSGlassEffectView
+@@ -22,6 +26,46 @@ API_AVAILABLE(macos(26.0))
+ 
+ namespace views {
+ 
++namespace {
++
++// Fades the popup in each time it appears (Apple popovers fade in rather
++// than pop). Deletes itself with the widget.
++class BubbleAppearFade : public WidgetObserver {
++ public:
++  explicit BubbleAppearFade(Widget* widget) { observation_.Observe(widget); }
++
++  void OnWidgetVisibilityChanged(Widget* widget, bool visible) override {
++    if (!visible) {
++      return;
++    }
++    NSWindow* window = widget->GetNativeWindow().GetNativeNSWindow();
++    if (!window) {
++      return;
++    }
++    window.alphaValue = 0.0;
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = 0.16;
++      context.timingFunction = [CAMediaTimingFunction
++          functionWithName:kCAMediaTimingFunctionEaseOut];
++      window.animator.alphaValue = 1.0;
++    }
++        completionHandler:^{
++          // Never leave a popup see-through, even if the animation was cut.
++          window.alphaValue = 1.0;
++        }];
++  }
++
++  void OnWidgetDestroying(Widget* widget) override {
++    observation_.Reset();
++    delete this;
++  }
++
++ private:
++  base::ScopedObservation<Widget, WidgetObserver> observation_{this};
++};
++
++}  // namespace
++
+ bool InstallBubbleGlass(Widget* widget, float corner_radius) {
+   if (@available(macOS 26, *)) {
+     const gfx::NativeWindow native_window = widget->GetNativeWindow();
+@@ -39,6 +83,7 @@ bool InstallBubbleGlass(Widget* widget,
+     glass.cornerRadius = corner_radius;
+     // Below the view Chromium draws into, so the popup's content sits on top.
+     [content_view addSubview:glass positioned:NSWindowBelow relativeTo:nil];
++    new BubbleAppearFade(widget);
+     return true;
+   }
+   return false;

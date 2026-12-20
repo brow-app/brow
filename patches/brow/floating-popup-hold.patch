@@ -1,0 +1,144 @@
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1013,6 +1013,39 @@ void BrowserView::StopTabCycling() {
+ ///////////////////////////////////////////////////////////////////////////////
+ // BrowserView, public:
+ 
++#if BUILDFLAG(IS_MAC)
++// brow: watches one popup and reports once it closes or hides.
++class BrowPopupHold : public views::WidgetObserver {
++ public:
++  BrowPopupHold(views::Widget* popup, base::OnceClosure on_closed)
++      : on_closed_(std::move(on_closed)) {
++    observation_.Observe(popup);
++  }
++  ~BrowPopupHold() override = default;
++
++  void OnWidgetVisibilityChanged(views::Widget* widget, bool visible) override {
++    if (!visible) {
++      Done();
++    }
++  }
++  void OnWidgetDestroying(views::Widget* widget) override { Done(); }
++
++ private:
++  void Done() {
++    observation_.Reset();
++    if (on_closed_) {
++      // Posted: the callback deletes this object.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, std::move(on_closed_));
++    }
++  }
++
++  base::ScopedObservation<views::Widget, views::WidgetObserver> observation_{
++      this};
++  base::OnceClosure on_closed_;
++};
++#endif  // BUILDFLAG(IS_MAC)
++
+ BrowserView::BrowserView(BrowserWindowInterface* browser)
+     : views::ClientView(nullptr, nullptr),
+       exclusive_access_context_(
+@@ -1843,6 +1876,55 @@ ZenModeState BrowserView::GetBrowZenMode
+   return state;
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++views::Widget* BrowserView::FindBrowSidebarPopup() const {
++  if (!GetWidget() || !vertical_tab_strip_region_view_ ||
++      !IsBrowToolbarInSidebar()) {
++    return nullptr;
++  }
++  for (views::Widget* widget :
++       views::Widget::GetAllOwnedWidgets(GetWidget()->GetNativeView())) {
++    if (!widget || widget->IsClosed() || !widget->widget_delegate()) {
++      continue;
++    }
++    auto* bubble = widget->widget_delegate()->AsBubbleDialogDelegate();
++    views::View* anchor = bubble ? bubble->GetAnchorView() : nullptr;
++    if (anchor && vertical_tab_strip_region_view_->Contains(anchor)) {
++      return widget;
++    }
++  }
++  return nullptr;
++}
++
++void BrowserView::MaybeStartBrowPopupHold() {
++  // brow: a popup opened from the sidebar (site info, extensions, the
++  // archive panel...) takes focus from the window, which would make the
++  // floating sidebar slide away and leave the popup hanging. Pause the
++  // sidebar where it is until that popup closes. (Helium's own pause, used
++  // while the window changes full screen.)
++  if (brow_popup_hold_) {
++    return;
++  }
++  views::Widget* popup = FindBrowSidebarPopup();
++  if (!popup) {
++    return;
++  }
++  zen_mode_.OnFullscreenStateChanging();
++  brow_popup_hold_ = std::make_unique<BrowPopupHold>(
++      popup, base::BindOnce(&BrowserView::EndBrowPopupHold,
++                            weak_ptr_factory_.GetWeakPtr()));
++}
++
++void BrowserView::EndBrowPopupHold() {
++  if (!brow_popup_hold_) {
++    return;
++  }
++  brow_popup_hold_.reset();
++  // Resumes, then slides the sidebar away if the pointer has left it.
++  zen_mode_.OnFullscreenStateChanged();
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ void BrowserView::UpdateBrowTrafficLights() {
+   if (auto* frame_view = GetFrameView()) {
+     // The value is recomputed from the sidebar's state on macOS.
+@@ -4558,6 +4640,10 @@ void BrowserView::OnWidgetActivationChan
+   }
+ 
+   if (!active) {
++#if BUILDFLAG(IS_MAC)
++    // Must come first: it may pause the floating sidebar.
++    MaybeStartBrowPopupHold();
++#endif
+     zen_mode_.OnWindowDeactivated();
+   }
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -137,6 +137,8 @@ class WebView;
+ //  A ClientView subclass that provides the contents of a browser window,
+ //  including the TabStrip, toolbars, download shelves, the content area etc.
+ //
++class BrowPopupHold;
++
+ class BrowserView : public BrowserWindow,
+                     public TabStripModelObserver,
+                     public ui::AcceleratorProvider,
+@@ -953,6 +955,12 @@ class BrowserView : public BrowserWindow
+   // reveals the sidebar instead, and no empty strip opens at the top.
+   ZenModeState GetBrowZenModeState() const;
+   // brow: re-applies the traffic-light visibility after the sidebar moved.
++#if BUILDFLAG(IS_MAC)
++  // brow: keeps the floating sidebar out while a popup from it is open.
++  views::Widget* FindBrowSidebarPopup() const;
++  void MaybeStartBrowPopupHold();
++  void EndBrowPopupHold();
++#endif
+   void UpdateBrowTrafficLights();
+ 
+  private:
+@@ -1477,6 +1485,10 @@ class BrowserView : public BrowserWindow
+ 
+   ZenModeController zen_mode_{*this};
+ 
++#if BUILDFLAG(IS_MAC)
++  std::unique_ptr<BrowPopupHold> brow_popup_hold_;
++#endif
++
+   mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
+ };
+ 
