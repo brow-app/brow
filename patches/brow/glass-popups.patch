@@ -1,0 +1,172 @@
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -759,6 +759,8 @@ component("views") {
+     ]
+     sources += [
+       "accessibility/ax_virtual_view_mac.mm",
++      "bubble/bubble_glass_mac.h",
++      "bubble/bubble_glass_mac.mm",
+       "cocoa/drag_drop_client_mac.h",
+       "cocoa/drag_drop_client_mac.mm",
+       "cocoa/native_widget_mac_event_monitor.h",
+--- a/ui/views/bubble/bubble_dialog_delegate_view.cc
++++ b/ui/views/bubble/bubble_dialog_delegate_view.cc
+@@ -70,6 +70,7 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "ui/views/bubble/bubble_glass_mac.h"
+ #include "ui/views/widget/widget_utils_mac.h"
+ #else
+ #include "ui/aura/window.h"
+@@ -221,6 +222,22 @@ Widget* CreateBubbleWidget(BubbleDialogD
+   // confident it won't be triggered.
+   DCHECK(bubble_params.parent || !bubble->has_parent());
+   bubble_widget->Init(std::move(bubble_params));
++#if BUILDFLAG(IS_MAC)
++  // brow: real Liquid Glass behind popups that Chromium frames itself and
++  // that use the native window shadow (almost all of them on Mac). Chromium's
++  // own background is then made clear so the glass shows through.
++  if (bubble->use_custom_frame() &&
++      bubble->GetShadow() == BubbleBorder::NO_SHADOW) {
++    if (BubbleFrameView* frame_view = bubble->GetBubbleFrameView()) {
++      const float corner_radius =
++          frame_view->bubble_border()->rounded_corners().upper_left();
++      if (InstallBubbleGlass(bubble_widget.get(), corner_radius)) {
++        frame_view->set_brow_glass_background(true);
++        frame_view->SetBackgroundColor(SK_ColorTRANSPARENT);
++      }
++    }
++  }
++#endif
+   return bubble_widget.release();
+ }
+ 
+--- a/ui/views/bubble/bubble_frame_view.cc
++++ b/ui/views/bubble/bubble_frame_view.cc
+@@ -891,6 +891,9 @@ bool BubbleFrameView::GetDisplayVisibleA
+ }
+ 
+ void BubbleFrameView::SetBackgroundColor(ui::ColorVariant color) {
++  if (brow_glass_background_) {
++    color = ui::ColorVariant(SK_ColorTRANSPARENT);
++  }
+   bubble_border_->set_background_color(color);
+   if (!GetWidget()) {
+     return;
+--- a/ui/views/bubble/bubble_frame_view.h
++++ b/ui/views/bubble/bubble_frame_view.h
+@@ -242,6 +242,10 @@ class VIEWS_EXPORT BubbleFrameView : pub
+ 
+   BubbleBorder* bubble_border() const { return bubble_border_; }
+ 
++  // brow: real glass is drawn behind this popup's window (see
++  // bubble_glass_mac.h), so the frame's own background stays clear.
++  void set_brow_glass_background(bool glass) { brow_glass_background_ = glass; }
++
+   // Returns the client_view insets from the frame view.
+   gfx::Insets GetClientViewInsets() const;
+ 
+@@ -265,6 +269,7 @@ class VIEWS_EXPORT BubbleFrameView : pub
+   gfx::RoundedCornersF GetClientCornerRadii() const;
+ 
+  private:
++  bool brow_glass_background_ = false;
+   FRIEND_TEST_ALL_PREFIXES(BubbleFrameViewTest, RemoveFootnoteView);
+   FRIEND_TEST_ALL_PREFIXES(BubbleFrameViewTest, LayoutWithIcon);
+   FRIEND_TEST_ALL_PREFIXES(BubbleFrameViewTest, LayoutWithProgressIndicator);
+--- /dev/null
++++ b/ui/views/bubble/bubble_glass_mac.h
+@@ -0,0 +1,24 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_VIEWS_BUBBLE_BUBBLE_GLASS_MAC_H_
++#define UI_VIEWS_BUBBLE_BUBBLE_GLASS_MAC_H_
++
++#include "ui/views/views_export.h"
++
++namespace views {
++
++class Widget;
++
++// brow: puts Apple's own Liquid Glass (NSGlassEffectView) behind a popup's
++// window, rounded to `corner_radius`. On Mac every popup (bookmark star, site
++// settings, downloads, permission prompts, hover cards...) is a borderless
++// window of its own, so the glass is real: it blurs and refracts whatever is
++// behind the popup, like Apple's popovers. Returns false (and does nothing)
++// before macOS 26 or for windows drawn in another process.
++VIEWS_EXPORT bool InstallBubbleGlass(Widget* widget, float corner_radius);
++
++}  // namespace views
++
++#endif  // UI_VIEWS_BUBBLE_BUBBLE_GLASS_MAC_H_
+--- /dev/null
++++ b/ui/views/bubble/bubble_glass_mac.mm
+@@ -0,0 +1,47 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/views/bubble/bubble_glass_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include "components/remote_cocoa/browser/window.h"
++#include "ui/views/widget/widget.h"
++
++API_AVAILABLE(macos(26.0))
++@interface BrowBubbleGlassView : NSGlassEffectView
++@end
++
++@implementation BrowBubbleGlassView
++// Clicks go to the popup's content, never to the glass.
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++@end
++
++namespace views {
++
++bool InstallBubbleGlass(Widget* widget, float corner_radius) {
++  if (@available(macOS 26, *)) {
++    const gfx::NativeWindow native_window = widget->GetNativeWindow();
++    if (!native_window || remote_cocoa::IsWindowRemote(native_window)) {
++      return false;
++    }
++    NSView* content_view = native_window.GetNativeNSWindow().contentView;
++    if (!content_view) {
++      return false;
++    }
++    BrowBubbleGlassView* glass =
++        [[BrowBubbleGlassView alloc] initWithFrame:content_view.bounds];
++    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    glass.style = NSGlassEffectViewStyleRegular;
++    glass.cornerRadius = corner_radius;
++    // Below the view Chromium draws into, so the popup's content sits on top.
++    [content_view addSubview:glass positioned:NSWindowBelow relativeTo:nil];
++    return true;
++  }
++  return false;
++}
++
++}  // namespace views
+--- a/ui/views/controls/label.cc
++++ b/ui/views/controls/label.cc
+@@ -1549,8 +1549,15 @@ void Label::ApplyTextColors() const {
+   display_text_->set_selection_background_focused_color(
+       selection_background_color_);
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: popups sit on see-through Liquid Glass, where LCD-style subpixel
++  // text would look wrong (and trips the opacity check in PaintText()).
++  // macOS itself draws text this way (greyscale) since 10.14.
++  const bool subpixel_rendering_enabled = false;
++#else
+   const bool subpixel_rendering_enabled =
+       subpixel_rendering_enabled_ && IsOpaque(GetBackgroundColor());
++#endif
+   display_text_->set_subpixel_rendering_suppressed(!subpixel_rendering_enabled);
+ }
+ 

@@ -1,0 +1,587 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/native_menu_model.cc
+@@ -0,0 +1,196 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/native_menu_model.h"
++
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/grit/generated_resources.h"
++#include "ui/base/accelerators/accelerator.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/models/image_model.h"
++#include "ui/color/color_provider_manager.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/native_theme/native_theme.h"
++
++namespace brow {
++
++namespace {
++
++// macOS menus take pictures, not icons Chromium draws on the fly (profile
++// pictures, tab group dots), so draw those once here.
++ui::ImageModel ToNativeIcon(const ui::ImageModel& icon) {
++  if (!icon.IsImageGenerator()) {
++    return icon;
++  }
++  const ui::ColorProvider* color_provider =
++      ui::ColorProviderManager::Get().GetColorProviderFor(
++          ui::NativeTheme::GetInstanceForNativeUi()->GetColorProviderKey(
++              nullptr));
++  return ui::ImageModel::FromImageSkia(icon.Rasterize(color_provider));
++}
++
++}  // namespace
++
++NativeMenuModel::NativeMenuModel(ui::MenuModel* source,
++                                 base::RepeatingCallback<void(int)> run_command)
++    : ui::SimpleMenuModel(/*delegate=*/nullptr),
++      source_(source),
++      run_command_(std::move(run_command)) {
++  if (!source_) {
++    return;
++  }
++  for (size_t i = 0; i < source_->GetItemCount(); ++i) {
++    const ui::MenuModel::ItemType type = source_->GetTypeAt(i);
++    if (type != ui::MenuModel::TYPE_SEPARATOR && !source_->IsVisibleAt(i)) {
++      continue;
++    }
++    const int command_id = source_->GetCommandIdAt(i);
++    const std::u16string label = source_->GetLabelAt(i);
++    switch (type) {
++      case ui::MenuModel::TYPE_SEPARATOR:
++        // No separator at the top or two in a row.
++        if (GetItemCount() > 0 &&
++            GetTypeAt(GetItemCount() - 1) != ui::MenuModel::TYPE_SEPARATOR) {
++          AddSeparator(source_->GetSeparatorTypeAt(i));
++          origins_.push_back({});
++        }
++        continue;
++      case ui::MenuModel::TYPE_BUTTON_ITEM:
++        if (command_id == IDC_ZOOM_MENU) {
++          AddZoomSubmenu(i);
++        }
++        // Other rows of buttons (Cut / Copy / Paste) are left out.
++        continue;
++      case ui::MenuModel::TYPE_SUBMENU:
++      case ui::MenuModel::TYPE_ACTIONABLE_SUBMENU: {
++        // Submenus get the same treatment, all the way down.
++        auto submenu = std::make_unique<NativeMenuModel>(
++            source_->GetSubmenuModelAt(i), run_command_);
++        AddSubMenu(command_id, label, submenu.get());
++        owned_submenus_.push_back(std::move(submenu));
++        origins_.push_back({source_, i, 0});
++        break;
++      }
++      case ui::MenuModel::TYPE_TITLE:
++        AddTitle(label);
++        origins_.push_back({});
++        break;
++      case ui::MenuModel::TYPE_CHECK:
++        AddCheckItem(command_id, label);
++        origins_.push_back({source_, i, 0});
++        break;
++      case ui::MenuModel::TYPE_RADIO:
++        AddRadioItem(command_id, label, source_->GetGroupIdAt(i));
++        origins_.push_back({source_, i, 0});
++        break;
++      default:
++        AddItem(command_id, label);
++        origins_.push_back({source_, i, 0});
++        break;
++    }
++    SetIcon(GetItemCount() - 1, ToNativeIcon(source_->GetIconAt(i)));
++  }
++  RemoveTrailingSeparator();
++}
++
++NativeMenuModel::~NativeMenuModel() = default;
++
++void NativeMenuModel::AddBrowserCommand(int command_id,
++                                        const std::u16string& label) {
++  AddItem(command_id, label);
++  origins_.push_back({nullptr, 0, command_id});
++}
++
++void NativeMenuModel::AddZoomSubmenu(size_t source_index) {
++  auto zoom = std::make_unique<NativeMenuModel>(nullptr, run_command_);
++  zoom->AddBrowserCommand(IDC_ZOOM_PLUS,
++                          l10n_util::GetStringUTF16(IDS_TEXT_BIGGER_MAC));
++  zoom->AddBrowserCommand(IDC_ZOOM_MINUS,
++                          l10n_util::GetStringUTF16(IDS_TEXT_SMALLER_MAC));
++  zoom->AddBrowserCommand(IDC_ZOOM_NORMAL,
++                          l10n_util::GetStringUTF16(IDS_TEXT_DEFAULT_MAC));
++  zoom->AddSeparator(ui::NORMAL_SEPARATOR);
++  zoom->origins_.push_back({});
++  zoom->AddBrowserCommand(IDC_FULLSCREEN,
++                          l10n_util::GetStringUTF16(IDS_ENTER_FULLSCREEN_MAC));
++  AddSubMenu(IDC_ZOOM_MENU, l10n_util::GetStringUTF16(IDS_ZOOM_MENU),
++             zoom.get());
++  origins_.push_back({});
++  SetIcon(GetItemCount() - 1, ToNativeIcon(source_->GetIconAt(source_index)));
++  owned_submenus_.push_back(std::move(zoom));
++}
++
++void NativeMenuModel::RemoveTrailingSeparator() {
++  while (GetItemCount() > 0 &&
++         GetTypeAt(GetItemCount() - 1) == ui::MenuModel::TYPE_SEPARATOR) {
++    RemoveItemAt(GetItemCount() - 1);
++    origins_.pop_back();
++  }
++}
++
++bool NativeMenuModel::IsItemDynamicAt(size_t index) const {
++  return false;
++}
++
++bool NativeMenuModel::GetAcceleratorAt(size_t index,
++                                       ui::Accelerator* accelerator) const {
++  const Origin& origin = origins_[index];
++  if (origin.model) {
++    return origin.model->GetAcceleratorAt(origin.index, accelerator);
++  }
++  return false;
++}
++
++bool NativeMenuModel::GetForceShowAcceleratorForItemAt(size_t index) const {
++  // Show keyboard shortcuts next to items, like every Mac app does.
++  return true;
++}
++
++bool NativeMenuModel::IsItemCheckedAt(size_t index) const {
++  const Origin& origin = origins_[index];
++  return origin.model && origin.model->IsItemCheckedAt(origin.index);
++}
++
++bool NativeMenuModel::IsEnabledAt(size_t index) const {
++  const Origin& origin = origins_[index];
++  if (origin.model) {
++    return origin.model->IsEnabledAt(origin.index);
++  }
++  return ui::SimpleMenuModel::IsEnabledAt(index);
++}
++
++bool NativeMenuModel::IsVisibleAt(size_t index) const {
++  const Origin& origin = origins_[index];
++  if (origin.model) {
++    return origin.model->IsVisibleAt(origin.index);
++  }
++  return true;
++}
++
++void NativeMenuModel::ActivatedAt(size_t index) {
++  ActivatedAt(index, 0);
++}
++
++void NativeMenuModel::ActivatedAt(size_t index, int event_flags) {
++  const Origin origin = origins_[index];
++  if (origin.model) {
++    origin.model->ActivatedAt(origin.index, event_flags);
++  } else if (origin.browser_command && run_command_) {
++    run_command_.Run(origin.browser_command);
++  }
++}
++
++void NativeMenuModel::MenuWillShow() {
++  if (source_) {
++    source_->MenuWillShow();
++  }
++}
++
++void NativeMenuModel::MenuWillClose() {
++  if (source_) {
++    source_->MenuWillClose();
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/native_menu_model.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_NATIVE_MENU_MODEL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_NATIVE_MENU_MODEL_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "ui/menus/simple_menu_model.h"
++
++namespace brow {
++
++// A copy of one of Chromium's menus in a form macOS can show as a real menu.
++//
++// Chromium's own menus may hold rows of little buttons (the app menu's
++// "Zoom  -  100%  +" and "Edit  Cut Copy Paste" rows) that a real macOS menu
++// can't show. This copies the menu item by item and turns those rows into
++// plain menu items, the way Safari and other Mac apps do it: zoom becomes a
++// Zoom submenu, and Cut/Copy/Paste is left out (it is in the Edit menu of the
++// menu bar). Everything else keeps working through the original menu.
++class NativeMenuModel : public ui::SimpleMenuModel {
++ public:
++  // `run_command` runs a browser command (IDC_*) for the items this class
++  // adds itself, such as Zoom In.
++  NativeMenuModel(ui::MenuModel* source,
++                  base::RepeatingCallback<void(int)> run_command);
++  NativeMenuModel(const NativeMenuModel&) = delete;
++  NativeMenuModel& operator=(const NativeMenuModel&) = delete;
++  ~NativeMenuModel() override;
++
++  // ui::MenuModel:
++  bool IsItemDynamicAt(size_t index) const override;
++  bool GetAcceleratorAt(size_t index,
++                        ui::Accelerator* accelerator) const override;
++  bool GetForceShowAcceleratorForItemAt(size_t index) const override;
++  bool IsItemCheckedAt(size_t index) const override;
++  bool IsEnabledAt(size_t index) const override;
++  bool IsVisibleAt(size_t index) const override;
++  void ActivatedAt(size_t index) override;
++  void ActivatedAt(size_t index, int event_flags) override;
++  void MenuWillShow() override;
++  void MenuWillClose() override;
++
++ private:
++  // Where an item of this menu came from.
++  struct Origin {
++    // The item at `index` of `model`, or null for an item this class added.
++    raw_ptr<ui::MenuModel> model = nullptr;
++    size_t index = 0;
++    // For items this class added: the browser command they run.
++    int browser_command = 0;
++  };
++
++  void AddBrowserCommand(int command_id, const std::u16string& label);
++  void AddZoomSubmenu(size_t source_index);
++  void RemoveTrailingSeparator();
++
++  raw_ptr<ui::MenuModel> source_;
++  base::RepeatingCallback<void(int)> run_command_;
++  std::vector<Origin> origins_;
++  std::vector<std::unique_ptr<NativeMenuModel>> owned_submenus_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_NATIVE_MENU_MODEL_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -590,7 +590,11 @@ source_set("app_menu_button") {
+ }
+ 
+ source_set("app_menu_button_impl") {
+-  sources = [ "app_menu_button.cc" ]
++  sources = [
++    "../brow/native_menu_model.cc",
++    "../brow/native_menu_model.h",
++    "app_menu_button.cc",
++  ]
+   public_deps = [ ":app_menu_button" ]
+   deps = [
+     ":app_menu_button_observer",
+@@ -607,6 +611,11 @@ source_set("app_menu_button_impl") {
+     "//chrome/browser/ui/views/app_menu",
+     "//chrome/browser/ui/views/interaction",
+     "//chrome/browser/ui/views/toolbar",
++    "//chrome/app:command_ids",
++    "//chrome/app:generated_resources",
++    "//ui/color",
++    "//ui/menus",
++    "//ui/native_theme",
+     "//ui/views",
+   ]
+ }
+--- a/chrome/browser/ui/views/frame/app_menu_button.cc
++++ b/chrome/browser/ui/views/frame/app_menu_button.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/ui/toolbar/app_menu_model.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/app_menu/action_app_menu.h"
++#include "chrome/browser/ui/views/brow/native_menu_model.h"
+ #include "chrome/browser/ui/views/chrome_typography.h"
+ #include "chrome/browser/ui/views/frame/app_menu_button_observer.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -29,6 +30,8 @@
+ #include "ui/views/accessible_pane_view.h"
+ #include "ui/views/bubble/bubble_anchor.h"
+ #include "ui/views/controls/button/menu_button_controller.h"
++#include "ui/base/models/menu_model.h"
++#include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/view_class_properties.h"
+ 
+ AppMenuButton::AppMenuButton(PressedCallback callback)
+@@ -79,6 +82,9 @@ bool AppMenuButton::IsMenuShowing() cons
+   if (base::FeatureList::IsEnabled(features::kAppMenuGlowUp)) {
+     return action_menu_ && action_menu_->IsShowing();
+   }
++  if (brow_native_menu_runner_ && brow_native_menu_runner_->IsRunning()) {
++    return true;
++  }
+   return menu_ && menu_->IsShowing();
+ }
+ 
+@@ -87,6 +93,9 @@ views::DialogDelegate* AppMenuButton::Ge
+ }
+ 
+ void AppMenuButton::CloseMenu() {
++  if (brow_native_menu_runner_ && brow_native_menu_runner_->IsRunning()) {
++    brow_native_menu_runner_->Cancel();
++  }
+   if (base::FeatureList::IsEnabled(features::kAppMenuGlowUp)) {
+     if (action_menu_) {
+       action_menu_->CloseMenu();
+@@ -160,6 +169,28 @@ void AppMenuButton::RunMenu(std::unique_
+   highlighter_.MaybeHighlight(browser, this, menu_model_.get());
+   menu_model_->Init();
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: show the ⋮ menu as a real macOS menu. Nothing may touch `this`
++  // after RunMenuAt(): the menu runs its own loop and the window may close.
++  brow_native_menu_runner_.reset();
++  brow_native_menu_ = std::make_unique<brow::NativeMenuModel>(
++      menu_model_.get(),
++      base::BindRepeating(
++          [](AppMenuModel* model, int command_id) {
++            model->ExecuteCommand(command_id, /*event_flags=*/0);
++          },
++          base::Unretained(menu_model_.get())));
++  brow_native_menu_runner_ = std::make_unique<views::MenuRunner>(
++      brow_native_menu_.get(),
++      views::MenuRunner::HAS_MNEMONICS |
++          views::MenuRunner::BROW_NATIVE_DROPDOWN,
++      base::BindRepeating(&AppMenuButton::OnMenuClosed,
++                          weak_ptr_factory_.GetWeakPtr()));
++  observer_list_.Notify(&AppMenuButtonObserver::AppMenuShown);
++  brow_native_menu_runner_->RunMenuAt(
++      GetWidget(), menu_button_controller_, GetAnchorBoundsInScreen(),
++      views::MenuAnchorPosition::kTopLeft, ui::mojom::MenuSourceType::kNone);
++#else
+   menu_ = std::make_unique<AppMenu>(
+       browser, menu_model_.get(), run_flags,
+       base::BindRepeating(&AppMenuButton::OnMenuClosed,
+@@ -167,6 +198,7 @@ void AppMenuButton::RunMenu(std::unique_
+   menu_->RunMenu(menu_button_controller_);
+ 
+   observer_list_.Notify(&AppMenuButtonObserver::AppMenuShown);
++#endif
+ }
+ 
+ void AppMenuButton::RunActionMenu(
+--- a/chrome/browser/ui/views/frame/app_menu_button.h
++++ b/chrome/browser/ui/views/frame/app_menu_button.h
+@@ -21,8 +21,13 @@ class AppMenuButtonObserver;
+ class AppMenuModel;
+ class BrowserWindowInterface;
+ 
++namespace ui {
++class MenuModel;
++}  // namespace ui
++
+ namespace views {
+ class MenuButtonController;
++class MenuRunner;
+ }  // namespace views
+ 
+ // The app menu button lives in the top right of browser windows. It shows three
+@@ -90,6 +95,10 @@ class AppMenuButton : public ToolbarButt
+   std::unique_ptr<AppMenu> menu_;
+   std::unique_ptr<ActionAppMenu> action_menu_;
+ 
++  // brow: the ⋮ menu as a real macOS menu (see brow/native_menu_model.h).
++  std::unique_ptr<ui::MenuModel> brow_native_menu_;
++  std::unique_ptr<views::MenuRunner> brow_native_menu_runner_;
++
+   base::ObserverList<AppMenuButtonObserver>::Unchecked observer_list_;
+ 
+   raw_ptr<views::MenuButtonController> menu_button_controller_;
+--- a/chrome/browser/ui/views/toolbar/overflow_menu.cc
++++ b/chrome/browser/ui/views/toolbar/overflow_menu.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/toolbar/overflow_menu.h"
+ 
+ #include <algorithm>
+@@ -452,7 +453,8 @@ void OverflowMenu::ShowStatusIndicator()
+ }
+ 
+ void OverflowMenu::ActionItemChanged(actions::ActionItem* action_item) {
+-  if (!IsMenuRunning()) {
++  // brow: the native macOS menu has no Views items to update.
++  if (!IsMenuRunning() || !root_menu_item_) {
+     return;
+   }
+ 
+@@ -536,6 +538,22 @@ void OverflowMenu::PopulateMenu(views::M
+ void OverflowMenu::ShowMenu(views::Widget* parent,
+                             views::MenuButtonController* button_controller,
+                             const gfx::Rect& bounds) {
++#if BUILDFLAG(IS_MAC)
++  // brow: a real macOS menu, dropping down from the » button.
++  root_menu_item_ = nullptr;
++  menu_model_ = CreateMenuModel();
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(),
++      views::MenuRunner::HAS_MNEMONICS |
++          views::MenuRunner::BROW_NATIVE_DROPDOWN,
++      base::BindRepeating(
++          [](OverflowMenu* self) { self->delegate_->OnMenuClosed(); },
++          base::Unretained(this)));
++  menu_runner_->RunMenuAt(parent, button_controller, bounds,
++                          views::MenuAnchorPosition::kTopLeft,
++                          ui::mojom::MenuSourceType::kNone);
++  return;
++#else
+   auto root = std::make_unique<views::MenuItemView>(this);
+   root_menu_item_ = root.get();
+   PopulateMenu(root_menu_item_);
+@@ -546,6 +564,7 @@ void OverflowMenu::ShowMenu(views::Widge
+                           views::MenuAnchorPosition::kTopRight,
+                           ui::mojom::MenuSourceType::kNone);
+   ShowStatusIndicator();
++#endif
+ }
+ 
+ bool OverflowMenu::IsMenuRunning() const {
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -618,6 +618,19 @@ void ToolbarButton::ShowMenuForModel(ui:
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: a real macOS menu. Nothing may touch `this` after RunMenuAt():
++  // the menu runs its own loop and the window may close meanwhile.
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model,
++      views::MenuRunner::HAS_MNEMONICS |
++          views::MenuRunner::BROW_NATIVE_DROPDOWN,
++      base::BindRepeating(&ToolbarButton::OnMenuClosed,
++                          base::Unretained(this)));
++  menu_runner_->RunMenuAt(GetWidget(), nullptr, menu_anchor_bounds,
++                          views::MenuAnchorPosition::kTopLeft, source_type);
++  return;
++#else
+   // Create and run menu.
+   menu_model_adapter_ = std::make_unique<views::MenuModelAdapter>(
+       menu_model, base::BindRepeating(&ToolbarButton::OnMenuClosed,
+@@ -629,6 +642,7 @@ void ToolbarButton::ShowMenuForModel(ui:
+       std::move(root), views::MenuRunner::HAS_MNEMONICS);
+   menu_runner_->RunMenuAt(GetWidget(), nullptr, menu_anchor_bounds,
+                           views::MenuAnchorPosition::kTopLeft, source_type);
++#endif
+ }
+ 
+ void ToolbarButton::OnMenuClosed() {
+--- a/ui/views/controls/menu/menu_runner.h
++++ b/ui/views/controls/menu/menu_runner.h
+@@ -122,6 +122,11 @@ class VIEWS_EXPORT MenuRunner {
+     // The menu is a context menu (not necessarily nested) for a menu item, for
+     // example right click on bookmark drop-down.
+     MENU_ITEM_CONTEXT_MENU = 1 << 12,
++
++    // brow: on macOS, show this model-based menu as a real macOS menu that
++    // drops down from its button (like Safari's), instead of drawing it with
++    // Views. Ignored elsewhere and for nested menus.
++    BROW_NATIVE_DROPDOWN = 1 << 13,
+   };
+ 
+   // Creates a new MenuRunner, which may use a native menu if available.
+--- a/ui/views/controls/menu/menu_runner_impl_cocoa.mm
++++ b/ui/views/controls/menu/menu_runner_impl_cocoa.mm
+@@ -6,6 +6,8 @@
+ 
+ #include <dispatch/dispatch.h>
+ 
++#include <optional>
++
+ #include "base/i18n/rtl.h"
+ #include "base/mac/mac_util.h"
+ #import "base/message_loop/message_pump_apple.h"
+@@ -26,6 +28,8 @@
+ #import "ui/menus/cocoa/menu_controller.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/strings/grit/ui_strings.h"
++#include "base/numerics/safe_conversions.h"
++#include "ui/views/controls/button/menu_button_controller.h"
+ #include "ui/views/controls/menu/menu_config.h"
+ #include "ui/views/controls/menu/menu_controller_cocoa_delegate_params.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+@@ -76,7 +80,8 @@ void MenuRunnerImplCocoa::RunMenuAt(
+     std::optional<std::string> show_menu_host_duration_histogram) {
+   CHECK(!IsRunning(), base::NotFatalUntil::M163);
+   CHECK(parent, base::NotFatalUntil::M163);
+-  CHECK(run_types & MenuRunner::CONTEXT_MENU);
++  CHECK(run_types &
++        (MenuRunner::CONTEXT_MENU | MenuRunner::BROW_NATIVE_DROPDOWN));
+ 
+   menu_delegate_ = [[MenuControllerCocoaDelegateImpl alloc]
+       initWithParams:MenuControllerParamsForWidget(parent)];
+@@ -91,11 +96,46 @@ void MenuRunnerImplCocoa::RunMenuAt(
+   NSWindow* window = parent->GetNativeWindow().GetNativeNSWindow();
+   NSView* view = parent->GetNativeView().GetNativeNSView();
+ 
++  if (!(run_types & MenuRunner::CONTEXT_MENU)) {
++    // brow: a dropdown from a button. Hang the menu just below the button,
++    // lined up with its leading or trailing edge, like Safari's menus, and
++    // keep the button looking pressed while the menu is open.
++    std::optional<MenuButtonController::PressedLock> pressed_lock;
++    if (button_controller) {
++      pressed_lock.emplace(button_controller);
++    }
++    NSMenu* menu = menu_controller_.menu;
++    constexpr int kGapBelowButton = 4;
++    const int menu_width = base::ClampRound(menu.size.width);
++    const int x = anchor == MenuAnchorPosition::kTopRight
++                      ? bounds.right() - menu_width
++                      : bounds.x();
++    const NSPoint screen_point =
++        gfx::ScreenPointToNSPoint(gfx::Point(x, bounds.bottom() +
++                                                    kGapBelowButton));
++    const NSPoint view_point =
++        [view convertPoint:[window convertPointFromScreen:screen_point]
++                  fromView:nil];
++    const ui::ElementContext context =
++        views::ElementTrackerViews::GetContextForWidget(parent);
++    if (context) {
++      ui::ElementTrackerMac::GetInstance()->NotifyMenuWillShow(menu, context);
++    }
++    [menu popUpMenuPositioningItem:nil atLocation:view_point inView:view];
++    if (context) {
++      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_MSEC),
++                     dispatch_get_main_queue(), ^{
++                       ui::ElementTrackerMac::GetInstance()
++                           ->NotifyMenuDoneShowing(menu);
++                     });
++    }
++  } else {
+   ui::ShowContextMenu(
+       menu_controller_.menu,
+       ui::EventForPositioningContextMenu(bounds.CenterPoint(), window), view,
+       /*allow_nested_tasks=*/false,
+       views::ElementTrackerViews::GetContextForWidget(parent));
++  }
+ 
+   closing_event_time_ = ui::EventTimeForNow();
+   running_ = false;
+--- a/ui/views/controls/menu/menu_runner_impl_mac.mm
++++ b/ui/views/controls/menu/menu_runner_impl_mac.mm
+@@ -17,7 +17,8 @@ MenuRunnerImplInterface* MenuRunnerImplI
+     ui::MenuModel* menu_model,
+     int32_t run_types,
+     base::RepeatingClosure on_menu_closed_callback) {
+-  if ((run_types & MenuRunner::CONTEXT_MENU) &&
++  if ((run_types &
++       (MenuRunner::CONTEXT_MENU | MenuRunner::BROW_NATIVE_DROPDOWN)) &&
+       !(run_types & (MenuRunner::IS_NESTED))) {
+     return new MenuRunnerImplMac(menu_model,
+                                  std::move(on_menu_closed_callback));

@@ -1,0 +1,401 @@
+--- a/ui/gfx/BUILD.gn
++++ b/ui/gfx/BUILD.gn
+@@ -273,6 +273,8 @@ component("gfx") {
+       "mac/scoped_cocoa_disable_screen_updates.h",
+       "mac/scoped_cocoa_disable_screen_updates.mm",
+       "native_ui_util_mac.mm",
++      "brow_sf_symbols_mac.h",
++      "brow_sf_symbols_mac.mm",
+       "platform_font_mac.h",
+       "platform_font_mac.mm",
+       "scoped_cg_context_save_gstate_mac.h",
+--- /dev/null
++++ b/ui/gfx/brow_sf_symbols_mac.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef UI_GFX_BROW_SF_SYMBOLS_MAC_H_
++#define UI_GFX_BROW_SF_SYMBOLS_MAC_H_
++
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace gfx {
++
++class Canvas;
++struct VectorIcon;
++
++// brow: if `icon` has an Apple SF Symbol twin, draws that symbol (loaded from
++// macOS at runtime, never bundled) into `canvas` in a `dip_size` box, tinted
++// `color`, and returns true. Returns false for icons without a twin, or when
++// this macOS lacks the symbol: the caller then draws Chromium's own icon.
++// Run with --brow-chromium-icons to turn this off, and --brow-log-icons to
++// log the names of icons that still use Chromium's drawing.
++bool BrowPaintSFSymbol(Canvas* canvas,
++                       const VectorIcon& icon,
++                       int dip_size,
++                       SkColor color);
++
++}  // namespace gfx
++
++#endif  // UI_GFX_BROW_SF_SYMBOLS_MAC_H_
+--- /dev/null
++++ b/ui/gfx/brow_sf_symbols_mac.mm
+@@ -0,0 +1,322 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "ui/gfx/brow_sf_symbols_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++#include <map>
++#include <set>
++#include <string>
++#include <string_view>
++#include <tuple>
++
++#include "base/command_line.h"
++#include "base/containers/fixed_flat_map.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/synchronization/lock.h"
++#include "skia/ext/skia_utils_mac.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/image/image_skia_rep.h"
++#include "ui/gfx/vector_icon_types.h"
++
++namespace gfx {
++
++namespace {
++
++// Chromium icon name -> SF Symbol name. Several Chromium icons (old/new
++// designs, touch variants) map to the same symbol.
++constexpr auto kSymbols = base::MakeFixedFlatMap<std::string_view,
++                                                 std::string_view>({
++    // Navigation (Safari uses chevrons).
++    {"kArrowBackIcon", "chevron.left"},
++    {"kArrowBackOldIcon", "chevron.left"},
++    {"kArrowBackChromeRefreshOldIcon", "chevron.left"},
++    {"kBackArrowChromeRefreshOldIcon", "chevron.left"},
++    {"kBackArrowOldIcon", "chevron.left"},
++    {"kArrowForwardIcon", "chevron.right"},
++    {"kArrowForwardOldIcon", "chevron.right"},
++    {"kForwardArrowChromeRefreshOldIcon", "chevron.right"},
++    {"kForwardArrowOldIcon", "chevron.right"},
++    {"kRefreshIcon", "arrow.clockwise"},
++    {"kReloadChromeRefreshOldIcon", "arrow.clockwise"},
++    {"kNavigateStopChromeRefreshOldIcon", "xmark"},
++    {"kNavigateHomeChromeRefreshOldIcon", "house"},
++    {"kHomeIcon", "house"},
++    // Toolbar and sidebar.
++    {"kSidebarLeftIcon", "sidebar.left"},
++    {"kSidebarRightIcon", "sidebar.right"},
++    {"kLeftPanelCloseFlippableIcon", "sidebar.left"},
++    {"kRightPanelCloseFlippableIcon", "sidebar.right"},
++    {"kBrowserToolsChromeRefreshOldIcon", "ellipsis"},
++    {"kBrowserToolsIcon", "ellipsis"},
++    {"kMoreVertIcon", "ellipsis"},
++    {"kMoreHorizIcon", "ellipsis"},
++    {"kKeyboardDoubleArrowRightIcon", "chevron.right.2"},
++    {"kOverflowButtonOldIcon", "chevron.right.2"},
++    {"kExtensionIcon", "puzzlepiece.extension"},
++    {"kChromeExtensionIcon", "puzzlepiece.extension"},
++    {"kExtensionChromeRefreshOldIcon", "puzzlepiece.extension"},
++    {"kExtensionFilledIcon", "puzzlepiece.extension.fill"},
++    {"kAddWeight500CustomIcon", "plus"},
++    {"kCloseWeight500CustomIcon", "xmark"},
++    {"kPageInfoCustomIcon", "slider.horizontal.3"},
++    {"kAddIcon", "plus"},
++    {"kAdd2Icon", "plus"},
++    {"kAddChromeRefreshOldIcon", "plus"},
++    {"kNewTabRefreshOldIcon", "plus"},
++    {"kCloseIcon", "xmark"},
++    {"kCloseSmallIcon", "xmark"},
++    {"kCloseChromeRefreshOldIcon", "xmark"},
++    {"kCloseTabChromeRefreshOldIcon", "xmark"},
++    {"kCloseRoundedOldIcon", "xmark"},
++    {"kTabCloseIcon", "xmark"},
++    {"kDownloadIcon", "arrow.down.circle"},
++    {"kDownloadToolbarButtonChromeRefreshOldIcon", "arrow.down.circle"},
++    {"kFileDownloadChromeRefreshOldIcon", "arrow.down.circle"},
++    {"kAccountCircleIcon", "person.crop.circle"},
++    {"kAccountCircleChromeRefreshOldIcon", "person.crop.circle"},
++    {"kPersonFilledIcon", "person.crop.circle.fill"},
++    {"kPersonAddIcon", "person.badge.plus"},
++    // Address bar.
++    {"kStarIcon", "star"},
++    {"kStarFilledIcon", "star.fill"},
++    {"kTuneIcon", "slider.horizontal.3"},
++    {"kSearchIcon", "magnifyingglass"},
++    {"kLockIcon", "lock"},
++    {"kLockFilledIcon", "lock.fill"},
++    {"kHttpsValidOldIcon", "lock"},
++    {"kNoEncryptionIcon", "lock.slash"},
++    {"kNotSecureWarningChromeRefreshOldIcon", "exclamationmark.triangle"},
++    {"kDangerousChromeRefreshOldIcon", "exclamationmark.octagon"},
++    {"kDangerousFilledIcon", "exclamationmark.octagon.fill"},
++    {"kShareIcon", "square.and.arrow.up"},
++    {"kIosShareIcon", "square.and.arrow.up"},
++    {"kTranslateIcon", "translate"},
++    {"kGTranslateIcon", "translate"},
++    {"kZoomInIcon", "plus.magnifyingglass"},
++    {"kZoomOutIcon", "minus.magnifyingglass"},
++    {"kInstallDesktopIcon", "arrow.down.app"},
++    {"kPublicIcon", "globe"},
++    {"kGlobeIcon", "globe"},
++    {"kTabIcon", "square.on.square"},
++    {"kBookIcon", "book"},
++    // Menus.
++    {"kNewWindowIcon", "macwindow.badge.plus"},
++    {"kIncognitoIcon", "hand.raised"},
++    {"kHistoryIcon", "clock.arrow.circlepath"},
++    {"kHistoryChromeRefreshOldIcon", "clock.arrow.circlepath"},
++    {"kBookmarkManagerIcon", "book"},
++    {"kSettingsIcon", "gearshape"},
++    {"kSettingsFilledIcon", "gearshape.fill"},
++    {"kPrintIcon", "printer"},
++    {"kFindInPageIcon", "doc.text.magnifyingglass"},
++    {"kContentCopyIcon", "doc.on.doc"},
++    {"kContentCutIcon", "scissors"},
++    {"kContentPasteIcon", "doc.on.clipboard"},
++    {"kDeleteIcon", "trash"},
++    {"kEditIcon", "pencil"},
++    {"kLinkIcon", "link"},
++    {"kHelpIcon", "questionmark.circle"},
++    {"kInfoIcon", "info.circle"},
++    {"kInfoFilledIcon", "info.circle.fill"},
++    {"kLogoutIcon", "rectangle.portrait.and.arrow.right"},
++    {"kExitToAppIcon", "rectangle.portrait.and.arrow.right"},
++    {"kPasswordIcon", "key"},
++    {"kPasswordManagerIcon", "key"},
++    {"kPasskeyIcon", "person.badge.key"},
++    {"kCreditCardIcon", "creditcard"},
++    {"kFolderFilledIcon", "folder.fill"},
++    {"kFolderChromeRefreshOldIcon", "folder"},
++    {"kFolderOpenIcon", "folder"},
++    {"kFullscreenIcon", "arrow.up.left.and.arrow.down.right"},
++    {"kPictureInPictureAltIcon", "pip"},
++    {"kOpenInNewIcon", "arrow.up.right.square"},
++    {"kQrCodeIcon", "qrcode"},
++    {"kKeepIcon", "pin"},
++    {"kKeepFilledIcon", "pin.fill"},
++    {"kKeepOffIcon", "pin.slash"},
++    {"kVisibilityIcon", "eye"},
++    {"kVisibilityOffIcon", "eye.slash"},
++    {"kCheckIcon", "checkmark"},
++    {"kCheckSmallIcon", "checkmark"},
++    {"kCheckCircleFilledIcon", "checkmark.circle.fill"},
++    {"kRemoveIcon", "minus"},
++    {"kKeyboardArrowDownIcon", "chevron.down"},
++    {"kKeyboardArrowUpIcon", "chevron.up"},
++    {"kKeyboardArrowLeftIcon", "chevron.left"},
++    {"kKeyboardArrowRightIcon", "chevron.right"},
++    {"kKeyboardArrowRightFlippableIcon", "chevron.right"},
++    {"kChevronRightIcon", "chevron.right"},
++    {"kArrowDropDownIcon", "chevron.down"},
++    {"kArrowDropUpIcon", "chevron.up"},
++    {"kDevicesIcon", "laptopcomputer.and.iphone"},
++    {"kDesktopWindowsIcon", "desktopcomputer"},
++    {"kSplitSceneIcon", "rectangle.split.2x1"},
++    // Site settings and permissions.
++    {"kLocationOnIcon", "location"},
++    {"kLocationOffIcon", "location.slash"},
++    {"kMicIcon", "mic"},
++    {"kMicOffIcon", "mic.slash"},
++    {"kVideocamIcon", "video"},
++    {"kVideocamOffIcon", "video.slash"},
++    {"kNotificationsIcon", "bell"},
++    {"kNotificationsOffIcon", "bell.slash"},
++    {"kVolumeUpIcon", "speaker.wave.2"},
++    {"kVolumeOffIcon", "speaker.slash"},
++    {"kCodeIcon", "chevron.left.forwardslash.chevron.right"},
++    {"kImageIcon", "photo"},
++    {"kKeyboardIcon", "keyboard"},
++    {"kBluetoothIcon", "dot.radiowaves.left.and.right"},
++    {"kWarningIcon", "exclamationmark.triangle"},
++    {"kWarningFilledIcon", "exclamationmark.triangle.fill"},
++    {"kErrorIcon", "exclamationmark.circle"},
++    {"kErrorFilledIcon", "exclamationmark.circle.fill"},
++    {"kCancelIcon", "xmark.circle"},
++    {"kCancelFilledIcon", "xmark.circle.fill"},
++    {"kSecurityIcon", "checkmark.shield"},
++    {"kDatabaseIcon", "cylinder"},
++    {"kMailIcon", "envelope"},
++    {"kCalendarTodayIcon", "calendar"},
++    {"kDescriptionIcon", "doc.text"},
++});
++
++bool Enabled() {
++  static const bool enabled = !base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "brow-chromium-icons");
++  return enabled;
++}
++
++void MaybeLogUnmapped(const char* name) {
++  static const bool log = base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "brow-log-icons");
++  if (!log || !name) {
++    return;
++  }
++  static base::NoDestructor<base::Lock> lock;
++  static base::NoDestructor<std::set<std::string>> seen;
++  base::AutoLock auto_lock(*lock);
++  if (seen->insert(name).second) {
++    LOG(WARNING) << "brow icon without SF Symbol: " << name;
++  }
++}
++
++// Draws `symbol` into a `px` x `px` bitmap. Empty bitmap if macOS lacks it.
++SkBitmap RenderSymbol(std::string_view symbol,
++                      int dip_size,
++                      float scale,
++                      SkColor color) {
++  NSImage* image = [NSImage
++      imageWithSystemSymbolName:[[NSString alloc]
++                                    initWithBytes:symbol.data()
++                                           length:symbol.size()
++                                         encoding:NSUTF8StringEncoding]
++       accessibilityDescription:nil];
++  if (!image) {
++    return SkBitmap();
++  }
++  // Chromium's icon boxes hold a glyph about 3/4 of their size; SF Symbols
++  // at point size p are about p tall.
++  NSImageSymbolConfiguration* config = [NSImageSymbolConfiguration
++      configurationWithPointSize:std::round(dip_size * 0.75)
++                          weight:NSFontWeightRegular
++                           scale:NSImageSymbolScaleMedium];
++  config = [config
++      configurationByApplyingConfiguration:
++          [NSImageSymbolConfiguration
++              configurationWithHierarchicalColor:skia::SkColorToSRGBNSColor(
++                                                     color)]];
++  image = [image imageWithSymbolConfiguration:config];
++  if (!image) {
++    return SkBitmap();
++  }
++
++  const int px = std::max(1, static_cast<int>(std::ceil(dip_size * scale)));
++  SkBitmap bitmap;
++  if (!bitmap.tryAllocN32Pixels(px, px, /*isOpaque=*/false)) {
++    return SkBitmap();
++  }
++  bitmap.eraseColor(SK_ColorTRANSPARENT);
++  CGColorSpaceRef color_space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  CGContextRef context = CGBitmapContextCreate(
++      bitmap.getPixels(), px, px, 8, bitmap.rowBytes(), color_space,
++      static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
++          static_cast<uint32_t>(kCGBitmapByteOrder32Little));
++  CGColorSpaceRelease(color_space);
++  if (!context) {
++    return SkBitmap();
++  }
++  CGContextScaleCTM(context, scale, scale);
++  NSGraphicsContext* ns_context =
++      [NSGraphicsContext graphicsContextWithCGContext:context flipped:NO];
++  [NSGraphicsContext saveGraphicsState];
++  NSGraphicsContext.currentContext = ns_context;
++  NSSize size = image.size;
++  // Shrink to fit wide symbols into the square box.
++  const CGFloat fit = std::min<CGFloat>(
++      1.0, dip_size / std::max<CGFloat>(size.width, size.height));
++  size = NSMakeSize(size.width * fit, size.height * fit);
++  const NSRect rect = NSMakeRect((dip_size - size.width) / 2,
++                                 (dip_size - size.height) / 2, size.width,
++                                 size.height);
++  [image drawInRect:rect
++           fromRect:NSZeroRect
++          operation:NSCompositingOperationSourceOver
++           fraction:1.0];
++  [NSGraphicsContext restoreGraphicsState];
++  CGContextRelease(context);
++  return bitmap;
++}
++
++}  // namespace
++
++bool BrowPaintSFSymbol(Canvas* canvas,
++                       const VectorIcon& icon,
++                       int dip_size,
++                       SkColor color) {
++  if (!Enabled() || !icon.name || dip_size <= 0) {
++    return false;
++  }
++  const auto it = kSymbols.find(std::string_view(icon.name));
++  if (it == kSymbols.end()) {
++    MaybeLogUnmapped(icon.name);
++    return false;
++  }
++  const float scale = canvas->image_scale();
++
++  // Some views paint icons on every frame, so keep rendered symbols.
++  using Key = std::tuple<std::string_view, int, float, SkColor>;
++  static base::NoDestructor<base::Lock> lock;
++  static base::NoDestructor<std::map<Key, SkBitmap>> cache;
++  const Key key(it->second, dip_size, scale, color);
++  SkBitmap bitmap;
++  {
++    base::AutoLock auto_lock(*lock);
++    auto found = cache->find(key);
++    if (found != cache->end()) {
++      bitmap = found->second;
++    }
++  }
++  if (bitmap.isNull()) {
++    bitmap = RenderSymbol(it->second, dip_size, scale, color);
++    if (bitmap.isNull()) {
++      MaybeLogUnmapped(icon.name);
++      return false;
++    }
++    bitmap.setImmutable();
++    base::AutoLock auto_lock(*lock);
++    if (cache->size() > 2000) {
++      cache->clear();
++    }
++    cache->emplace(key, bitmap);
++  }
++  canvas->DrawImageInt(ImageSkia::CreateFromBitmap(bitmap, scale), 0, 0);
++  return true;
++}
++
++}  // namespace gfx
+--- a/ui/gfx/paint_vector_icon.cc
++++ b/ui/gfx/paint_vector_icon.cc
+@@ -15,6 +15,7 @@
+ #include "base/memory/raw_span.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/trace_event/trace_event.h"
++#include "build/build_config.h"
+ #include "cc/paint/paint_canvas.h"
+ #include "cc/paint/paint_flags.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -28,6 +29,10 @@
+ #include "ui/gfx/vector_icon_types.h"
+ #include "ui/gfx/vector_icon_utils.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "ui/gfx/brow_sf_symbols_mac.h"
++#endif
++
+ namespace gfx {
+ 
+ namespace {
+@@ -465,6 +470,12 @@ void PaintVectorIcon(Canvas* canvas,
+   for (const auto& rep : icon.reps) {
+     CHECK(!rep.path.empty());
+   }
++#if BUILDFLAG(IS_MAC)
++  // brow: Apple's SF Symbols in place of Chromium's icons where one fits.
++  if (BrowPaintSFSymbol(canvas, icon, dip_size, color)) {
++    return;
++  }
++#endif
+   const int px_size = base::ClampCeil(canvas->image_scale() * dip_size);
+   const VectorIconRep* rep = GetRepForPxSize(icon, px_size);
+   PaintPath(canvas, rep->path, dip_size, color);
