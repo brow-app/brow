@@ -1,0 +1,293 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -101,7 +101,6 @@ class DownloadsCornerButton
+   base::RepeatingTimer pointer_timer_;
+   base::TimeTicks outside_since_;
+   raw_ptr<SidebarDownloadsView> list_ = nullptr;
+-  std::unique_ptr<views::BubbleDialogDelegate> drop_down_delegate_;
+   std::unique_ptr<views::Widget> drop_down_;
+   raw_ptr<SidebarDownloadsView> drop_down_list_ = nullptr;
+   std::unique_ptr<download::AllDownloadItemNotifier> download_notifier_;
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -18,11 +18,14 @@
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "third_party/skia/include/core/SkRRect.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+@@ -122,7 +125,6 @@ DownloadsCornerButton::~DownloadsCornerB
+   }
+   drop_down_list_ = nullptr;
+   drop_down_.reset();
+-  drop_down_delegate_.reset();
+ }
+ 
+ DownloadToolbarUIController* DownloadsCornerButton::GetController() {
+@@ -239,50 +241,148 @@ void DownloadsCornerButton::Collapse() {
+   if (list_) {
+     list_->SetExpanded(false);
+   }
+-  if (drop_down_) {
+-    drop_down_->Close();
++  if (drop_down_list_) {
++    // Folds back up into the toolbar, then goes.
++    drop_down_list_->SetExpanded(false);
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](base::WeakPtr<DownloadsCornerButton> self) {
++              if (self && self->drop_down_list_ &&
++                  !self->drop_down_list_->expanded()) {
++                self->drop_down_list_ = nullptr;
++                self->drop_down_.reset();
++              }
++            },
++            weak_factory_.GetWeakPtr()),
++        base::Milliseconds(300));
+   }
+ }
+ 
+ bool DownloadsCornerButton::ShowDropDown() {
+-  // Tabs on top: no sidebar to unfold into, so the same list drops down
+-  // from the button over the page, on glass.
+-  if (drop_down_) {
++  // Tabs on top: no sidebar to unfold into, so the same list hangs straight
++  // down from the toolbar over the page, in the bar's own colour, flush with
++  // its bottom edge (no card, no gap), and grows open like in the sidebar.
++  if (drop_down_ && drop_down_list_) {
++    drop_down_list_->SetExpanded(true);
+     return true;
+   }
+-  drop_down_delegate_ = std::make_unique<views::BubbleDialogDelegate>(
+-      this, views::BubbleBorder::TOP_RIGHT);
+-  drop_down_delegate_->SetButtons(
+-      static_cast<int>(ui::mojom::DialogButton::kNone));
+-  drop_down_delegate_->SetShowCloseButton(false);
+-  drop_down_delegate_->SetShowTitle(false);
+-  drop_down_delegate_->SetCanActivate(false);
+-  drop_down_delegate_->set_margins(gfx::Insets(6));
++  if (!GetWidget() || !parent()) {
++    return false;
++  }
++  constexpr int kWidth = 320;
++  constexpr int kFlare = 0;  // Straight sides: no shoulders.
++  constexpr int kSide = 6 + kFlare;
++  constexpr int kBottom = 8;
++  constexpr int kOverlap = 3;  // Covers the bar's bottom line.
+   auto list = std::make_unique<SidebarDownloadsView>(browser_);
++  // Measure it open, then start folded so it can grow.
+   list->SetExpanded(true, /*animate=*/false);
++  const int full_height =
++      list->GetPreferredSize({kWidth - 2 * kSide, {}}).height();
++  list->SetExpanded(false, /*animate=*/false);
+   drop_down_list_ = list.get();
+-  auto holder = std::make_unique<views::View>();
+-  holder->SetLayoutManager(std::make_unique<views::FillLayout>());
+-  holder->AddChildView(std::move(list));
+-  holder->SetPreferredSize(gfx::Size(
+-      320, drop_down_list_->GetPreferredSize({320, {}}).height()));
+-  drop_down_delegate_->SetContentsView(std::move(holder));
+-  drop_down_ = views::BubbleDialogDelegate::CreateBubble(
+-      drop_down_delegate_.get(),
+-      base::BindOnce(
+-          [](base::WeakPtr<DownloadsCornerButton> self,
+-             views::Widget::ClosedReason) {
+-            if (self) {
+-              self->drop_down_list_ = nullptr;
+-              // Deleted later: this runs inside the widget's own close.
+-              base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+-                  FROM_HERE, std::move(self->drop_down_));
+-              base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+-                  FROM_HERE, std::move(self->drop_down_delegate_));
+-            }
+-          },
+-          weak_factory_.GetWeakPtr()));
++
++  // Lays the list out at the top and paints the bar's colour behind it, down
++  // to its current height, with only the bottom corners rounded.
++  class Hanger : public views::View {
++   public:
++    Hanger(std::unique_ptr<SidebarDownloadsView> list, SkColor colour)
++        : colour_(colour) {
++      list_ = AddChildView(std::move(list));
++    }
++    void Layout(PassKey) override {
++      list_->SetBounds(kSide, kOverlap, width() - 2 * kSide,
++                       list_->GetPreferredSize({width() - 2 * kSide, {}})
++                           .height());
++    }
++    void ChildPreferredSizeChanged(views::View* child) override {
++      InvalidateLayout();
++      SchedulePaint();
++    }
++    void OnPaintBackground(gfx::Canvas* canvas) override {
++      const int height = list_->height();
++      if (height <= 0) {
++        return;
++      }
++      // Straight down out of the bar, only the bottom corners rounded.
++      constexpr SkScalar kRadius = 12;
++      const SkScalar left = 0;
++      const SkScalar right = width();
++      const SkScalar bottom = kOverlap + height + kBottom;
++      SkPathBuilder b;
++      b.moveTo(0, 0);
++      b.lineTo(width(), 0);
++      b.lineTo(right, bottom - kRadius);
++      b.quadTo(right, bottom, right - kRadius, bottom);
++      b.lineTo(left + kRadius, bottom);
++      b.quadTo(left, bottom, left, bottom - kRadius);
++      b.close();
++      const SkPath path = b.detach();
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(colour_);
++      canvas->DrawPath(path, flags);
++    }
++
++   private:
++    raw_ptr<SidebarDownloadsView> list_;
++    const SkColor colour_;
++  };
++
++  // Exactly the toolbar's own colour, from the toolbar itself, so the two
++  // read as one surface.
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
++  views::View* toolbar =
++      browser_view && browser_view->toolbar()
++          ? static_cast<views::View*>(browser_view->toolbar())
++          : parent();
++  // The toolbar itself is see-through: what shows is the window's glass with
++  // the page tint over it (80%) and a faint white sheen along the top 35% of
++  // the window (see liquid_glass_mac.mm). A separate window can't show the
++  // same glass (it would blur the page, not the desktop), so paint the
++  // colour that mix comes out as just under the toolbar.
++  const ui::ColorProvider* cp = toolbar->GetColorProvider();
++  const SkColor glass = cp->GetColor(ui::kColorSysBase);
++  SkColor colour = glass;
++  if (browser_view && browser_view->brow_bar_colour()) {
++    colour = color_utils::AlphaBlend(*browser_view->brow_bar_colour(), glass,
++                                     0.80f);
++  }
++  {
++    const gfx::Rect win = GetWidget()->GetWindowBoundsInScreen();
++    const float y = toolbar->GetBoundsInScreen().bottom() - win.y();
++    const float reach = 0.35f * win.height();
++    if (reach > 0 && y < reach) {
++      colour = color_utils::AlphaBlend(SK_ColorWHITE, colour,
++                                       // Tuned by eye against the bar.
++                                       0.042f * (1.0f - y / reach));
++    }
++  }
++  // Right edge lined up with the button's; the top tucks over the toolbar's
++  // bottom edge and the separator line under it.
++  const gfx::Rect button = GetBoundsInScreen();
++  const gfx::Rect bar = toolbar->GetBoundsInScreen();
++  const gfx::Rect window = GetWidget()->GetWindowBoundsInScreen();
++  const int x =
++      std::max(window.x() - kFlare, button.right() + kSide - kWidth);
++  views::Widget::InitParams params(
++      views::Widget::InitParams::CLIENT_OWNS_WIDGET,
++      views::Widget::InitParams::TYPE_POPUP);
++  params.parent = GetWidget()->GetNativeView();
++  params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
++  params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
++  params.activatable = views::Widget::InitParams::Activatable::kNo;
++  params.accept_events = true;
++  params.bounds =
++      gfx::Rect(x, bar.bottom() + 1 - kOverlap, kWidth,
++                full_height + kBottom + kOverlap);
++  params.name = "BrowDownloadsDropDown";
++  drop_down_ = std::make_unique<views::Widget>(std::move(params));
++  drop_down_->SetContentsView(
++      std::make_unique<Hanger>(std::move(list), colour));
+   drop_down_->ShowInactive();
++  drop_down_list_->SetExpanded(true);  // Grows down out of the bar.
+   return true;
+ }
+ 
+@@ -527,15 +627,36 @@ void DownloadsCornerButton::PaintButtonC
+     PaintPreview(canvas);
+     return;
+   }
+-  views::ImageButton::PaintButtonContents(canvas);
+   if (!downloading_) {
++    views::ImageButton::PaintButtonContents(canvas);
+     return;
+   }
+-  // A thin ring around the box, filled clockwise from the top in the
+-  // system accent colour, like a download in Finder or Safari.
++  // While downloading the box shrinks so it sits well inside the ring with
++  // a clear gap, however small the toolbar squeezes the button.
+   const gfx::RectF bounds(GetLocalBounds());
+-  const float stroke = 2.0f;
+-  const float radius = std::min(bounds.width(), bounds.height()) / 2 - stroke;
++  const float stroke = 1.75f;
++  float radius =
++      std::min(bounds.width(), bounds.height()) / 2 - stroke - 1.0f;
++  {
++    gfx::ScopedCanvas scoped(canvas);
++    // Box half-diagonal ~0.7 x its side; keep it ~5 pt inside the ring.
++    const float box = std::min<float>(kIconSize, (radius - 5.0f) * 1.414f);
++    const float scale = box / kIconSize;
++    canvas->Translate(gfx::Vector2d(bounds.CenterPoint().x(),
++                                    bounds.CenterPoint().y()));
++    canvas->sk_canvas()->scale(scale, scale);
++    canvas->Translate(gfx::Vector2d(-bounds.CenterPoint().x(),
++                                    -bounds.CenterPoint().y()));
++    views::ImageButton::PaintButtonContents(canvas);
++  }
++  // A thin ring hugging the box, filled clockwise from the top in the
++  // system accent colour, like a download in Finder or Safari. (The symbol
++  // is drawn at ~3/4 of its box, so a ring a little over half the box's
++  // size clears it.)
++  {
++    const float box = std::min<float>(kIconSize, (radius - 5.0f) * 1.414f);
++    radius = box * 0.5f + 3.0f;
++  }
+   const SkRect ring = SkRect::MakeXYWH(bounds.CenterPoint().x() - radius,
+                                        bounds.CenterPoint().y() - radius,
+                                        radius * 2, radius * 2);
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2017,6 +2017,10 @@ void BrowserView::UpdateBrowPageTint() {
+     }
+   }
+   browser_widget()->browser_native_widget()->SetBrowPageTint(tint);
++  brow_bar_colour_ =
++      tint ? std::optional<SkColor>(
++                 color_utils::AlphaBlend(tint->top, tint->bottom, 0.5f))
++           : std::nullopt;
+   // Only when it changes: switching re-runs OnThemeChanged (and this).
+   if (GetWidget()->color_mode_override() != mode) {
+     GetWidget()->SetColorModeOverride(mode);
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -965,6 +965,9 @@ class BrowserView : public BrowserWindow
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
++  // brow: the colour the bars take from the page (the middle of the window's
++  // wash), for things that hang off them; nullopt = plain glass.
++  std::optional<SkColor> brow_bar_colour() const { return brow_bar_colour_; }
+   void UpdateBrowTrafficLights();
+   // brow: puts the archive/downloads button in the sidebar or the toolbar.
+   void UpdateBrowCornerPlacement();
+@@ -1493,6 +1496,7 @@ class BrowserView : public BrowserWindow
+ 
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
++  std::optional<SkColor> brow_bar_colour_;
+ #endif
+ 
+   mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
