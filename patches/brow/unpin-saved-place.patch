@@ -1,0 +1,154 @@
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -4,11 +4,13 @@
+ 
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ 
++#include <algorithm>
+ #include <set>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/location.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -54,6 +56,12 @@ class StuckTabData : public content::Web
+  public:
+   ~StuckTabData() override = default;
+ 
++  // Saved tabs: where the tab was before it was pinned. The tab that was
++  // right below it, and (if that one is gone or moved) its place among the
++  // unpinned saved tabs. -1 = unknown.
++  base::WeakPtr<tabs::TabInterface> next;
++  int spot = -1;
++
+  private:
+   explicit StuckTabData(content::WebContents* contents)
+       : content::WebContentsUserData<StuckTabData>(*contents) {}
+@@ -281,6 +289,10 @@ std::map<std::string, std::string> GetSa
+   }
+   if (IsStuck(contents)) {
+     data[kStuckTabKey] = "1";
++    const StuckTabData* const stuck = StuckTabData::FromWebContents(contents);
++    if (stuck->spot >= 0) {
++      data[kStuckSpotKey] = base::NumberToString(stuck->spot);
++    }
+   }
+   return data;
+ }
+@@ -298,6 +310,17 @@ void SetStuckTab(tabs::TabInterface* tab
+   if (!model || stuck == IsStuckTab(tab)) {
+     return;
+   }
++  // Saved tabs: unpinning puts the tab back where it was (read before the
++  // flag, which holds the memory, goes away).
++  base::WeakPtr<tabs::TabInterface> remembered_next;
++  int remembered_spot = -1;
++  if (!stuck) {
++    if (const StuckTabData* data =
++            StuckTabData::FromWebContents(tab->GetContents())) {
++      remembered_next = data->next;
++      remembered_spot = data->spot;
++    }
++  }
+   SetStuckFlag(tab->GetContents(), stuck);
+   model->NotifyTabChanged(tab, TabChangeType::kAll);
+   // Its section: the saved tabs or the session tabs.
+@@ -308,12 +331,71 @@ void SetStuckTab(tabs::TabInterface* tab
+   const int end = saved ? saved_end : model->count();
+   const int from = model->GetIndexOfTab(tab);
+   if (stuck) {
++    if (saved) {
++      // Remember the place: the tab below it, and its place among the
++      // unpinned saved tabs.
++      StuckTabData* const data =
++          StuckTabData::FromWebContents(tab->GetContents());
++      int spot = 0;
++      for (int index = begin; index < from; ++index) {
++        if (!IsStuckTab(model->GetTabAtIndex(index))) {
++          ++spot;
++        }
++      }
++      data->spot = spot;
++      if (from + 1 < end) {
++        data->next = model->GetTabAtIndex(from + 1)->GetWeakPtr();
++      }
++      PersistMarks(tab->GetContents()->GetWeakPtr());
++    }
+     // Newest pin on top.
+     if (from != begin) {
+       model->MoveWebContentsAt(from, begin, /*select_after_move=*/false);
+     }
+     return;
+   }
++  if (saved && (remembered_next || remembered_spot >= 0)) {
++    // Back above the tab that was below it, if that one is still an unpinned
++    // saved tab here; else at its old place among the unpinned saved tabs.
++    std::vector<tabs::TabInterface*> others;
++    for (int index = begin; index < end; ++index) {
++      tabs::TabInterface* other = model->GetTabAtIndex(index);
++      if (other != tab && !IsStuckTab(other)) {
++        others.push_back(other);
++      }
++    }
++    tabs::TabInterface* anchor = nullptr;
++    if (remembered_next &&
++        std::ranges::contains(others, remembered_next.get())) {
++      anchor = remembered_next.get();
++    } else if (remembered_spot >= 0 &&
++               remembered_spot < static_cast<int>(others.size())) {
++      anchor = others[remembered_spot];
++    } else if (remembered_spot < 0 && !others.empty()) {
++      anchor = others.front();
++    }
++    // Never between the tabs of a group or a split: go past them.
++    auto inside_block = [&](tabs::TabInterface* t) {
++      const int i = model->GetIndexOfTab(t);
++      tabs::TabInterface* prev = i > 0 ? model->GetTabAtIndex(i - 1) : nullptr;
++      return prev && prev != tab &&
++             ((t->GetGroup() && prev->GetGroup() == t->GetGroup()) ||
++              (t->GetSplit() && prev->GetSplit() == t->GetSplit()));
++    };
++    while (anchor && inside_block(anchor)) {
++      auto it = std::ranges::find(others, anchor);
++      anchor = (it + 1 != others.end()) ? *(it + 1) : nullptr;
++    }
++    int target = end - 1;  // No tab after it: back at the bottom.
++    if (anchor) {
++      const int at = model->GetIndexOfTab(anchor);
++      target = at > from ? at - 1 : at;
++    }
++    if (from != target) {
++      model->MoveWebContentsAt(from, target, /*select_after_move=*/false);
++    }
++    return;
++  }
+   // Unpinned: just below the section's other pinned tabs.
+   int target = begin;
+   for (int index = begin; index < end; ++index) {
+@@ -337,6 +419,11 @@ void StashRestoredSavedState(
+   it = extra_data.find(kStuckTabKey);
+   if (it != extra_data.end() && it->second == "1") {
+     StuckTabData::CreateForWebContents(contents);
++    it = extra_data.find(kStuckSpotKey);
++    int spot = -1;
++    if (it != extra_data.end() && base::StringToInt(it->second, &spot)) {
++      StuckTabData::FromWebContents(contents)->spot = spot;
++    }
+   }
+ }
+ 
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -57,6 +57,9 @@ void SetSavedTabAfterDrop(tabs::TabInter
+ // Tabs pinned in their row (the pin left of ×): kept at the top of their
+ // own section, saved or session. Not Chromium's pinned tabs (the top grid).
+ inline constexpr char kStuckTabKey[] = "brow.top";
++// A pinned saved tab's old place among the unpinned saved tabs (0 = first),
++// where unpinning puts it back.
++inline constexpr char kStuckSpotKey[] = "brow.top.at";
+ bool IsStuckTab(const tabs::TabInterface* tab);
+ void SetStuckTab(tabs::TabInterface* tab, bool stuck);
+ 
