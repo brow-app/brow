@@ -1,0 +1,164 @@
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_horizontal_layout.h"
++#include "chrome/browser/ui/views/tabs/vertical/vertical_new_tab_button.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.h"
+ #include "components/tabs/public/tab_group.h"
+ #include "content/public/browser/navigation_controller.h"
+@@ -241,6 +242,53 @@ bool UnpinnedTabContainerView::IsBrowSav
+   return views::IsViewClass<TabGroupView>(child);
+ }
+ 
++bool UnpinnedTabContainerView::IsBrowStuckChild(const views::View* child) {
++  if (const auto* tab_view = views::AsViewClass<TabView>(child)) {
++    return brow::IsStuckTab(tab_view->GetTabInterface());
++  }
++  return false;
++}
++
++bool UnpinnedTabContainerView::IsBrowListMode() const {
++#if BUILDFLAG(IS_MAC)
++  return orientation_ == TabStripOrientation::kVertical && collection_node_ &&
++         collection_node_->GetController() &&
++         GetTabStripCollapseState() ==
++             tabs::VerticalTabStripCollapseState::kExpanded;
++#else
++  return false;
++#endif
++}
++
++views::View* UnpinnedTabContainerView::BrowNewTabRow() {
++  if (!brow_new_tab_ && !brow_new_tab_posted_ && GetWidget() &&
++      collection_node_ && collection_node_->GetController() &&
++      collection_node_->GetController()->GetBrowserWindowInterface()) {
++    // Not in the middle of a layout: add it right after.
++    brow_new_tab_posted_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](base::WeakPtr<UnpinnedTabContainerView> weak) {
++              if (!weak || weak->brow_new_tab_ || !weak->collection_node_ ||
++                  !weak->collection_node_->GetController()) {
++                return;
++              }
++              BrowserWindowInterface* const browser =
++                  weak->collection_node_->GetController()
++                      ->GetBrowserWindowInterface();
++              if (!browser) {
++                return;
++              }
++              weak->brow_new_tab_ = weak->AddChildView(
++                  std::make_unique<VerticalNewTabButton>(browser));
++              weak->InvalidateLayout();
++            },
++            brow_weak_factory_.GetWeakPtr()));
++  }
++  return brow_new_tab_.get();
++}
++
+ int UnpinnedTabContainerView::BrowUpdateHeader() {
+ #if BUILDFLAG(IS_MAC)
+   if (orientation_ != TabStripOrientation::kVertical || !collection_node_ ||
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -152,6 +152,14 @@ class UnpinnedTabContainerView
+   // brow (vertical tabs): the space's name above the saved tabs and a line
+   // between them and the session tabs. Set by the vertical layout.
+   static bool IsBrowSavedChild(const views::View* child);
++  // Tabs pinned to the top of the session section (hover pin).
++  static bool IsBrowStuckChild(const views::View* child);
++  // Saved tabs, a line, then New Tab and the session tabs (Mac, sidebar
++  // expanded).
++  bool IsBrowListMode() const;
++  // The New Tab row under the line (made on first use, once in a widget).
++  views::View* BrowNewTabRow();
++  raw_ptr<views::View> brow_new_tab_ = nullptr;
+   // Returns the header height (0: no header).
+   int BrowUpdateHeader();
+   void BrowSetDividerY(int y);
+@@ -161,6 +169,7 @@ class UnpinnedTabContainerView
+   int brow_divider_y_ = -1;
+   std::optional<bool> brow_drop_saved_;
+   base::CallbackListSubscription brow_space_subscription_;
++  bool brow_new_tab_posted_ = false;
+   base::WeakPtrFactory<UnpinnedTabContainerView> brow_weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -89,8 +89,13 @@ UnpinnedTabContainerViewVerticalLayout::
+   const int brow_header =
+       focused_group_id.has_value() ? 0 : host.BrowUpdateHeader();
+   constexpr int kBrowDividerGap = 17;
+-  bool brow_divider_done = brow_header == 0;
++  const bool brow_list =
++      !focused_group_id.has_value() && host.IsBrowListMode();
++  bool brow_divider_done = !brow_list;
+   int brow_divider_y = -1;
++  // New Tab sits under the line, after the session tabs pinned to the top.
++  views::View* const brow_new_tab = host.BrowNewTabRow();
++  bool brow_new_tab_done = !brow_list || !brow_new_tab;
+   height = brow_header;
+   auto collapse_state = UnpinnedTabContainerView().GetTabStripCollapseState();
+ 
+@@ -146,6 +151,15 @@ UnpinnedTabContainerViewVerticalLayout::
+       height += kBrowDividerGap;
+       brow_divider_done = true;
+     }
++    if (brow_divider_done && !brow_new_tab_done && !drag_data &&
++        !UnpinnedTabContainerView::IsBrowSavedChild(child) &&
++        !UnpinnedTabContainerView::IsBrowStuckChild(child)) {
++      const gfx::Rect row(horizontal_padding, height, bounds.width(),
++                          GetLayoutConstant(LayoutConstant::kVerticalTabHeight));
++      layouts.child_layouts.emplace_back(brow_new_tab, true, row);
++      height += row.height() + kTabVerticalPadding;
++      brow_new_tab_done = true;
++    }
+     bounds.set_y(drag_data ? drag_data->offset.y() : height);
+     layouts.child_layouts.emplace_back(child, true, bounds);
+     height += bounds.height() + kTabVerticalPadding;
+@@ -156,6 +170,19 @@ UnpinnedTabContainerViewVerticalLayout::
+     brow_divider_y = height + (kBrowDividerGap - kTabVerticalPadding) / 2;
+     height += kBrowDividerGap;
+   }
++  if (!brow_new_tab_done) {
++    const int row_width =
++        size_bounds.width().is_bounded()
++            ? size_bounds.width().value() - 2 * horizontal_padding
++            : brow_new_tab->GetPreferredSize().width();
++    const gfx::Rect row(horizontal_padding, height, row_width,
++                        GetLayoutConstant(LayoutConstant::kVerticalTabHeight));
++    layouts.child_layouts.emplace_back(brow_new_tab, true, row);
++    height += row.height() + kTabVerticalPadding;
++    width = std::max(width, row.right());
++  } else if (brow_new_tab && !brow_list) {
++    layouts.child_layouts.emplace_back(brow_new_tab, false, gfx::Rect());
++  }
+   if (!focused_group_id.has_value()) {
+     host.BrowSetDividerY(brow_divider_y);
+   }
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h"
+ 
+ #include "base/functional/bind.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -88,6 +89,11 @@ void VerticalTabStripBottomContainer::Up
+   SetCrossAxisAlignment(collapsed ? views::LayoutAlignment::kStretch
+                                   : views::LayoutAlignment::kStart);
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: New Tab lives in the tab list under the line; this one only shows
++  // while the sidebar is collapsed to icons.
++  new_tab_button_->SetVisible(collapsed);
++#endif
+   new_tab_button_->SetProperty(
+       views::kFlexBehaviorKey,
+       views::FlexSpecification(
