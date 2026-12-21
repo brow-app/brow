@@ -1,0 +1,119 @@
+--- a/chrome/browser/ui/views/brow/native_profile_menu.cc
++++ b/chrome/browser/ui/views/brow/native_profile_menu.cc
+@@ -4,11 +4,15 @@
+ 
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ 
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/avatar_menu.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/profiles/profile_window.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/profiles/profile_picker.h"
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+ #include "ui/base/models/image_model.h"
+@@ -18,6 +22,8 @@
+ 
+ namespace brow {
+ 
++SpaceProfileHook g_space_profile_hook = nullptr;
++
+ namespace {
+ 
+ enum Command {
+@@ -87,10 +93,30 @@ bool NativeProfileMenu::IsCommandIdCheck
+ void NativeProfileMenu::ExecuteCommand(int command_id, int event_flags) {
+   if (command_id >= kFirstProfile) {
+     const size_t index = static_cast<size_t>(command_id - kFirstProfile);
+-    if (index < avatar_menu_->GetNumberOfItems() &&
+-        !IsCommandIdChecked(command_id)) {
+-      avatar_menu_->SwitchToProfile(index, /*always_create=*/false);
++    if (index >= avatar_menu_->GetNumberOfItems() ||
++        IsCommandIdChecked(command_id)) {
++      return;
++    }
++    // brow: a profile is only logins and cookies; tabs belong to spaces. So
++    // picking a profile gives this window's space that profile (its tabs
++    // move over) instead of opening the profile's own windows and tabs.
++    if (browser_ && g_space_profile_hook) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](base::WeakPtr<BrowserWindowInterface> browser,
++                 base::FilePath profile_dir) {
++                if (!browser ||
++                    !g_space_profile_hook(browser.get(), profile_dir)) {
++                  profiles::SwitchToProfile(profile_dir,
++                                            /*always_create=*/false);
++                }
++              },
++              browser_->GetWeakPtr(),
++              avatar_menu_->GetItemAt(index).profile_path));
++      return;
+     }
++    avatar_menu_->SwitchToProfile(index, /*always_create=*/false);
+     return;
+   }
+   switch (command_id) {
+--- a/chrome/browser/ui/views/brow/native_profile_menu.h
++++ b/chrome/browser/ui/views/brow/native_profile_menu.h
+@@ -7,6 +7,8 @@
+ 
+ #include <memory>
+ 
++#include "base/files/file_path.h"
++
+ #include "base/memory/raw_ptr.h"
+ #include "ui/menus/simple_menu_model.h"
+ 
+@@ -24,6 +26,12 @@ namespace brow {
+ // panel: every profile with its picture (a check on the current one), then
+ // Edit Profile, Add Profile, Manage Profiles and Open Guest Window. It uses
+ // the same profile list as the menu bar's Profiles menu.
++// brow: set by the spaces code. Gives `browser`'s space the profile at
++// `profile_dir`; returns false if the window has no space.
++using SpaceProfileHook = bool (*)(BrowserWindowInterface* browser,
++                                  const base::FilePath& profile_dir);
++extern SpaceProfileHook g_space_profile_hook;
++
+ class NativeProfileMenu : public ui::SimpleMenuModel::Delegate {
+  public:
+   explicit NativeProfileMenu(BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "content/public/browser/web_contents.h"
+@@ -87,7 +88,22 @@ SpacesController* SpacesController::Get(
+   return instance.get();
+ }
+ 
+-SpacesController::SpacesController() = default;
++namespace {
++bool SetProfileOfWindowSpace(BrowserWindowInterface* browser,
++                             const base::FilePath& profile_dir) {
++  SpacesController* controller = SpacesController::Get();
++  const std::string id = controller->GetSpaceOf(browser);
++  if (id.empty()) {
++    return false;
++  }
++  controller->SetSpaceProfile(browser, id, profile_dir);
++  return true;
++}
++}  // namespace
++
++SpacesController::SpacesController() {
++  g_space_profile_hook = &SetProfileOfWindowSpace;
++}
+ SpacesController::~SpacesController() = default;
+ 
+ std::vector<Space> SpacesController::GetSpaces() const {
