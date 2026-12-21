@@ -1,0 +1,751 @@
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -21,6 +21,9 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
++#include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/dragging/drag_session_data.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_target.h"
+ #include "content/public/browser/navigation_controller.h"
+@@ -776,11 +779,74 @@ void DraggedTabsContainer::HandleTabDrag
+   TabDragHandler& drag_handler = GetDragHandler();
+   const views::ProposedLayout& drag_layout = GetLayoutForDrag();
+ #if BUILDFLAG(IS_MAC)
+-  // brow: a tab held over the middle of another tab (vertical list) is about
+-  // to be dropped onto it to make a split: don't shuffle the list meanwhile.
+-  if (drag_axes_ != DragAxes::kHorizontalOnly) {
++  // brow: in the sidebar list, a tab held over the middle of another tab (or
++  // a split) is about to be dropped onto it: the list holds still and the tab
++  // gets an outline. Elsewhere the list makes room only once the dragged tab
++  // has passed a tab's middle (Chromium makes room at the tab's edge, so the
++  // middle could never be reached).
++  if (drag_axes_ == DragAxes::kVerticalOnly) {
+     const TabCollectionNode* merge = nullptr;
++    gfx::Rect merge_bounds;
++    const TabCollectionNode* before = nullptr;
+     const int center_y = dragged_tab_bounds.CenterPoint().y();
++    const int pointer_x = point_in_container.x();
++    const gfx::Point pointer = point_in_container;
++    auto* const list = views::AsViewClass<UnpinnedTabContainerView>(
++        base::to_address(host_view_));
++    // A strip tab being dragged: inside its own card it reorders among the
++    // strip's tabs; dropped outside the card it leaves the strip.
++    std::string dragged_film;
++    std::optional<gfx::Rect> own_block;
++    tabs::TabInterface* dragged_tab = nullptr;
++    int dragged_count = 0;
++    for (const auto& child_layout : drag_layout.child_layouts) {
++      if (drag_handler.IsViewDragging(*child_layout.child_view)) {
++        ++dragged_count;
++        if (const auto* tab_view =
++                views::AsViewClass<TabView>(child_layout.child_view.get())) {
++          dragged_tab = const_cast<tabs::TabInterface*>(
++              tab_view->GetTabInterface());
++        }
++        dragged_film =
++            UnpinnedTabContainerView::BrowFilmIdOf(child_layout.child_view);
++      }
++    }
++    if (dragged_count != 1) {
++      dragged_tab = nullptr;
++    }
++    const bool dragged_is_member = !dragged_film.empty();
++    if (list && dragged_tab && dragged_is_member) {
++      list->BrowRememberDragFilm(
++          dragged_film, brow::GetFilmWidth(dragged_tab->GetContents()));
++    } else if (list && dragged_tab && dragged_film.empty()) {
++      // Off its strip's card earlier in this drag: still knows its strip.
++      dragged_film = list->brow_drag_film();
++    }
++    if (!dragged_film.empty() && list) {
++      for (const auto& child_layout : drag_layout.child_layouts) {
++        if (!drag_handler.IsViewDragging(*child_layout.child_view) &&
++            UnpinnedTabContainerView::BrowFilmIdOf(child_layout.child_view) ==
++                dragged_film) {
++          own_block = list->BrowFilmBlockAt(child_layout.bounds.CenterPoint());
++          if (own_block) {
++            break;
++          }
++        }
++      }
++    }
++    const bool in_own_block = own_block && own_block->Contains(pointer);
++    // A strip tab leaves its strip the moment the pointer is off the card,
++    // and rejoins if it comes back, so the drop itself changes nothing.
++    if (dragged_tab && own_block) {
++      if (dragged_is_member && !in_own_block) {
++        brow::SetFilmDuringDrag(dragged_tab, std::string(), 0);
++        host_view_->InvalidateLayout();
++      } else if (!dragged_is_member && in_own_block) {
++        brow::SetFilmDuringDrag(dragged_tab, dragged_film,
++                                list->brow_drag_film_width());
++        host_view_->InvalidateLayout();
++      }
++    }
+     for (const auto& child_layout : drag_layout.child_layouts) {
+       if (!child_layout.visible ||
+           drag_handler.IsViewDragging(*child_layout.child_view)) {
+@@ -788,20 +854,73 @@ void DraggedTabsContainer::HandleTabDrag
+       }
+       const TabCollectionNode* node =
+           GetCollectionNodeFromView(*child_layout.child_view);
+-      if (!node || node->type() != TabCollectionNode::Type::TAB) {
++      if (!node) {
+         continue;
+       }
+       const gfx::Rect& b = child_layout.bounds;
+-      if (center_y >= b.y() + b.height() / 4 &&
+-          center_y <= b.bottom() - b.height() / 4) {
++      if (in_own_block) {
++        if (own_block->Contains(b.CenterPoint())) {
++          // Reading order: before the first cell after the pointer.
++          const bool same_line =
++              pointer.y() >= b.y() && pointer.y() <= b.bottom();
++          if (!before && ((same_line && pointer.x() < b.CenterPoint().x()) ||
++                          b.y() > pointer.y())) {
++            before = node;
++          }
++        } else if (!before && b.y() >= own_block->bottom()) {
++          // Past every cell: right after the card.
++          before = node;
++        }
++        continue;
++      }
++      // A film strip's card is one target: anywhere over it adds the tab to
++      // the strip, and the list never puts a tab in between its tabs.
++      if (const std::optional<gfx::Rect> block =
++              list ? list->BrowFilmBlockAt(b.CenterPoint()) : std::nullopt) {
++        // (Its own strip's card is handled above: rejoin, not merge.)
++        if (!merge && center_y >= block->y() && center_y <= block->bottom() &&
++            UnpinnedTabContainerView::BrowFilmIdOf(child_layout.child_view) !=
++                dragged_film) {
++          merge = node;
++          merge_bounds = *block;
++        }
++        if (!before && block->CenterPoint().y() > center_y) {
++          before = node;
++        }
++        continue;
++      }
++      const bool mergeable = node->type() == TabCollectionNode::Type::TAB ||
++                             node->type() == TabCollectionNode::Type::SPLIT;
++      if (!merge && mergeable && center_y >= b.y() + b.height() / 4 &&
++          center_y <= b.bottom() - b.height() / 4 && pointer_x >= b.x() &&
++          pointer_x <= b.right()) {
+         merge = node;
+-        break;
++        merge_bounds = b;
+       }
++      if (!before && b.CenterPoint().y() > center_y) {
++        before = node;
++      }
++    }
++    if (merge && !drag_handler.SetBrowMergeTarget(merge)) {
++      merge = nullptr;
++    }
++    if (!merge) {
++      drag_handler.SetBrowMergeTarget(nullptr);
++    }
++    if (list) {
++      list->BrowSetMergeBounds(merge ? std::optional<gfx::Rect>(merge_bounds)
++                                     : std::nullopt);
+     }
+-    drag_handler.SetBrowMergeTarget(merge);
+     if (merge) {
+       return;
+     }
++    if (drag_handler.HandleDraggedTabsIntoPosition(*collection_node_,
++                                                   before)) {
++      host_view_->InvalidateLayout();
++    } else if (!before) {
++      host_view_->InvalidateLayout();
++    }
++    return;
+   }
+ #endif
+   const auto* target = GetTargetForTabDrag(drag_layout, dragged_tab_bounds);
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ 
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ #include "ui/display/screen.h"
+@@ -836,23 +837,42 @@ void TabDragHandler::DestroyDragControll
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
+-void TabDragHandler::SetBrowMergeTarget(const TabCollectionNode* node) {
++bool TabDragHandler::SetBrowMergeTarget(const TabCollectionNode* node) {
++  // A split row: drop onto its first tab (the dragged tab joins the split,
++  // which turns it into a film strip).
++  if (node && node->type() == TabCollectionNode::Type::SPLIT) {
++    node = node->children().empty() ? nullptr : node->children()[0].get();
++  }
+   const tabs::TabInterface* tab =
+-      node ? std::get<tabs::ConstDanglingUntriagedTabInterface>(
+-                 node->GetNodeData())
+-           : nullptr;
+-  // Only one plain tab onto another plain tab.
+-  if (tab && (tab->IsSplit() || !drag_controller_ ||
+-              drag_controller_->GetSessionData().tab_drag_data_.size() != 1)) {
+-    tab = nullptr;
++      node && node->type() == TabCollectionNode::Type::TAB
++          ? std::get<tabs::ConstDanglingUntriagedTabInterface>(
++                node->GetNodeData())
++          : nullptr;
++  // Only one plain tab (not split, not in a film), and not onto itself.
++  const DragSessionData* session =
++      drag_controller_ ? &drag_controller_->GetSessionData() : nullptr;
++  content::WebContents* const dragged =
++      session && session->tab_drag_data_.size() == 1
++          ? session->tab_drag_data_[0].contents.get()
++          : nullptr;
++  tabs::TabInterface* const dragged_tab =
++      dragged ? tabs::TabInterface::MaybeGetFromContents(dragged) : nullptr;
++  if (!tab || !dragged_tab || dragged_tab == tab || dragged_tab->IsSplit() ||
++      dragged_tab->IsPinned() ||
++      !brow::GetFilmId(dragged_tab->GetContents()).empty() ||
++      tab->IsPinned()) {
++    brow_merge_target_ = nullptr;
++    return false;
+   }
+   brow_merge_target_ = tab;
++  return true;
+ }
+ #endif
+ 
+ void TabDragHandler::StartedDragging(const std::vector<views::View*>& views) {
+ #if BUILDFLAG(IS_MAC)
+   brow_merge_target_ = nullptr;
++  brow::SetFilmTabDragging(true);
+   if (brow_drag_split_) {
+     // A split tab dragged in the sidebar comes out of its split.
+     const split_tabs::SplitTabId split_id = *brow_drag_split_;
+@@ -951,6 +971,9 @@ void TabDragHandler::StartedDragging(con
+ }
+ 
+ void TabDragHandler::DraggedTabsDetached() {
++#if BUILDFLAG(IS_MAC)
++  brow::SetFilmTabDragging(false);
++#endif
+   expand_on_hover_lock_.reset();
+   scroll_synchronizers_.clear();
+   detached_drag_range_ = gfx::Range();
+@@ -960,6 +983,21 @@ void TabDragHandler::StoppedDragging() {
+   expand_on_hover_lock_.reset();
+   scroll_synchronizers_.clear();
+ #if BUILDFLAG(IS_MAC)
++  // The drag is over: a tab off its strip's card has already left it.
++  {
++    auto* tab_strip_view = views::AsViewClass<TabStripView>(
++        tab_strip_region_view_->GetTabStripView());
++    views::ScrollView* scroll =
++        tab_strip_view ? tab_strip_view->unpinned_tabs_scroll_view() : nullptr;
++    if (auto* list = scroll ? views::AsViewClass<UnpinnedTabContainerView>(
++                                  scroll->contents())
++                            : nullptr) {
++      list->BrowForgetDragFilm();
++    }
++  }
++  // Films are tidied once the drop has landed (posted below the merge).
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&brow::SetFilmTabDragging, false));
+   // Dropped onto another tab: the two become a split.
+   if (brow_merge_target_ && drag_controller_ &&
+       drag_controller_->GetSessionData().tab_drag_data_.size() == 1 &&
+@@ -984,11 +1022,20 @@ void TabDragHandler::StoppedDragging() {
+               if (target_index == TabStripModel::kNoTab ||
+                   dragged_index == TabStripModel::kNoTab ||
+                   target_index == dragged_index ||
+-                  model.GetSplitForTab(target_index) ||
+                   model.GetSplitForTab(dragged_index)) {
+                 return;
+               }
+               model.ActivateTabAt(target_index);
++              // Onto a split or a film strip: the tab joins it (a split
++              // becomes a film strip).
++              tabs::TabInterface* const target_tab =
++                  model.GetTabAtIndex(target_index);
++              if (target_tab->IsSplit() ||
++                  !brow::GetFilmId(target_tab->GetContents()).empty()) {
++                brow::AddTabToActiveSplit(&model,
++                                          model.GetTabAtIndex(dragged_index));
++                return;
++              }
+               model.AddToNewSplit({target_index, dragged_index},
+                                   split_tabs::SplitTabVisualData(),
+                                   split_tabs::SplitTabCreatedSource::
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -156,7 +156,8 @@ class TabDragHandler : public TabDragCon
+   void DestroyDragController() override;
+ #if BUILDFLAG(IS_MAC)
+   // brow: the tab the dragged tab is held over (dropping makes a split).
+-  void SetBrowMergeTarget(const TabCollectionNode* node);
++  // False if the dragged tabs can't be dropped onto `node`.
++  bool SetBrowMergeTarget(const TabCollectionNode* node);
+ #endif
+   void StartedDragging(const std::vector<views::View*>& views) override;
+   void PrepareForDetachedWindowDrag(TabDragContext* source_context,
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -20,6 +20,10 @@
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "cc/paint/paint_flags.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/views/controls/label.h"
+@@ -60,6 +64,122 @@
+ #include "ui/views/view_targeter_delegate.h"
+ #include "ui/views/view_utils.h"
+ 
++// brow: cards move on the same 200 ms ease as the tabs inside them (they
++// snapped while the tabs slid), and the drop outline fades in and out.
++class UnpinnedTabContainerView::BrowCardMotion : public gfx::AnimationDelegate {
++ public:
++  explicit BrowCardMotion(views::View* host)
++      : host_(host), cards_(this), ring_(this) {
++    cards_.SetSlideDuration(
++        gfx::Animation::RichAnimationDuration(base::Milliseconds(200)));
++    cards_.SetTweenType(gfx::Tween::EASE_IN_OUT);
++    ring_.SetSlideDuration(
++        gfx::Animation::RichAnimationDuration(base::Milliseconds(140)));
++    ring_.SetTweenType(gfx::Tween::EASE_OUT);
++  }
++
++  struct Card {
++    gfx::Rect bounds;
++    double alpha = 1;
++  };
++
++  // Cards as they are drawn right now: moving ones glide, new ones fade in,
++  // gone ones (e.g. a strip that became a plain split) fade out.
++  std::vector<Card> Cards() const {
++    std::vector<Card> now;
++    const bool moving = cards_.is_animating();
++    const double value = moving ? cards_.GetCurrentValue() : 1;
++    for (size_t i = 0; i < to_.size(); ++i) {
++      if (!moving) {
++        now.push_back({to_[i], 1});
++      } else if (from_[i]) {
++        now.push_back(
++            {gfx::Tween::RectValueBetween(value, *from_[i], to_[i]), 1});
++      } else {
++        now.push_back({to_[i], value});
++      }
++    }
++    if (moving) {
++      for (const gfx::Rect& ghost : ghosts_) {
++        now.push_back({ghost, 1 - value});
++      }
++    }
++    return now;
++  }
++
++  void SetCards(std::vector<gfx::Rect> cards, bool animate) {
++    std::vector<Card> now = Cards();
++    from_.assign(cards.size(), std::nullopt);
++    ghosts_.clear();
++    if (animate) {
++      // Each new card grows out of the old card it overlaps most.
++      std::vector<bool> used(now.size(), false);
++      for (size_t i = 0; i < cards.size(); ++i) {
++        int best = -1;
++        int best_area = 0;
++        for (size_t j = 0; j < now.size(); ++j) {
++          gfx::Rect overlap = gfx::IntersectRects(cards[i], now[j].bounds);
++          // Vertical overlap is what counts (cards span the full width).
++          const int area = overlap.height();
++          if (!used[j] && now[j].alpha > 0.5 && area > best_area) {
++            best = static_cast<int>(j);
++            best_area = area;
++          }
++        }
++        if (best >= 0) {
++          used[best] = true;
++          from_[i] = now[best].bounds;
++        }
++      }
++      for (size_t j = 0; j < now.size(); ++j) {
++        if (!used[j] && now[j].alpha > 0.05) {
++          ghosts_.push_back(now[j].bounds);
++        }
++      }
++    }
++    to_ = std::move(cards);
++    if (animate && (!to_.empty() || !ghosts_.empty())) {
++      cards_.Reset(0);
++      cards_.Show();
++    } else {
++      cards_.Reset(1);
++    }
++  }
++
++  void SetRing(std::optional<gfx::Rect> bounds) {
++    if (bounds) {
++      ring_bounds_ = *bounds;
++      ring_.Show();
++    } else {
++      ring_.Hide();
++    }
++  }
++  void SnapRingClosed() { ring_.Reset(0); }
++  double ring_alpha() const { return ring_.GetCurrentValue(); }
++  const gfx::Rect& ring_bounds() const { return ring_bounds_; }
++
++  // gfx::AnimationDelegate:
++  void AnimationProgressed(const gfx::Animation*) override {
++    host_->SchedulePaint();
++  }
++  void AnimationEnded(const gfx::Animation*) override {
++    host_->SchedulePaint();
++  }
++  void AnimationCanceled(const gfx::Animation*) override {
++    host_->SchedulePaint();
++  }
++
++ private:
++  const raw_ptr<views::View> host_;
++  gfx::SlideAnimation cards_;
++  gfx::SlideAnimation ring_;
++  std::vector<std::optional<gfx::Rect>> from_;
++  std::vector<gfx::Rect> to_;
++  std::vector<gfx::Rect> ghosts_;
++  gfx::Rect ring_bounds_;
++};
++
++
+ namespace {
+ 
+ // Set on a view while it holds a layer reference for a focus transition fade
+@@ -352,6 +472,10 @@ std::string UnpinnedTabContainerView::Br
+ 
+ void UnpinnedTabContainerView::BrowSetFilmBlocks(std::vector<gfx::Rect> blocks) {
+   if (blocks != brow_film_blocks_) {
++    if (!brow_card_motion_) {
++      brow_card_motion_ = std::make_unique<BrowCardMotion>(this);
++    }
++    brow_card_motion_->SetCards(blocks, GetWidget() && IsDrawn());
+     brow_film_blocks_ = std::move(blocks);
+     if (GetWidget()) {
+       SchedulePaint();
+@@ -359,6 +483,27 @@ void UnpinnedTabContainerView::BrowSetFi
+   }
+ }
+ 
++void UnpinnedTabContainerView::BrowSetMergeBounds(
++    std::optional<gfx::Rect> bounds) {
++  if (!IsHandlingDrag()) {
++    bounds.reset();
++  }
++  if (bounds != brow_merge_bounds_) {
++    brow_merge_bounds_ = bounds;
++    if (!brow_card_motion_) {
++      brow_card_motion_ = std::make_unique<BrowCardMotion>(this);
++    }
++    brow_card_motion_->SetRing(bounds);
++    if (!IsHandlingDrag()) {
++      // Dropped: the outline goes with the drop, no fade.
++      brow_card_motion_->SnapRingClosed();
++    }
++    if (GetWidget()) {
++      SchedulePaint();
++    }
++  }
++}
++
+ void UnpinnedTabContainerView::BrowSetDividerY(int y) {
+   if (y != brow_divider_y_) {
+     brow_divider_y_ = y;
+@@ -413,21 +558,47 @@ void UnpinnedTabContainerView::OnPaint(g
+     }
+     return;
+   }
++  if (colors && brow_card_motion_ && brow_card_motion_->ring_alpha() > 0 &&
++      IsHandlingDrag()) {
++    // brow: "drop here to put them side by side".
++    cc::PaintFlags ring;
++    ring.setAntiAlias(true);
++    ring.setStyle(cc::PaintFlags::kStroke_Style);
++    ring.setStrokeWidth(2);
++    ring.setColor(SkColorSetA(
++        colors->GetColor(ui::kColorSysPrimary),
++        static_cast<U8CPU>(255 * brow_card_motion_->ring_alpha())));
++    gfx::RectF ring_bounds(brow_card_motion_->ring_bounds());
++    ring_bounds.Inset(-2);
++    canvas->DrawRoundRect(ring_bounds, 10, ring);
++  }
+   if (colors && orientation_ == TabStripOrientation::kVertical) {
+     // brow: a film strip reads as one block: a soft rounded card holding
+     // its tabs, with a sideways-arrows mark on the right.
+     const SkColor film_fg =
+         colors->GetColor(kColorTabForegroundInactiveFrameActive);
+-    for (const gfx::Rect& block : brow_film_blocks_) {
++    std::vector<BrowCardMotion::Card> cards;
++    if (brow_card_motion_) {
++      cards = brow_card_motion_->Cards();
++    } else {
++      for (const gfx::Rect& block : brow_film_blocks_) {
++        cards.push_back({block, 1});
++      }
++    }
++    for (const BrowCardMotion::Card& card : cards) {
++      const gfx::Rect& block = card.bounds;
++      const auto fade = [&](int alpha) {
++        return static_cast<U8CPU>(alpha * card.alpha);
++      };
+       cc::PaintFlags fill;
+       fill.setAntiAlias(true);
+-      fill.setColor(SkColorSetA(film_fg, 0x16));
++      fill.setColor(SkColorSetA(film_fg, fade(0x16)));
+       canvas->DrawRoundRect(gfx::RectF(block), 11, fill);
+       cc::PaintFlags stroke;
+       stroke.setAntiAlias(true);
+       stroke.setStyle(cc::PaintFlags::kStroke_Style);
+       stroke.setStrokeWidth(1);
+-      stroke.setColor(SkColorSetA(film_fg, 0x2A));
++      stroke.setColor(SkColorSetA(film_fg, fade(0x2A)));
+       gfx::RectF edge(block);
+       edge.Inset(0.5f);
+       canvas->DrawRoundRect(edge, 10.5f, stroke);
+@@ -436,7 +607,7 @@ void UnpinnedTabContainerView::OnPaint(g
+           "kBrowFilmIcon");
+       constexpr int kIconSize = 14;
+       const gfx::ImageSkia icon = gfx::CreateVectorIcon(
+-          kBrowFilmIcon, kIconSize, SkColorSetA(film_fg, 0x99));
++          kBrowFilmIcon, kIconSize, SkColorSetA(film_fg, fade(0x99)));
+       canvas->DrawImageInt(icon, block.right() - 4 - 16 + (16 - kIconSize) / 2,
+                            block.CenterPoint().y() - kIconSize / 2);
+     }
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -100,6 +100,27 @@ class UnpinnedTabContainerView
+   // (the dragged tabs' middle is above the line). Kept after the drag ends
+   // until TakeBrowDropSaved() reads it.
+   void BrowSetDropSaved(std::optional<bool> saved);
++  static std::string BrowFilmIdOf(const views::View* child);
++  // brow: the strip a dragged tab came from, so it can rejoin while the
++  // drag lasts (it leaves the strip as soon as it is off the card).
++  void BrowRememberDragFilm(const std::string& id, double width) {
++    brow_drag_film_ = id;
++    brow_drag_film_width_ = width;
++  }
++  void BrowForgetDragFilm() { brow_drag_film_.clear(); }
++  const std::string& brow_drag_film() const { return brow_drag_film_; }
++  double brow_drag_film_width() const { return brow_drag_film_width_; }
++  // brow: outline around the tab a dragged tab would be dropped onto.
++  void BrowSetMergeBounds(std::optional<gfx::Rect> bounds);
++  // brow: the film strip card that holds `point`, if any.
++  std::optional<gfx::Rect> BrowFilmBlockAt(const gfx::Point& point) const {
++    for (const gfx::Rect& block : brow_film_blocks_) {
++      if (block.Contains(point)) {
++        return block;
++      }
++    }
++    return std::nullopt;
++  }
+   std::optional<bool> TakeBrowDropSaved();
+ 
+   // Runs `callback` when horizontal paint is scheduled in the leading overlap.
+@@ -142,6 +163,23 @@ class UnpinnedTabContainerView
+   const TabStripOrientation orientation_;
+   raw_ptr<TabCollectionNode> collection_node_ = nullptr;
+ 
++  // brow fields come before layout_manager_: setting that up runs a layout
++  // in the constructor, which reads them.
++  raw_ptr<views::View> brow_new_tab_ = nullptr;
++  int brow_divider_x_ = -1;
++  std::u16string brow_title_;
++  int brow_divider_y_ = -1;
++  std::vector<gfx::Rect> brow_film_blocks_;
++  std::optional<gfx::Rect> brow_merge_bounds_;
++  // Strip cards glide with their tabs; the drop outline fades.
++  class BrowCardMotion;
++  std::unique_ptr<BrowCardMotion> brow_card_motion_;
++  std::string brow_drag_film_;
++  double brow_drag_film_width_ = 0;
++  std::optional<bool> brow_drop_saved_;
++  base::CallbackListSubscription brow_space_subscription_;
++  bool brow_new_tab_posted_ = false;
++
+   const raw_ref<TabCollectionAnimatingLayoutManager> layout_manager_;
+ 
+   base::CallbackListSubscription node_destroyed_subscription_;
+@@ -159,21 +197,12 @@ class UnpinnedTabContainerView
+   bool IsBrowListMode() const;
+   // The New Tab row under the line (made on first use, once in a widget).
+   views::View* BrowNewTabRow();
+-  raw_ptr<views::View> brow_new_tab_ = nullptr;
+   // Returns the header height (0: no header).
+   int BrowUpdateHeader();
+   void BrowSetDividerY(int y);
+   // brow: a film strip's tabs share one rounded block in the list.
+-  static std::string BrowFilmIdOf(const views::View* child);
+   void BrowSetFilmBlocks(std::vector<gfx::Rect> blocks);
+   void BrowSetDividerX(int x);
+-  int brow_divider_x_ = -1;
+-  std::u16string brow_title_;
+-  int brow_divider_y_ = -1;
+-  std::vector<gfx::Rect> brow_film_blocks_;
+-  std::optional<bool> brow_drop_saved_;
+-  base::CallbackListSubscription brow_space_subscription_;
+-  bool brow_new_tab_posted_ = false;
+   base::WeakPtrFactory<UnpinnedTabContainerView> brow_weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -35,6 +35,7 @@ namespace brow {
+ std::string GetFilmId(content::WebContents* contents);
+ 
+ bool g_new_film_created = false;
++bool g_film_tab_dragging = false;
+ 
+ namespace {
+ 
+@@ -283,6 +284,16 @@ void HibernateFilmTab(TabStripModel* mod
+       base::Seconds(1));
+ }
+ 
++void SetFilmTabDragging(bool dragging) {
++  if (dragging == g_film_tab_dragging) {
++    return;
++  }
++  g_film_tab_dragging = dragging;
++  if (!dragging) {
++    NotifyFilmChanged();
++  }
++}
++
+ bool TakeNewFilmCreated() {
+   return std::exchange(g_new_film_created, false);
+ }
+@@ -345,6 +356,14 @@ void RemoveTabFromFilm(TabStripModel* mo
+   NotifyFilmChanged();
+ }
+ 
++void SetFilmDuringDrag(tabs::TabInterface* tab,
++                       const std::string& id,
++                       double width) {
++  if (tab && GetFilmId(tab->GetContents()) != id) {
++    SetFilm(tab->GetContents(), id, width);
++  }
++}
++
+ std::map<std::string, std::string> GetFilmExtraData(
+     content::WebContents* contents) {
+   std::map<std::string, std::string> data;
+@@ -382,6 +401,9 @@ base::CallbackListSubscription AddFilmCh
+ FilmController::FilmController(BrowserWindowInterface* browser)
+     : browser_(browser) {
+   browser_->GetTabStripModel()->AddObserver(this);
++  // Also tidies up after a drag ends.
++  film_changed_subscription_ = AddFilmChangedCallback(base::BindRepeating(
++      &FilmController::PostNormalize, weak_factory_.GetWeakPtr()));
+   PostNormalize();
+ }
+ 
+@@ -501,7 +523,7 @@ void FilmController::PostNormalize() {
+ void FilmController::Normalize() {
+   normalize_posted_ = false;
+   TabStripModel* const model = browser_->GetTabStripModel();
+-  if (!model || model->closing_all()) {
++  if (!model || model->closing_all() || g_film_tab_dragging) {
+     return;
+   }
+   base::AutoReset<bool> reset(&normalizing_, true);
+--- a/chrome/browser/ui/tabs/brow_film.h
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -57,6 +57,11 @@ bool CanAddTabToActiveSplit(const TabStr
+ void AddTabToActiveSplit(TabStripModel* model, tabs::TabInterface* tab);
+ // Takes the tab out of its film; it goes right after the film.
+ void RemoveTabFromFilm(TabStripModel* model, tabs::TabInterface* tab);
++// While a tab is dragged: puts it in film `id` (empty = out of any film)
++// where it stands. Films are tidied and redrawn when the drag ends.
++void SetFilmDuringDrag(tabs::TabInterface* tab,
++                       const std::string& id,
++                       double width);
+ 
+ // For the session (merged into the saved-tab extra data).
+ std::map<std::string, std::string> GetFilmExtraData(
+@@ -75,6 +80,10 @@ void WakeFilmTab(content::WebContents* c
+ // notice); reading it clears it.
+ bool TakeNewFilmCreated();
+ 
++// While a tab is dragged in the list, films aren't tidied up (a tab dragged
++// out of a film leaves it on drop, not on the way).
++void SetFilmTabDragging(bool dragging);
++
+ // Runs `callback` whenever any film changes (members or widths).
+ base::CallbackListSubscription AddFilmChangedCallback(
+     base::RepeatingClosure callback);
+@@ -103,6 +112,7 @@ class FilmController : public TabStripMo
+   raw_ptr<BrowserWindowInterface> browser_;
+   bool normalize_posted_ = false;
+   bool normalizing_ = false;
++  base::CallbackListSubscription film_changed_subscription_;
+   base::WeakPtrFactory<FilmController> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -166,17 +166,18 @@ UnpinnedTabContainerViewVerticalLayout::
+     }
+     // brow: a film strip's tabs share one block, a few to a line, with room
+     // on the right for the sideways-arrows mark.
+-    if (brow_list && !drag_data) {
++    // A strip tab being dragged keeps its place (an empty slot) in the card,
++    // so the card holds together while its tabs are reordered.
++    if (brow_list) {
+       const std::string film = UnpinnedTabContainerView::BrowFilmIdOf(child);
+       size_t end = child_index + 1;
+       while (!film.empty() && end < children.size() &&
+              UnpinnedTabContainerView::BrowFilmIdOf(children[end]) == film &&
+-             !UnpinnedTabContainerView().GetVisualDataForDraggedView(
+-                 *children[end]) &&
+              IsChildVisibleInContainer(focused_group_id, children[end])) {
+         ++end;
+       }
+-      const int count = static_cast<int>(end - child_index);
++      const int span = static_cast<int>(end - child_index);
++      const int count = span;
+       if (!film.empty() && count >= 2) {
+         constexpr int kInset = 3;
+         constexpr int kMark = 20;
+@@ -192,9 +193,21 @@ UnpinnedTabContainerViewVerticalLayout::
+         const int cell_width = std::max(
+             1, (block.width() - 2 * kInset - kMark - (columns - 1) * kGap) /
+                    columns);
+-        for (int i = 0; i < count; ++i) {
+-          const int column = i % columns;
+-          const int line = i / columns;
++        for (int i = 0, cell = 0; i < span; ++i) {
++          if (auto member_drag =
++                  UnpinnedTabContainerView().GetVisualDataForDraggedView(
++                      *children[child_index + i])) {
++            // Still over its card: keeps an empty cell.
++            layouts.child_layouts.emplace_back(
++                children[child_index + i], true,
++                gfx::Rect(bounds.x(), member_drag->offset.y(), bounds.width(),
++                          row_height));
++            ++cell;
++            continue;
++          }
++          const int column = cell % columns;
++          const int line = cell / columns;
++          ++cell;
+           layouts.child_layouts.emplace_back(
+               children[child_index + i], true,
+               gfx::Rect(block.x() + kInset + column * (cell_width + kGap),

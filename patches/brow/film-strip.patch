@@ -1,0 +1,2399 @@
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -0,0 +1,564 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/brow_film.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/uuid.h"
++#include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
++#include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
++#include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/performance_manager/public/performance_manager.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/split_tabs/split_tab_visual_data.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++
++namespace brow {
++
++std::string GetFilmId(content::WebContents* contents);
++
++bool g_new_film_created = false;
++
++namespace {
++
++// Present on the WebContents of a tab in a film.
++class FilmTabData : public content::WebContentsUserData<FilmTabData> {
++ public:
++  ~FilmTabData() override = default;
++
++  std::string id;
++  double width = kDefaultFilmWidth;
++  bool asleep = false;
++
++ private:
++  explicit FilmTabData(content::WebContents* contents)
++      : content::WebContentsUserData<FilmTabData>(*contents) {}
++  friend class content::WebContentsUserData<FilmTabData>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(FilmTabData);
++
++base::RepeatingClosureList& FilmChangedCallbacks() {
++  static base::NoDestructor<base::RepeatingClosureList> callbacks;
++  return *callbacks;
++}
++
++void NotifyFilmChanged() {
++  FilmChangedCallbacks().Notify();
++}
++
++void PersistFilm(content::WebContents* contents) {
++  if (!contents) {
++    return;
++  }
++  SessionService* const session_service = SessionServiceFactory::GetForProfile(
++      Profile::FromBrowserContext(contents->GetBrowserContext()));
++  if (!session_service) {
++    return;
++  }
++  const SessionID window_id =
++      sessions::SessionTabHelper::IdForWindowContainingTab(contents);
++  const SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
++  if (!window_id.is_valid() || !tab_id.is_valid()) {
++    return;
++  }
++  const FilmTabData* data = FilmTabData::FromWebContents(contents);
++  session_service->AddTabExtraData(window_id, tab_id, kFilmTabKey,
++                                   data ? data->id : std::string());
++  session_service->AddTabExtraData(
++      window_id, tab_id, kFilmWidthKey,
++      base::NumberToString(data ? data->width : kDefaultFilmWidth));
++}
++
++// Film tabs are never put to sleep by Memory Saver; only the user can
++// offload them.
++void ApplyAutoDiscardable(content::WebContents* contents) {
++  if (auto* unit =
++          contents ? resource_coordinator::TabLifecycleUnitExternal::
++                         FromWebContents(contents)
++                   : nullptr) {
++    unit->SetAutoDiscardable(GetFilmId(contents).empty());
++  }
++}
++
++void SetFilm(content::WebContents* contents,
++             const std::string& id,
++             double width = kDefaultFilmWidth) {
++  if (!contents) {
++    return;
++  }
++  if (id.empty()) {
++    if (!FilmTabData::FromWebContents(contents)) {
++      return;
++    }
++    contents->RemoveUserData(FilmTabData::UserDataKey());
++  } else {
++    FilmTabData::CreateForWebContents(contents);
++    FilmTabData* data = FilmTabData::FromWebContents(contents);
++    data->id = id;
++    data->width = std::clamp(width, kMinFilmWidth, kMaxFilmWidth);
++  }
++  PersistFilm(contents);
++  ApplyAutoDiscardable(contents);
++}
++
++bool CanBeInFilm(const tabs::TabInterface* tab) {
++  return tab && !tab->IsPinned() && !tab->IsSplit();
++}
++
++std::string IdAt(const TabStripModel& model, int index) {
++  if (index < 0 || index >= model.count()) {
++    return std::string();
++  }
++  tabs::TabInterface* const tab = model.GetTabAtIndex(index);
++  return CanBeInFilm(tab) ? GetFilmId(tab->GetContents()) : std::string();
++}
++
++}  // namespace
++
++std::string GetFilmId(content::WebContents* contents) {
++  const FilmTabData* data =
++      contents ? FilmTabData::FromWebContents(contents) : nullptr;
++  return data ? data->id : std::string();
++}
++
++std::vector<tabs::TabInterface*> GetFilmTabs(const TabStripModel& model,
++                                             const tabs::TabInterface* tab) {
++  std::vector<tabs::TabInterface*> tabs;
++  if (!CanBeInFilm(tab)) {
++    return tabs;
++  }
++  const int index = model.GetIndexOfTab(tab);
++  const std::string id = IdAt(model, index);
++  if (index == TabStripModel::kNoTab || id.empty()) {
++    return tabs;
++  }
++  int begin = index;
++  while (IdAt(model, begin - 1) == id) {
++    --begin;
++  }
++  int end = index + 1;
++  while (IdAt(model, end) == id) {
++    ++end;
++  }
++  if (end - begin < 2) {
++    return tabs;
++  }
++  for (int i = begin; i < end; ++i) {
++    tabs.push_back(model.GetTabAtIndex(i));
++  }
++  return tabs;
++}
++
++double GetFilmWidth(content::WebContents* contents) {
++  const FilmTabData* data =
++      contents ? FilmTabData::FromWebContents(contents) : nullptr;
++  return data ? data->width : kDefaultFilmWidth;
++}
++
++void SetFilmWidth(content::WebContents* contents, double width) {
++  FilmTabData* data =
++      contents ? FilmTabData::FromWebContents(contents) : nullptr;
++  if (!data) {
++    return;
++  }
++  width = std::clamp(width, kMinFilmWidth, kMaxFilmWidth);
++  if (data->width == width) {
++    return;
++  }
++  data->width = width;
++  PersistFilm(contents);
++  NotifyFilmChanged();
++}
++
++bool CanAddTabToActiveSplit(const TabStripModel& model,
++                            const tabs::TabInterface* tab) {
++  tabs::TabInterface* const active = model.GetActiveTab();
++  if (!active || active == tab || !CanBeInFilm(tab) || active->IsPinned()) {
++    return false;
++  }
++  if (active->IsSplit()) {
++    return true;
++  }
++  const std::vector<tabs::TabInterface*> film = GetFilmTabs(model, active);
++  return !film.empty() && !std::ranges::contains(film, tab);
++}
++
++bool IsFilmTabAsleep(content::WebContents* contents) {
++  const FilmTabData* data =
++      contents ? FilmTabData::FromWebContents(contents) : nullptr;
++  return data && data->asleep;
++}
++
++void WakeFilmTab(content::WebContents* contents) {
++  FilmTabData* data =
++      contents ? FilmTabData::FromWebContents(contents) : nullptr;
++  if (!data || !data->asleep) {
++    return;
++  }
++  data->asleep = false;
++  ApplyAutoDiscardable(contents);
++  NotifyFilmChanged();
++}
++
++namespace {
++
++// Chromium won't unload a page that is on screen, so the pane first swaps
++// to its "asleep" card; the page is unloaded once it is hidden.
++void UnloadSleepingFilmTab(tabs::TabHandle handle) {
++  tabs::TabInterface* const tab = handle.Get();
++  content::WebContents* const contents = tab ? tab->GetContents() : nullptr;
++  if (!IsFilmTabAsleep(contents) || contents->WasDiscarded() ||
++      !performance_manager::PerformanceManager::IsAvailable()) {
++    return;
++  }
++  TabStripModel* const model = tab->GetBrowserWindowInterface()
++                                   ? tab->GetBrowserWindowInterface()
++                                         ->GetTabStripModel()
++                                   : nullptr;
++  if (!model || model->GetActiveTab() == tab) {
++    return;
++  }
++  // Film tabs are shielded from Memory Saver; lift that for this one.
++  if (auto* unit =
++          resource_coordinator::TabLifecycleUnitExternal::FromWebContents(
++              contents)) {
++    unit->SetAutoDiscardable(true);
++  }
++  if (base::WeakPtr<performance_manager::PageNode> page_node =
++          performance_manager::PerformanceManager::
++              GetPrimaryPageNodeForWebContents(contents)) {
++    performance_manager::user_tuning::DiscardPage(
++        page_node.get(), ::mojom::LifecycleUnitDiscardReason::EXTERNAL,
++        /*ignore_minimum_time_in_background=*/true);
++  }
++}
++
++}  // namespace
++
++void HibernateFilmTab(TabStripModel* model, tabs::TabInterface* tab) {
++  FilmTabData* data =
++      tab ? FilmTabData::FromWebContents(tab->GetContents()) : nullptr;
++  if (!model || !data || data->asleep) {
++    return;
++  }
++  if (model->GetActiveTab() == tab) {
++    // Another awake page of the strip takes over.
++    tabs::TabInterface* next = nullptr;
++    for (tabs::TabInterface* member : GetFilmTabs(*model, tab)) {
++      if (member != tab && !IsFilmTabAsleep(member->GetContents())) {
++        next = member;
++        if (model->GetIndexOfTab(member) > model->GetIndexOfTab(tab)) {
++          break;
++        }
++      }
++    }
++    if (!next) {
++      return;  // The last awake page can't sleep.
++    }
++    model->ActivateTabAt(model->GetIndexOfTab(next));
++  }
++  data->asleep = true;
++  NotifyFilmChanged();
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce(&UnloadSleepingFilmTab, tab->GetHandle()),
++      base::Seconds(1));
++}
++
++bool TakeNewFilmCreated() {
++  return std::exchange(g_new_film_created, false);
++}
++
++void AddTabToActiveSplit(TabStripModel* model, tabs::TabInterface* tab) {
++  if (!model || !CanAddTabToActiveSplit(*model, tab)) {
++    return;
++  }
++  tabs::TabInterface* const active = model->GetActiveTab();
++  std::vector<tabs::TabInterface*> members;
++  std::string id;
++  if (active->IsSplit()) {
++    const split_tabs::SplitTabId split_id = active->GetSplit().value();
++    members = model->GetSplitData(split_id)->ListTabs();
++    model->RemoveSplit(split_id);
++    id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++    for (tabs::TabInterface* member : members) {
++      SetFilm(member->GetContents(), id);
++    }
++    g_new_film_created = true;
++  } else {
++    members = GetFilmTabs(*model, active);
++    id = GetFilmId(active->GetContents());
++  }
++  if (members.empty()) {
++    return;
++  }
++  // Film tabs are session tabs, not pinned in their row.
++  if (IsStuckTab(tab)) {
++    SetStuckTab(tab, false);
++  }
++  if (IsSavedTab(tab)) {
++    SetSavedTab(tab, false);
++  }
++  const int last = model->GetIndexOfTab(members.back());
++  const int from = model->GetIndexOfTab(tab);
++  const int to = from < last ? last : last + 1;
++  if (from != to) {
++    model->MoveWebContentsAt(from, to, /*select_after_move=*/false);
++  }
++  SetFilm(tab->GetContents(), id);
++  NotifyFilmChanged();
++  model->ActivateTabAt(model->GetIndexOfTab(tab));
++}
++
++void RemoveTabFromFilm(TabStripModel* model, tabs::TabInterface* tab) {
++  if (!model) {
++    return;
++  }
++  const std::vector<tabs::TabInterface*> film = GetFilmTabs(*model, tab);
++  if (film.empty()) {
++    return;
++  }
++  SetFilm(tab->GetContents(), std::string());
++  const int from = model->GetIndexOfTab(tab);
++  const int to = model->GetIndexOfTab(film.back());
++  if (from < to) {
++    model->MoveWebContentsAt(from, to, /*select_after_move=*/false);
++  }
++  NotifyFilmChanged();
++}
++
++std::map<std::string, std::string> GetFilmExtraData(
++    content::WebContents* contents) {
++  std::map<std::string, std::string> data;
++  if (const FilmTabData* film =
++          contents ? FilmTabData::FromWebContents(contents) : nullptr) {
++    data[kFilmTabKey] = film->id;
++    data[kFilmWidthKey] = base::NumberToString(film->width);
++  }
++  return data;
++}
++
++void StashRestoredFilmState(
++    content::WebContents* contents,
++    const std::map<std::string, std::string>& extra_data) {
++  auto it = extra_data.find(kFilmTabKey);
++  if (it == extra_data.end() || it->second.empty()) {
++    return;
++  }
++  double width = kDefaultFilmWidth;
++  auto width_it = extra_data.find(kFilmWidthKey);
++  if (width_it != extra_data.end()) {
++    base::StringToDouble(width_it->second, &width);
++  }
++  FilmTabData::CreateForWebContents(contents);
++  FilmTabData* data = FilmTabData::FromWebContents(contents);
++  data->id = it->second;
++  data->width = std::clamp(width, kMinFilmWidth, kMaxFilmWidth);
++}
++
++base::CallbackListSubscription AddFilmChangedCallback(
++    base::RepeatingClosure callback) {
++  return FilmChangedCallbacks().Add(std::move(callback));
++}
++
++FilmController::FilmController(BrowserWindowInterface* browser)
++    : browser_(browser) {
++  browser_->GetTabStripModel()->AddObserver(this);
++  PostNormalize();
++}
++
++FilmController::~FilmController() = default;
++
++void FilmController::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (normalizing_) {
++    return;
++  }
++  switch (change.type()) {
++    case TabStripModelChange::kInserted:
++      for (const auto& inserted : change.GetInsert()->contents) {
++        if (!GetFilmId(inserted.contents).empty()) {
++          // A restored or moved-in film tab: write its marks again.
++          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++              FROM_HERE,
++              base::BindOnce(
++                  [](base::WeakPtr<content::WebContents> contents) {
++                    PersistFilm(contents.get());
++                    ApplyAutoDiscardable(contents.get());
++                  },
++                  inserted.contents->GetWeakPtr()));
++          continue;
++        }
++        // A new tab opened inside a film (e.g. a link opened next to the
++        // page) moves out right after it.
++        const int index = inserted.index;
++        const std::string before = IdAt(*tab_strip_model, index - 1);
++        if (!before.empty() && before == IdAt(*tab_strip_model, index + 1)) {
++          base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++              FROM_HERE,
++              base::BindOnce(
++                  [](base::WeakPtr<FilmController> self,
++                     tabs::TabHandle handle) {
++                    if (!self || !handle.Get()) {
++                      return;
++                    }
++                    TabStripModel* model = self->browser_->GetTabStripModel();
++                    const int from = model->GetIndexOfTab(handle.Get());
++                    if (from == TabStripModel::kNoTab) {
++                      return;
++                    }
++                    const std::string id = IdAt(*model, from - 1);
++                    if (id.empty() || IdAt(*model, from + 1) != id) {
++                      return;
++                    }
++                    int to = from;
++                    while (IdAt(*model, to + 1) == id) {
++                      ++to;
++                    }
++                    base::AutoReset<bool> reset(&self->normalizing_, true);
++                    model->MoveWebContentsAt(from, to,
++                                             /*select_after_move=*/false);
++                  },
++                  weak_factory_.GetWeakPtr(),
++                  inserted.tab ? inserted.tab->GetHandle()
++                               : tabs::TabHandle::Null()));
++        }
++      }
++      break;
++    case TabStripModelChange::kReplaced: {
++      // Offloading swaps in a new WebContents: the tab stays in its film.
++      const TabStripModelChange::Replace* replace = change.GetReplace();
++      if (const FilmTabData* data =
++              FilmTabData::FromWebContents(replace->old_contents)) {
++        const bool asleep = data->asleep;
++        SetFilm(replace->new_contents, data->id, data->width);
++        if (FilmTabData* copy =
++                FilmTabData::FromWebContents(replace->new_contents)) {
++          copy->asleep = asleep;
++        }
++      }
++      break;
++    }
++    default:
++      break;
++  }
++  if (change.type() != TabStripModelChange::kSelectionOnly) {
++    PostNormalize();
++  }
++}
++
++void FilmController::OnTabPinnedStateChanged(tabs::TabInterface* tab,
++                                             int index) {
++  if (tab->IsPinned() && !GetFilmId(tab->GetContents()).empty()) {
++    SetFilm(tab->GetContents(), std::string());
++    PostNormalize();
++  }
++}
++
++void FilmController::OnSplitTabChanged(const SplitTabChange& change) {
++  if (change.type != SplitTabChange::Type::kAdded) {
++    return;
++  }
++  TabStripModel* const model = browser_->GetTabStripModel();
++  if (split_tabs::SplitTabData* data = model->GetSplitData(change.split_id)) {
++    for (tabs::TabInterface* tab : data->ListTabs()) {
++      SetFilm(tab->GetContents(), std::string());
++    }
++  }
++  PostNormalize();
++}
++
++void FilmController::PostNormalize() {
++  if (normalize_posted_) {
++    return;
++  }
++  normalize_posted_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&FilmController::Normalize,
++                                weak_factory_.GetWeakPtr()));
++}
++
++void FilmController::Normalize() {
++  normalize_posted_ = false;
++  TabStripModel* const model = browser_->GetTabStripModel();
++  if (!model || model->closing_all()) {
++    return;
++  }
++  base::AutoReset<bool> reset(&normalizing_, true);
++  bool changed = false;
++
++  // Each film id: its runs of neighbouring tabs. Keep the longest.
++  std::map<std::string, std::vector<std::pair<int, int>>> runs;
++  for (int index = 0; index < model->count();) {
++    const std::string id = IdAt(*model, index);
++    if (id.empty()) {
++      tabs::TabInterface* tab = model->GetTabAtIndex(index);
++      if (!CanBeInFilm(tab) && !GetFilmId(tab->GetContents()).empty()) {
++        SetFilm(tab->GetContents(), std::string());
++        changed = true;
++      }
++      ++index;
++      continue;
++    }
++    int end = index + 1;
++    while (IdAt(*model, end) == id) {
++      ++end;
++    }
++    runs[id].emplace_back(index, end);
++    index = end;
++  }
++  std::vector<std::pair<int, int>> pairs;
++  for (auto& [id, list] : runs) {
++    auto longest = std::ranges::max_element(
++        list, {}, [](const auto& run) { return run.second - run.first; });
++    for (auto it = list.begin(); it != list.end(); ++it) {
++      const int size = it->second - it->first;
++      if (it == longest && size >= 3) {
++        continue;
++      }
++      for (int i = it->first; i < it->second; ++i) {
++        SetFilm(model->GetTabAtIndex(i)->GetContents(), std::string());
++      }
++      changed = true;
++      if (it == longest && size == 2) {
++        pairs.emplace_back(it->first, it->first + 1);
++      }
++    }
++  }
++  // A film of two is a normal split again.
++  for (const auto& [first, second] : pairs) {
++    tabs::TabInterface* a = model->GetTabAtIndex(first);
++    tabs::TabInterface* b = model->GetTabAtIndex(second);
++    if (!a || !b || a->IsSplit() || b->IsSplit()) {
++      continue;
++    }
++    model->AddToNewSplit({model->GetIndexOfTab(a), model->GetIndexOfTab(b)},
++                         split_tabs::SplitTabVisualData(),
++                         split_tabs::SplitTabCreatedSource::kTabContextMenu);
++  }
++  if (changed) {
++    NotifyFilmChanged();
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -0,0 +1,111 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_BROW_FILM_H_
++#define CHROME_BROWSER_UI_TABS_BROW_FILM_H_
++
++#include <map>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/tabs/public/tab_interface.h"
++
++class BrowserWindowInterface;
++class TabStripModel;
++
++namespace content {
++class WebContents;
++}
++
++// brow: the film strip, a split view with 3 or more tabs. The tabs sit side
++// by side in one long row that is wider than the window; a two-finger
++// sideways swipe glides along it. A film's tabs are next to each other in the
++// tab strip and share a film id. It starts when a third tab is added to a
++// normal (Chromium) split, and turns back into a normal split when it is
++// down to two tabs. Kept across restarts in the session.
++namespace brow {
++
++inline constexpr char kFilmTabKey[] = "brow.film";
++inline constexpr char kFilmWidthKey[] = "brow.film.w";
++
++// Width of a film pane, as a share of the page area, by default.
++inline constexpr double kDefaultFilmWidth = 0.5;
++inline constexpr double kMinFilmWidth = 0.2;
++inline constexpr double kMaxFilmWidth = 1.0;
++
++// "" when the tab is in no film.
++std::string GetFilmId(content::WebContents* contents);
++
++// The film the tab is in, left to right; empty if it is in none.
++std::vector<tabs::TabInterface*> GetFilmTabs(const TabStripModel& model,
++                                             const tabs::TabInterface* tab);
++
++double GetFilmWidth(content::WebContents* contents);
++void SetFilmWidth(content::WebContents* contents, double width);
++
++// Whether `tab` can join the split (or film) the active tab is in.
++bool CanAddTabToActiveSplit(const TabStripModel& model,
++                            const tabs::TabInterface* tab);
++// Adds `tab` at the end of the active tab's split or film and shows it. A
++// normal split becomes a film.
++void AddTabToActiveSplit(TabStripModel* model, tabs::TabInterface* tab);
++// Takes the tab out of its film; it goes right after the film.
++void RemoveTabFromFilm(TabStripModel* model, tabs::TabInterface* tab);
++
++// For the session (merged into the saved-tab extra data).
++std::map<std::string, std::string> GetFilmExtraData(
++    content::WebContents* contents);
++void StashRestoredFilmState(
++    content::WebContents* contents,
++    const std::map<std::string, std::string>& extra_data);
++
++// Hibernate: the user puts a film tab to sleep (its pane shows a quiet card
++// and the page is unloaded a moment later), or wakes it again.
++bool IsFilmTabAsleep(content::WebContents* contents);
++void HibernateFilmTab(TabStripModel* model, tabs::TabInterface* tab);
++void WakeFilmTab(content::WebContents* contents);
++
++// True once after the user turned a split into a film (for the first-time
++// notice); reading it clears it.
++bool TakeNewFilmCreated();
++
++// Runs `callback` whenever any film changes (members or widths).
++base::CallbackListSubscription AddFilmChangedCallback(
++    base::RepeatingClosure callback);
++
++// Keeps the films in one window whole: a tab opened inside a film moves out
++// after it, pinned or split tabs leave their film, a broken-up film keeps its
++// longest part, and a film of two becomes a normal split.
++class FilmController : public TabStripModelObserver {
++ public:
++  explicit FilmController(BrowserWindowInterface* browser);
++  FilmController(const FilmController&) = delete;
++  FilmController& operator=(const FilmController&) = delete;
++  ~FilmController() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
++                              const TabStripModelChange& change,
++                              const TabStripSelectionChange& selection) override;
++  void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
++  void OnSplitTabChanged(const SplitTabChange& change) override;
++
++ private:
++  void PostNormalize();
++  void Normalize();
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  bool normalize_posted_ = false;
++  bool normalizing_ = false;
++  base::WeakPtrFactory<FilmController> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_TABS_BROW_FILM_H_
+--- a/chrome/browser/ui/views/brow/tab_archive.cc
++++ b/chrome/browser/ui/views/brow/tab_archive.cc
+@@ -20,6 +20,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/base/window_open_disposition.h"
+@@ -180,7 +181,9 @@ void TabArchiver::Run() {
+     }
+     tabs::TabInterface* tab = model->GetTabAtIndex(i);
+     // Saved tabs stay (only session tabs are archived, as in Arc).
+-    if (!tab || tab->IsSplit() || brow::IsSavedTab(tab)) {
++    // So do film strip tabs (they stay loaded until the user says so).
++    if (!tab || tab->IsSplit() || brow::IsSavedTab(tab) ||
++        !brow::GetFilmId(tab->GetContents()).empty()) {
+       continue;
+     }
+     content::WebContents* contents = model->GetWebContentsAt(i);
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/sessions/session_service_base.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ 
+ #include <stddef.h>
+@@ -690,6 +691,11 @@ void SessionServiceBase::BuildCommandsFo
+     command_storage_manager()->AppendRebuildCommand(
+         sessions::CreateAddTabExtraDataCommand(session_id, key, value));
+   }
++  // brow: film strip membership and pane widths.
++  for (const auto& [key, value] : brow::GetFilmExtraData(tab)) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(session_id, key, value));
++  }
+ 
+   // Record the association between the sessionStorage namespace and the tab.
+   content::SessionStorageNamespaceHandle* session_storage_namespace =
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_tabrestore.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ 
+ #include <map>
+@@ -120,6 +121,7 @@ std::unique_ptr<WebContents> CreateResto
+   helium_pins::HeliumPinsTabController::StashRestoredState(web_contents.get(),
+                                                            extra_data);
+   brow::StashRestoredSavedState(web_contents.get(), extra_data);
++  brow::StashRestoredFilmState(web_contents.get(), extra_data);
+ 
+   std::vector<std::unique_ptr<NavigationEntry>> entries =
+       ContentSerializedNavigationBuilder::ToNavigationEntries(
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -131,6 +131,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   brow::RegisterTabArchivePrefs(registry);
+   // brow: window takes the page's colour (true) or is plain glass (false).
+   registry->RegisterBooleanPref("brow.window.page_colour", true);
++  // brow: the film strip's first-time note was turned off.
++  registry->RegisterBooleanPref("brow.film.notice_hidden", false);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -435,6 +435,7 @@ if (!is_android) {
+ 
+   source_set("tabs") {
+     sources = [
++      "brow_film.h",
+       "brow_saved_tabs.h",
+       "features.h",
+       "helium_pins_navigation_throttle.h",
+@@ -514,6 +515,7 @@ if (!is_android) {
+     ]
+ 
+     sources = [
++      "brow_film.cc",
+       "brow_saved_tabs.cc",
+       "helium_pins_navigation_throttle.cc",
+       "helium_pins_drag_tracker.cc",
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/ui/tabs/existing_window_sub_menu_model.h"
+ #include "chrome/browser/ui/tabs/features.h"
+ #include "chrome/browser/ui/tabs/glic_tab_sub_menu_model.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/split_tab_menu_model.h"
+@@ -583,7 +584,18 @@ void TabMenuModel::Build(tabs::TabHandle
+   }
+ 
+   // brow: saved tabs (above the line) vs session tabs.
+-  if (!context_tab_ptr->IsPinned() && !context_tab_ptr->IsSplit()) {
++  // brow: a third tab turns a split into a film strip.
++  if (brow::CanAddTabToActiveSplit(*tab_strip_, context_tab_ptr)) {
++    AddItem(TabStripModel::CommandBrowFilm, u"Add Tab to Split View");
++  } else if (!brow::GetFilmTabs(*tab_strip_, context_tab_ptr).empty()) {
++    AddItem(TabStripModel::CommandBrowFilm, u"Remove from Split View");
++    AddItem(TabStripModel::CommandBrowFilmSleep,
++            brow::IsFilmTabAsleep(context_tab_ptr->GetContents())
++                ? u"Wake Tab"
++                : u"Hibernate Tab");
++  }
++  if (!context_tab_ptr->IsPinned() && !context_tab_ptr->IsSplit() &&
++      brow::GetFilmId(context_tab_ptr->GetContents()).empty()) {
+     AddItem(TabStripModel::CommandBrowToggleSaved,
+             brow::IsSavedTab(context_tab_ptr) ? u"Move to Session Tabs"
+                                               : u"Save Tab");
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -64,6 +64,7 @@
+ #include "chrome/browser/ui/send_tab_to_self/send_tab_to_self_bubble.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/split_tab_metrics.h"
+@@ -247,6 +248,8 @@ bool ShouldActivateWindowForContextMenuC
+     case TabStripModel::CommandUseCurrentUrlAsPinnedUrl:
+     case TabStripModel::CommandOpenInContainer:
+     case TabStripModel::CommandBrowToggleSaved:
++    case TabStripModel::CommandBrowFilm:
++    case TabStripModel::CommandBrowFilmSleep:
+       return true;
+   }
+ }
+@@ -3185,6 +3188,13 @@ bool TabStripModel::IsContextMenuCommand
+ 
+     case CommandBrowToggleSaved:
+       return !context_tab_ptr->IsPinned() && !context_tab_ptr->IsSplit();
++
++    case CommandBrowFilm:
++      return brow::CanAddTabToActiveSplit(*this, context_tab_ptr) ||
++             !brow::GetFilmTabs(*this, context_tab_ptr).empty();
++
++    case CommandBrowFilmSleep:
++      return !brow::GetFilmTabs(*this, context_tab_ptr).empty();
+   }
+   SCOPED_CRASH_KEY_NUMBER("TabStripModel", "command_id", command_id);
+   NOTREACHED() << "Unsupported command: " << command_id;
+@@ -3447,6 +3457,25 @@ void TabStripModel::ExecuteContextMenuCo
+       // Its submenu's items open the tabs.
+       break;
+ 
++    case CommandBrowFilm: {
++      if (!brow::GetFilmTabs(*this, context_tab_ptr).empty()) {
++        brow::RemoveTabFromFilm(this, context_tab_ptr);
++      } else {
++        brow::AddTabToActiveSplit(this, context_tab_ptr);
++      }
++      break;
++    }
++
++    case CommandBrowFilmSleep: {
++      if (brow::IsFilmTabAsleep(context_tab_ptr->GetContents())) {
++        brow::WakeFilmTab(context_tab_ptr->GetContents());
++        ActivateTabAt(GetIndexOfTab(context_tab_ptr));
++      } else {
++        brow::HibernateFilmTab(this, context_tab_ptr);
++      }
++      break;
++    }
++
+     case CommandBrowToggleSaved: {
+       const bool save = !brow::IsSavedTab(context_tab_ptr);
+       for (tabs::TabHandle tab : GetTabsForCommand(context_tab)) {
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/film_notice.cc
+@@ -0,0 +1,91 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#include "chrome/browser/ui/views/brow/film_notice.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/prefs/pref_service.h"
++#include "ui/base/interaction/element_identifier.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/views/bubble/bubble_border.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/bubble/bubble_dialog_model_host.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kFilmNoticeDontShowId);
++
++struct NoticeState {
++  raw_ptr<ui::DialogModel> model = nullptr;
++  raw_ptr<PrefService> prefs = nullptr;
++};
++
++void RememberChoice(NoticeState* state) {
++  if (!state->model || !state->prefs) {
++    return;
++  }
++  if (ui::DialogModelCheckbox* checkbox =
++          state->model->GetCheckboxByUniqueId(kFilmNoticeDontShowId);
++      checkbox && checkbox->is_checked()) {
++    state->prefs->SetBoolean(kFilmNoticeHiddenPref, true);
++  }
++}
++
++}  // namespace
++
++void MaybeShowFilmNotice(BrowserView* browser_view) {
++  if (!browser_view || !browser_view->GetWidget()) {
++    return;
++  }
++  PrefService* const prefs = browser_view->browser()->GetProfile()->GetPrefs();
++  if (prefs->GetBoolean(kFilmNoticeHiddenPref)) {
++    return;
++  }
++  views::View* const anchor = browser_view->contents_container();
++  if (!anchor || !anchor->GetWidget()) {
++    return;
++  }
++
++  auto state = std::make_unique<NoticeState>();
++  NoticeState* const state_ptr = state.get();
++  state_ptr->prefs = prefs;
++  auto model =
++      ui::DialogModel::Builder()
++          .SetTitle(u"Scrolling Split View")
++          .AddParagraph(ui::DialogModelLabel(
++              u"Every tab in this view stays loaded, even when it is "
++              u"scrolled out of sight, so it may use more memory (RAM) and "
++              u"battery."))
++          .AddParagraph(ui::DialogModelLabel(
++              u"To use less, you can hibernate tabs you aren't using: "
++              u"right-click a tab in the sidebar and choose Hibernate Tab. "
++              u"Click a hibernated tab to wake it."))
++          .AddCheckbox(kFilmNoticeDontShowId,
++                       ui::DialogModelLabel(u"Don't show this again"))
++          .AddOkButton(base::DoNothing(),
++                       ui::DialogModel::Button::Params().SetLabel(u"OK"))
++          .SetDialogDestroyingCallback(
++              base::BindOnce(&RememberChoice, base::Owned(std::move(state))))
++          .Build();
++  state_ptr->model = model.get();
++
++  auto host = std::make_unique<views::BubbleDialogModelHost>(
++      std::move(model), anchor, views::BubbleBorder::FLOAT);
++  // Stays until OK, even if you click the page.
++  host->set_close_on_deactivate(false);
++  views::Widget* const widget =
++      views::BubbleDialogDelegate::CreateBubbleDeprecated(
++          std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
++  widget->Show();
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/film_notice.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_FILM_NOTICE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_FILM_NOTICE_H_
++
++class BrowserView;
++
++namespace brow {
++
++// Profile pref: the user ticked "Don't show this again".
++inline constexpr char kFilmNoticeHiddenPref[] = "brow.film.notice_hidden";
++
++// The first time a split turns into a film strip: a glass note that every
++// page in the strip stays loaded (more memory and battery), and that pages
++// can be hibernated. Not shown once the user asked not to see it again.
++void MaybeShowFilmNotice(BrowserView* browser_view);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_FILM_NOTICE_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -580,6 +580,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/archive_panel.mm",
+       "../brow/downloads_corner_button.h",
+       "../brow/downloads_corner_button.mm",
++      "../brow/film_notice.cc",
++      "../brow/film_notice.h",
+       "../brow/sidebar_downloads_view.h",
+       "../brow/sidebar_downloads_view.mm",
+       "../brow/sidebar_now_playing_view.h",
+@@ -3326,6 +3328,13 @@ source_set("multi_contents_view") {
+ 
+ source_set("multi_contents_view_impl") {
+   sources = [ "multi_contents_view.cc" ]
++  if (is_mac) {
++    # brow: the film strip's two-finger swipe.
++    sources += [
++      "brow_film_swipe_mac.h",
++      "brow_film_swipe_mac.mm",
++    ]
++  }
+   public_deps = [ ":multi_contents_view" ]
+   deps = [
+     ":browser_view_header",
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/brow_film_swipe_mac.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_FRAME_BROW_FILM_SWIPE_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_FRAME_BROW_FILM_SWIPE_MAC_H_
++
++#include <memory>
++
++#include "base/functional/callback.h"
++
++namespace views {
++class View;
++}
++
++namespace brow {
++
++// brow: the film strip's two-finger sideways swipe. While `area` shows a
++// film, a sideways trackpad gesture that starts over it is taken from the
++// page (no back/forward swipe, no sideways page scroll) and reported as
++// finger movement in points, momentum included. `on_end` runs when the
++// fingers lift and again when the momentum stops.
++class FilmSwipeMonitor {
++ public:
++  virtual ~FilmSwipeMonitor() = default;
++};
++
++std::unique_ptr<FilmSwipeMonitor> CreateFilmSwipeMonitor(
++    views::View* area,
++    base::RepeatingCallback<bool()> is_active,
++    base::RepeatingCallback<void(float dx)> on_scroll,
++    base::RepeatingClosure on_end);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_FRAME_BROW_FILM_SWIPE_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/frame/brow_film_swipe_mac.mm
+@@ -0,0 +1,145 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/frame/brow_film_swipe_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++#include <utility>
++
++#include "base/memory/raw_ptr.h"
++#include "ui/display/screen.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++class FilmSwipeMonitorImpl : public FilmSwipeMonitor {
++ public:
++  FilmSwipeMonitorImpl(views::View* area,
++                       base::RepeatingCallback<bool()> is_active,
++                       base::RepeatingCallback<void(float)> on_scroll,
++                       base::RepeatingClosure on_end)
++      : area_(area),
++        is_active_(std::move(is_active)),
++        on_scroll_(std::move(on_scroll)),
++        on_end_(std::move(on_end)) {
++    FilmSwipeMonitorImpl* self = this;
++    monitor_ = [NSEvent
++        addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
++                                     handler:^NSEvent*(NSEvent* event) {
++                                       return self->Handle(event) ? nil
++                                                                  : event;
++                                     }];
++  }
++
++  ~FilmSwipeMonitorImpl() override {
++    if (monitor_) {
++      [NSEvent removeMonitor:monitor_];
++    }
++  }
++
++ private:
++  enum class State { kIdle, kDeciding, kOurs, kNotOurs };
++
++  // True = swallow the event.
++  bool Handle(NSEvent* event) {
++    // Only trackpad gestures (they have phases).
++    if (event.phase == NSEventPhaseNone &&
++        event.momentumPhase == NSEventPhaseNone) {
++      return false;
++    }
++    if (event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) {
++      dx_ = 0;
++      dy_ = 0;
++      state_ = is_active_.Run() && IsOverArea(event) ? State::kDeciding
++                                                    : State::kNotOurs;
++    }
++    // Finger movement, whatever "natural scrolling" says.
++    const CGFloat sign = event.directionInvertedFromDevice ? 1 : -1;
++    const CGFloat dx = sign * event.scrollingDeltaX;
++    const CGFloat dy = sign * event.scrollingDeltaY;
++
++    if (event.momentumPhase != NSEventPhaseNone) {
++      if (state_ != State::kOurs) {
++        return false;
++      }
++      if (dx != 0) {
++        on_scroll_.Run(dx);
++      }
++      if (event.momentumPhase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
++        state_ = State::kIdle;
++        on_end_.Run();
++      }
++      return true;
++    }
++
++    switch (state_) {
++      case State::kIdle:
++      case State::kNotOurs:
++        return false;
++      case State::kDeciding: {
++        dx_ += dx;
++        dy_ += dy;
++        if (std::abs(dy_) > 6 && std::abs(dy_) >= std::abs(dx_)) {
++          // An up/down scroll: the page keeps it.
++          state_ = State::kNotOurs;
++          return false;
++        }
++        if (std::abs(dx_) <= 4) {
++          // Not sure yet: hold it back so the page doesn't start a
++          // back/forward swipe.
++          return std::abs(dx_) > std::abs(dy_);
++        }
++        state_ = State::kOurs;
++        on_scroll_.Run(dx_);
++        break;
++      }
++      case State::kOurs:
++        if (dx != 0) {
++          on_scroll_.Run(dx);
++        }
++        break;
++    }
++    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
++      on_end_.Run();
++    }
++    return true;
++  }
++
++  bool IsOverArea(NSEvent* event) {
++    views::Widget* widget = area_->GetWidget();
++    if (!widget || !area_->IsDrawn() ||
++        event.window != widget->GetNativeWindow().GetNativeNSWindow()) {
++      return false;
++    }
++    const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
++    return area_->GetBoundsInScreen().Contains(cursor);
++  }
++
++  raw_ptr<views::View> area_;
++  base::RepeatingCallback<bool()> is_active_;
++  base::RepeatingCallback<void(float)> on_scroll_;
++  base::RepeatingClosure on_end_;
++  id __strong monitor_ = nil;
++  CGFloat dx_ = 0;
++  CGFloat dy_ = 0;
++  State state_ = State::kIdle;
++};
++
++}  // namespace
++
++std::unique_ptr<FilmSwipeMonitor> CreateFilmSwipeMonitor(
++    views::View* area,
++    base::RepeatingCallback<bool()> is_active,
++    base::RepeatingCallback<void(float dx)> on_scroll,
++    base::RepeatingClosure on_end) {
++  return std::make_unique<FilmSwipeMonitorImpl>(
++      area, std::move(is_active), std::move(on_scroll), std::move(on_end));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ 
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ 
+ #include <stdint.h>
+@@ -1909,7 +1911,8 @@ void BrowserView::UpdateBrowSplitBars()
+   if (!vertical_tab_strip_region_view_ || !multi_contents_view_) {
+     return;
+   }
+-  const bool split = multi_contents_view_->IsInSplitView() &&
++  const bool split = (multi_contents_view_->IsInSplitView() ||
++                      multi_contents_view_->IsInBrowFilm()) &&
+                      vertical_tab_strip_region_view_->HasAttachedToolbar();
+   ContentsContainerView* active =
+       multi_contents_view_->GetActiveContentsContainerView();
+@@ -1970,6 +1973,85 @@ void BrowserView::UpdateBrowSplitBars()
+ #endif
+ }
+ 
++void BrowserView::PostBrowFilmUpdate() {
++  if (brow_film_update_posted_) {
++    return;
++  }
++  brow_film_update_posted_ = true;
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<BrowserView> view) {
++                       if (view) {
++                         view->brow_film_update_posted_ = false;
++                         view->UpdateBrowFilm();
++                       }
++                     },
++                     weak_ptr_factory_.GetWeakPtr()));
++}
++
++bool BrowserView::ShowBrowFilmFor(content::WebContents* contents) {
++  TabStripModel* const model = browser_->GetTabStripModel();
++  tabs::TabInterface* const tab =
++      contents ? tabs::TabInterface::MaybeGetFromContents(contents) : nullptr;
++  const std::vector<tabs::TabInterface*> film =
++      tab ? brow::GetFilmTabs(*model, tab) : std::vector<tabs::TabInterface*>();
++  if (film.empty()) {
++    return false;
++  }
++  // The page you go to is never left asleep.
++  brow::WakeFilmTab(contents);
++  std::vector<content::WebContents*> pages;
++  std::vector<double> widths;
++  std::vector<bool> asleep;
++  int active = 0;
++  for (tabs::TabInterface* member : film) {
++    content::WebContents* const page = member->GetContents();
++    if (member == tab) {
++      active = static_cast<int>(pages.size());
++    }
++    pages.push_back(page);
++    widths.push_back(brow::GetFilmWidth(page));
++    asleep.push_back(brow::IsFilmTabAsleep(page));
++    if (!asleep.back()) {
++      // Every awake pane is on show, so it loads (restored tabs wait to be
++      // loaded until they are shown).
++      page->GetController().LoadIfNecessary();
++    }
++  }
++  const bool entering = !multi_contents_view_->IsInBrowFilm();
++  multi_contents_view_->ShowBrowFilm(pages, widths, asleep, active);
++  if (entering && brow::TakeNewFilmCreated()) {
++    brow::MaybeShowFilmNotice(this);
++  }
++  return true;
++}
++
++void BrowserView::UpdateBrowFilm() {
++  if (!multi_contents_view_ || browser_->GetTabStripModel()->closing_all()) {
++    return;
++  }
++  content::WebContents* const active = GetActiveWebContents();
++  if (!active) {
++    return;
++  }
++  if (ShowBrowFilmFor(active)) {
++    UpdateBrowSplitBars();
++    return;
++  }
++  if (!multi_contents_view_->IsInBrowFilm()) {
++    return;
++  }
++  multi_contents_view_->HideBrowFilm();
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::MaybeGetFromContents(active);
++  if (tab && tab->IsSplit()) {
++    ShowSplitView(/*focus_active_view=*/false);
++  } else {
++    multi_contents_view_->GetActiveContentsView()->SetWebContents(active);
++  }
++  UpdateBrowSplitBars();
++}
++
+ bool BrowserView::IsBrowToolbarInSidebar() const {
+   return vertical_tab_strip_region_view_ &&
+          vertical_tab_strip_region_view_->HasAttachedToolbar();
+@@ -2635,13 +2717,22 @@ void BrowserView::OnActiveTabChanged(con
+   // some work.  This also prevents extra events from being reported by the
+   // Visibility API under Windows, as ChangeWebContents will briefly hide
+   // the WebContents window.
++  // brow: a tab in a film strip is shown by the film (below).
++  const bool brow_film = [&] {
++    tabs::TabInterface* tab =
++        tabs::TabInterface::MaybeGetFromContents(new_contents);
++    return tab && !brow::GetFilmTabs(*browser_->GetTabStripModel(), tab)
++                       .empty();
++  }();
++  const bool brow_change_in_film =
++      brow_film && multi_contents_view_->IsInBrowFilm();
+   bool change_tab_contents =
+       active_contents_view->web_contents() != new_contents &&
+-      !tab_change_in_split_view;
++      !tab_change_in_split_view && !brow_film;
+ 
+   bool will_restore_focus = !browser_->GetTabStripModel()->closing_all() &&
+                             GetWidget()->IsVisible() &&
+-                            !tab_change_in_split_view;
++                            !tab_change_in_split_view && !brow_change_in_film;
+ #if BUILDFLAG(IS_MAC)
+   // Restoring focus activates the widget, so only restore focus if the widget
+   // is already active. When focusing a View doesn't activate the widget, the
+@@ -2672,6 +2763,8 @@ void BrowserView::OnActiveTabChanged(con
+       GetWidget()->GetFocusManager()->ClearFocus();
+     }
+ 
++    // brow: leaving a film strip for a page outside it.
++    multi_contents_view_->HideBrowFilm();
+     multi_contents_view_->GetInactiveContentsView()->SetWebContents(nullptr);
+     active_contents_view->SetWebContents(nullptr);
+   }
+@@ -2745,6 +2838,9 @@ void BrowserView::OnActiveTabChanged(con
+     UpdateFastResizeForContentViews(original_fast_resize);
+   } else if (tab_change_in_split_view) {
+     UpdateActiveTabInSplitView();
++  } else if (brow_film) {
++    ShowBrowFilmFor(new_contents);
++    UpdateBrowSplitBars();
+   }
+ 
+   MaybeUpdateStoredFocusForWebContents(new_contents);
+@@ -4272,6 +4368,9 @@ void BrowserView::OnTabStripModelChanged
+       change.type() != TabStripModelChange::kSelectionOnly) {
+     StopTabCycling();
+   }
++  if (change.type() != TabStripModelChange::kSelectionOnly) {
++    PostBrowFilmUpdate();
++  }
+ 
+   // When the active tab changes, elements in the omnibox can change, which
+   // can change its preferred size. Re-lay-out the toolbar to reflect the
+@@ -5074,6 +5173,7 @@ void BrowserView::UpdateTabSearchBubbleH
+ }
+ 
+ void BrowserView::ShowSplitView(bool focus_active_view) {
++  multi_contents_view_->HideBrowFilm();
+   const int active_index = browser_->GetTabStripModel()->active_index();
+ 
+   std::optional<split_tabs::SplitTabId> split_tab_id =
+@@ -5801,6 +5901,11 @@ void BrowserView::AddedToWidget() {
+     brow_saved_tabs_ =
+         std::make_unique<brow::SavedTabsController>(browser());
+   }
++  if (browser()->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++    brow_film_controller_ = std::make_unique<brow::FilmController>(browser());
++    brow_film_subscription_ = brow::AddFilmChangedCallback(base::BindRepeating(
++        &BrowserView::PostBrowFilmUpdate, weak_ptr_factory_.GetWeakPtr()));
++  }
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -141,6 +141,7 @@ class BrowPopupHold;
+ 
+ namespace brow {
+ class SavedTabsController;
++class FilmController;
+ }
+ 
+ class BrowserView : public BrowserWindow,
+@@ -952,6 +953,11 @@ class BrowserView : public BrowserWindow
+   // the active pane, and the other pane shows its own address; back out of
+   // split view it returns to the sidebar.
+   void UpdateBrowSplitBars();
++  // brow: shows the film strip if the active tab is in one, else leaves it.
++  void UpdateBrowFilm();
++  void PostBrowFilmUpdate();
++  // Shows the film `contents` is in; false if it is in none.
++  bool ShowBrowFilmFor(content::WebContents* contents);
+   // brow: the space this window shows just arrived (switched to): its tabs
+   // slide in from `direction` (+1 right, -1 left) and the page fades up.
+   void PlayBrowSpaceArrival(int direction);
+@@ -1510,6 +1516,9 @@ class BrowserView : public BrowserWindow
+   std::optional<SkColor> brow_bar_colour_;
+   // brow: saved tabs (above the line) of this window's space.
+   std::unique_ptr<brow::SavedTabsController> brow_saved_tabs_;
++  std::unique_ptr<brow::FilmController> brow_film_controller_;
++  base::CallbackListSubscription brow_film_subscription_;
++  bool brow_film_update_posted_ = false;
+ #endif
+ 
+   mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -18,6 +18,12 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/read_anything/read_anything_immersive_overlay_view.h"
+ #include "chrome/browser/ui/sad_tab_helper.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "ui/views/controls/label.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/vector_icon_types.h"
++#include "base/auto_reset.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -51,6 +57,17 @@
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/base/cursor/cursor.h"
++#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/views/frame/brow_film_swipe_mac.h"
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/fullscreen_util_mac.h"
+@@ -78,6 +95,208 @@ void MultiContentsView::ContentsSeparato
+   trailing_side_chrome_attached = false;
+ }
+ 
++namespace {
++
++// brow: space between film panes (the draggable edge).
++constexpr int kBrowFilmGap = 10;
++
++// brow: the draggable edge between two film panes.
++class BrowFilmEdge : public views::View {
++  METADATA_HEADER(BrowFilmEdge, views::View)
++
++ public:
++  BrowFilmEdge(MultiContentsView* host, int pane) : host_(host), pane_(pane) {}
++
++  void set_pane(int pane) { pane_ = pane; }
++
++  // views::View:
++  ui::Cursor GetCursor(const ui::MouseEvent& event) override {
++    return ui::mojom::CursorType::kColumnResize;
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (!event.IsOnlyLeftMouseButton()) {
++      return false;
++    }
++    start_x_ = event.root_location().x();
++    last_delta_ = 0;
++    dragging_ = true;
++    host_->OnBrowFilmEdgeDragged(pane_, 0, false);
++    SchedulePaint();
++    return true;
++  }
++  bool OnMouseDragged(const ui::MouseEvent& event) override {
++    last_delta_ = event.root_location().x() - start_x_;
++    host_->OnBrowFilmEdgeDragged(pane_, last_delta_, false);
++    return true;
++  }
++  void OnMouseReleased(const ui::MouseEvent& event) override { EndDrag(); }
++  void OnMouseCaptureLost() override { EndDrag(); }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    hovered_ = true;
++    SchedulePaint();
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    hovered_ = false;
++    SchedulePaint();
++  }
++  void OnPaint(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    // A small pill in the middle, like the split view's handle.
++    const SkColor color = SkColorSetA(
++        GetColorProvider()->GetColor(ui::kColorSysOnSurface),
++        hovered_ || dragging_ ? 0xB0 : 0x48);
++    const int pill_height = std::min(height() / 3, 44);
++    const gfx::RectF pill((width() - 4) / 2.0f,
++                          (height() - pill_height) / 2.0f, 4, pill_height);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(color);
++    canvas->DrawRoundRect(pill, 2, flags);
++  }
++
++ private:
++  void EndDrag() {
++    if (!dragging_) {
++      return;
++    }
++    dragging_ = false;
++    host_->OnBrowFilmEdgeDragged(pane_, last_delta_, true);
++    SchedulePaint();
++  }
++
++  raw_ptr<MultiContentsView> host_;
++  int pane_;
++  int start_x_ = 0;
++  int last_delta_ = 0;
++  bool hovered_ = false;
++  bool dragging_ = false;
++};
++
++BEGIN_METADATA(BrowFilmEdge)
++END_METADATA
++
++// A hibernated pane: a quiet card instead of the page; a click wakes it.
++class BrowFilmSleepCard : public views::View {
++  METADATA_HEADER(BrowFilmSleepCard, views::View)
++
++ public:
++  BrowFilmSleepCard(MultiContentsView* host, int pane)
++      : host_(host), pane_(pane) {}
++
++  void set_pane(int pane) { pane_ = pane; }
++  void set_title(std::u16string title) {
++    if (title != title_) {
++      title_ = std::move(title);
++      SchedulePaint();
++    }
++  }
++
++  // views::View:
++  ui::Cursor GetCursor(const ui::MouseEvent& event) override {
++    return ui::mojom::CursorType::kHand;
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    return event.IsOnlyLeftMouseButton();
++  }
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (HitTestPoint(event.location())) {
++      host_->OnBrowFilmWake(pane_);
++    }
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    hovered_ = true;
++    SchedulePaint();
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    hovered_ = false;
++    SchedulePaint();
++  }
++  void OnPaint(gfx::Canvas* canvas) override {
++    const ui::ColorProvider* colors = GetColorProvider();
++    if (!colors) {
++      return;
++    }
++    const SkColor fg = colors->GetColor(ui::kColorSysOnSurface);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(fg, hovered_ ? 0x1C : 0x10));
++    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), 10, flags);
++
++    static const gfx::VectorIcon kBrowSleepIcon(
++        kSplitSceneIcon.reps.data(), kSplitSceneIcon.reps.size(),
++        "kBrowSleepIcon");
++    constexpr int kIconSize = 32;
++    const gfx::FontList title_font = views::Label::GetDefaultFontList().Derive(
++        0, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
++    const gfx::FontList hint_font = views::Label::GetDefaultFontList();
++    const int block = kIconSize + 12 + title_font.GetHeight() + 4 +
++                      hint_font.GetHeight();
++    int y = (height() - block) / 2;
++    canvas->DrawImageInt(
++        gfx::CreateVectorIcon(kBrowSleepIcon, kIconSize, SkColorSetA(fg, 0x99)),
++        (width() - kIconSize) / 2, y);
++    y += kIconSize + 12;
++    const int text_width = std::max(0, width() - 32);
++    canvas->DrawStringRectWithFlags(
++        title_.empty() ? u"Hibernated" : title_, title_font,
++        SkColorSetA(fg, 0xD0),
++        gfx::Rect(16, y, text_width, title_font.GetHeight()),
++        gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++    y += title_font.GetHeight() + 4;
++    canvas->DrawStringRectWithFlags(
++        u"Hibernated to save memory and battery. Click to wake.", hint_font,
++        SkColorSetA(fg, 0x90),
++        gfx::Rect(16, y, text_width, hint_font.GetHeight()),
++        gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++  }
++
++ private:
++  raw_ptr<MultiContentsView> host_;
++  int pane_;
++  std::u16string title_;
++  bool hovered_ = false;
++};
++
++BEGIN_METADATA(BrowFilmSleepCard)
++END_METADATA
++
++}  // namespace
++
++// brow: slides the film strip to a new scroll position.
++class MultiContentsView::BrowFilmAnimator : public gfx::AnimationDelegate {
++ public:
++  explicit BrowFilmAnimator(MultiContentsView* host)
++      : host_(host), animation_(this) {
++    animation_.SetSlideDuration(base::Milliseconds(340));
++    animation_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN_3);
++  }
++
++  void Start(float from, float to) {
++    from_ = from;
++    to_ = to;
++    animation_.Reset(0);
++    animation_.Show();
++  }
++  void Stop() { animation_.Reset(0); }
++
++  // gfx::AnimationDelegate:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    host_->SetBrowFilmOffset(
++        gfx::Tween::FloatValueBetween(animation->GetCurrentValue(), from_, to_));
++  }
++  void AnimationEnded(const gfx::Animation* animation) override {
++    AnimationProgressed(animation);
++  }
++
++ private:
++  raw_ptr<MultiContentsView> host_;
++  gfx::SlideAnimation animation_;
++  float from_ = 0;
++  float to_ = 0;
++};
++
+ MultiContentsView::MultiContentsView(
+     BrowserView* browser_view,
+     std::unique_ptr<MultiContentsViewDelegate> delegate)
+@@ -200,6 +419,11 @@ MultiContentsView::MultiContentsView(
+ MultiContentsView::~MultiContentsView() {
+   // Clear the map and vectors before `RemoveAllChildViews()` to avoid having
+   // dangling pointers.
++  brow_film_swipe_.reset();
++  brow_film_animator_.reset();
++  brow_film_edges_.clear();
++  brow_film_sleep_cards_.clear();
++  brow_film_contents_.clear();
+   container_focusable_map_.clear();
+   contents_container_views_.clear();
+   if (drop_target_controller_) {
+@@ -502,6 +726,18 @@ MultiContentsView::GetAttachedChromeEdge
+ }
+ 
+ void MultiContentsView::OnWebContentsFocused(views::WebView* web_view) {
++  if (IsInBrowFilm()) {
++    content::WebContents* contents = web_view->web_contents();
++    if (contents && GetWidget() && GetWidget()->IsVisible() &&
++        contents != GetActiveContentsView()->web_contents()) {
++      TabStripModel* model = browser_view_->browser()->GetTabStripModel();
++      const int index = model->GetIndexOfWebContents(contents);
++      if (index != TabStripModel::kNoTab) {
++        model->ActivateTabAt(index);
++      }
++    }
++    return;
++  }
+   if (IsInSplitView()) {
+     // Check whether the widget is visible as otherwise during browser hide,
+     // inactive web contents gets focus. See crbug.com/419335827
+@@ -567,7 +803,7 @@ views::ProposedLayout MultiContentsView:
+   const bool should_use_rounded_frame = ShouldUseRoundedFrame();
+   const AttachedChromeEdges attached_chrome = GetAttachedChromeEdges();
+   const bool show_background = drop_target_view_->GetVisible() || is_in_split ||
+-                               should_use_rounded_frame;
++                               IsInBrowFilm() || should_use_rounded_frame;
+   layouts.child_layouts.emplace_back(background_view_.get(), show_background,
+                                      available_space);
+ 
+@@ -579,7 +815,7 @@ views::ProposedLayout MultiContentsView:
+   available_space =
+       CalculateSeparatorLayouts(available_space, layouts.child_layouts);
+ 
+-  if (IsInSplitView()) {
++  if (IsSplitOrBrowFilm()) {
+     available_space.Inset(split_view_insets_);
+   } else if (should_use_rounded_frame) {
+     // brow: the page floats as a card with a clear margin of glass around it,
+@@ -616,14 +852,18 @@ views::ProposedLayout MultiContentsView:
+                          gfx::Size(available_space.width(), sizes.end));
+   }
+ 
+-  layouts.child_layouts.emplace_back(contents_container_views_[0].get(),
+-                                     contents_container_views_[0]->GetVisible(),
+-                                     start_rect);
+-  layouts.child_layouts.emplace_back(resize_area_.get(),
+-                                     resize_area_->GetVisible(), resize_rect);
+-  layouts.child_layouts.emplace_back(contents_container_views_[1].get(),
+-                                     contents_container_views_[1]->GetVisible(),
+-                                     end_rect);
++  if (IsInBrowFilm()) {
++    LayoutBrowFilm(available_space, layouts);
++  } else {
++    layouts.child_layouts.emplace_back(
++        contents_container_views_[0].get(),
++        contents_container_views_[0]->GetVisible(), start_rect);
++    layouts.child_layouts.emplace_back(resize_area_.get(),
++                                       resize_area_->GetVisible(), resize_rect);
++    layouts.child_layouts.emplace_back(
++        contents_container_views_[1].get(),
++        contents_container_views_[1]->GetVisible(), end_rect);
++  }
+   layouts.child_layouts.emplace_back(lens_overlay_view_.get(),
+                                      lens_overlay_view_->GetVisible(),
+                                      gfx::Rect(width, height));
+@@ -907,9 +1147,17 @@ bool MultiContentsView::IsTopChromeAttac
+ void MultiContentsView::UpdateContentsBorderAndOverlay() const {
+   const views::Widget* widget = browser_view_->GetWidget();
+   const bool is_fullscreen = widget && widget->IsFullscreen();
+-  const bool is_in_split = IsInSplitView();
++  const bool is_in_split = IsSplitOrBrowFilm();
+   const bool is_side_by_side =
++      IsInBrowFilm() ||
+       GetSplitLayout() == split_tabs::SplitTabLayout::kSideBySide;
++  // brow: film containers come after the split's two.
++  const ContentsContainerView* const first_container =
++      contents_container_views_[0];
++  const ContentsContainerView* const last_container =
++      IsInBrowFilm() ? contents_container_views_[BrowFilmContainerIndex(
++                           static_cast<int>(brow_film_count_) - 1)]
++                     : contents_container_views_[1];
+   const bool should_round_single_contents =
+       !is_in_split && ShouldUseRoundedFrame();
+   const bool is_drop_target_visible = drop_target_view_->GetVisible();
+@@ -948,11 +1196,9 @@ void MultiContentsView::UpdateContentsBo
+     const bool is_active =
+         contents_container_view->contents_view() == GetActiveContentsView();
+     const bool is_first_view =
+-        !is_in_split ||
+-        contents_container_view == contents_container_views_.front();
++        !is_in_split || contents_container_view == first_container;
+     const bool is_last_view =
+-        !is_in_split ||
+-        contents_container_view == contents_container_views_.back();
++        !is_in_split || contents_container_view == last_container;
+     const bool is_single_contents_view =
+         !is_in_split && contents_container_view->GetVisible();
+     const bool should_round_contents =
+@@ -1069,5 +1315,361 @@ int MultiContentsView::GetResizeAxisComp
+              : size.height();
+ }
+ 
++
++// brow: the film strip.
++
++ContentsContainerView* MultiContentsView::EnsureBrowFilmContainer(
++    size_t index) {
++  while (contents_container_views_.size() <= index) {
++    ContentsContainerView* container = AddChildViewAt(
++        std::make_unique<ContentsContainerView>(browser_view_),
++        GetIndexOf(drop_target_view_).value());
++    container->SetVisible(false);
++    contents_container_views_.push_back(container);
++    auto& view_map = container_focusable_map_[container];
++    auto* contents_view = container->contents_view();
++    view_map[contents_view->GetClassName()] = contents_view;
++    contents_focused_subscriptions_.push_back(
++        contents_view->AddWebContentsFocusedCallback(base::BindRepeating(
++            &MultiContentsView::OnWebContentsFocused, base::Unretained(this))));
++  }
++  return contents_container_views_[index];
++}
++
++void MultiContentsView::ShowBrowFilm(
++    const std::vector<content::WebContents*>& contents,
++    const std::vector<double>& widths,
++    const std::vector<bool>& asleep,
++    int active) {
++  if (contents.empty()) {
++    HideBrowFilm();
++    return;
++  }
++  if (IsInSplitView()) {
++    CloseSplitView();
++  }
++  const bool entering = !IsInBrowFilm();
++  const int old_active = brow_film_active_;
++  const size_t count = contents.size();
++
++  // First take every page out of a container it no longer belongs in, so
++  // that no page is ever in two containers.
++  for (size_t index = 0; index < contents_container_views_.size(); ++index) {
++    if (index == 1) {
++      continue;
++    }
++    const int pane = index == 0 ? 0 : static_cast<int>(index) - 1;
++    ContentsWebView* view = contents_container_views_[index]->contents_view();
++    if (view->web_contents() &&
++        (static_cast<size_t>(pane) >= count ||
++         contents[pane] != view->web_contents() ||
++         (pane < static_cast<int>(asleep.size()) && asleep[pane]))) {
++      view->SetWebContents(nullptr);
++    }
++  }
++  for (size_t pane = 0; pane < count; ++pane) {
++    ContentsContainerView* container =
++        EnsureBrowFilmContainer(BrowFilmContainerIndex(pane));
++    const bool sleeping = pane < asleep.size() && asleep[pane];
++    container->SetVisible(!sleeping);
++    if (!sleeping &&
++        container->contents_view()->web_contents() != contents[pane]) {
++      container->contents_view()->SetWebContents(contents[pane]);
++      SafeInvoke(contents[pane])
++          .Then(Overload<content::WebContents*>(
++              &tabs::TabInterface::MaybeGetFromContents))
++          .Then(&SadTabHelper::From)
++          .Then(&SadTabHelper::ReinstallInWebView);
++    }
++  }
++  for (size_t index = BrowFilmContainerIndex(count);
++       index < contents_container_views_.size(); ++index) {
++    contents_container_views_[index]->SetVisible(false);
++  }
++
++  brow_film_count_ = count;
++  brow_film_widths_ = widths;
++  brow_film_widths_.resize(count, brow::kDefaultFilmWidth);
++  brow_film_contents_.assign(contents.begin(), contents.end());
++  brow_film_asleep_ = asleep;
++  brow_film_asleep_.resize(count, false);
++
++  // The cards shown for hibernated panes.
++  while (brow_film_sleep_cards_.size() < count) {
++    brow_film_sleep_cards_.push_back(AddChildViewAt(
++        std::make_unique<BrowFilmSleepCard>(this,
++                                            brow_film_sleep_cards_.size()),
++        GetIndexOf(drop_target_view_).value()));
++  }
++  for (size_t pane = 0; pane < brow_film_sleep_cards_.size(); ++pane) {
++    auto* card = static_cast<BrowFilmSleepCard*>(
++        brow_film_sleep_cards_[pane].get());
++    card->set_pane(pane);
++    card->SetVisible(pane < count && brow_film_asleep_[pane]);
++    if (pane < count) {
++      card->set_title(contents[pane]->GetTitle());
++    }
++  }
++
++  // The edges between panes.
++  while (brow_film_edges_.size() + 1 < count) {
++    brow_film_edges_.push_back(AddChildViewAt(
++        std::make_unique<BrowFilmEdge>(this, brow_film_edges_.size()),
++        GetIndexOf(drop_target_view_).value()));
++  }
++  for (size_t edge = 0; edge < brow_film_edges_.size(); ++edge) {
++    static_cast<BrowFilmEdge*>(brow_film_edges_[edge].get())->set_pane(edge);
++    brow_film_edges_[edge]->SetVisible(edge + 1 < count);
++  }
++
++  // Pages scrolled off the side are cut off at the page area's edge.
++  if (!layer()) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++  }
++  layer()->SetMasksToBounds(true);
++
++  if (!brow_film_animator_) {
++    brow_film_animator_ = std::make_unique<BrowFilmAnimator>(this);
++  }
++#if BUILDFLAG(IS_MAC)
++  if (!brow_film_swipe_) {
++    brow_film_swipe_ = brow::CreateFilmSwipeMonitor(
++        this,
++        base::BindRepeating(&MultiContentsView::IsInBrowFilm,
++                            base::Unretained(this)),
++        base::BindRepeating(&MultiContentsView::ScrollBrowFilmBy,
++                            base::Unretained(this)),
++        base::BindRepeating(&MultiContentsView::OnBrowFilmScrollEnded,
++                            base::Unretained(this)));
++  }
++#endif
++
++  active = std::clamp(active, 0, static_cast<int>(count) - 1);
++  SetBrowFilmActivePane(active);
++  if (entering) {
++    brow_film_offset_ = 0;
++    RevealBrowFilmPane(active, /*animate=*/false);
++  } else if (active != old_active && !brow_film_no_reveal_) {
++    RevealBrowFilmPane(active, /*animate=*/true);
++  } else {
++    SetBrowFilmOffset(brow_film_offset_);
++  }
++  UpdateContentsBorderAndOverlay();
++  InvalidateLayout();
++}
++
++void MultiContentsView::HideBrowFilm() {
++  if (!IsInBrowFilm()) {
++    return;
++  }
++  if (brow_film_animator_) {
++    brow_film_animator_->Stop();
++  }
++  for (size_t index = 2; index < contents_container_views_.size(); ++index) {
++    contents_container_views_[index]->contents_view()->SetWebContents(nullptr);
++    contents_container_views_[index]->SetVisible(false);
++  }
++  for (auto& edge : brow_film_edges_) {
++    edge->SetVisible(false);
++  }
++  for (auto& card : brow_film_sleep_cards_) {
++    card->SetVisible(false);
++  }
++  brow_film_contents_.clear();
++  brow_film_asleep_.clear();
++  brow_film_count_ = 0;
++  brow_film_offset_ = 0;
++  brow_film_drag_start_widths_.clear();
++  active_index_ = 0;
++  for (size_t index = 0; index < contents_container_views_.size(); ++index) {
++    contents_container_views_[index]
++        ->contents_view()
++        ->set_is_primary_web_contents_for_window(index == 0);
++  }
++  if (layer()) {
++    layer()->SetMasksToBounds(false);
++  }
++  UpdateContentsBorderAndOverlay();
++  InvalidateLayout();
++}
++
++void MultiContentsView::SetBrowFilmActivePane(int pane) {
++  brow_film_active_ = pane;
++  active_index_ = static_cast<int>(BrowFilmContainerIndex(pane));
++  for (size_t index = 0; index < contents_container_views_.size(); ++index) {
++    contents_container_views_[index]
++        ->contents_view()
++        ->set_is_primary_web_contents_for_window(
++            index == static_cast<size_t>(active_index_));
++  }
++}
++
++int MultiContentsView::BrowFilmPaneWidth(int pane) const {
++  const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
++  return std::max(
++      1, static_cast<int>(std::round(brow_film_widths_[pane] *
++                                     std::max(1, area - kBrowFilmGap))));
++}
++
++int MultiContentsView::BrowFilmPaneStart(int pane) const {
++  int start = 0;
++  for (int index = 0; index < pane; ++index) {
++    start += BrowFilmPaneWidth(index) + kBrowFilmGap;
++  }
++  return start;
++}
++
++int MultiContentsView::BrowFilmMaxOffset() const {
++  if (!IsInBrowFilm()) {
++    return 0;
++  }
++  const int last = static_cast<int>(brow_film_count_) - 1;
++  const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
++  return std::max(0, BrowFilmPaneStart(last) + BrowFilmPaneWidth(last) - area);
++}
++
++void MultiContentsView::SetBrowFilmOffset(float offset) {
++  offset = std::clamp(offset, 0.0f, static_cast<float>(BrowFilmMaxOffset()));
++  if (offset == brow_film_offset_) {
++    return;
++  }
++  brow_film_offset_ = offset;
++  InvalidateLayout();
++}
++
++void MultiContentsView::ScrollBrowFilmBy(float dx) {
++  if (!IsInBrowFilm()) {
++    return;
++  }
++  brow_film_animator_->Stop();
++  // The strip follows the fingers.
++  SetBrowFilmOffset(brow_film_offset_ - dx);
++}
++
++void MultiContentsView::OnBrowFilmScrollEnded() {
++  if (!IsInBrowFilm()) {
++    return;
++  }
++  // If the active page slid fully out of view, the page that shows the most
++  // becomes the active one (where it is: no sliding).
++  const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
++  auto visible_width = [&](int pane) {
++    const int start = BrowFilmPaneStart(pane) - brow_film_offset_;
++    const int end = start + BrowFilmPaneWidth(pane);
++    return std::max(0, std::min(end, area) - std::max(start, 0));
++  };
++  if (visible_width(brow_film_active_) > 0) {
++    return;
++  }
++  int best = brow_film_active_;
++  for (int pane = 0; pane < static_cast<int>(brow_film_count_); ++pane) {
++    if (visible_width(pane) > visible_width(best)) {
++      best = pane;
++    }
++  }
++  if (brow_film_asleep_[best]) {
++    return;  // A sleeping page only wakes when clicked.
++  }
++  content::WebContents* contents = brow_film_contents_[best];
++  TabStripModel* model = browser_view_->browser()->GetTabStripModel();
++  const int index = contents ? model->GetIndexOfWebContents(contents)
++                             : TabStripModel::kNoTab;
++  if (index != TabStripModel::kNoTab) {
++    // Become active where it is: no sliding.
++    base::AutoReset<bool> no_reveal(&brow_film_no_reveal_, true);
++    model->ActivateTabAt(index);
++  }
++}
++
++void MultiContentsView::RevealBrowFilmPane(int pane, bool animate) {
++  const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
++  const int start = BrowFilmPaneStart(pane);
++  const int end = start + BrowFilmPaneWidth(pane);
++  float target = brow_film_offset_;
++  if (start < brow_film_offset_ || end - start > area) {
++    target = start;
++  } else if (end > brow_film_offset_ + area) {
++    target = end - area;
++  }
++  target = std::clamp(target, 0.0f, static_cast<float>(BrowFilmMaxOffset()));
++  if (target == brow_film_offset_) {
++    return;
++  }
++  if (animate && gfx::Animation::ShouldRenderRichAnimation()) {
++    brow_film_animator_->Start(brow_film_offset_, target);
++  } else {
++    brow_film_animator_->Stop();
++    SetBrowFilmOffset(target);
++  }
++}
++
++void MultiContentsView::OnBrowFilmEdgeDragged(int pane, int delta, bool done) {
++  if (!IsInBrowFilm() || pane < 0 ||
++      pane >= static_cast<int>(brow_film_count_)) {
++    return;
++  }
++  if (brow_film_drag_start_widths_.empty()) {
++    for (int index = 0; index < static_cast<int>(brow_film_count_); ++index) {
++      brow_film_drag_start_widths_.push_back(BrowFilmPaneWidth(index));
++    }
++  }
++  const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
++  const double usable = std::max(1, area - kBrowFilmGap);
++  // The pane left of the edge grows or shrinks; the ones after it move.
++  brow_film_widths_[pane] = std::clamp(
++      (brow_film_drag_start_widths_[pane] + delta) / usable,
++      brow::kMinFilmWidth, brow::kMaxFilmWidth);
++  SetBrowFilmOffset(brow_film_offset_);
++  InvalidateLayout();
++  if (done) {
++    brow_film_drag_start_widths_.clear();
++    brow::SetFilmWidth(brow_film_contents_[pane], brow_film_widths_[pane]);
++  }
++}
++
++void MultiContentsView::OnBrowFilmWake(int pane) {
++  if (pane < 0 || pane >= static_cast<int>(brow_film_count_)) {
++    return;
++  }
++  content::WebContents* contents = brow_film_contents_[pane];
++  TabStripModel* model = browser_view_->browser()->GetTabStripModel();
++  const int index = contents ? model->GetIndexOfWebContents(contents)
++                             : TabStripModel::kNoTab;
++  if (index == TabStripModel::kNoTab) {
++    return;
++  }
++  brow::WakeFilmTab(contents);
++  model->ActivateTabAt(index);
++}
++
++void MultiContentsView::LayoutBrowFilm(const gfx::Rect& area,
++                                       views::ProposedLayout& layouts) const {
++  brow_film_area_width_ = area.width();
++  const int count = static_cast<int>(brow_film_count_);
++  const int max_offset = BrowFilmMaxOffset();
++  const int offset = std::clamp(
++      static_cast<int>(std::round(brow_film_offset_)), 0, max_offset);
++  layouts.child_layouts.emplace_back(resize_area_.get(), false, gfx::Rect());
++  layouts.child_layouts.emplace_back(contents_container_views_[1].get(), false,
++                                     gfx::Rect());
++  for (int pane = 0; pane < count; ++pane) {
++    const int x = area.x() + BrowFilmPaneStart(pane) - offset;
++    const int w = BrowFilmPaneWidth(pane);
++    const gfx::Rect pane_rect(x, area.y(), w, area.height());
++    const bool sleeping = brow_film_asleep_[pane];
++    layouts.child_layouts.emplace_back(
++        contents_container_views_[BrowFilmContainerIndex(pane)].get(),
++        !sleeping, pane_rect);
++    layouts.child_layouts.emplace_back(brow_film_sleep_cards_[pane].get(),
++                                       sleeping, pane_rect);
++    if (pane + 1 < count) {
++      layouts.child_layouts.emplace_back(
++          brow_film_edges_[pane].get(), true,
++          gfx::Rect(x + w, area.y(), kBrowFilmGap, area.height()));
++    }
++  }
++}
++
+ BEGIN_METADATA(MultiContentsView)
+ END_METADATA
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -24,6 +24,10 @@
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view.h"
+ 
++namespace brow {
++class FilmSwipeMonitor;
++}
++
+ class BrowserView;
+ class ContentsWebView;
+ class MultiContentsBackgroundView;
+@@ -126,6 +130,23 @@ class MultiContentsView
+   }
+   double GetSplitRatio() const { return visual_data_.split_ratio(); }
+ 
++  // brow: the film strip, a split of 3 or more tabs in one long row that
++  // glides sideways. Shows `contents` side by side, pane i being `widths[i]`
++  // of the page area wide, makes `active` the active pane and slides it into
++  // view. The normal split (containers 0 and 1) is closed first; film panes
++  // use container 0 and containers 2, 3, ...
++  void ShowBrowFilm(const std::vector<content::WebContents*>& contents,
++                    const std::vector<double>& widths,
++                    const std::vector<bool>& asleep,
++                    int active);
++  // Back to one page in container 0 (which keeps its WebContents).
++  void HideBrowFilm();
++  bool IsInBrowFilm() const { return brow_film_count_ > 0; }
++  // A pane edge was dragged by `delta` points from where the drag began.
++  void OnBrowFilmEdgeDragged(int pane, int delta, bool done);
++  // The "asleep" card of a hibernated pane was clicked.
++  void OnBrowFilmWake(int pane);
++
+   // SplitTabHighlightController::Delegate:
+   void SetHighlightActiveContentsView(bool needs_attention) override;
+ 
+@@ -223,6 +244,9 @@ class MultiContentsView
+       const ContentsContainerView* container) const;
+ 
+  private:
++  class BrowFilmAnimator;
++  friend class BrowFilmAnimator;
++
+   FRIEND_TEST_ALL_PREFIXES(MultiContentsViewBrowserTest, DropTargetLayout);
+   FRIEND_TEST_ALL_PREFIXES(MultiContentsViewBrowserTest,
+                            LeadingSeparatorLayout);
+@@ -363,6 +387,42 @@ class MultiContentsView
+   // snap distance (kSnapDistance).
+   std::vector<double> snap_points_ = {0.5};
+ 
++  // brow: the film strip (see ShowBrowFilm()).
++  static size_t BrowFilmContainerIndex(int pane) {
++    return pane == 0 ? 0 : static_cast<size_t>(pane) + 1;
++  }
++  ContentsContainerView* EnsureBrowFilmContainer(size_t index);
++  // Pane `pane`'s width and its left edge before scrolling, in points.
++  int BrowFilmPaneWidth(int pane) const;
++  int BrowFilmPaneStart(int pane) const;
++  int BrowFilmMaxOffset() const;
++  void SetBrowFilmActivePane(int pane);
++  void SetBrowFilmOffset(float offset);
++  void ScrollBrowFilmBy(float dx);
++  void OnBrowFilmScrollEnded();
++  // Slides so that `pane` is fully on screen (if it fits).
++  void RevealBrowFilmPane(int pane, bool animate);
++  void LayoutBrowFilm(const gfx::Rect& area,
++                      views::ProposedLayout& layouts) const;
++  bool IsSplitOrBrowFilm() const { return IsInSplitView() || IsInBrowFilm(); }
++
++  size_t brow_film_count_ = 0;
++  std::vector<double> brow_film_widths_;
++  int brow_film_active_ = 0;
++  float brow_film_offset_ = 0;
++  // Page area width of the last layout.
++  mutable int brow_film_area_width_ = 0;
++  // Pane widths when an edge drag began.
++  std::vector<int> brow_film_drag_start_widths_;
++  std::vector<raw_ptr<views::View>> brow_film_edges_;
++  // Each pane's page (also for sleeping panes, which show a card instead).
++  std::vector<raw_ptr<content::WebContents>> brow_film_contents_;
++  std::vector<bool> brow_film_asleep_;
++  std::vector<raw_ptr<views::View>> brow_film_sleep_cards_;
++  bool brow_film_no_reveal_ = false;
++  std::unique_ptr<BrowFilmAnimator> brow_film_animator_;
++  std::unique_ptr<brow::FilmSwipeMonitor> brow_film_swipe_;
++
+   // Tracks and handles drag and drop settings change.
+   PrefChangeRegistrar pref_change_registrar_;
+   bool is_drag_drop_pref_enabled_ = false;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -12,6 +12,10 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/vector_icon_types.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+@@ -336,6 +340,25 @@ int UnpinnedTabContainerView::BrowUpdate
+ #endif
+ }
+ 
++// static
++std::string UnpinnedTabContainerView::BrowFilmIdOf(const views::View* child) {
++  if (const auto* tab_view = views::AsViewClass<TabView>(child)) {
++    if (const tabs::TabInterface* tab = tab_view->GetTabInterface()) {
++      return brow::GetFilmId(tab->GetContents());
++    }
++  }
++  return std::string();
++}
++
++void UnpinnedTabContainerView::BrowSetFilmBlocks(std::vector<gfx::Rect> blocks) {
++  if (blocks != brow_film_blocks_) {
++    brow_film_blocks_ = std::move(blocks);
++    if (GetWidget()) {
++      SchedulePaint();
++    }
++  }
++}
++
+ void UnpinnedTabContainerView::BrowSetDividerY(int y) {
+   if (y != brow_divider_y_) {
+     brow_divider_y_ = y;
+@@ -390,6 +413,34 @@ void UnpinnedTabContainerView::OnPaint(g
+     }
+     return;
+   }
++  if (colors && orientation_ == TabStripOrientation::kVertical) {
++    // brow: a film strip reads as one block: a soft rounded card holding
++    // its tabs, with a sideways-arrows mark on the right.
++    const SkColor film_fg =
++        colors->GetColor(kColorTabForegroundInactiveFrameActive);
++    for (const gfx::Rect& block : brow_film_blocks_) {
++      cc::PaintFlags fill;
++      fill.setAntiAlias(true);
++      fill.setColor(SkColorSetA(film_fg, 0x16));
++      canvas->DrawRoundRect(gfx::RectF(block), 11, fill);
++      cc::PaintFlags stroke;
++      stroke.setAntiAlias(true);
++      stroke.setStyle(cc::PaintFlags::kStroke_Style);
++      stroke.setStrokeWidth(1);
++      stroke.setColor(SkColorSetA(film_fg, 0x2A));
++      gfx::RectF edge(block);
++      edge.Inset(0.5f);
++      canvas->DrawRoundRect(edge, 10.5f, stroke);
++      static const gfx::VectorIcon kBrowFilmIcon(
++          kSplitSceneIcon.reps.data(), kSplitSceneIcon.reps.size(),
++          "kBrowFilmIcon");
++      constexpr int kIconSize = 14;
++      const gfx::ImageSkia icon = gfx::CreateVectorIcon(
++          kBrowFilmIcon, kIconSize, SkColorSetA(film_fg, 0x99));
++      canvas->DrawImageInt(icon, block.right() - 4 - 16 + (16 - kIconSize) / 2,
++                           block.CenterPoint().y() - kIconSize / 2);
++    }
++  }
+   if (brow_title_.empty() || !colors ||
+       orientation_ != TabStripOrientation::kVertical ||
+       GetTabStripCollapseState() !=
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -163,10 +163,14 @@ class UnpinnedTabContainerView
+   // Returns the header height (0: no header).
+   int BrowUpdateHeader();
+   void BrowSetDividerY(int y);
++  // brow: a film strip's tabs share one rounded block in the list.
++  static std::string BrowFilmIdOf(const views::View* child);
++  void BrowSetFilmBlocks(std::vector<gfx::Rect> blocks);
+   void BrowSetDividerX(int x);
+   int brow_divider_x_ = -1;
+   std::u16string brow_title_;
+   int brow_divider_y_ = -1;
++  std::vector<gfx::Rect> brow_film_blocks_;
+   std::optional<bool> brow_drop_saved_;
+   base::CallbackListSubscription brow_space_subscription_;
+   bool brow_new_tab_posted_ = false;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -8,6 +8,8 @@
+ 
+ #include <algorithm>
+ #include <optional>
++#include <string>
++#include <vector>
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -102,7 +104,9 @@ UnpinnedTabContainerViewVerticalLayout::
+   const int horizontal_padding =
+       GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+ 
+-  for (auto* child : children) {
++  std::vector<gfx::Rect> brow_film_blocks;
++  for (size_t child_index = 0; child_index < children.size(); ++child_index) {
++    auto* child = children[child_index];
+     int x =
+         views::AsViewClass<TabGroupView>(child) &&
+                 collapse_state != tabs::VerticalTabStripCollapseState::kExpanded
+@@ -160,6 +164,50 @@ UnpinnedTabContainerViewVerticalLayout::
+       height += row.height() + kTabVerticalPadding;
+       brow_new_tab_done = true;
+     }
++    // brow: a film strip's tabs share one block, a few to a line, with room
++    // on the right for the sideways-arrows mark.
++    if (brow_list && !drag_data) {
++      const std::string film = UnpinnedTabContainerView::BrowFilmIdOf(child);
++      size_t end = child_index + 1;
++      while (!film.empty() && end < children.size() &&
++             UnpinnedTabContainerView::BrowFilmIdOf(children[end]) == film &&
++             !UnpinnedTabContainerView().GetVisualDataForDraggedView(
++                 *children[end]) &&
++             IsChildVisibleInContainer(focused_group_id, children[end])) {
++        ++end;
++      }
++      const int count = static_cast<int>(end - child_index);
++      if (!film.empty() && count >= 2) {
++        constexpr int kInset = 3;
++        constexpr int kMark = 20;
++        constexpr int kGap = 2;
++        // Two to a line, so titles stay readable; more tabs, more lines.
++        const int columns = 2;
++        const int lines = (count + columns - 1) / columns;
++        const int row_height =
++            GetLayoutConstant(LayoutConstant::kVerticalTabHeight);
++        const gfx::Rect block(bounds.x(), height, bounds.width(),
++                              lines * row_height + (lines - 1) * kGap +
++                                  2 * kInset);
++        const int cell_width = std::max(
++            1, (block.width() - 2 * kInset - kMark - (columns - 1) * kGap) /
++                   columns);
++        for (int i = 0; i < count; ++i) {
++          const int column = i % columns;
++          const int line = i / columns;
++          layouts.child_layouts.emplace_back(
++              children[child_index + i], true,
++              gfx::Rect(block.x() + kInset + column * (cell_width + kGap),
++                        block.y() + kInset + line * (row_height + kGap),
++                        cell_width, row_height));
++        }
++        brow_film_blocks.push_back(block);
++        height += block.height() + kTabVerticalPadding;
++        width = std::max(width, block.right());
++        child_index = end - 1;
++        continue;
++      }
++    }
+     bounds.set_y(drag_data ? drag_data->offset.y() : height);
+     layouts.child_layouts.emplace_back(child, true, bounds);
+     height += bounds.height() + kTabVerticalPadding;
+@@ -185,6 +233,7 @@ UnpinnedTabContainerViewVerticalLayout::
+   }
+   if (!focused_group_id.has_value()) {
+     host.BrowSetDividerY(brow_divider_y);
++    host.BrowSetFilmBlocks(std::move(brow_film_blocks));
+   }
+ 
+   if (height > 0) {
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -49,6 +49,8 @@ enum TabContextMenuCommand {
+   CommandUseCurrentUrlAsPinnedUrl,
+   CommandOpenInContainer,
+   CommandBrowToggleSaved,
++  CommandBrowFilm,
++  CommandBrowFilmSleep,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
+--- a/ui/gfx/brow_sf_symbols_mac.mm
++++ b/ui/gfx/brow_sf_symbols_mac.mm
+@@ -141,6 +141,8 @@ constexpr auto kSymbols = base::MakeFixe
+     {"kQrCodeIcon", "qrcode"},
+     {"kKeepIcon", "pin"},
+     {"kBrowPinFilledIcon", "pin.fill"},
++    {"kBrowFilmIcon", "arrow.left.and.right"},
++    {"kBrowSleepIcon", "moon.zzz"},
+     {"kKeepFilledIcon", "pin.fill"},
+     {"kKeepOffIcon", "pin.slash"},
+     {"kVisibilityIcon", "eye"},

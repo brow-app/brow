@@ -1,0 +1,372 @@
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -16,6 +16,8 @@
+ #include "components/favicon/content/content_favicon_driver.h"
+ #include "components/url_formatter/url_formatter.h"
+ #include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/reload_type.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_provider.h"
+@@ -105,6 +107,7 @@ SplitPaneBar::SplitPaneBar(BrowserWindow
+                             const gfx::VectorIcon& icon,
+                             const std::u16string& name) {
+     auto button = std::make_unique<views::ImageButton>(
++        // (Pane buttons act on their own page, not the active tab.)
+         base::BindRepeating(action, base::Unretained(this)));
+     views::ConfigureVectorImageButton(button.get());
+     views::SetImageFromVectorIconWithColor(
+@@ -117,8 +120,17 @@ SplitPaneBar::SplitPaneBar(BrowserWindow
+     views::InkDrop::Get(button.get())->SetMode(views::InkDropHost::InkDropMode::ON);
+     views::InstallCircleHighlightPathGenerator(button.get());
+     views::EnableBrowPressSpring(button.get());
+-    return AddChildView(std::move(button));
++    return static_cast<views::ImageButton*>(AddChildView(std::move(button)));
+   };
++  back_button_ = make_button(&SplitPaneBar::GoBack,
++                             vector_icons::kBackArrowChromeRefreshOldIcon,
++                             u"Back");
++  forward_button_ = make_button(&SplitPaneBar::GoForward,
++                                vector_icons::kForwardArrowChromeRefreshOldIcon,
++                                u"Forward");
++  reload_button_ = make_button(&SplitPaneBar::ReloadOrStop,
++                               vector_icons::kReloadChromeRefreshOldIcon,
++                               u"Reload");
+   separate_button_ = make_button(&SplitPaneBar::Separate, kSplitSceneIcon,
+                                  u"Separate Tabs");
+   close_button_ = make_button(&SplitPaneBar::CloseTab,
+@@ -151,8 +163,18 @@ void SplitPaneBar::ShowAddressOf(content
+ }
+ 
+ void SplitPaneBar::Layout(PassKey) {
+-  // Separate and ✕ on the right; the address takes the rest.
++  // Back, forward, reload on the left; Separate and ✕ on the right; the
++  // address takes the rest.
+   const int button_y = (height() - kButtonSize) / 2;
++  int left = kSidePadding - 2;
++  for (views::View* button :
++       {static_cast<views::View*>(back_button_.get()),
++        static_cast<views::View*>(forward_button_.get()),
++        static_cast<views::View*>(reload_button_.get())}) {
++    button->SetBounds(left, button_y, kButtonSize, kButtonSize);
++    left += kButtonSize + 1;
++  }
++  left += 5;
+   int right = width() - kSidePadding;
+   close_button_->SetBounds(right - kButtonSize, button_y, kButtonSize,
+                            kButtonSize);
+@@ -164,11 +186,11 @@ void SplitPaneBar::Layout(PassKey) {
+     // The toolbar is laid out for the sidebar's width; give it the pane's.
+     const int bar_height =
+         std::min(height(), toolbar_->GetPreferredSize().height());
+-    toolbar_->SetBounds(kSidePadding - 4, (height() - bar_height) / 2,
+-                        right - (kSidePadding - 4), bar_height);
++    toolbar_->SetBounds(left - 4, (height() - bar_height) / 2,
++                        std::max(0, right - (left - 4)), bar_height);
+   }
+-  field_->SetBounds(kSidePadding, (height() - kFieldHeight) / 2,
+-                    right - kSidePadding, kFieldHeight);
++  field_->SetBounds(left, (height() - kFieldHeight) / 2,
++                    std::max(0, right - left), kFieldHeight);
+ }
+ 
+ gfx::Size SplitPaneBar::CalculatePreferredSize(
+@@ -182,11 +204,69 @@ void SplitPaneBar::DidFinishNavigation(c
+ void SplitPaneBar::DidStopLoading() {
+   Refresh();
+ }
++void SplitPaneBar::DidStartLoading() {
++  UpdateNavButtons();
++}
++void SplitPaneBar::NavigationEntriesDeleted() {
++  UpdateNavButtons();
++}
+ void SplitPaneBar::TitleWasSet(content::NavigationEntry* entry) {
+   Refresh();
+ }
+ 
++void SplitPaneBar::UpdateNavButtons() {
++  content::WebContents* contents = web_contents();
++  back_button_->SetEnabled(contents &&
++                           contents->GetController().CanGoBack());
++  forward_button_->SetEnabled(contents &&
++                              contents->GetController().CanGoForward());
++  reload_button_->SetEnabled(contents);
++  // Reload turns into Stop while the page loads.
++  const bool stop = contents && contents->IsLoading();
++  if (stop != showing_stop_) {
++    showing_stop_ = stop;
++    views::SetImageFromVectorIconWithColor(
++        reload_button_, stop ? vector_icons::kCloseChromeRefreshOldIcon
++                             : vector_icons::kReloadChromeRefreshOldIcon,
++        15,
++        views::IconColors(kColorToolbarButtonIcon,
++                          kColorToolbarButtonIconInactive));
++    const std::u16string name = stop ? u"Stop" : u"Reload";
++    reload_button_->GetViewAccessibility().SetName(name);
++    reload_button_->SetTooltipText(name);
++  }
++}
++
++void SplitPaneBar::GoBack() {
++  if (content::WebContents* contents = web_contents();
++      contents && contents->GetController().CanGoBack()) {
++    contents->GetController().GoBack();
++  }
++}
++
++void SplitPaneBar::GoForward() {
++  if (content::WebContents* contents = web_contents();
++      contents && contents->GetController().CanGoForward()) {
++    contents->GetController().GoForward();
++  }
++}
++
++void SplitPaneBar::ReloadOrStop() {
++  content::WebContents* contents = web_contents();
++  if (!contents) {
++    return;
++  }
++  if (contents->IsLoading()) {
++    contents->Stop();
++  } else {
++    contents->GetController().Reload(content::ReloadType::NORMAL,
++                                     /*check_for_repost=*/true);
++  }
++  UpdateNavButtons();
++}
++
+ void SplitPaneBar::Refresh() {
++  UpdateNavButtons();
+   content::WebContents* contents = web_contents();
+   if (!contents || toolbar_) {
+     return;
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -15,15 +15,18 @@
+ class BrowserWindowInterface;
+ 
+ namespace views {
++class ImageButton;
+ class ImageView;
+ class Label;
+ }  // namespace views
+ 
+ namespace brow {
+ 
+-// The bar along the top of one pane in split view. On the active pane it
+-// holds the real toolbar (the address bar lent by the sidebar); on the other
+-// pane it shows that pane's own address, and clicking it switches to it.
++// The bar along the top of one pane in split view and the film strip. Each
++// has its own back, forward and reload for its page. On the active pane (in
++// the sidebar view) it holds the real toolbar (the address bar lent by the
++// sidebar); otherwise it shows the pane's own address, and clicking it
++// switches to it.
+ class SplitPaneBar : public views::View, public content::WebContentsObserver {
+   METADATA_HEADER(SplitPaneBar, views::View)
+ 
+@@ -41,7 +44,8 @@ class SplitPaneBar : public views::View,
+   std::unique_ptr<views::View> TakeToolbar();
+   bool HasToolbar() const { return toolbar_ != nullptr; }
+ 
+-  // Shows `contents`'s address (the other pane).
++  // Follows `contents` (the pane's page): its address unless this bar holds
++  // the toolbar, and its back/forward state.
+   void ShowAddressOf(content::WebContents* contents);
+ 
+   // views::View:
+@@ -51,6 +55,8 @@ class SplitPaneBar : public views::View,
+ 
+   // content::WebContentsObserver:
+   void DidFinishNavigation(content::NavigationHandle* handle) override;
++  void DidStartLoading() override;
++  void NavigationEntriesDeleted() override;
+   void DidStopLoading() override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
+ 
+@@ -58,6 +64,10 @@ class SplitPaneBar : public views::View,
+   class AddressField;
+ 
+   void Refresh();
++  void UpdateNavButtons();
++  void GoBack();
++  void GoForward();
++  void ReloadOrStop();
+   void Activate();
+   void CloseTab();
+   void Separate();
+@@ -66,6 +76,10 @@ class SplitPaneBar : public views::View,
+   raw_ptr<views::View> toolbar_ = nullptr;
+   raw_ptr<AddressField> field_ = nullptr;
+   raw_ptr<views::View> separate_button_ = nullptr;
++  raw_ptr<views::ImageButton> back_button_ = nullptr;
++  raw_ptr<views::ImageButton> forward_button_ = nullptr;
++  raw_ptr<views::ImageButton> reload_button_ = nullptr;
++  bool showing_stop_ = false;
+   raw_ptr<views::View> close_button_ = nullptr;
+ };
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1908,12 +1908,15 @@ void BrowserView::PlayBrowSpaceArrival(i
+ 
+ void BrowserView::UpdateBrowSplitBars() {
+ #if BUILDFLAG(IS_MAC)
+-  if (!vertical_tab_strip_region_view_ || !multi_contents_view_) {
++  if (!multi_contents_view_) {
+     return;
+   }
+-  const bool split = (multi_contents_view_->IsInSplitView() ||
+-                      multi_contents_view_->IsInBrowFilm()) &&
+-                     vertical_tab_strip_region_view_->HasAttachedToolbar();
++  auto* const region = vertical_tab_strip_region_view_.get();
++  // Panes get bars (with their own back/forward/reload) in both views; the
++  // address bar moves into the active pane's bar only in the sidebar view.
++  const bool panes = multi_contents_view_->IsInSplitView() ||
++                     multi_contents_view_->IsInBrowFilm();
++  const bool split = panes && region && region->HasAttachedToolbar();
+   ContentsContainerView* active =
+       multi_contents_view_->GetActiveContentsContainerView();
+   // Where the toolbar is now, if lent.
+@@ -1934,10 +1937,13 @@ void BrowserView::UpdateBrowSplitBars()
+   if (holder && (!split || holder->parent() != active)) {
+     toolbar = holder->TakeToolbar();
+   }
+-  if (!split) {
+-    if (toolbar) {
+-      vertical_tab_strip_region_view_->ReturnBrowToolbar(std::move(toolbar));
+-    }
++  if (toolbar && !split && region) {
++    region->ReturnBrowToolbar(std::move(toolbar));
++  }
++  if (toolbar_) {
++    toolbar_->SetBrowNavLocked(panes);
++  }
++  if (!panes) {
+     for (ContentsContainerView* container :
+          multi_contents_view_->contents_container_views()) {
+       static_cast<brow::SplitPaneBar*>(container->brow_top_bar())
+@@ -1945,20 +1951,17 @@ void BrowserView::UpdateBrowSplitBars()
+       container->brow_top_bar()->SetVisible(false);
+     }
+   } else {
+-    if (!toolbar && !vertical_tab_strip_region_view_->IsBrowToolbarLent()) {
+-      toolbar = vertical_tab_strip_region_view_->LendBrowToolbar();
++    if (split && !toolbar && !region->IsBrowToolbarLent()) {
++      toolbar = region->LendBrowToolbar();
+     }
+     for (ContentsContainerView* container :
+          multi_contents_view_->contents_container_views()) {
+       auto* bar = static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
+       bar->SetVisible(container->GetVisible());
+-      if (container == active) {
+-        if (toolbar) {
+-          bar->HostToolbar(std::move(toolbar));
+-        }
+-      } else {
+-        bar->ShowAddressOf(container->contents_view()->web_contents());
++      if (container == active && toolbar) {
++        bar->HostToolbar(std::move(toolbar));
+       }
++      bar->ShowAddressOf(container->contents_view()->web_contents());
+     }
+   }
+   if (toolbar_) {
+@@ -1968,7 +1971,9 @@ void BrowserView::UpdateBrowSplitBars()
+        multi_contents_view_->contents_container_views()) {
+     container->InvalidateLayout();
+   }
+-  vertical_tab_strip_region_view_->InvalidateLayout();
++  if (region) {
++    region->InvalidateLayout();
++  }
+   InvalidateLayout();
+ #endif
+ }
+--- a/chrome/browser/ui/views/toolbar/reload_button.cc
++++ b/chrome/browser/ui/views/toolbar/reload_button.cc
+@@ -111,7 +111,7 @@ void ReloadButton::ChangeMode(Mode mode,
+     double_click_timer_.Stop();
+     mode_switch_timer_.Stop();
+     SetVisibleMode(mode);
+-    SetEnabled(true);
++    SetEnabled(!brow_locked_);
+ 
+     // We want to disable the button if we're preventing a change from stop to
+     // reload due to hovering, but not if we're preventing a change from
+--- a/chrome/browser/ui/views/toolbar/reload_button.h
++++ b/chrome/browser/ui/views/toolbar/reload_button.h
+@@ -71,6 +71,13 @@ class ReloadButton : public ToolbarButto
+ 
+   // ReloadControl overrides:
+   void ChangeMode(Mode mode, bool force) override;
++
++  // brow: greyed out while split panes have their own reload buttons.
++  void SetBrowLocked(bool locked) {
++    brow_locked_ = locked;
++    SetEnabled(!locked);
++  }
++  bool brow_locked() const { return brow_locked_; }
+   bool GetDevToolsStatusForTesting() const override;
+   void SetDevToolsStatus(bool is_dev_tools_connected) override;
+ 
+@@ -151,6 +158,8 @@ class ReloadButton : public ToolbarButto
+   // Not owned and might be null.
+   const raw_ptr<InitialWebUIMetricsDispatcher> metrics_dispatcher_;
+ 
++  bool brow_locked_ = false;
++
+   // Must be the last member.
+   base::WeakPtrFactory<ReloadButton> weak_ptr_factory_{this};
+ };
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1679,7 +1679,26 @@ void ToolbarView::EnabledStateChangedFor
+   auto it = std::ranges::find_if(
+       kButtons, [id](views::Button* b) { return b && b->tag() == id; });
+   if (it != kButtons.end()) {
+-    (*it)->SetEnabled(enabled);
++    const bool brow_locked =
++        brow_nav_locked_ && (*it == back_ || *it == forward_ || *it == reload_);
++    (*it)->SetEnabled(enabled && !brow_locked);
++  }
++}
++
++void ToolbarView::SetBrowNavLocked(bool locked) {
++  if (locked == brow_nav_locked_) {
++    return;
++  }
++  brow_nav_locked_ = locked;
++  if (reload_) {
++    reload_->SetBrowLocked(locked);
++  }
++  for (views::Button* button :
++       std::array<views::Button*, 3>{back_, forward_, reload_}) {
++    if (button) {
++      button->SetEnabled(!locked &&
++                         chrome::IsCommandEnabled(browser_, button->tag()));
++    }
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -188,6 +188,9 @@ class ToolbarView : public views::Access
+   // brow: back, forward and reload move up next to the traffic lights while
+   // the toolbar lives in the sidebar. These hand them out and take them back.
+   std::vector<std::unique_ptr<views::View>> TakeBrowNavButtons();
++  // brow: in split view and the film strip each pane has its own back,
++  // forward and reload; the main ones are greyed out and can't be clicked.
++  void SetBrowNavLocked(bool locked);
+   // brow: pinned extensions keep their room when the toolbar is in the
+   // sidebar.
+   void UpdateBrowExtensionsFlex();
+@@ -476,6 +479,7 @@ class ToolbarView : public views::Access
+   raw_ptr<BatterySaverButton> battery_saver_button_ = nullptr;
+   // brow: where the energy saver button sat before it moved to the sidebar.
+   size_t brow_battery_saver_index_ = 0;
++  bool brow_nav_locked_ = false;
+   raw_ptr<views::View> brow_corner_button_ = nullptr;
+   raw_ptr<views::View> brow_spaces_button_ = nullptr;
+   raw_ptr<PerformanceInterventionButton> performance_intervention_button_ =
