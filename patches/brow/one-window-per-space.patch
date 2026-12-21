@@ -1,0 +1,115 @@
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_init_state.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -217,6 +218,17 @@ void SpacesController::OnWindowCreated(B
+     return;
+   }
+   const base::FilePath profile_dir = ProfileDirOf(browser);
++  if (!merge_posted_ &&
++      BrowserInitState::From(browser)->create_params().creation_source ==
++          BrowserWindowCreateParams::CreationSource::kSessionRestore) {
++    // Once restore has added every window and tab.
++    merge_posted_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpacesController::MergeSameSpaceWindows,
++                       base::Unretained(this)),
++        base::Seconds(2));
++  }
+ 
+   // 1. A window brought back from the last session knows its space.
+   const std::string& workspace =
+@@ -229,6 +241,7 @@ void SpacesController::OnWindowCreated(B
+       const bool restored =
+           BrowserInitState::From(browser)->create_params().creation_source ==
+           BrowserWindowCreateParams::CreationSource::kSessionRestore;
++
+       PrefService* prefs = LocalState();
+       if (restored && prefs &&
+           prefs->GetString(kCurrentSpacePref) != id) {
+@@ -287,6 +300,48 @@ void SpacesController::HideRestoredWindo
+   browser->GetWindow()->Hide();
+ }
+ 
++void SpacesController::MergeSameSpaceWindows() {
++  // Space -> its open windows, most recently used first.
++  std::map<std::string, std::vector<BrowserWindowInterface*>> by_space;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* b) {
++        auto it = windows_.find(b);
++        if (it != windows_.end() && IsOpen(b)) {
++          by_space[it->second].push_back(b);
++        }
++        return true;
++      });
++  for (auto& [id, list] : by_space) {
++    if (list.size() < 2) {
++      continue;
++    }
++    BrowserWindowInterface* const target = list.front();
++    TabStripModel* const target_model = target->GetTabStripModel();
++    for (size_t i = 1; i < list.size(); ++i) {
++      BrowserWindowInterface* const source = list[i];
++      TabStripModel* const source_model = source->GetTabStripModel();
++      if (!IsOpen(target) || !IsOpen(source) || !source_model ||
++          !target_model || source_model->empty()) {
++        continue;
++      }
++      tabs::TabInterface* const keep_active = target_model->GetActiveTab();
++      std::vector<int> indices(source_model->count());
++      for (int index = 0; index < source_model->count(); ++index) {
++        indices[index] = index;
++      }
++      chrome::MoveTabsToExistingWindow(source, target, indices);
++      if (keep_active && target_model->GetIndexOfTab(keep_active) !=
++                             TabStripModel::kNoTab) {
++        target_model->ActivateTabAt(target_model->GetIndexOfTab(keep_active));
++      }
++      // An emptied window closes by itself; make sure.
++      if (IsOpen(source) && source_model->empty()) {
++        source->GetWindow()->Close();
++      }
++    }
++  }
++}
++
+ void SpacesController::OnWindowDestroyed(BrowserWindowInterface* browser) {
+   if (windows_.erase(browser)) {
+     NotifyChanged();
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -100,9 +100,13 @@ class SpacesController {
+                   BrowserWindowInterface* hide_after);
+   void HideIfStillOpen(BrowserWindowInterface* browser);
+   void HideRestoredWindow(BrowserWindowInterface* browser);
++  // After a restart: a space with several windows gets them merged into one
++  // (stacked windows of one space hid each other's tabs).
++  void MergeSameSpaceWindows();
+   void NotifyChanged();
+ 
+   std::map<BrowserWindowInterface*, std::string> windows_;
++  bool merge_posted_ = false;
+   base::RepeatingClosureList callbacks_;
+ };
+ 
+--- a/chrome/browser/ui/views/frame/browser_widget.cc
++++ b/chrome/browser/ui/views/frame/browser_widget.cc
+@@ -404,7 +404,10 @@ ui::ColorProviderKey::ThemeInitializerSu
+ }
+ 
+ void BrowserWidget::OnNativeWidgetWorkspaceChanged() {
+-  chrome::SaveWindowWorkspace(browser_view_->browser(), GetWorkspace());
++  // brow: BrowserView's workspace is the window's space on Mac (macOS's own
++  // window data here would wipe it, and every window would lose its space).
++  chrome::SaveWindowWorkspace(browser_view_->browser(),
++                              browser_view_->GetWorkspace());
+   chrome::SaveWindowVisibleOnAllWorkspaces(browser_view_->browser(),
+                                            IsVisibleOnAllWorkspaces());
+   Widget::OnNativeWidgetWorkspaceChanged();
