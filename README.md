@@ -5,7 +5,7 @@
 <h1 align="center">brow</h1>
 
 <p align="center">
-  A calm, Arc-style browser for macOS that looks like Apple made it.<br>
+  A calm, Arc-style browser for macOS that looks native.<br>
   Built on <a href="https://github.com/imputnet/helium">Helium</a> and Chromium.
 </p>
 
