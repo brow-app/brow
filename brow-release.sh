@@ -36,8 +36,10 @@ brow_package() {
   # Signed for this Mac only (no Apple developer account).
   codesign --force --deep --sign - "$_app"
   local version dmg
-  version="$(cat "$_root_dir/helium-chromium/chromium_version.txt")"
-  dmg="$_root_dir/build/brow_${version}_$(date +%Y-%m-%d).dmg"
+  # brow's own version, e.g. brow-0.2.3.1.dmg.
+  version="$(sed -n 's/^#define HELIUM_PRODUCT_VERSION "\(.*\)"$/\1/p' \
+    "$_src_dir/base/version_info/version_info_values.h.version")"
+  dmg="$_root_dir/build/brow-${version}.dmg"
   rm -f "$dmg"
   chrome/installer/mac/pkg-dmg \
     --sourcefile --source "$_app" \
