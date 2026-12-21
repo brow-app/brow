@@ -296,37 +296,272 @@
    std::vector<raw_ptr<views::View>> brow_nav_buttons_;
    // Whether a leading exclusion exists due to window controls.
    bool has_leading_exclusion_ = false;
---- a/chrome/browser/ui/views/brow/split_pane_bar.cc
+--- /dev/null
 +++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
-@@ -16,7 +16,6 @@
- #include "components/url_formatter/url_formatter.h"
- #include "components/vector_icons/vector_icons.h"
- #include "content/public/browser/web_contents.h"
--#include "third_party/blink/public/mojom/favicon/favicon_url.mojom.h"
- #include "ui/base/metadata/metadata_impl_macros.h"
- #include "ui/color/color_provider.h"
- #include "ui/gfx/canvas.h"
-@@ -147,11 +146,6 @@ void SplitPaneBar::DidStopLoading() {
- void SplitPaneBar::TitleWasSet(content::NavigationEntry* entry) {
-   Refresh();
- }
--void SplitPaneBar::DidUpdateFaviconURL(
--    content::RenderFrameHost* render_frame_host,
--    const std::vector<blink::mojom::FaviconURLPtr>& candidates) {
--  Refresh();
--}
- 
- void SplitPaneBar::Refresh() {
-   content::WebContents* contents = web_contents();
---- a/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -0,0 +1,193 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/split_pane_bar.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/escape.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "components/url_formatter/url_formatter.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/layout/box_layout.h"
++
++namespace brow {
++
++namespace {
++// Same look as the address field in the sidebar (see safari-field).
++constexpr int kFieldHeight = 28;
++constexpr int kSidePadding = 8;
++constexpr int kFieldRadius = 8;
++}  // namespace
++
++// A field-shaped button: favicon + the page's address, in the same soft fill
++// as the real address bar, so both panes look alike.
++class SplitPaneBar::AddressField : public views::Button {
++  METADATA_HEADER(AddressField, views::Button)
++
++ public:
++  explicit AddressField(PressedCallback callback)
++      : views::Button(std::move(callback)) {
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 9),
++        7));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(16, 16));
++    icon_->SetCanProcessEventsWithinSubtree(false);
++    text_ = AddChildView(std::make_unique<views::Label>());
++    text_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    text_->SetElideBehavior(gfx::ELIDE_TAIL);
++    text_->SetAutoColorReadabilityEnabled(false);
++    text_->SetEnabledColor(kColorToolbarButtonIcon);
++    text_->SetCanProcessEventsWithinSubtree(false);
++    layout->SetFlexForView(text_, 1);
++  }
++
++  void Set(const std::u16string& address, const ui::ImageModel& icon) {
++    text_->SetText(address);
++    icon_->SetImage(icon);
++    GetViewAccessibility().SetName(address);
++    SetTooltipText(address);
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    const SkColor ink =
++        GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++    const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(ink, hot ? 0x1F : 0x14));
++    canvas->DrawRoundRect(GetLocalBounds(), kFieldRadius, flags);
++  }
++
++ private:
++  raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> text_;
++};
++
++BEGIN_METADATA(SplitPaneBar, AddressField)
++END_METADATA
++
++SplitPaneBar::SplitPaneBar(BrowserWindowInterface* browser)
++    : browser_(browser) {
++  field_ = AddChildView(std::make_unique<AddressField>(base::BindRepeating(
++      &SplitPaneBar::Activate, base::Unretained(this))));
++}
++
++SplitPaneBar::~SplitPaneBar() = default;
++
++void SplitPaneBar::HostToolbar(std::unique_ptr<views::View> toolbar) {
++  Observe(nullptr);
++  field_->SetVisible(false);
++  toolbar_ = AddChildView(std::move(toolbar));
++  InvalidateLayout();
++}
++
++std::unique_ptr<views::View> SplitPaneBar::TakeToolbar() {
++  if (!toolbar_) {
++    return nullptr;
++  }
++  views::View* const toolbar = toolbar_.get();
++  toolbar_ = nullptr;
++  field_->SetVisible(true);
++  InvalidateLayout();
++  return RemoveChildViewT(toolbar);
++}
++
++void SplitPaneBar::ShowAddressOf(content::WebContents* contents) {
++  Observe(contents);
++  Refresh();
++}
++
++void SplitPaneBar::Layout(PassKey) {
++  if (toolbar_) {
++    // The toolbar is laid out for the sidebar's width; give it the pane's.
++    const int bar_height =
++        std::min(height(), toolbar_->GetPreferredSize().height());
++    toolbar_->SetBounds(kSidePadding - 4, (height() - bar_height) / 2,
++                        width() - 2 * (kSidePadding - 4), bar_height);
++  }
++  field_->SetBounds(kSidePadding, (height() - kFieldHeight) / 2,
++                    width() - 2 * kSidePadding, kFieldHeight);
++}
++
++gfx::Size SplitPaneBar::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  return gfx::Size(0, kHeight);
++}
++
++void SplitPaneBar::DidFinishNavigation(content::NavigationHandle* handle) {
++  Refresh();
++}
++void SplitPaneBar::DidStopLoading() {
++  Refresh();
++}
++void SplitPaneBar::TitleWasSet(content::NavigationEntry* entry) {
++  Refresh();
++}
++
++void SplitPaneBar::Refresh() {
++  content::WebContents* contents = web_contents();
++  if (!contents || toolbar_) {
++    return;
++  }
++  const GURL url = contents->GetVisibleURL();
++  std::u16string address = url_formatter::FormatUrl(
++      url,
++      url_formatter::kFormatUrlOmitDefaults |
++          url_formatter::kFormatUrlOmitHTTPS |
++          url_formatter::kFormatUrlOmitTrivialSubdomains |
++          url_formatter::kFormatUrlTrimAfterHost,
++      base::UnescapeRule::NORMAL, nullptr, nullptr, nullptr);
++  if (address.empty()) {
++    address = contents->GetTitle();
++  }
++  ui::ImageModel icon = ui::ImageModel::FromVectorIcon(
++      vector_icons::kGlobeIcon, kColorToolbarButtonIcon, 16);
++  if (auto* driver =
++          favicon::ContentFaviconDriver::FromWebContents(contents)) {
++    const gfx::Image favicon = driver->GetFavicon();
++    if (!favicon.IsEmpty()) {
++      icon = ui::ImageModel::FromImage(favicon);
++    }
++  }
++  field_->Set(address, icon);
++}
++
++void SplitPaneBar::Activate() {
++  content::WebContents* contents = web_contents();
++  if (!contents) {
++    return;
++  }
++  TabStripModel* model = browser_->GetTabStripModel();
++  const int index = model->GetIndexOfWebContents(contents);
++  if (index != TabStripModel::kNoTab) {
++    model->ActivateTabAt(index);
++  }
++}
++
++BEGIN_METADATA(SplitPaneBar)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
 +++ b/chrome/browser/ui/views/brow/split_pane_bar.h
-@@ -53,9 +53,6 @@ class SplitPaneBar : public views::View,
-   void DidFinishNavigation(content::NavigationHandle* handle) override;
-   void DidStopLoading() override;
-   void TitleWasSet(content::NavigationEntry* entry) override;
--  void DidUpdateFaviconURL(
--      content::RenderFrameHost* render_frame_host,
--      const std::vector<blink::mojom::FaviconURLPtr>& candidates) override;
- 
-  private:
-   class AddressField;
+@@ -0,0 +1,70 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPLIT_PANE_BAR_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPLIT_PANE_BAR_H_
++
++#include <memory>
++
++#include "base/memory/raw_ptr.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class ImageView;
++class Label;
++}  // namespace views
++
++namespace brow {
++
++// The bar along the top of one pane in split view. On the active pane it
++// holds the real toolbar (the address bar lent by the sidebar); on the other
++// pane it shows that pane's own address, and clicking it switches to it.
++class SplitPaneBar : public views::View, public content::WebContentsObserver {
++  METADATA_HEADER(SplitPaneBar, views::View)
++
++ public:
++  static constexpr int kHeight = 40;
++
++  explicit SplitPaneBar(BrowserWindowInterface* browser);
++  SplitPaneBar(const SplitPaneBar&) = delete;
++  SplitPaneBar& operator=(const SplitPaneBar&) = delete;
++  ~SplitPaneBar() override;
++
++  // Puts the real toolbar in this bar (the active pane).
++  void HostToolbar(std::unique_ptr<views::View> toolbar);
++  // Gives the toolbar back, or null if this bar doesn't hold it.
++  std::unique_ptr<views::View> TakeToolbar();
++  bool HasToolbar() const { return toolbar_ != nullptr; }
++
++  // Shows `contents`'s address (the other pane).
++  void ShowAddressOf(content::WebContents* contents);
++
++  // views::View:
++  void Layout(PassKey) override;
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override;
++  void DidStopLoading() override;
++  void TitleWasSet(content::NavigationEntry* entry) override;
++
++ private:
++  class AddressField;
++
++  void Refresh();
++  void Activate();
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<views::View> toolbar_ = nullptr;
++  raw_ptr<AddressField> field_ = nullptr;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPLIT_PANE_BAR_H_

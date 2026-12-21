@@ -64,6 +64,26 @@ def wordmark(height, colour):
     return canvas.resize((int(height * 140 / 32), height), Image.LANCZOS)
 
 
+def name_logo(height, colour):
+    """App icon + 'brow', like Chromium's 'product_logo_name_22' (97 x 22)."""
+    scale = 8
+    h = height * scale
+    font = None
+    for name in ('/System/Library/Fonts/SFNS.ttf',
+                 '/System/Library/Fonts/HelveticaNeue.ttc'):
+        try:
+            font = ImageFont.truetype(name, int(h * 0.68))
+            break
+        except OSError:
+            pass
+    canvas = Image.new('RGBA', (int(h * 97 / 22), h), (0, 0, 0, 0))
+    icon = Image.open(ICON).convert('RGBA').resize((h, h), Image.LANCZOS)
+    canvas.alpha_composite(icon, (0, 0))
+    ImageDraw.Draw(canvas).text((int(h * 1.18), h // 2), 'brow', font=font,
+                                fill=colour, anchor='lm')
+    return canvas.resize((int(height * 97 / 22), height), Image.LANCZOS)
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     (OUT / 'product_icon').mkdir(exist_ok=True)
@@ -77,6 +97,10 @@ def main():
     wordmark(64, (0, 0, 0, 255)).save(OUT / 'product_logo_200.png')
     wordmark(32, (255, 255, 255, 255)).save(OUT / 'product_logo_white.png')
     wordmark(64, (255, 255, 255, 255)).save(OUT / 'product_logo_white_200.png')
+    name_logo(22, GREY).save(OUT / 'product_logo_name_22.png')
+    name_logo(44, GREY).save(OUT / 'product_logo_name_22_200.png')
+    name_logo(22, (255, 255, 255, 255)).save(OUT / 'product_logo_name_22_white.png')
+    name_logo(44, (255, 255, 255, 255)).save(OUT / 'product_logo_name_22_white_200.png')
 
 
 if __name__ == '__main__':
