@@ -1,0 +1,129 @@
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -171,6 +171,29 @@ void SetSavedTab(tabs::TabInterface* tab
+   }
+ }
+ 
++void SetSavedTabAfterDrop(tabs::TabInterface* tab, bool saved) {
++  if (!tab || tab->IsPinned() || tab->IsSplit() || tab->GetGroup()) {
++    return;
++  }
++  BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++  TabStripModel* const model = browser ? browser->GetTabStripModel() : nullptr;
++  if (!model) {
++    return;
++  }
++  if (saved != IsSavedTab(tab)) {
++    SetFlag(tab->GetContents(), saved);
++    model->NotifyTabChanged(tab, TabChangeType::kAll);
++  }
++  const int first_unpinned = model->IndexOfFirstNonPinnedTab();
++  const int block_end = first_unpinned + GetSavedTabCount(*model);
++  const int from = model->GetIndexOfTab(tab);
++  if (saved && from >= block_end) {
++    model->MoveWebContentsAt(from, block_end - 1, /*select_after_move=*/false);
++  } else if (!saved && from < block_end) {
++    model->MoveWebContentsAt(from, block_end, /*select_after_move=*/false);
++  }
++}
++
+ std::map<std::string, std::string> GetSavedTabExtraData(
+     content::WebContents* contents) {
+   if (!IsSavedTab(contents)) {
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -50,6 +50,10 @@ bool IsSavedTab(content::WebContents* co
+ // Whether the tab's page is unloaded (offloaded or not loaded since restore).
+ bool IsOffloadedTab(content::WebContents* contents);
+ 
++// After a drag: marks the tab saved or not and only moves it if it ended up
++// on the wrong side of the line.
++void SetSavedTabAfterDrop(tabs::TabInterface* tab, bool saved);
++
+ // Marks the tab saved or not, keeps the saved block together (the tab moves
+ // to the end of the block, or just below it) and records it in the session.
+ // Pinned and split tabs are never saved.
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -4,6 +4,11 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ 
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
++#include "ui/display/screen.h"
++#include "ui/views/controls/scroll_view.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <optional>
+@@ -992,6 +997,45 @@ void TabDragHandler::StoppedDragging() {
+             weak_factory_.GetWeakPtr(), target->GetWeakPtr(),
+             dragged->GetWeakPtr()));
+   }
++  // Dropped above the line: saved tab; below it: session tab.
++  else if (drag_controller_ &&
++           !drag_controller_->GetSessionData()
++                .group_header_drag_data_.has_value()) {
++    auto* tab_strip_view = views::AsViewClass<TabStripView>(
++        tab_strip_region_view_->GetTabStripView());
++    views::ScrollView* scroll =
++        tab_strip_view ? tab_strip_view->unpinned_tabs_scroll_view() : nullptr;
++    auto* container =
++        scroll ? views::AsViewClass<UnpinnedTabContainerView>(scroll->contents())
++               : nullptr;
++    if (container && container->brow_divider_y() >= 0) {
++      gfx::Point point =
++          display::Screen::Get()->GetCursorScreenPoint();
++      views::View::ConvertPointFromScreen(container, &point);
++      const bool saved = point.y() < container->brow_divider_y();
++      std::vector<base::WeakPtr<content::WebContents>> dropped;
++      for (const auto& data : drag_controller_->GetSessionData().tab_drag_data_) {
++        if (data.contents) {
++          dropped.push_back(data.contents->GetWeakPtr());
++        }
++      }
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](std::vector<base::WeakPtr<content::WebContents>> dropped,
++                 bool saved) {
++                for (const auto& contents : dropped) {
++                  if (!contents) {
++                    continue;
++                  }
++                  brow::SetSavedTabAfterDrop(
++                      tabs::TabInterface::MaybeGetFromContents(contents.get()),
++                      saved);
++                }
++              },
++              std::move(dropped), saved));
++    }
++  }
+   brow_merge_target_ = nullptr;
+ #endif
+ 
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -93,6 +93,9 @@ class UnpinnedTabContainerView
+   // ignoring any active tab closing mode override.
+   int GetUnconstrainedPreferredWidth() const;
+ 
++  // brow: y of the line between saved and session tabs (-1: none).
++  int brow_divider_y() const { return brow_divider_y_; }
++
+   // Runs `callback` when horizontal paint is scheduled in the leading overlap.
+   base::CallbackListSubscription RegisterLeadingEdgePaintScheduledCallback(
+       base::RepeatingClosure callback);
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -139,7 +139,8 @@ UnpinnedTabContainerViewVerticalLayout::
+       continue;
+     }
+ 
+-    if (!brow_divider_done &&
++    // Tabs being dragged float freely: the line stays between the others.
++    if (!brow_divider_done && !drag_data &&
+         !UnpinnedTabContainerView::IsBrowSavedChild(child)) {
+       brow_divider_y = height + (kBrowDividerGap - kTabVerticalPadding) / 2;
+       height += kBrowDividerGap;

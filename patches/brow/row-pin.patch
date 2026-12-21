@@ -1,0 +1,327 @@
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -49,6 +49,62 @@ class SavedTabData : public content::Web
+ 
+ WEB_CONTENTS_USER_DATA_KEY_IMPL(SavedTabData);
+ 
++// Present on the WebContents of a tab pinned in its row.
++class StuckTabData : public content::WebContentsUserData<StuckTabData> {
++ public:
++  ~StuckTabData() override = default;
++
++ private:
++  explicit StuckTabData(content::WebContents* contents)
++      : content::WebContentsUserData<StuckTabData>(*contents) {}
++  friend class content::WebContentsUserData<StuckTabData>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(StuckTabData);
++
++bool IsStuck(content::WebContents* contents) {
++  return contents && StuckTabData::FromWebContents(contents);
++}
++
++void SetStuckFlag(content::WebContents* contents, bool stuck) {
++  if (!contents || stuck == IsStuck(contents)) {
++    return;
++  }
++  if (stuck) {
++    StuckTabData::CreateForWebContents(contents);
++  } else {
++    contents->RemoveUserData(StuckTabData::UserDataKey());
++  }
++  SessionService* const session_service = SessionServiceFactory::GetForProfile(
++      Profile::FromBrowserContext(contents->GetBrowserContext()));
++  if (!session_service) {
++    return;
++  }
++  const SessionID window_id =
++      sessions::SessionTabHelper::IdForWindowContainingTab(contents);
++  const SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
++  if (window_id.is_valid() && tab_id.is_valid()) {
++    session_service->AddTabExtraData(window_id, tab_id, kStuckTabKey,
++                                     stuck ? "1" : "0");
++  }
++}
++
++// Moves the stuck plain tabs in [begin, end) to the top of that range.
++void StickToTop(TabStripModel* model, int begin, int end) {
++  int insert_at = begin;
++  for (int index = begin; index < end; ++index) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
++    if (IsStuck(tab->GetContents()) && !tab->GetGroup() && !tab->IsSplit()) {
++      if (index != insert_at) {
++        model->MoveWebContentsAt(index, insert_at,
++                                 /*select_after_move=*/false);
++      }
++      ++insert_at;
++    }
++  }
++}
++
+ void PersistSaved(content::WebContents* contents, bool saved) {
+   SessionService* const session_service = SessionServiceFactory::GetForProfile(
+       Profile::FromBrowserContext(contents->GetBrowserContext()));
+@@ -157,6 +213,7 @@ void SetSavedTab(tabs::TabInterface* tab
+     model->RemoveFromGroup({index});
+   }
+   SetFlag(tab->GetContents(), saved);
++  SetStuckFlag(tab->GetContents(), false);
+   // Redraw its close button (− for saved tabs).
+   model->NotifyTabChanged(tab, TabChangeType::kAll);
+   // The tab goes to the end of the saved block (saved) or right below it.
+@@ -182,6 +239,7 @@ void SetSavedTabAfterDrop(tabs::TabInter
+   }
+   if (saved != IsSavedTab(tab)) {
+     SetFlag(tab->GetContents(), saved);
++    SetStuckFlag(tab->GetContents(), false);
+     model->NotifyTabChanged(tab, TabChangeType::kAll);
+   }
+   const int first_unpinned = model->IndexOfFirstNonPinnedTab();
+@@ -196,10 +254,56 @@ void SetSavedTabAfterDrop(tabs::TabInter
+ 
+ std::map<std::string, std::string> GetSavedTabExtraData(
+     content::WebContents* contents) {
+-  if (!IsSavedTab(contents)) {
+-    return {};
++  std::map<std::string, std::string> data;
++  if (IsSavedTab(contents)) {
++    data[kSavedTabKey] = "1";
++  }
++  if (IsStuck(contents)) {
++    data[kStuckTabKey] = "1";
++  }
++  return data;
++}
++
++bool IsStuckTab(const tabs::TabInterface* tab) {
++  return tab && IsStuck(const_cast<tabs::TabInterface*>(tab)->GetContents());
++}
++
++void SetStuckTab(tabs::TabInterface* tab, bool stuck) {
++  if (!tab || tab->IsPinned() || tab->IsSplit() || tab->GetGroup()) {
++    return;
++  }
++  BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++  TabStripModel* const model = browser ? browser->GetTabStripModel() : nullptr;
++  if (!model || stuck == IsStuckTab(tab)) {
++    return;
++  }
++  SetStuckFlag(tab->GetContents(), stuck);
++  model->NotifyTabChanged(tab, TabChangeType::kAll);
++  // Its section: the saved tabs or the session tabs.
++  const int first_unpinned = model->IndexOfFirstNonPinnedTab();
++  const int saved_end = first_unpinned + GetSavedTabCount(*model);
++  const bool saved = IsSavedTab(tab);
++  const int begin = saved ? first_unpinned : saved_end;
++  const int end = saved ? saved_end : model->count();
++  const int from = model->GetIndexOfTab(tab);
++  if (stuck) {
++    // Newest pin on top.
++    if (from != begin) {
++      model->MoveWebContentsAt(from, begin, /*select_after_move=*/false);
++    }
++    return;
++  }
++  // Unpinned: just below the section's other pinned tabs.
++  int target = begin;
++  for (int index = begin; index < end; ++index) {
++    tabs::TabInterface* other = model->GetTabAtIndex(index);
++    if (other != tab && IsStuckTab(other)) {
++      ++target;
++    }
++  }
++  if (from != target) {
++    model->MoveWebContentsAt(from, target, /*select_after_move=*/false);
+   }
+-  return {{kSavedTabKey, "1"}};
+ }
+ 
+ void StashRestoredSavedState(
+@@ -209,6 +313,10 @@ void StashRestoredSavedState(
+   if (it != extra_data.end() && it->second == "1") {
+     SavedTabData::CreateForWebContents(contents);
+   }
++  it = extra_data.find(kStuckTabKey);
++  if (it != extra_data.end() && it->second == "1") {
++    StuckTabData::CreateForWebContents(contents);
++  }
+ }
+ 
+ void OffloadTab(tabs::TabInterface* tab) {
+@@ -302,6 +410,9 @@ void SavedTabsController::OnTabStripMode
+     if (IsSavedTab(replace->old_contents)) {
+       SetFlag(replace->new_contents, true);
+     }
++    if (IsStuck(replace->old_contents)) {
++      SetStuckFlag(replace->new_contents, true);
++    }
+   }
+ }
+ 
+@@ -310,6 +421,9 @@ void SavedTabsController::OnTabPinnedSta
+   if (tab->IsPinned() && IsSavedTab(tab)) {
+     SetFlag(tab->GetContents(), false);
+   }
++  if (tab->IsPinned()) {
++    SetStuckFlag(tab->GetContents(), false);
++  }
+ }
+ 
+ void SavedTabsController::OnSplitTabChanged(const SplitTabChange& change) {
+@@ -393,6 +507,9 @@ void SavedTabsController::Normalize() {
+     }
+     ++index;
+   }
++  // Row-pinned tabs first in each section.
++  StickToTop(model, model->IndexOfFirstNonPinnedTab(), insert_at);
++  StickToTop(model, insert_at, model->count());
+   normalizing_ = false;
+ }
+ 
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -54,6 +54,12 @@ bool IsOffloadedTab(content::WebContents
+ // on the wrong side of the line.
+ void SetSavedTabAfterDrop(tabs::TabInterface* tab, bool saved);
+ 
++// Tabs pinned in their row (the pin left of ×): kept at the top of their
++// own section, saved or session. Not Chromium's pinned tabs (the top grid).
++inline constexpr char kStuckTabKey[] = "brow.top";
++bool IsStuckTab(const tabs::TabInterface* tab);
++void SetStuckTab(tabs::TabInterface* tab, bool stuck);
++
+ // Marks the tab saved or not, keeps the saved block together (the tab moves
+ // to the end of the block, or just below it) and records it in the session.
+ // Pinned and split tabs are never saved.
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -5,6 +5,9 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ 
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/app/vector_icons/vector_icons.h"
++#include "ui/gfx/vector_icon_types.h"
++#include "ui/views/accessibility/view_accessibility.h"
+ 
+ #include <algorithm>
+ #include <optional>
+@@ -340,6 +343,9 @@ TabView::TabView(TabCollectionNode* coll
+                               base::Unretained(this)),
+           // TODO(crbug.com/467733947): Hook up metrics logging callback.
+           base::DoNothingAs<void(views::View*, const ui::MouseEvent&)>()))),
++      brow_pin_button_(AddChildView(std::make_unique<views::ImageButton>(
++          base::BindRepeating(&TabView::BrowPinPressed,
++                              base::Unretained(this))))),
+       hover_controller_(gfx::Animation::ShouldRenderRichAnimation()
+                             ? std::make_unique<GlowHoverController>(
+                                   this,
+@@ -1355,6 +1361,7 @@ void TabView::UpdateTabData(const tabs::
+   container_accent_->Update(tab);
+   SetHoverCardDataFrom(tab_data_, container_accent_->container_name());
+ 
++  UpdateBrowPinButton();
+   // brow: a loaded saved tab offloads on close (−); offloaded ones close (×).
+   close_button_->SetBrowMinus(!tab->IsPinned() && brow::IsSavedTab(tab) &&
+                               !brow::IsOffloadedTab(tab->GetContents()));
+@@ -1416,6 +1423,8 @@ void TabView::UpdateColors() {
+   TabStyle::TabColors colors = tab_styling()->CalculateTargetColors();
+   title_->SetEnabledColor(colors.foreground_color);
+   close_button_->SetColors(colors);
++  brow_pin_color_ = colors.foreground_color;
++  UpdateBrowPinButton();
+   alert_indicator_->OnParentTabButtonColorChanged();
+ 
+   UpdateBorder();
+@@ -1433,6 +1442,35 @@ void TabView::UpdateContrastRatioValues(
+   radial_highlight_opacity_ = radial_highlight_opacity;
+ }
+ 
++void TabView::BrowPinPressed() {
++  tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
++  if (tab) {
++    brow::SetStuckTab(tab, !brow::IsStuckTab(tab));
++  }
++}
++
++void TabView::UpdateBrowPinButton() {
++  // Same names as the SF Symbols table: pin / pin.fill.
++  static const gfx::VectorIcon kBrowPinFilledIcon(
++      kKeepIcon.reps.data(), kKeepIcon.reps.size(), "kBrowPinFilledIcon");
++  const tabs::TabInterface* tab = collection_node_ ? GetTabInterface() : nullptr;
++  const bool stuck = tab && brow::IsStuckTab(tab);
++  const int size = GetLayoutConstant(LayoutConstant::kTabCloseButtonSize);
++  brow_pin_button_->SetImageModel(
++      views::Button::STATE_NORMAL,
++      ui::ImageModel::FromVectorIcon(stuck ? kBrowPinFilledIcon : kKeepIcon,
++                                     SkColorSetA(brow_pin_color_, 0xB0), size));
++  brow_pin_button_->SetImageModel(
++      views::Button::STATE_HOVERED,
++      ui::ImageModel::FromVectorIcon(stuck ? kBrowPinFilledIcon : kKeepIcon,
++                                     brow_pin_color_, size));
++  brow_pin_button_->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
++  brow_pin_button_->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
++  const std::u16string name = stuck ? u"Unpin from Top" : u"Pin to Top";
++  brow_pin_button_->SetTooltipText(name);
++  brow_pin_button_->GetViewAccessibility().SetName(name);
++}
++
+ void TabView::CloseButtonPressed(const ui::Event& event) {
+   CHECK(collection_node_);
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -30,6 +30,7 @@
+ #include "ui/views/layout/layout_manager_base.h"
+ #include "ui/views/masked_targeter_delegate.h"
+ #include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/button/image_button.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_observer.h"
+ 
+@@ -235,6 +236,11 @@ class TabView : public views::View,
+   const raw_ptr<TabIcon> icon_;
+   const raw_ptr<AlertIndicatorButton> alert_indicator_;
+   const raw_ptr<TabCloseButton> close_button_;
++  // brow: pin in the row (left of ×), shown while the tab is hovered.
++  const raw_ptr<views::ImageButton> brow_pin_button_;
++  SkColor brow_pin_color_ = SK_ColorBLACK;
++  void BrowPinPressed();
++  void UpdateBrowPinButton();
+   raw_ptr<glic::TabUnderlineView> glic_tab_underline_view_ = nullptr;
+ 
+   base::CallbackListSubscription node_destroyed_subscription_;
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -43,6 +43,10 @@ void TabViewVerticalLayout::OnInstalled(
+       TabChildConfig(TabView().close_button_, kIconDesignWidth, kDefaultPadding,
+                      /*align_leading=*/false,
+                      /*expand=*/false),
++      TabChildConfig(TabView().brow_pin_button_, kIconDesignWidth,
++                     kDefaultPadding,
++                     /*align_leading=*/false,
++                     /*expand=*/false),
+       TabChildConfig(TabView().icon_, kIconDesignWidth, kHorizontalInset,
+                      /*align_leading=*/true,
+                      /*expand=*/false),
+@@ -183,6 +187,19 @@ bool TabViewVerticalLayout::IsChildVisib
+            !IsChildVisible(TabView().alert_indicator_, width);
+   }
+ 
++  if (child_view == TabView().brow_pin_button_) {
++#if BUILDFLAG(IS_MAC)
++    // brow: only while the pointer is over the tab.
++    const tabs::TabInterface* tab =
++        TabView().collection_node_ ? TabView().GetTabInterface() : nullptr;
++    return tab && !TabView().pinned_ && !TabView().collapsed_ &&
++           TabView().hovered_ && !tab->IsSplit() && !tab->GetGroup() &&
++           width >= TabView().UncollapsedMinWidth();
++#else
++    return false;
++#endif
++  }
++
+   if (child_view == TabView().close_button_) {
+     if (TabView().pinned_) {
+       return false;

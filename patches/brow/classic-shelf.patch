@@ -1,0 +1,242 @@
+--- a/chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/i18n/rtl.h"
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/themes/theme_properties.h"
+@@ -550,6 +551,15 @@ float HorizontalTabStyleViews::GetSepara
+   const TabStyleViewDelegate* const right_tab =
+       leading ? delegate_.get() : adjacent_tab;
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: no separators at the edges of the saved tabs' shelf (the gap and
++  // the shelf already separate them).
++  if (adjacent_tab && !delegate_->IsPinned() && !adjacent_tab->IsPinned() &&
++      adjacent_tab->IsBrowSaved() != delegate_->IsBrowSaved()) {
++    return 0.0f;
++  }
++#endif
++
+   // Separator should never be shown between split tabs.
+   if (right_tab && right_tab->IsSplit() && left_tab && left_tab->IsSplit() &&
+       right_tab->GetSplit().value() == left_tab->GetSplit().value()) {
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
++#include "cc/paint/paint_flags.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/views/controls/label.h"
+@@ -314,10 +315,18 @@ void UnpinnedTabContainerView::OnPaint(g
+       brow_divider_x_ >= 0) {
+     const SkColor fg =
+         colors->GetColor(kColorTabForegroundInactiveFrameActive);
+-    const int line_height = 16;
+-    canvas->FillRect(gfx::Rect(GetMirroredXWithWidthInView(brow_divider_x_, 1),
+-                               (height() - line_height) / 2, 1, line_height),
+-                     SkColorSetA(fg, 0x48));
++    // Saved tabs sit on a soft rounded shelf, so they read as one group
++    // (a plain line looked like Chromium's own tab separators).
++    const int start = 2;
++    const int end = brow_divider_x_ - 3;
++    if (end > start) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(SkColorSetA(fg, 0x1F));
++      const gfx::Rect shelf(GetMirroredXWithWidthInView(start, end - start), 3,
++                            end - start, std::max(0, height() - 6));
++      canvas->DrawRoundRect(gfx::RectF(shelf), 9, flags);
++    }
+     return;
+   }
+   if (brow_title_.empty() || !colors ||
+@@ -344,9 +353,9 @@ void UnpinnedTabContainerView::OnPaint(g
+                                  std::max(0, width() - 2 * pad - 8), 2),
+                        colors->GetColor(ui::kColorSysPrimary));
+     } else {
+-      canvas->FillRect(gfx::Rect(pad + 8, brow_divider_y_,
+-                                 std::max(0, width() - 2 * pad - 16), 1),
+-                       SkColorSetA(fg, 0x38));
++      canvas->FillRect(gfx::Rect(pad + 6, brow_divider_y_,
++                                 std::max(0, width() - 2 * pad - 12), 1),
++                       SkColorSetA(fg, 0x70));
+     }
+   }
+ }
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_horizontal_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_horizontal_layout.cc
+@@ -201,7 +201,7 @@ UnpinnedTabContainerViewHorizontalLayout
+ 
+   // brow (Mac): a gap with a thin line between saved and session tabs.
+ #if BUILDFLAG(IS_MAC)
+-  constexpr int kBrowDividerGap = 13;
++  constexpr int kBrowDividerGap = 10;
+   bool brow_has_saved = false;
+   bool brow_has_session = false;
+   for (views::View* child : children) {
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -20,6 +20,7 @@
+ #include "base/scoped_observation.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/dictation/dictation_keyed_service.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_controller.h"
+@@ -199,6 +200,10 @@ class TabStyleViewDelegateImpl : public
+            tab_->controller()->IsGroupCollapsed(group.value());
+   }
+   bool IsSplit() const override { return tab_->split().has_value(); }
++  bool IsBrowSaved() const override {
++    tabs::TabInterface* const model_tab = tab_->tab_handle().Get();
++    return model_tab && brow::IsSavedTab(model_tab);
++  }
+   std::optional<split_tabs::SplitTabId> GetSplit() const override {
+     return tab_->split();
+   }
+--- a/chrome/browser/ui/views/tabs/tab_container.cc
++++ b/chrome/browser/ui/views/tabs/tab_container.cc
+@@ -18,6 +18,13 @@
+ #include "chrome/browser/ui/views/tabs/shared/drop_arrow.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+ #include "chrome/browser/ui/views/tabs/tab.h"
++#include "build/build_config.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/tab_style.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/paint_recorder.h"
+ #include "chrome/browser/ui/views/tabs/tab_group_header.h"
+ #include "chrome/browser/ui/views/tabs/tab_group_highlight.h"
+ #include "chrome/browser/ui/views/tabs/tab_group_underline.h"
+@@ -901,6 +908,44 @@ void TabContainer::PaintChildren(const v
+   // through creating a tab group and are not in a self-consistent state.
+ 
+   UpdateZOrderCacheIfDirty();
++#if BUILDFLAG(IS_MAC)
++  // brow: a clear vertical line in the gap after the saved tabs (a shelf
++  // behind them looked like a selected tab).
++  {
++    int end = -1;
++    bool has_session = false;
++    for (int i = 0; i < GetTabCount(); ++i) {
++      Tab* const tab = GetTabAtModelIndex(i);
++      tabs::TabInterface* const model_tab = tab->tab_handle().Get();
++      if (!tab->GetVisible() || tab->data().pinned || tab->dragging() ||
++          !model_tab) {
++        continue;
++      }
++      if (brow::IsSavedTab(model_tab)) {
++        end = std::max(end, tab->GetMirroredBounds().right());
++      } else {
++        has_session = true;
++      }
++    }
++    const ui::ColorProvider* const colors = GetColorProvider();
++    if (end >= 0 && has_session && colors) {
++      const int inset = TabStyle::Get()->GetTabOverlap() / 2;
++      const float x = end - inset + 7;
++      ui::PaintRecorder recorder(paint_info.context(),
++                                 paint_info.paint_recording_size(),
++                                 paint_info.paint_recording_scale_x(),
++                                 paint_info.paint_recording_scale_y(), nullptr);
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(SkColorSetA(
++          colors->GetColor(kColorTabForegroundInactiveFrameActive), 0x99));
++      const float line_height = 18;
++      recorder.canvas()->DrawRoundRect(
++          gfx::RectF(x - 1, (height() - line_height) / 2, 2, line_height), 1,
++          flags);
++    }
++  }
++#endif
+   for (const auto& child : z_ordered_children_cache_) {
+     // The compositor handles painting children with layers separately.
+     if (!child.view()->layer()) {
+--- a/chrome/browser/ui/views/tabs/tab_strip_layout_helper.cc
++++ b/chrome/browser/ui/views/tabs/tab_strip_layout_helper.cc
+@@ -9,6 +9,8 @@
+ #include <utility>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_types.h"
+ #include "chrome/browser/ui/views/tabs/tab.h"
+@@ -280,6 +282,43 @@ TabStripLayoutHelper::CalculateIdealBoun
+     tab_widths.emplace_back(state, size_info);
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: a gap between the saved tabs (on their shelf) and session tabs.
++  constexpr int kBrowSavedGap = 14;
++  int brow_gap_slot = -1;
++  bool brow_seen_saved = false;
++  for (int i = 0; i < static_cast<int>(slots_.size()); i++) {
++    if (slots_[i].state.IsClosed() ||
++        (last_pinned_tab_slot_index.has_value() &&
++         i <= last_pinned_tab_slot_index)) {
++      continue;
++    }
++    const TabSlotView* const view = slots_[i].view;
++    bool saved =
++        view->GetTabSlotViewType() == TabSlotView::ViewType::kTabGroupHeader;
++    if (const Tab* tab = views::AsViewClass<Tab>(view)) {
++      tabs::TabInterface* const model_tab = tab->tab_handle().Get();
++      saved = model_tab && brow::IsSavedTab(model_tab);
++    }
++    if (saved) {
++      brow_seen_saved = true;
++    } else {
++      brow_gap_slot = brow_seen_saved ? i : -1;
++      break;
++    }
++  }
++  if (brow_gap_slot >= 0) {
++    auto result = CalculateTabBounds(
++        tab_widths,
++        available_width.has_value()
++            ? std::make_optional(available_width.value() - kBrowSavedGap)
++            : std::nullopt);
++    for (size_t i = brow_gap_slot; i < result.first.size(); ++i) {
++      result.first[i].Offset(kBrowSavedGap, 0);
++    }
++    return result;
++  }
++#endif
+   return CalculateTabBounds(tab_widths, available_width);
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/tab_style_views.cc
+@@ -74,3 +74,7 @@ std::unique_ptr<TabStyleViews> TabStyleV
+ TabStyleViews::TabStyleViews() : tab_style_(TabStyle::Get()) {}
+ 
+ TabStyleViews::~TabStyleViews() = default;
++
++bool TabStyleViewDelegate::IsBrowSaved() const {
++  return false;
++}
+--- a/chrome/browser/ui/views/tabs/tab_style_views.h
++++ b/chrome/browser/ui/views/tabs/tab_style_views.h
+@@ -83,6 +83,9 @@ class TabStyleViewDelegate {
+   virtual int GetStrokeThickness() const = 0;
+ 
+   virtual GlowHoverController* GetHoverControllerForTesting() = 0;
++
++  // brow: whether this is a saved tab (classic tab strip only).
++  virtual bool IsBrowSaved() const;
+ };
+ 
+ namespace gfx {
