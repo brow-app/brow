@@ -1,0 +1,164 @@
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -1512,9 +1512,15 @@ void MultiContentsView::SetBrowFilmActiv
+ 
+ int MultiContentsView::BrowFilmPaneWidth(int pane) const {
+   const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
+-  return std::max(
++  const int own = std::max(
+       1, static_cast<int>(std::round(brow_film_widths_[pane] *
+                                      std::max(1, area - kBrowFilmGap))));
++  // The last page always reaches the right edge (no blank strip when the
++  // pages add up to less than the window).
++  if (pane == static_cast<int>(brow_film_count_) - 1) {
++    return std::max(own, area - BrowFilmPaneStart(pane));
++  }
++  return own;
+ }
+ 
+ int MultiContentsView::BrowFilmPaneStart(int pane) const {
+@@ -1541,6 +1547,44 @@ void MultiContentsView::SetBrowFilmOffse
+   }
+   brow_film_offset_ = offset;
+   InvalidateLayout();
++  UpdateBrowFilmTintPane();
++}
++
++int MultiContentsView::BrowFilmMostVisiblePane() const {
++  if (!IsInBrowFilm()) {
++    return -1;
++  }
++  const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
++  auto visible_width = [&](int pane) {
++    const int start =
++        BrowFilmPaneStart(pane) - static_cast<int>(brow_film_offset_);
++    const int end = start + BrowFilmPaneWidth(pane);
++    return std::max(0, std::min(end, area) - std::max(start, 0));
++  };
++  // The active page wins a tie.
++  int best = brow_film_active_;
++  for (int pane = 0; pane < static_cast<int>(brow_film_count_); ++pane) {
++    if (visible_width(pane) > visible_width(best)) {
++      best = pane;
++    }
++  }
++  return best;
++}
++
++content::WebContents* MultiContentsView::BrowFilmMostVisibleContents() const {
++  const int pane = BrowFilmMostVisiblePane();
++  return pane >= 0 ? brow_film_contents_[pane].get() : nullptr;
++}
++
++void MultiContentsView::UpdateBrowFilmTintPane() {
++  // Only when another page takes over most of the window (not every frame);
++  // the colour itself cross-fades.
++  const int pane = BrowFilmMostVisiblePane();
++  if (pane == brow_film_tint_pane_) {
++    return;
++  }
++  brow_film_tint_pane_ = pane;
++  browser_view_->OnBrowFilmTintPaneChanged();
+ }
+ 
+ void MultiContentsView::ScrollBrowFilmBy(float dx) {
+@@ -1621,15 +1665,40 @@ void MultiContentsView::OnBrowFilmEdgeDr
+   }
+   const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
+   const double usable = std::max(1, area - kBrowFilmGap);
+-  // The pane left of the edge grows or shrinks; the ones after it move.
+-  brow_film_widths_[pane] = std::clamp(
+-      (brow_film_drag_start_widths_[pane] + delta) / usable,
+-      brow::kMinFilmWidth, brow::kMaxFilmWidth);
+-  SetBrowFilmOffset(brow_film_offset_);
++  const int count = static_cast<int>(brow_film_count_);
++  if (pane + 1 >= count) {
++    return;
++  }
++  // The edge stays under the pointer: the page left of it grows or shrinks,
++  // pages to its left never move (the scroll position is kept), pages to its
++  // right move with it. If that would leave a blank on the right, the page
++  // right of the edge grows to fill it, like a normal split.
++  const std::vector<int>& start = brow_film_drag_start_widths_;
++  const double min_w = brow::kMinFilmWidth * usable;
++  const double max_w = brow::kMaxFilmWidth * usable;
++  const double left = std::clamp(start[pane] + static_cast<double>(delta),
++                                 min_w, max_w);
++  double right = start[pane + 1];
++  // Where the strip ends on screen with the new left width.
++  double end = -brow_film_offset_;
++  for (int index = 0; index < count; ++index) {
++    end += (index == pane ? left : start[index]) +
++           (index + 1 < count ? kBrowFilmGap : 0);
++  }
++  if (end < area) {
++    right = std::min(max_w, right + (area - end));
++  }
++  brow_film_widths_[pane] = left / usable;
++  brow_film_widths_[pane + 1] = right / usable;
++  // (No re-clamp of the scroll position here: that was what slid the whole
++  // strip away from the pointer.)
+   InvalidateLayout();
+   if (done) {
+     brow_film_drag_start_widths_.clear();
+     brow::SetFilmWidth(brow_film_contents_[pane], brow_film_widths_[pane]);
++    brow::SetFilmWidth(brow_film_contents_[pane + 1],
++                       brow_film_widths_[pane + 1]);
++    SetBrowFilmOffset(brow_film_offset_);
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2171,7 +2171,16 @@ void BrowserView::UpdateBrowPageTint() {
+     };
+     std::optional<SkColor> page;
+     std::optional<SkColor> icon;
+-    if (content::WebContents* contents = GetActiveWebContents()) {
++    // In a scrolling split: the page filling most of the window, so the
++    // colour follows the glide instead of switching when it stops.
++    content::WebContents* tint_contents = GetActiveWebContents();
++    if (multi_contents_view_ && multi_contents_view_->IsInBrowFilm()) {
++      if (content::WebContents* most =
++              multi_contents_view_->BrowFilmMostVisibleContents()) {
++        tint_contents = most;
++      }
++    }
++    if (content::WebContents* contents = tint_contents) {
+       page = contents->GetThemeColor();
+       if (!page) {
+         page = contents->GetBackgroundColor();
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -982,6 +982,8 @@ class BrowserView : public BrowserWindow
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
++  // brow: another strip page now fills most of the window.
++  void OnBrowFilmTintPaneChanged() { UpdateBrowPageTint(); }
+   // brow: the colour the bars take from the page (the middle of the window's
+   // wash), for things that hang off them; nullopt = plain glass.
+   std::optional<SkColor> brow_bar_colour() const { return brow_bar_colour_; }
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -142,6 +142,9 @@ class MultiContentsView
+   // Back to one page in container 0 (which keeps its WebContents).
+   void HideBrowFilm();
+   bool IsInBrowFilm() const { return brow_film_count_ > 0; }
++  // brow: the page that fills most of the window right now (follows the
++  // glide; the window colour takes this page's colour).
++  content::WebContents* BrowFilmMostVisibleContents() const;
+   // A pane edge was dragged by `delta` points from where the drag began.
+   void OnBrowFilmEdgeDragged(int pane, int delta, bool done);
+   // The "asleep" card of a hibernated pane was clicked.
+@@ -409,6 +412,10 @@ class MultiContentsView
+   size_t brow_film_count_ = 0;
+   std::vector<double> brow_film_widths_;
+   int brow_film_active_ = 0;
++  // Pane the window colour was last taken from (-1: none yet).
++  int brow_film_tint_pane_ = -1;
++  int BrowFilmMostVisiblePane() const;
++  void UpdateBrowFilmTintPane();
+   float brow_film_offset_ = 0;
+   // Page area width of the last layout.
+   mutable int brow_film_area_width_ = 0;

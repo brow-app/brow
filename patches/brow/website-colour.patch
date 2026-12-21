@@ -1,0 +1,445 @@
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ 
++#include "chrome/browser/ui/views/brow/website_colour.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++
+ #include <algorithm>
+ #include <utility>
+ 
+@@ -159,7 +163,18 @@ std::unique_ptr<views::View> SplitPaneBa
+ 
+ void SplitPaneBar::ShowAddressOf(content::WebContents* contents) {
+   Observe(contents);
++  if (!website_colour_subscription_) {
++    website_colour_subscription_ = AddWebsiteColourChangedCallback(
++        base::BindRepeating(
++            [](SplitPaneBar* bar, content::WebContents* contents) {
++              if (contents == bar->web_contents()) {
++                bar->SchedulePaint();
++              }
++            },
++            base::Unretained(this)));
++  }
+   Refresh();
++  SchedulePaint();
+ }
+ 
+ void SplitPaneBar::Layout(PassKey) {
+@@ -213,6 +228,24 @@ void SplitPaneBar::NavigationEntriesDele
+ void SplitPaneBar::TitleWasSet(content::NavigationEntry* entry) {
+   Refresh();
+ }
++void SplitPaneBar::DidChangeThemeColor() {
++  SchedulePaint();
++}
++void SplitPaneBar::OnBackgroundColorChanged() {
++  SchedulePaint();
++}
++
++void SplitPaneBar::OnPaintBackground(gfx::Canvas* canvas) {
++  // The page's website colour, by the same rule as the sidebar and the top
++  // bar, toned for the window's text (light or dark) so it stays readable.
++  const std::optional<SkColor> colour = GetWebsiteColour(web_contents());
++  if (!colour || !GetColorProvider()) {
++    return;
++  }
++  const bool dark = !color_utils::IsDark(
++      GetColorProvider()->GetColor(kColorToolbarButtonIcon));
++  canvas->DrawColor(TameWebsiteColour(*colour, dark));
++}
+ 
+ void SplitPaneBar::UpdateNavButtons() {
+   content::WebContents* contents = web_contents();
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -59,6 +60,11 @@ class SplitPaneBar : public views::View,
+   void NavigationEntriesDeleted() override;
+   void DidStopLoading() override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
++  void DidChangeThemeColor() override;
++  void OnBackgroundColorChanged() override;
++
++  // views::View: the bar takes its page's website colour.
++  void OnPaintBackground(gfx::Canvas* canvas) override;
+ 
+  private:
+   class AddressField;
+@@ -81,6 +87,7 @@ class SplitPaneBar : public views::View,
+   raw_ptr<views::ImageButton> reload_button_ = nullptr;
+   bool showing_stop_ = false;
+   raw_ptr<views::View> close_button_ = nullptr;
++  base::CallbackListSubscription website_colour_subscription_;
+ };
+ 
+ }  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/website_colour.cc
+@@ -0,0 +1,199 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#include "chrome/browser/ui/views/brow/website_colour.h"
++
++#include <algorithm>
++#include <map>
++
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "url/gurl.h"
++
++namespace brow {
++namespace {
++
++base::RepeatingCallbackList<void(content::WebContents*)>& ChangedCallbacks() {
++  static base::NoDestructor<
++      base::RepeatingCallbackList<void(content::WebContents*)>>
++      callbacks;
++  return *callbacks;
++}
++
++// The main colour of a few rows of pixels: the most common colour (close
++// shades counted together), averaged over the pixels that have it.
++std::optional<SkColor> MainColour(const SkBitmap& bitmap) {
++  if (bitmap.drawsNothing()) {
++    return std::nullopt;
++  }
++  struct Bucket {
++    int count = 0;
++    int r = 0, g = 0, b = 0;
++  };
++  std::map<int, Bucket> buckets;
++  for (int y = 0; y < bitmap.height(); ++y) {
++    for (int x = 0; x < bitmap.width(); ++x) {
++      const SkColor c = bitmap.getColor(x, y);
++      if (SkColorGetA(c) < 0x80) {
++        continue;
++      }
++      const int key = ((SkColorGetR(c) >> 4) << 8) |
++                      ((SkColorGetG(c) >> 4) << 4) | (SkColorGetB(c) >> 4);
++      Bucket& bucket = buckets[key];
++      ++bucket.count;
++      bucket.r += SkColorGetR(c);
++      bucket.g += SkColorGetG(c);
++      bucket.b += SkColorGetB(c);
++    }
++  }
++  const Bucket* best = nullptr;
++  for (const auto& [key, bucket] : buckets) {
++    if (!best || bucket.count > best->count) {
++      best = &bucket;
++    }
++  }
++  if (!best || best->count == 0) {
++    return std::nullopt;
++  }
++  return SkColorSetRGB(best->r / best->count, best->g / best->count,
++                       best->b / best->count);
++}
++
++// Per page: the colour last read from the top of the page, and when to
++// read it again.
++class WebsiteColourData
++    : public content::WebContentsUserData<WebsiteColourData>,
++      public content::WebContentsObserver {
++ public:
++  ~WebsiteColourData() override = default;
++
++  std::optional<SkColor> sampled() const {
++    // Only for the page it was read from.
++    if (sampled_ &&
++        sampled_url_ == web_contents()->GetLastCommittedURL().GetWithoutRef()) {
++      return sampled_;
++    }
++    return std::nullopt;
++  }
++
++  void SampleSoon(base::TimeDelta delay) {
++    timer_.Start(FROM_HERE, delay,
++                 base::BindOnce(&WebsiteColourData::Sample,
++                                weak_factory_.GetWeakPtr()));
++  }
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (handle->IsInPrimaryMainFrame() && handle->HasCommitted() &&
++        !handle->IsSameDocument()) {
++      SampleSoon(base::Milliseconds(500));
++    }
++  }
++  void DidFirstVisuallyNonEmptyPaint() override {
++    SampleSoon(base::Milliseconds(150));
++  }
++  void DidStopLoading() override { SampleSoon(base::Milliseconds(300)); }
++  void OnVisibilityChanged(content::Visibility visibility) override {
++    if (visibility == content::Visibility::VISIBLE && !sampled()) {
++      SampleSoon(base::Milliseconds(100));
++    }
++  }
++
++ private:
++  friend class content::WebContentsUserData<WebsiteColourData>;
++
++  explicit WebsiteColourData(content::WebContents* contents)
++      : content::WebContentsUserData<WebsiteColourData>(*contents),
++        content::WebContentsObserver(contents) {
++    SampleSoon(base::TimeDelta());
++  }
++
++  void Sample() {
++    content::RenderWidgetHostView* view =
++        web_contents()->GetRenderWidgetHostView();
++    if (pending_ || !view || !view->IsSurfaceAvailableForCopy()) {
++      return;
++    }
++    const gfx::Size size = view->GetViewBounds().size();
++    if (size.IsEmpty()) {
++      return;
++    }
++    // The top edge: what sits right under the bar.
++    pending_ = true;
++    view->CopyFromSurface(
++        gfx::Rect(0, 0, size.width(), std::min(size.height(), 12)),
++        gfx::Size(48, 3), base::Seconds(1),
++        base::BindOnce(&WebsiteColourData::OnSampled,
++                       weak_factory_.GetWeakPtr(),
++                       web_contents()->GetLastCommittedURL().GetWithoutRef()));
++  }
++
++  void OnSampled(GURL url, const content::CopyFromSurfaceResult& result) {
++    pending_ = false;
++    if (!result.has_value() ||
++        url != web_contents()->GetLastCommittedURL().GetWithoutRef()) {
++      return;
++    }
++    const std::optional<SkColor> colour = MainColour(result->bitmap);
++    if (!colour || (colour == sampled_ && url == sampled_url_)) {
++      return;
++    }
++    sampled_ = colour;
++    sampled_url_ = url;
++    ChangedCallbacks().Notify(web_contents());
++  }
++
++  std::optional<SkColor> sampled_;
++  GURL sampled_url_;
++  bool pending_ = false;
++  base::OneShotTimer timer_;
++  base::WeakPtrFactory<WebsiteColourData> weak_factory_{this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(WebsiteColourData);
++
++}  // namespace
++
++std::optional<SkColor> GetWebsiteColour(content::WebContents* contents) {
++  if (!contents) {
++    return std::nullopt;
++  }
++  WebsiteColourData::CreateForWebContents(contents);
++  if (std::optional<SkColor> theme = contents->GetThemeColor()) {
++    return theme;
++  }
++  if (std::optional<SkColor> sampled =
++          WebsiteColourData::FromWebContents(contents)->sampled()) {
++    return sampled;
++  }
++  return contents->GetBackgroundColor();
++}
++
++SkColor TameWebsiteColour(SkColor colour, bool dark, double lift) {
++  color_utils::HSL hsl;
++  color_utils::SkColorToHSL(SkColorSetA(colour, 0xFF), &hsl);
++  hsl.s = std::min(hsl.s, 0.75);
++  hsl.l = dark ? std::clamp(hsl.l, 0.12, 0.30) + lift
++               : std::clamp(hsl.l, 0.78, 0.94) - lift;
++  return color_utils::HSLToSkColor(hsl, 0xFF);
++}
++
++base::CallbackListSubscription AddWebsiteColourChangedCallback(
++    base::RepeatingCallback<void(content::WebContents*)> callback) {
++  return ChangedCallbacks().Add(std::move(callback));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/website_colour.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_WEBSITE_COLOUR_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_WEBSITE_COLOUR_H_
++
++#include <optional>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace brow {
++
++// The website's own colour, which the sidebar, the top bar and the split
++// page bars take: the colour the site declares (theme-color), else the main
++// colour of the top edge of the page as drawn (like Safari), else the page's
++// background colour. Never the site's icon.
++std::optional<SkColor> GetWebsiteColour(content::WebContents* contents);
++
++// Keeps a colour's hue but sets its brightness for brow's own text on top:
++// deep when `dark`, pale otherwise. `lift` nudges it towards the middle.
++SkColor TameWebsiteColour(SkColor colour, bool dark, double lift = 0);
++
++// Runs when the colour drawn at the top of a page changes (it is read a
++// moment after the page paints and after it finishes loading).
++base::CallbackListSubscription AddWebsiteColourChangedCallback(
++    base::RepeatingCallback<void(content::WebContents*)> callback);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_WEBSITE_COLOUR_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -834,6 +834,8 @@ source_set("browser_view") {
+     sources += [
+       "../brow/split_pane_bar.cc",
+       "../brow/split_pane_bar.h",
++      "../brow/website_colour.cc",
++      "../brow/website_colour.h",
+     ]
+   }
+   public_deps = [ ":browser_view_header" ]
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -188,6 +188,7 @@
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
++#include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/compositor/scoped_layer_animation_settings.h"
+@@ -2158,19 +2159,7 @@ void BrowserView::UpdateBrowPageTint() {
+           "brow.window.page_colour")) {
+     const SkColor neutral = GetColorProvider()->GetColor(ui::kColorSysBase);
+     bool dark = color_utils::IsDark(neutral);
+-    // Keep a colour's hue, but set its brightness by the system appearance
+-    // (deep in Dark Mode, pale in Light Mode), so brow's text stays
+-    // readable on it whatever the page looks like.
+-    auto tame = [&dark](SkColor color, double lift) {
+-      color_utils::HSL hsl;
+-      color_utils::SkColorToHSL(SkColorSetA(color, 0xFF), &hsl);
+-      hsl.s = std::min(hsl.s, 0.75);
+-      hsl.l = dark ? std::clamp(hsl.l, 0.12, 0.30) + lift
+-                   : std::clamp(hsl.l, 0.78, 0.94) - lift;
+-      return color_utils::HSLToSkColor(hsl, 0xFF);
+-    };
+     std::optional<SkColor> page;
+-    std::optional<SkColor> icon;
+     // In a scrolling split: the page filling most of the window, so the
+     // colour follows the glide instead of switching when it stops.
+     content::WebContents* tint_contents = GetActiveWebContents();
+@@ -2180,25 +2169,16 @@ void BrowserView::UpdateBrowPageTint() {
+         tint_contents = most;
+       }
+     }
+-    if (content::WebContents* contents = tint_contents) {
+-      page = contents->GetThemeColor();
+-      if (!page) {
+-        page = contents->GetBackgroundColor();
+-      }
+-      // The site's second colour: the main colour of its icon.
+-      if (auto* driver =
+-              favicon::ContentFaviconDriver::FromWebContents(contents)) {
+-        const gfx::Image favicon = driver->GetFavicon();
+-        if (!favicon.IsEmpty() && driver->FaviconIsValid()) {
+-          const SkColor main = color_utils::CalculateKMeanColorOfBitmap(
+-              *favicon.ToSkBitmap());
+-          color_utils::HSL hsl;
+-          color_utils::SkColorToHSL(main, &hsl);
+-          if (hsl.s > 0.2 && hsl.l > 0.1 && hsl.l < 0.9) {
+-            icon = main;
+-          }
+-        }
+-      }
++    // The website's own colour (declared, else read off the top of the
++    // page as drawn); the same rule as the split page bars.
++    page = brow::GetWebsiteColour(tint_contents);
++    if (!brow_website_colour_subscription_) {
++      brow_website_colour_subscription_ = brow::AddWebsiteColourChangedCallback(
++          base::BindRepeating(
++              [](BrowserView* view, content::WebContents* contents) {
++                view->UpdateBrowPageTint();
++              },
++              base::Unretained(this)));
+     }
+     if (page) {
+       dark = color_utils::GetRelativeLuminance(SkColorSetA(*page, 0xFF)) <
+@@ -2206,20 +2186,16 @@ void BrowserView::UpdateBrowPageTint() {
+       mode = dark ? ui::ColorProviderKey::ColorMode::kDark
+                   : ui::ColorProviderKey::ColorMode::kLight;
+     }
+-    if (page || icon) {
+-      const SkColor first = page ? *page : *icon;
+-      SkColor second;
+-      if (icon) {
+-        second = *icon;
+-      } else {
+-        // No icon colour: a neighbouring hue, for a gentle gradient.
+-        color_utils::HSL hsl;
+-        color_utils::SkColorToHSL(SkColorSetA(first, 0xFF), &hsl);
+-        hsl.h = std::fmod(hsl.h + 0.07, 1.0);
+-        second = color_utils::HSLToSkColor(hsl, 0xFF);
+-      }
+-      tint = BrowserNativeWidget::BrowPageTint{tame(first, 0.0),
+-                                               tame(second, 0.04)};
++    if (page) {
++      const SkColor first = *page;
++      // A neighbouring hue of the same colour, for a gentle gradient.
++      color_utils::HSL hsl;
++      color_utils::SkColorToHSL(SkColorSetA(first, 0xFF), &hsl);
++      hsl.h = std::fmod(hsl.h + 0.07, 1.0);
++      const SkColor second = color_utils::HSLToSkColor(hsl, 0xFF);
++      tint = BrowserNativeWidget::BrowPageTint{
++          brow::TameWebsiteColour(first, dark, 0.0),
++          brow::TameWebsiteColour(second, dark, 0.04)};
+     } else {
+       tint = BrowserNativeWidget::BrowPageTint{neutral, neutral};
+     }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -984,6 +984,7 @@ class BrowserView : public BrowserWindow
+   void UpdateBrowPageTint();
+   // brow: another strip page now fills most of the window.
+   void OnBrowFilmTintPaneChanged() { UpdateBrowPageTint(); }
++  base::CallbackListSubscription brow_website_colour_subscription_;
+   // brow: the colour the bars take from the page (the middle of the window's
+   // wash), for things that hang off them; nullopt = plain glass.
+   std::optional<SkColor> brow_bar_colour() const { return brow_bar_colour_; }

@@ -1,0 +1,787 @@
+--- /dev/null
++++ b/chrome/browser/ui/brow_new_tab_hook.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#ifndef CHROME_BROWSER_UI_BROW_NEW_TAB_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_NEW_TAB_HOOK_H_
++
++#include "base/time/time.h"
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// brow: there is no empty New Tab page. ⌘T, File > New Tab and every New
++// Tab button open the search pop-up instead (like Arc's); a tab only opens
++// once something is typed and chosen there. Set by the browser window; it
++// returns false when the pop-up can't show in that window, and Chromium's
++// New Tab runs instead.
++using NewTabHook = bool (*)(BrowserWindowInterface* browser);
++// Defined in browser_command_controller.cc.
++extern NewTabHook g_new_tab_hook;
++
++// When ⌘N (or ⌘⇧N) was pressed: the window that opens right after shows the
++// search pop-up, and what's picked there loads in its tab.
++extern base::TimeTicks g_bar_for_next_window;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_NEW_TAB_HOOK_H_
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_actions.h"
++
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "build/build_config.h"
+ 
+ #include <array>
+@@ -1274,6 +1276,10 @@ void BrowserActions::InitializeChromeMen
+                             chrome::ActionInvocationSource::kViewButton
+                         ? NewTabTypes::kNewTabButton
+                         : NewTabTypes::kNewTabCommand;
++                // brow: the search pop-up instead of an empty tab.
++                if (brow::g_new_tab_hook && brow::g_new_tab_hook(bwi)) {
++                  return;
++                }
+                 chrome::NewTab(bwi, new_tab_type);
+               },
+               bwi))
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -5,9 +5,12 @@
+ #include "chrome/browser/ui/browser_command_controller.h"
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ 
+ // brow: see brow_archive_hook.h.
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
++brow::NewTabHook brow::g_new_tab_hook = nullptr;
++base::TimeTicks brow::g_bar_for_next_window;
+ 
+ 
+ #include <stddef.h>
+@@ -794,9 +797,12 @@ void BrowserCommandController::HandleCom
+       break;
+     // Window management commands
+     case IDC_NEW_WINDOW:
++      // brow: the new window opens with the search pop-up.
++      brow::g_bar_for_next_window = base::TimeTicks::Now();
+       NewWindow(browser_);
+       break;
+     case IDC_NEW_INCOGNITO_WINDOW:
++      brow::g_bar_for_next_window = base::TimeTicks::Now();
+       NewIncognitoWindow(profile());
+       break;
+     case IDC_NEW_ISOLATED_WINDOW:
+@@ -807,6 +813,10 @@ void BrowserCommandController::HandleCom
+       CloseWindow(browser_);
+       break;
+     case IDC_NEW_TAB: {
++      // brow: the search pop-up instead of an empty tab.
++      if (brow::g_new_tab_hook && brow::g_new_tab_hook(browser_)) {
++        break;
++      }
+       NewTab(browser_, NewTabTypes::kNewTabCommand);
+       break;
+     }
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -0,0 +1,532 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#include "chrome/browser/ui/views/brow/command_bar.h"
++
++#include <algorithm>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
++#include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
++#include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/common/webui_url_constants.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/url_constants.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#include "components/favicon/core/favicon_service.h"
++#include "components/omnibox/browser/autocomplete_classifier.h"
++#include "components/omnibox/browser/autocomplete_controller.h"
++#include "components/omnibox/browser/autocomplete_controller_config.h"
++#include "components/omnibox/browser/autocomplete_input.h"
++#include "components/omnibox/browser/autocomplete_match.h"
++#include "components/omnibox/browser/autocomplete_match_type.h"
++#include "components/omnibox/browser/autocomplete_result.h"
++#include "components/vector_icons/vector_icons.h"
++#include "third_party/metrics_proto/omnibox_event.pb.h"
++#include "third_party/metrics_proto/omnibox_focus_type.pb.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/events/event.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/scoped_layer_animation_settings.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/text_elider.h"
++#include "ui/views/background.h"
++#include "ui/views/bubble/bubble_border.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++namespace {
++
++constexpr int kWidth = 640;
++constexpr int kFieldHeight = 48;
++constexpr int kRowHeight = 40;
++constexpr int kMaxRows = 8;
++constexpr int kIconSize = 16;
++constexpr int kCornerRadius = 16;
++
++// Which page-type the omnibox engine is told it's on: the New Tab page, so it
++// offers recent and most-visited sites when nothing is typed yet.
++constexpr metrics::OmniboxEventProto::PageClassification kPageType =
++    metrics::OmniboxEventProto::INSTANT_NTP_WITH_OMNIBOX_AS_STARTING_FOCUS;
++
++bool IsEmptyPage(const GURL& url) {
++  return url.IsAboutBlank() ||
++         (url.SchemeIs(content::kChromeUIScheme) &&
++          (url.host() == chrome::kChromeUINewTabHost ||
++           url.host() == chrome::kChromeUINewTabPageHost));
++}
++
++bool IsOpenTab(const AutocompleteMatch& match) {
++  return match.type == omnibox::AutocompleteMatchType::kOpenTab ||
++         match.has_tab_match.value_or(false);
++}
++
++// One suggestion: icon, the main text, a dimmer second text, and "Switch to
++// Tab" on the right for pages that are already open. The chosen row is
++// filled with the system accent colour, like Spotlight.
++class Row : public views::Button {
++  METADATA_HEADER(Row, views::Button)
++
++ public:
++  Row(const AutocompleteMatch& match,
++      PressedCallback on_press,
++      base::RepeatingClosure on_hover)
++      : views::Button(std::move(on_press)), on_hover_(std::move(on_hover)) {
++    SetPreferredSize(gfx::Size(0, kRowHeight));
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 12),
++        10));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
++    vector_icon_ = &match.GetVectorIcon(/*is_bookmark=*/false);
++    contents_ = AddChildView(std::make_unique<views::Label>(match.contents));
++    contents_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    contents_->SetElideBehavior(gfx::ELIDE_TAIL);
++    std::u16string second = match.description;
++    if (second == match.contents) {
++      second.clear();
++    }
++    description_ = AddChildView(std::make_unique<views::Label>(
++        second.empty() ? std::u16string() : u"\u2014 " + second));
++    description_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    description_->SetElideBehavior(gfx::ELIDE_TAIL);
++    layout->SetFlexForView(description_, 1);
++    if (IsOpenTab(match)) {
++      hint_ = AddChildView(std::make_unique<views::Label>(u"Switch to Tab"));
++    }
++    GetViewAccessibility().SetName(match.contents + u" " + second);
++    SetFocusBehavior(FocusBehavior::NEVER);
++  }
++
++  void SetFavicon(const gfx::Image& image) {
++    has_favicon_ = true;
++    icon_->SetImage(ui::ImageModel::FromImage(image));
++  }
++
++  void SetChosen(bool chosen) {
++    if (chosen_ == chosen) {
++      return;
++    }
++    chosen_ = chosen;
++    UpdateColours();
++    SchedulePaint();
++  }
++
++  // views::Button:
++  void OnThemeChanged() override {
++    views::Button::OnThemeChanged();
++    UpdateColours();
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    views::Button::OnMouseEntered(event);
++    on_hover_.Run();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (!chosen_) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(GetColorProvider()->GetColor(ui::kColorAccent));
++    canvas->DrawRoundRect(GetLocalBounds(), 8, flags);
++  }
++
++ private:
++  void UpdateColours() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const ui::ColorProvider* colours = GetColorProvider();
++    const SkColor main = chosen_ ? SK_ColorWHITE
++                                 : colours->GetColor(ui::kColorLabelForeground);
++    const SkColor dim =
++        chosen_ ? SkColorSetA(SK_ColorWHITE, 0xC0)
++                : colours->GetColor(ui::kColorLabelForegroundSecondary);
++    // Exact colours: Label would otherwise "fix" white on the accent.
++    for (views::Label* label : {contents_.get(), description_.get(),
++                                hint_.get()}) {
++      if (label) {
++        label->SetAutoColorReadabilityEnabled(false);
++      }
++    }
++    contents_->SetEnabledColor(main);
++    description_->SetEnabledColor(dim);
++    if (hint_) {
++      hint_->SetEnabledColor(dim);
++    }
++    if (!has_favicon_) {
++      icon_->SetImage(ui::ImageModel::FromVectorIcon(*vector_icon_, main,
++                                                     kIconSize));
++    }
++  }
++
++  base::RepeatingClosure on_hover_;
++  raw_ptr<views::ImageView> icon_ = nullptr;
++  raw_ptr<views::Label> contents_ = nullptr;
++  raw_ptr<views::Label> description_ = nullptr;
++  raw_ptr<views::Label> hint_ = nullptr;
++  raw_ptr<const gfx::VectorIcon> vector_icon_ = nullptr;
++  bool has_favicon_ = false;
++  bool chosen_ = false;
++};
++
++BEGIN_METADATA(Row)
++END_METADATA
++
++}  // namespace
++
++class CommandBar : public views::BubbleDialogDelegateView,
++                   public views::TextfieldController,
++                   public AutocompleteController::Observer {
++  METADATA_HEADER(CommandBar, views::BubbleDialogDelegateView)
++
++ public:
++  CommandBar(BrowserWindowInterface* browser, views::View* anchor)
++      : views::BubbleDialogDelegateView(anchor,
++                                        views::BubbleBorder::FLOAT),
++        browser_(browser) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowCloseButton(false);
++    SetShowTitle(false);
++    set_margins(gfx::Insets::VH(6, 8));
++    set_corner_radius(kCornerRadius);
++    set_fixed_width(kWidth);
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical));
++
++    // The field: a magnifying glass and big, borderless text.
++    auto* field_row = AddChildView(std::make_unique<views::View>());
++    auto* field_layout =
++        field_row->SetLayoutManager(std::make_unique<views::BoxLayout>(
++            views::BoxLayout::Orientation::kHorizontal,
++            gfx::Insets::VH(0, 12), 10));
++    field_layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    field_row->SetPreferredSize(gfx::Size(0, kFieldHeight));
++    search_icon_ =
++        field_row->AddChildView(std::make_unique<views::ImageView>());
++    field_ = field_row->AddChildView(std::make_unique<views::Textfield>());
++    field_layout->SetFlexForView(field_, 1);
++    field_->set_controller(this);
++    field_->SetBorder(nullptr);
++    field_->SetBackgroundEnabled(false);
++    field_->SetFontList(gfx::FontList().DeriveWithSizeDelta(6));
++    field_->SetPlaceholderText(u"Search or Enter URL\u2026");
++    field_->GetViewAccessibility().SetName(u"Search or Enter URL");
++
++    rows_ = AddChildView(std::make_unique<views::View>());
++    rows_->SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets::TLBR(6, 0, 0, 0),
++        2));
++
++    SetInitiallyFocusedView(field_);
++
++    Profile* profile = browser_->GetProfile();
++    AutocompleteControllerConfig config;
++    config.provider_types =
++        AutocompleteClassifier::DefaultOmniboxProviders(false);
++    // Open tabs show up while typing, not only after "@tabs".
++    config.unscoped_open_tab_suggestions = true;
++    controller_ = std::make_unique<AutocompleteController>(
++        std::make_unique<ChromeAutocompleteProviderClient>(profile), config);
++    controller_->AddObserver(this);
++  }
++
++  ~CommandBar() override {
++    controller_->RemoveObserver(this);
++    controller_->Stop(AutocompleteStopReason::kClobbered);
++  }
++
++  // The empty field already offers recent sites, like Arc.
++  void Start() {
++    Query(std::u16string());
++    // Arrives with a soft settle: the contents drift down a few points and
++    // fade in while the glass appears (none with Reduce Motion).
++    if (gfx::Animation::PrefersReducedMotion()) {
++      return;
++    }
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    gfx::Transform start;
++    start.Translate(0, -6);
++    layer()->SetTransform(start);
++    layer()->SetOpacity(0.0f);
++    ui::ScopedLayerAnimationSettings settle(layer()->GetAnimator());
++    settle.SetTransitionDuration(base::Milliseconds(220));
++    settle.SetTweenType(gfx::Tween::EASE_OUT_3);
++    layer()->SetTransform(gfx::Transform());
++    layer()->SetOpacity(1.0f);
++  }
++
++  // views::BubbleDialogDelegateView: centred on the page, a little below
++  // its top (Arc's spot), not hanging off the anchor.
++  gfx::Rect GetBubbleBounds() override {
++    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
++    if (views::View* anchor = GetAnchorView()) {
++      const gfx::Rect area = anchor->GetBoundsInScreen();
++      bounds.set_origin(gfx::Point(
++          area.x() + (area.width() - bounds.width()) / 2,
++          area.y() + std::max(40, area.height() * 16 / 100)));
++    }
++    return bounds;
++  }
++
++  void OnThemeChanged() override {
++    views::BubbleDialogDelegateView::OnThemeChanged();
++    search_icon_->SetImage(ui::ImageModel::FromVectorIcon(
++        vector_icons::kSearchIcon,
++        GetColorProvider()->GetColor(ui::kColorLabelForegroundSecondary),
++        18));
++  }
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override {
++    Query(new_contents);
++  }
++
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& event) override {
++    if (event.type() != ui::EventType::kKeyPressed) {
++      return false;
++    }
++    switch (event.key_code()) {
++      case ui::VKEY_UP:
++        Choose(chosen_ - 1);
++        return true;
++      case ui::VKEY_DOWN:
++        Choose(chosen_ + 1);
++        return true;
++      case ui::VKEY_RETURN:
++        OpenChosen();
++        return true;
++      default:
++        return false;
++    }
++  }
++
++  // AutocompleteController::Observer:
++  void OnResultChanged(AutocompleteController* controller,
++                       bool default_match_changed) override {
++    UpdateMatches();
++  }
++
++ private:
++  void Query(const std::u16string& text) {
++    AutocompleteInput input(
++        text, kPageType, ChromeAutocompleteSchemeClassifier(
++                             browser_->GetProfile()));
++    input.set_prevent_inline_autocomplete(true);
++    if (text.empty()) {
++      input.set_focus_type(metrics::OmniboxFocusType::INTERACTION_FOCUS);
++    }
++    controller_->Start(input);
++    UpdateMatches();
++  }
++
++  // The first row is always what Enter does with the text as typed: a search
++  // with the default engine, or the site if it is an address. Open tabs,
++  // history, settings pages and the rest come below it, never in its place.
++  void UpdateMatches() {
++    const std::u16string text(field_->GetText());
++    std::vector<AutocompleteMatch> matches;
++    if (!text.empty()) {
++      AutocompleteMatch typed;
++      AutocompleteClassifierFactory::GetForProfile(browser_->GetProfile())
++          ->Classify(text, false, true, kPageType, &typed, nullptr);
++      if (typed.destination_url.is_valid()) {
++        // Never offered as "Switch to Tab": Enter searches / opens.
++        typed.has_tab_match = false;
++        matches.push_back(std::move(typed));
++      }
++    }
++    for (const AutocompleteMatch& match : controller_->result()) {
++      if (matches.size() >= static_cast<size_t>(kMaxRows)) {
++        break;
++      }
++      if (!matches.empty() &&
++          match.destination_url == matches.front().destination_url) {
++        continue;  // Already the first row.
++      }
++      matches.push_back(match);
++    }
++    matches_ = std::move(matches);
++    RebuildRows();
++  }
++
++  void RebuildRows() {
++    favicon_tracker_.TryCancelAll();
++    rows_->RemoveAllChildViews();
++    row_views_.clear();
++    favicon::FaviconService* favicons =
++        FaviconServiceFactory::GetForProfile(
++            browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
++    for (size_t i = 0; i < matches_.size(); ++i) {
++      const AutocompleteMatch& match = matches_[i];
++      auto* row = rows_->AddChildView(std::make_unique<Row>(
++          match,
++          base::BindRepeating(&CommandBar::Open, base::Unretained(this), i),
++          base::BindRepeating(&CommandBar::Choose, base::Unretained(this),
++                              static_cast<int>(i))));
++      row_views_.push_back(row);
++      // Sites get their own icon (searches keep the magnifying glass).
++      if (favicons && !AutocompleteMatch::IsSearchType(match.type) &&
++          match.destination_url.is_valid()) {
++        favicons->GetFaviconImageForPageURL(
++            match.destination_url,
++            base::BindOnce(
++                [](base::WeakPtr<CommandBar> bar, size_t index,
++                   const favicon_base::FaviconImageResult& result) {
++                  if (bar && !result.image.IsEmpty() &&
++                      index < bar->row_views_.size()) {
++                    bar->row_views_[index]->SetFavicon(result.image);
++                  }
++                },
++                weak_factory_.GetWeakPtr(), i),
++            &favicon_tracker_);
++      }
++    }
++    chosen_ = 0;
++    Choose(0);
++    SizeToContents();
++  }
++
++  void Choose(int index) {
++    if (row_views_.empty()) {
++      chosen_ = 0;
++      return;
++    }
++    chosen_ = std::clamp(index, 0, static_cast<int>(row_views_.size()) - 1);
++    for (size_t i = 0; i < row_views_.size(); ++i) {
++      row_views_[i]->SetChosen(static_cast<int>(i) == chosen_);
++    }
++  }
++
++  void OpenChosen() {
++    if (chosen_ >= 0 && chosen_ < static_cast<int>(matches_.size())) {
++      OpenMatch(matches_[chosen_]);
++    }
++  }
++
++  void Open(size_t index) {
++    if (index < matches_.size()) {
++      OpenMatch(matches_[index]);
++    }
++  }
++
++  void OpenMatch(const AutocompleteMatch& match) {
++    if (!match.destination_url.is_valid()) {
++      return;
++    }
++    NavigateParams params(browser_, match.destination_url, match.transition);
++    // Already open: go there (Chromium opens a new tab if it isn't found).
++    params.disposition = IsOpenTab(match)
++                             ? WindowOpenDisposition::kSwitchToTab
++                             : WindowOpenDisposition::kNewForegroundTab;
++    // An empty New Tab page in front (a new window from ⌘N, or one you kept)
++    // takes the page itself rather than gaining a neighbour.
++    if (params.disposition == WindowOpenDisposition::kNewForegroundTab) {
++      content::WebContents* active =
++          browser_->GetTabStripModel()->GetActiveWebContents();
++      if (active && IsEmptyPage(active->GetVisibleURL())) {
++        params.disposition = WindowOpenDisposition::kCurrentTab;
++      }
++    }
++    GetWidget()->Close();
++    Navigate(&params);
++  }
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<views::ImageView> search_icon_ = nullptr;
++  raw_ptr<views::Textfield> field_ = nullptr;
++  raw_ptr<views::View> rows_ = nullptr;
++  std::vector<raw_ptr<Row>> row_views_;
++  std::vector<AutocompleteMatch> matches_;
++  int chosen_ = 0;
++  std::unique_ptr<AutocompleteController> controller_;
++  base::CancelableTaskTracker favicon_tracker_;
++  base::WeakPtrFactory<CommandBar> weak_factory_{this};
++};
++
++BEGIN_METADATA(CommandBar)
++END_METADATA
++
++namespace {
++
++// The open pop-up, if any (one at a time: ⌘T again just focuses it).
++views::Widget* g_open_bar = nullptr;
++
++}  // namespace
++
++bool ShowCommandBar(BrowserWindowInterface* browser) {
++  // Only in normal browser windows (not apps or pop-up windows).
++  if (browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    return false;
++  }
++  BrowserView* browser_view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!browser_view || !browser_view->GetWidget() ||
++      !browser_view->GetWidget()->IsVisible() ||
++      !browser_view->multi_contents_view() ||
++      !browser_view->multi_contents_view()->IsDrawn()) {
++    return false;
++  }
++  if (g_open_bar) {
++    if (g_open_bar->parent() == browser_view->GetWidget()) {
++      g_open_bar->Activate();
++      return true;
++    }
++    g_open_bar->CloseNow();
++  }
++  auto bar = std::make_unique<CommandBar>(
++      browser, browser_view->multi_contents_view());
++  CommandBar* bar_ptr = bar.get();
++  views::Widget* widget =
++      views::BubbleDialogDelegateView::CreateBubble(std::move(bar));
++  g_open_bar = widget;
++  widget->MakeCloseSynchronous(base::BindOnce(
++      [](views::Widget* widget, views::Widget::ClosedReason) {
++        if (g_open_bar == widget) {
++          g_open_bar = nullptr;
++        }
++        widget->CloseNow();
++      },
++      widget));
++  widget->Show();
++  bar_ptr->Start();
++  return true;
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/command_bar.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// The search pop-up that replaces New Tab (like Arc's): a glass panel near
++// the top of the window with one big field. Typing shows the omnibox's
++// suggestions (searches, sites, history, open tabs); Enter or a click opens
++// the chosen one in a new tab, or switches to it if it is already open.
++// Esc or a click elsewhere closes it and nothing opens.
++// Returns false if it can't show in that window.
++bool ShowCommandBar(BrowserWindowInterface* browser);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -577,6 +577,8 @@ source_set("vertical_tab_strip_region_vi
+     # brow: the downloads corner button.
+     sources += [
+       "../brow/archive_panel.h",
++      "../brow/command_bar.cc",
++      "../brow/command_bar.h",
+       "../brow/archive_panel.mm",
+       "../brow/downloads_corner_button.h",
+       "../brow/downloads_corner_button.mm",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -187,6 +187,8 @@
+ #include "chrome/browser/ui/views/frame/main_background_region_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/brow_new_tab_hook.h"
++#include "chrome/browser/ui/views/brow/command_bar.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "ui/gfx/animation/animation.h"
+@@ -1066,6 +1068,10 @@ BrowserView::BrowserView(BrowserWindowIn
+       exclusive_access_context_(
+           std::make_unique<ExclusiveAccessContextImpl>(*this)),
+       browser_(browser) {
++#if BUILDFLAG(IS_MAC)
++  // brow: New Tab opens the search pop-up.
++  brow::g_new_tab_hook = &brow::ShowCommandBar;
++#endif
+   if (auto* manager = InitialWebUIWindowMetricsManager::From(browser_.get())) {
+     manager->OnBrowserWindowCreated();
+   }
+@@ -5870,8 +5876,31 @@ void BrowserView::ViewHierarchyChanged(
+   // views::ClientView::ViewHierarchyChanged();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void BrowserView::ShowBrowBarWhenReady(int tries) {
++  // The window takes a moment to appear: try again shortly until it can.
++  if (brow::ShowCommandBar(browser()) || tries <= 0) {
++    return;
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&BrowserView::ShowBrowBarWhenReady,
++                     weak_ptr_factory_.GetWeakPtr(), tries - 1),
++      base::Milliseconds(100));
++}
++#endif
++
+ void BrowserView::AddedToWidget() {
+ #if BUILDFLAG(IS_MAC)
++  // brow: a window opened with ⌘N shows the search pop-up once it is up.
++  if (!brow::g_bar_for_next_window.is_null() &&
++      base::TimeTicks::Now() - brow::g_bar_for_next_window <
++          base::Seconds(3)) {
++    brow::g_bar_for_next_window = base::TimeTicks();
++    ShowBrowBarWhenReady(10);
++  }
++#endif
++#if BUILDFLAG(IS_MAC)
+   brow::SetSpaceArrivalHook([](BrowserWindowInterface* browser,
+                                 int direction) {
+     if (BrowserView* view = BrowserView::GetBrowserViewForBrowser(browser)) {
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -47,6 +47,9 @@
+ #endif
+ 
+ class AccountChooserDialogView;
++namespace brow {
++class CommandBar;  // brow: the search pop-up that replaces New Tab.
++}
+ class AppDialogView;
+ class AnnouncementView;
+ class BruschettaUninstallerView;
+@@ -910,6 +913,7 @@ class VIEWS_EXPORT BubbleDialogDelegateV
+   // These existing cases are "grandfathered in", but there shouldn't be more.
+   // See comments atop class.
+   friend class ::AccountChooserDialogView;
++  friend class ::brow::CommandBar;
+   friend class ::AnnouncementView;
+   friend class ::AppDialogView;
+   friend class ::BruschettaUninstallerView;
+--- a/ui/views/bubble/bubble_glass_mac.mm
++++ b/ui/views/bubble/bubble_glass_mac.mm
+@@ -25,6 +25,23 @@ API_AVAILABLE(macos(26.0))
+ - (NSView*)hitTest:(NSPoint)point {
+   return nil;
+ }
++// macOS works out a window's shadow from its shape once; when a popup grows
++// (e.g. the search pop-up's rows arrive), redo it, or the new part gets
++// square shadow corners.
++- (void)setFrameSize:(NSSize)size {
++  [super setFrameSize:size];
++  // Again once Chromium has painted the new size (the shadow is traced from
++  // what is drawn, and that lags the resize by a frame or two).
++  __weak NSWindow* window = self.window;
++  [window invalidateShadow];
++  for (double delay : {0.06, 0.3}) {
++    dispatch_after(
++        dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay * NSEC_PER_SEC)),
++        dispatch_get_main_queue(), ^{
++          [window invalidateShadow];
++        });
++  }
++}
+ @end
+ 
+ namespace views {
+@@ -98,6 +115,14 @@ bool InstallBubbleGlass(Widget* widget,
+     glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+     glass.style = NSGlassEffectViewStyleRegular;
+     glass.cornerRadius = corner_radius;
++    // The window itself is a rectangle: clip everything in it to the glass's
++    // rounded shape, so macOS traces the shadow and the window's rim around
++    // the rounded panel instead of leaving square bits at the corners.
++    content_view.wantsLayer = YES;
++    content_view.layer.cornerRadius = corner_radius;
++    content_view.layer.cornerCurve = kCACornerCurveContinuous;
++    content_view.layer.masksToBounds = YES;
++    [native_window.GetNativeNSWindow() invalidateShadow];
+     // Below the view Chromium draws into, so the popup's content sits on top.
+     [content_view addSubview:glass positioned:NSWindowBelow relativeTo:nil];
+     new BubbleAppearFade(widget);
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -984,6 +984,9 @@ class BrowserView : public BrowserWindow
+   void UpdateBrowPageTint();
+   // brow: another strip page now fills most of the window.
+   void OnBrowFilmTintPaneChanged() { UpdateBrowPageTint(); }
++#if BUILDFLAG(IS_MAC)
++  void ShowBrowBarWhenReady(int tries);
++#endif
+   base::CallbackListSubscription brow_website_colour_subscription_;
+   // brow: the colour the bars take from the page (the middle of the window's
+   // wash), for things that hang off them; nullopt = plain glass.
