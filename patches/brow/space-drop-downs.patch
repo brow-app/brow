@@ -1,0 +1,1818 @@
+--- a/chrome/browser/ui/views/brow/library_spaces.h
++++ b/chrome/browser/ui/views/brow/library_spaces.h
+@@ -70,11 +70,16 @@ class LibrarySpaces : public views::View
+   void GoTo(const std::string& space);
+   void Rename(const std::string& space);
+   void ChangeIcon(const std::string& space);
++  // Keeps the name being typed. False if there was none.
++  bool FinishRenaming();
++  // Away from a field that is about to go, but still in the Library.
++  void TakeFocus();
+   void StartMoving(LibrarySpaceColumn* column, int screen_x);
+   void ContinueMoving(int screen_x);
+   void StopMoving();
+ 
+   // views::View:
++  bool OnMousePressed(const ui::MouseEvent& event) override;
+   void Layout(PassKey) override;
+ 
+   // TabStripModelObserver:
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -12,6 +12,7 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/strings/strcat.h"
+@@ -28,6 +29,7 @@
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/rename_field.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+@@ -447,10 +449,10 @@ class LibrarySpaceColumn : public views:
+             base::BindRepeating(&LibrarySpaces::ChangeIcon,
+                                 base::Unretained(page), id_),
+             base::UTF8ToUTF16(space.icon))));
+-    title_ = AddChildView(std::unique_ptr<QuietButton>(std::make_unique<Title>(
++    title_ = AddChildView(std::make_unique<Title>(
+         base::BindRepeating(&LibrarySpaces::Rename, base::Unretained(page),
+                             id_),
+-        name_)));
++        name_));
+     pill_ = AddChildView(std::make_unique<ProfilePill>(
+         views::Button::PressedCallback(), GetProfileName(space.profile_dir)));
+     static_cast<views::Button*>(pill_)->SetCallback(
+@@ -479,6 +481,39 @@ class LibrarySpaceColumn : public views:
+     Fill();
+   }
+ 
++  ~LibrarySpaceColumn() override {
++    if (field_) {
++      field_->Forget();
++    }
++  }
++
++  // Types right where the name stands.
++  void StartRenaming() {
++    if (field_) {
++      return;
++    }
++    title_->SetVisible(false);
++    field_ = AddChildView(std::make_unique<RenameField>(
++        name_, BoldFont(),
++        base::BindOnce(&LibrarySpaceColumn::OnRenamed,
++                       weak_factory_.GetWeakPtr())));
++    field_->SetTextColorId(ui::kColorLabelForeground);
++    field_->SetPaintToLayer();
++    field_->layer()->SetFillsBoundsOpaquely(false);
++    field_->layer()->SetOpacity(0xD0 / 255.0f);
++    DeprecatedLayoutImmediately();
++    field_->Start();
++  }
++  bool FinishRenaming() {
++    if (!field_) {
++      return false;
++    }
++    field_->Finish(/*keep=*/true);
++    return true;
++  }
++  bool renaming() const { return field_ != nullptr; }
++  gfx::Rect IconOnScreen() const { return icon_button_->GetBoundsInScreen(); }
++
+   const std::string& id() const { return id_; }
+   LibrarySpaces* page() { return page_; }
+   float GetScroll() const { return scroll_->GetVisibleRect().y(); }
+@@ -527,6 +562,10 @@ class LibrarySpaceColumn : public views:
+                       std::clamp(title_->GetPreferredSize().width(), 0,
+                                  std::max(0, pill_->x() - 4 - 39)),
+                       30);
++    if (field_) {
++      field_->SetBounds(39 + Title::kBefore, 8,
++                        std::max(0, pill_->x() - 8 - 39 - Title::kBefore), 30);
++    }
+     const int bottom = height() - kFooterHeight;
+     scroll_->SetBounds(0, kHeaderHeight, width(),
+                        std::max(0, bottom - kHeaderHeight));
+@@ -537,10 +576,12 @@ class LibrarySpaceColumn : public views:
+     more_->SetBounds(width() - 38, bottom + 7, 28, 28);
+   }
+   bool OnMousePressed(const ui::MouseEvent& event) override {
+-    return event.IsOnlyLeftMouseButton();
++    // A click beside the name you're typing only ends the typing.
++    pressed_ = !page_->FinishRenaming() && event.IsOnlyLeftMouseButton();
++    return true;
+   }
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+-    if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
++    if (std::exchange(pressed_, false) && HitTestPoint(event.location())) {
+       page_->GoTo(id_);
+     }
+   }
+@@ -580,6 +621,23 @@ class LibrarySpaceColumn : public views:
+   }
+ 
+  private:
++  void OnRenamed(const std::u16string& name) {
++    RenameField* const field = std::exchange(field_, nullptr);
++    if (field->HasFocus()) {
++      page_->TakeFocus();
++    }
++    field->RemoveSoon();
++    if (!name.empty()) {
++      name_ = name;
++      title_->SetName(name);
++    }
++    title_->SetVisible(true);
++    InvalidateLayout();
++    if (!name.empty()) {
++      SpacesController::Get()->RenameSpace(id_, base::UTF16ToUTF8(name));
++    }
++  }
++
+   void SetHot(bool hot) {
+     if (hot_ != hot) {
+       hot_ = hot;
+@@ -606,14 +664,22 @@ class LibrarySpaceColumn : public views:
+ 
+   // The space's name; a click renames it.
+   class Title : public QuietButton {
++    METADATA_HEADER(Title, QuietButton)
++
+    public:
+     Title(PressedCallback callback, const std::u16string& name)
+         : QuietButton(std::move(callback),
+                       base::StrCat({u"Rename ", name})),
+           name_(name) {
+       SetTooltipText(u"Rename");
++      SetName(name);
++    }
++    void SetName(const std::u16string& name) {
++      name_ = name;
++      GetViewAccessibility().SetName(base::StrCat({u"Rename ", name}));
+       SetPreferredSize(gfx::Size(
+           kBefore + gfx::GetStringWidth(name, BoldFont()) + 1 + kAfter, 30));
++      SchedulePaint();
+     }
+     void PaintButtonContents(gfx::Canvas* canvas) override {
+       PaintCard(canvas, 8);
+@@ -622,10 +688,11 @@ class LibrarySpaceColumn : public views:
+                          height()));
+     }
+ 
+-   private:
+     static constexpr int kBefore = 5;
+     static constexpr int kAfter = 7;
+-    const std::u16string name_;
++
++   private:
++    std::u16string name_;
+   };
+ 
+   // Drag it to put the space somewhere else.
+@@ -730,19 +797,25 @@ class LibrarySpaceColumn : public views:
+ 
+   const raw_ptr<LibrarySpaces> page_;
+   const std::string id_;
+-  const std::u16string name_;
++  std::u16string name_;
+   const bool current_;
+   bool hot_ = false;
++  bool pressed_ = false;
+   std::vector<SkColor> colours_;
+   raw_ptr<views::View> icon_button_ = nullptr;
+-  raw_ptr<views::View> title_ = nullptr;
++  raw_ptr<Title> title_ = nullptr;
++  raw_ptr<RenameField> field_ = nullptr;
+   raw_ptr<views::View> pill_ = nullptr;
+   raw_ptr<views::View> more_ = nullptr;
+   raw_ptr<views::View> handle_ = nullptr;
+   raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::BoxLayoutView> list_ = nullptr;
++  base::WeakPtrFactory<LibrarySpaceColumn> weak_factory_{this};
+ };
+ 
++BEGIN_METADATA(LibrarySpaceColumn, Title)
++END_METADATA
++
+ BEGIN_METADATA(LibrarySpaceColumn)
+ END_METADATA
+ 
+@@ -856,7 +929,11 @@ void LibrarySpaces::RebuildSoon() {
+ }
+ 
+ void LibrarySpaces::Rebuild() {
+-  if (moving_ || animator_.IsAnimating()) {
++  // (Not under the name you're typing.)
++  if (moving_ || animator_.IsAnimating() ||
++      std::ranges::any_of(columns_, [](LibrarySpaceColumn* column) {
++        return column->renaming();
++      })) {
+     RebuildSoon();
+     return;
+   }
+@@ -912,6 +989,7 @@ void LibrarySpaces::OpenTab(const std::s
+ }
+ 
+ void LibrarySpaces::OpenSpace(const std::string& space) {
++  FinishRenaming();
+   SpacesController* const spaces = SpacesController::Get();
+   if (spaces->GetSpaceOf(browser_) == space) {
+     close_.Run(/*animate=*/true);
+@@ -1041,8 +1119,8 @@ void LibrarySpaces::ShowSpaceMenu(const
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+   menu_model_->AddItem(kGoTo, u"Go to Space");
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+-  menu_model_->AddItem(kRename, u"Rename\u2026");
+-  menu_model_->AddItem(kIcon, u"Change Icon\u2026");
++  menu_model_->AddItem(kRename, u"Rename");
++  menu_model_->AddItem(kIcon, u"Change Icon");
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kMoveLeft, u"Move Left");
+   menu_model_->AddItem(kMoveRight, u"Move Right");
+@@ -1067,6 +1145,29 @@ void LibrarySpaces::ChangeIcon(const std
+   ExecuteCommand(kIcon, 0);
+ }
+ 
++bool LibrarySpaces::FinishRenaming() {
++  for (LibrarySpaceColumn* column : columns_) {
++    if (column->FinishRenaming()) {
++      return true;
++    }
++  }
++  return false;
++}
++
++void LibrarySpaces::TakeFocus() {
++  for (views::View* view = parent(); view; view = view->parent()) {
++    if (view->GetFocusBehavior() == FocusBehavior::ALWAYS) {
++      view->RequestFocus();
++      return;
++    }
++  }
++}
++
++bool LibrarySpaces::OnMousePressed(const ui::MouseEvent& event) {
++  FinishRenaming();
++  return false;
++}
++
+ void LibrarySpaces::OnNewSpace() {
+   menu_space_.clear();
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+@@ -1114,10 +1215,19 @@ void LibrarySpaces::Run(int command_id)
+       OpenSpace(space);
+       return;
+     case kRename:
+-      PromptSpaceName(space);
+-      return;
+     case kIcon:
+-      PromptSpaceIcon(space);
++      for (LibrarySpaceColumn* column : columns_) {
++        if (column->id() != space) {
++          continue;
++        }
++        if (command_id == kRename) {
++          column->StartRenaming();
++        } else if (GetWidget()) {
++          PromptSpaceIcon(space, GetWidget()->GetNativeWindow(),
++                          column->IconOnScreen(), base::OnceClosure());
++        }
++        return;
++      }
+       return;
+     case kDelete:
+       PromptDeleteSpace(browser_, space);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/rename_field.cc
+@@ -0,0 +1,94 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/rename_field.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/events/event.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/range/range.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/focus_ring.h"
++#include "ui/views/view_tracker.h"
++
++namespace brow {
++
++RenameField::RenameField(const std::u16string& name,
++                         const gfx::FontList& font,
++                         Done done)
++    : done_(std::move(done)) {
++  SetText(name);
++  SetFontList(font);
++  SetBorder(views::CreateEmptyBorder(gfx::Insets()));
++  SetBackgroundEnabled(false);
++  views::FocusRing::Remove(this);
++  SetController(this);
++  GetViewAccessibility().SetName(u"Name");
++}
++
++RenameField::~RenameField() {
++  // Going away with the window: nothing is renamed any more.
++  done_.Reset();
++  SetController(nullptr);
++}
++
++void RenameField::Start() {
++  RequestFocus();
++  SetSelectedRange(gfx::Range(GetText().length()));
++}
++
++void RenameField::Finish(bool keep) {
++  if (done_) {
++    std::u16string name;
++    if (keep) {
++      name = base::TrimWhitespace(GetText(), base::TRIM_ALL);
++    }
++    std::move(done_).Run(name);
++  }
++}
++
++void RenameField::RemoveSoon() {
++  SetVisible(false);
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](std::unique_ptr<views::ViewTracker> field) {
++            if (field->view() && field->view()->parent()) {
++              field->view()->parent()->RemoveChildViewT(field->view());
++            }
++          },
++          std::make_unique<views::ViewTracker>(this)));
++}
++
++void RenameField::Forget() {
++  done_.Reset();
++}
++
++void RenameField::OnBlur() {
++  views::Textfield::OnBlur();
++  Finish(/*keep=*/true);
++}
++
++bool RenameField::HandleKeyEvent(views::Textfield* sender,
++                                 const ui::KeyEvent& key_event) {
++  if (key_event.type() == ui::EventType::kKeyPressed &&
++      (key_event.key_code() == ui::VKEY_RETURN ||
++       key_event.key_code() == ui::VKEY_ESCAPE)) {
++    Finish(key_event.key_code() == ui::VKEY_RETURN);
++    return true;
++  }
++  return false;
++}
++
++BEGIN_METADATA(RenameField)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/rename_field.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_RENAME_FIELD_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_RENAME_FIELD_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/font_list.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++
++namespace brow {
++
++// Text you type right where a name stands: no box, no ring, no selection, only
++// the cursor behind the last letter. Return or a click elsewhere keeps the
++// name, Esc doesn't.
++class RenameField : public views::Textfield, public views::TextfieldController {
++  METADATA_HEADER(RenameField, views::Textfield)
++
++ public:
++  // `done` runs once, with an empty text if the name stays as it was. It must
++  // not delete the field right away: it may be in the middle of an event.
++  using Done = base::OnceCallback<void(const std::u16string& name)>;
++
++  RenameField(const std::u16string& name, const gfx::FontList& font, Done done);
++  RenameField(const RenameField&) = delete;
++  RenameField& operator=(const RenameField&) = delete;
++  ~RenameField() override;
++
++  // Call it once the field is in its place.
++  void Start();
++  void Finish(bool keep);
++  // For `done`: out of sight now, gone once the event is over.
++  void RemoveSoon();
++  // Before its owner goes: `done` doesn't run any more.
++  void Forget();
++
++  // views::Textfield:
++  void OnBlur() override;
++
++  // views::TextfieldController:
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& key_event) override;
++
++ private:
++  Done done_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_RENAME_FIELD_H_
+--- a/chrome/browser/ui/views/brow/settings_kit.h
++++ b/chrome/browser/ui/views/brow/settings_kit.h
+@@ -51,6 +51,8 @@
+          detail:(NSString*)detail
+         leading:(NSView*)leading
+           views:(NSArray<NSView*>*)views;
++// The name on the item added last.
++@property(nonatomic, readonly, weak) NSTextField* lastItemName;
+ // Under the list: a button on the left.
+ - (void)addListButton:(NSString*)title action:(void (^)(void))action;
+ // One segment per profile on the edge of a darker panel that holds the rest
+--- a/chrome/browser/ui/views/brow/settings_kit.mm
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -332,6 +332,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+   CGFloat _listGap;
+ }
+ @synthesize panelTop = _panelTop;
++@synthesize lastItemName = _lastItemName;
+ 
+ - (instancetype)initWithStack:(NSStackView*)page {
+   if ((self = [super init])) {
+@@ -576,6 +577,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+   NSTextField* name = [NSTextField labelWithString:title];
+   name.lineBreakMode = NSLineBreakByTruncatingTail;
+   [text addArrangedSubview:name];
++  _lastItemName = name;
+   if (detail.length) {
+     NSTextField* more = [NSTextField labelWithString:detail];
+     more.font = [NSFont systemFontOfSize:11];
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -47,6 +47,7 @@
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
+@@ -59,6 +60,7 @@
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
+ #include "ui/base/base_window.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
+ #include "url/gurl.h"
+ 
+ namespace brow {
+@@ -759,12 +761,43 @@ class SettingsWindow : public ProfileObs
+       face.image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle"
+                              accessibilityDescription:@"More"];
+       more.menu.autoenablesItems = NO;
++      __weak NSPopUpButton* weakMore = more;
++      // The name's label, once the row is there.
++      __block __weak NSTextField* label = nil;
+       [more.menu addItem:face];
+-      [more.menu addItem:SpaceItem(@"Rename…", true, ^{
+-                   PromptSpaceName(space_id);
++      // These two wait for you, so they fill the page again by themselves.
++      [more.menu addItem:BrowMakeMenuItem(@"Rename", ^{
++                   dispatch_async(dispatch_get_main_queue(), ^{
++                     if (!weak || !label.window) {
++                       return;
++                     }
++                     BrowEditLabel(label, ^(NSString* name) {
++                       if (name) {
++                         SpacesController::Get()->RenameSpace(
++                             space_id, base::SysNSStringToUTF8(name));
++                       }
++                     });
++                   });
+                  })];
+-      [more.menu addItem:SpaceItem(@"Change Icon…", true, ^{
+-                   PromptSpaceIcon(space_id);
++      [more.menu addItem:BrowMakeMenuItem(@"Change Icon", ^{
++                   dispatch_async(dispatch_get_main_queue(), ^{
++                     NSPopUpButton* const button = weakMore;
++                     if (!weak || !button.window) {
++                       return;
++                     }
++                     const NSRect place = [button.window
++                         convertRectToScreen:[button convertRect:button.bounds
++                                                          toView:nil]];
++                     PromptSpaceIcon(space_id, gfx::NativeWindow(button.window),
++                                     gfx::ScreenRectFromNSRect(place),
++                                     base::BindOnce(
++                                         [](base::WeakPtr<SettingsWindow> self) {
++                                           if (self) {
++                                             self->Reload();
++                                           }
++                                         },
++                                         weak));
++                   });
+                  })];
+       [more.menu addItem:[NSMenuItem separatorItem]];
+       [more.menu addItem:SpaceItem(@"Move Up", i > 0, ^{
+@@ -783,6 +816,7 @@ class SettingsWindow : public ProfileObs
+              detail:nil
+             leading:icon
+               views:@[ profile, more ]];
++      label = form.lastItemName;
+     }
+     [form addNote:@"Each space has its own tabs and uses one profile, which "
+                   @"several can share."];
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_DROP_DOWN_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_DROP_DOWN_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: small glass panels that hang under (or over, near the bottom of the
++// screen) the thing you clicked, like a menu. A click elsewhere or Esc closes
++// them. Plain AppKit, so every window can use them.
++
++// Emoji to choose from, with a search field. `done` gets the one you picked;
++// `closed` runs in any case. `anchor` is in screen coordinates.
++void BrowShowEmojiDropDown(NSWindow* parent,
++                           NSRect anchor,
++                           NSString* current,
++                           void (^done)(NSString* emoji),
++                           void (^closed)(void));
++
++// Just the name and the cursor, for places that don't show the name itself.
++void BrowShowNameDropDown(NSWindow* parent,
++                          NSRect anchor,
++                          NSString* name,
++                          void (^done)(NSString* name),
++                          void (^closed)(void));
++
++// Types right in a label: nothing but the cursor shows. `done` gets the new
++// name, or nil if it stays as it was.
++void BrowEditLabel(NSTextField* label, void (^done)(NSString* name));
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_DROP_DOWN_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_drop_down.mm
+@@ -0,0 +1,756 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
++
++#import <QuartzCore/QuartzCore.h>
++#import <objc/runtime.h>
++
++#include <algorithm>
++
++namespace {
++
++constexpr CGFloat kRadius = 14;
++constexpr CGFloat kPadding = 10;
++constexpr CGFloat kGap = 6;
++constexpr CGFloat kCell = 36;
++constexpr int kPerRow = 8;
++constexpr CGFloat kGridWidth = kCell * kPerRow;
++constexpr CGFloat kGridHeight = 268;
++constexpr CGFloat kFieldHeight = 30;
++constexpr CGFloat kTitleHeight = 26;
++
++// Name, then its emoji, separated by spaces.
++NSArray<NSArray<NSString*>*>* EmojiSections() {
++  return @[
++    @[
++      @"Everyday",
++      @"🏠 💼 🎒 🎓 📚 📝 📅 📌 💡 🔑 🛒 💰 💳 🧾 📦 ✉️ 📞 💬 🔔 ⏰ 🧹 🛏️ 🛋️ 🧸"
++    ],
++    @[
++      @"Work",
++      @"💻 🖥️ ⌨️ 🖱️ 📱 🖨️ 🧑‍💻 🛠️ 🔧 ⚙️ 🧪 🔬 📊 📈 🗂️ 📁 📎 ✂️ 🖊️ 📐 🏗️ 🏢 🏦 ⚖️"
++    ],
++    @[
++      @"Fun",
++      @"🎨 🎧 🎵 🎸 🎹 🎬 📷 📺 🎮 🕹️ 🎲 🧩 ♟️ 🎭 🎤 🎯 🎉 🎁 🎈 🪄 🏆 🥇 🎟️ 🎪"
++    ],
++    @[
++      @"Nature",
++      @"🌿 🌱 🌳 🌵 🌸 🌻 🍀 🍂 🍄 🌍 🌙 ⭐️ ☀️ ⛅️ 🌈 ❄️ 🔥 💧 🌊 ⛰️ 🏝️ 🌋 ⚡️ 🪐"
++    ],
++    @[
++      @"Animals",
++      @"🐶 🐱 🦊 🐻 🐼 🐨 🐯 🦁 🐸 🐵 🐰 🐧 🦉 🦆 🐝 🦋 🐢 🐙 🐬 🐳 🦈 🦄 🐴 🐘"
++    ],
++    @[
++      @"Food",
++      @"☕️ 🍵 🥐 🍞 🥑 🍎 🍋 🍓 🍒 🍇 🍉 🌶️ 🍕 🍔 🍣 🍜 🌮 🍝 🍰 🍪 🍩 🍫 🍺 🍷"
++    ],
++    @[
++      @"Travel and sport",
++      @"✈️ 🚀 🚗 🚲 🚂 ⛵️ 🗺️ 🧭 🏕️ 🏖️ 🏔️ 🗽 🏛️ 🧳 🚦 🛸 ⚽️ 🏀 🎾 🏈 🏊 🏃 🧘 🏋️"
++    ],
++    @[
++      @"Faces and signs",
++      @"😀 😎 🤓 🥳 😴 🤖 👻 👽 👀 🧠 💪 🙌 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 ✨ 💎 🔒 ♻️"
++    ],
++  ];
++}
++
++// "house building", from macOS's own list of character names.
++NSString* NameOf(NSString* emoji) {
++  NSMutableString* name = [emoji mutableCopy];
++  CFStringTransform((__bridge CFMutableStringRef)name, nullptr,
++                    kCFStringTransformToUnicodeName, false);
++  for (NSString* noise in @[
++         @"\\N{VARIATION SELECTOR-16}", @"\\N{ZERO WIDTH JOINER}", @"\\N{", @"}"
++       ]) {
++    [name replaceOccurrencesOfString:noise
++                          withString:@" "
++                             options:0
++                               range:NSMakeRange(0, name.length)];
++  }
++  return [[name
++      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet]
++      lowercaseString];
++}
++
++// The last emoji in what was typed, pasted or picked in macOS's own list.
++NSString* LastEmoji(NSString* text) {
++  if (text.length == 0) {
++    return nil;
++  }
++  const NSRange last =
++      [text rangeOfComposedCharacterSequenceAtIndex:text.length - 1];
++  NSString* const emoji = [text substringWithRange:last];
++  // Pairs (all the newer emoji), and the older ones that are one unit long.
++  const unichar first = [emoji characterAtIndex:0];
++  return CFStringIsSurrogateHighCharacter(first) ||
++                 (first >= 0x2190 && first < 0x2C00) ||
++                 [emoji containsString:@"\uFE0F"]
++             ? emoji
++             : nil;
++}
++
++NSString* Trimmed(NSString* text) {
++  return [text
++      stringByTrimmingCharactersInSet:NSCharacterSet
++                                          .whitespaceAndNewlineCharacterSet];
++}
++
++NSTextField* BareField(NSString* text) {
++  NSTextField* const field = [NSTextField textFieldWithString:text];
++  field.bordered = NO;
++  field.bezeled = NO;
++  field.drawsBackground = NO;
++  field.focusRingType = NSFocusRingTypeNone;
++  field.usesSingleLineMode = YES;
++  field.cell.scrollable = YES;
++  field.cell.wraps = NO;
++  field.translatesAutoresizingMaskIntoConstraints = NO;
++  return field;
++}
++
++}  // namespace
++
++// ---- The panel.
++
++@interface BrowDropDown : NSPanel <NSWindowDelegate>
++@property(nonatomic, copy) void (^closed)(void);
++// Before closing because of a click elsewhere.
++@property(nonatomic, copy) void (^leaving)(void);
++// macOS's own emoji list is open next to it.
++@property(nonatomic) BOOL browStaysOpen;
++@property(nonatomic, weak) NSWindow* browOwner;
++@end
++
++namespace {
++// The one that is open. There is never more than one.
++BrowDropDown* __strong g_open = nil;
++}  // namespace
++
++@implementation BrowDropDown {
++  BOOL _browClosing;
++}
++@synthesize closed = _closed;
++@synthesize leaving = _leaving;
++@synthesize browStaysOpen = _browStaysOpen;
++@synthesize browOwner = _browOwner;
++
++- (instancetype)initWithContent:(NSView*)content size:(NSSize)size {
++  if ((self =
++           [super initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
++                            styleMask:NSWindowStyleMaskBorderless
++                              backing:NSBackingStoreBuffered
++                                defer:NO])) {
++    self.releasedWhenClosed = NO;
++    self.opaque = NO;
++    self.backgroundColor = NSColor.clearColor;
++    self.hasShadow = YES;
++    self.animationBehavior = NSWindowAnimationBehaviorNone;
++    self.delegate = self;
++
++    NSView* const root = [[NSView alloc] initWithFrame:self.frame];
++    root.wantsLayer = YES;
++    // macOS traces the shadow around what is drawn.
++    root.layer.cornerRadius = kRadius;
++    root.layer.cornerCurve = kCACornerCurveContinuous;
++    root.layer.masksToBounds = YES;
++    NSView* back;
++    if (@available(macOS 26, *)) {
++      NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++      glass.cornerRadius = kRadius;
++      glass.contentView = content;
++      back = glass;
++    } else {
++      NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++      blur.material = NSVisualEffectMaterialMenu;
++      blur.state = NSVisualEffectStateActive;
++      content.frame = NSMakeRect(0, 0, size.width, size.height);
++      content.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++      [blur addSubview:content];
++      back = blur;
++    }
++    back.frame = root.bounds;
++    back.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [root addSubview:back];
++    self.contentView = root;
++  }
++  return self;
++}
++
++- (BOOL)canBecomeKeyWindow {
++  return YES;
++}
++
++- (void)showFor:(NSWindow*)parent anchor:(NSRect)anchor {
++  if (g_open) {
++    [g_open leave];
++  }
++  g_open = self;
++  self.browOwner = parent;
++  self.appearance = parent.effectiveAppearance;
++
++  const NSRect screen = (parent.screen ?: NSScreen.mainScreen).visibleFrame;
++  const NSSize size = self.frame.size;
++  NSPoint origin =
++      NSMakePoint(NSMinX(anchor), NSMinY(anchor) - kGap - size.height);
++  if (origin.y < NSMinY(screen) + kGap) {
++    origin.y = NSMaxY(anchor) + kGap;
++  }
++  origin.x = std::clamp(
++      origin.x, NSMinX(screen) + kGap,
++      std::max(NSMinX(screen) + kGap, NSMaxX(screen) - size.width - kGap));
++  origin.y = std::min(origin.y, NSMaxY(screen) - size.height - kGap);
++  [self setFrameOrigin:origin];
++
++  self.alphaValue = 0;
++  [parent addChildWindow:self ordered:NSWindowAbove];
++  [self makeKeyAndOrderFront:nil];
++  [self invalidateShadow];
++  [NSNotificationCenter.defaultCenter
++      addObserver:self
++         selector:@selector(otherWindowBecameKey:)
++             name:NSWindowDidBecomeKeyNotification
++           object:nil];
++  [NSNotificationCenter.defaultCenter addObserver:self
++                                         selector:@selector(ownerWillClose:)
++                                             name:NSWindowWillCloseNotification
++                                           object:parent];
++  __weak BrowDropDown* weakSelf = self;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.1;
++        self.animator.alphaValue = 1;
++      }
++      completionHandler:^{
++        BrowDropDown* const panel = weakSelf;
++        if (panel && !panel->_browClosing) {
++          panel.alphaValue = 1;
++        }
++      }];
++}
++
++- (void)windowDidResignKey:(NSNotification*)notification {
++  if (!self.browStaysOpen) {
++    [self leave];
++  }
++}
++
++- (void)otherWindowBecameKey:(NSNotification*)notification {
++  if (notification.object != self) {
++    [self leave];
++  }
++}
++
++- (void)ownerWillClose:(NSNotification*)notification {
++  self.leaving = nil;
++  [self dismiss:NO];
++}
++
++// Esc.
++- (void)cancelOperation:(id)sender {
++  [self dismiss:YES];
++}
++
++- (void)leave {
++  if (_browClosing) {
++    return;
++  }
++  void (^leaving)(void) = self.leaving;
++  self.leaving = nil;
++  if (leaving) {
++    leaving();
++  }
++  [self dismiss:NO];
++}
++
++- (void)dismiss:(BOOL)goBack {
++  if (_browClosing) {
++    return;
++  }
++  _browClosing = YES;
++  self.leaving = nil;
++  [NSNotificationCenter.defaultCenter removeObserver:self];
++  self.delegate = nil;
++  if (g_open == self) {
++    g_open = nil;
++  }
++  NSWindow* const owner = self.browOwner;
++  [owner removeChildWindow:self];
++  if (goBack && self.keyWindow) {
++    [owner makeKeyWindow];
++  }
++  void (^closed)(void) = self.closed;
++  self.closed = nil;
++  // Holds on to the panel until it's gone.
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.08;
++        self.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        [self orderOut:nil];
++        [self close];
++      }];
++  if (closed) {
++    closed();
++  }
++}
++@end
++
++// ---- Emoji.
++
++@interface BrowEmojiCell : NSControl
++@property(nonatomic, copy) NSString* emoji;
++@property(nonatomic, copy) NSString* name;
++@property(nonatomic) BOOL chosen;
++@property(nonatomic, copy) void (^run)(NSString* emoji);
++@end
++
++@implementation BrowEmojiCell {
++  BOOL _hot;
++}
++@synthesize emoji = _emoji;
++@synthesize name = _name;
++@synthesize chosen = _chosen;
++@synthesize run = _run;
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in [self.trackingAreas copy]) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:NSZeroRect
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveAlways |
++                                         NSTrackingInVisibleRect
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hot = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hot = NO;
++  self.needsDisplay = YES;
++}
++- (void)mouseDown:(NSEvent*)event {
++}
++- (void)mouseUp:(NSEvent*)event {
++  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++                    self.bounds)) {
++    [self accessibilityPerformPress];
++  }
++}
++- (BOOL)accessibilityPerformPress {
++  if (self.run) {
++    self.run(self.emoji);
++  }
++  return YES;
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityButtonRole;
++}
++- (NSString*)accessibilityLabel {
++  return self.name;
++}
++- (void)drawRect:(NSRect)dirty {
++  if (_hot || self.chosen) {
++    [[NSColor.labelColor colorWithAlphaComponent:self.chosen ? 0.16 : 0.09]
++        setFill];
++    [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1, 1)
++                                     xRadius:9
++                                     yRadius:9] fill];
++  }
++  // Centred by its shape, not by the line of text it would sit on.
++  NSDictionary* const look =
++      @{NSFontAttributeName : [NSFont systemFontOfSize:21]};
++  const NSRect glyph =
++      [self.emoji boundingRectWithSize:NSMakeSize(100, 100)
++                               options:NSStringDrawingUsesDeviceMetrics
++                            attributes:look];
++  [self.emoji
++      drawWithRect:NSMakeRect(NSMidX(self.bounds) - NSMidX(glyph),
++                              NSMidY(self.bounds) - NSMidY(glyph), 100, 100)
++           options:NSStringDrawingUsesDeviceMetrics
++        attributes:look];
++}
++@end
++
++@interface BrowEmojiList : NSView
++@end
++@implementation BrowEmojiList
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++@interface BrowEmojiPicker : NSView <NSTextFieldDelegate>
++@property(nonatomic, copy) void (^picked)(NSString* emoji);
++@property(nonatomic, copy) void (^cancelled)(void);
++@property(nonatomic, copy) void (^openingAll)(void);
++@property(nonatomic, strong, readonly) NSTextField* search;
++@end
++
++@implementation BrowEmojiPicker {
++  BrowEmojiList* _list;
++  NSScrollView* _scroll;
++  NSMutableArray<BrowEmojiCell*>* _cells;
++  NSMutableArray<NSTextField*>* _titles;
++  NSTextField* _nothing;
++}
++@synthesize picked = _picked;
++@synthesize cancelled = _cancelled;
++@synthesize openingAll = _openingAll;
++@synthesize search = _search;
++
++- (instancetype)initWithCurrent:(NSString*)current {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    // The search field: soft and sunk in, like the address field.
++    NSBox* const box = [[NSBox alloc] init];
++    box.boxType = NSBoxCustom;
++    box.borderWidth = 0;
++    box.cornerRadius = 9;
++    box.fillColor = [NSColor.labelColor colorWithAlphaComponent:0.08];
++    box.translatesAutoresizingMaskIntoConstraints = NO;
++    NSImageView* const glass = [NSImageView
++        imageViewWithImage:[NSImage imageWithSystemSymbolName:@"magnifyingglass"
++                                     accessibilityDescription:nil]];
++    glass.contentTintColor = NSColor.secondaryLabelColor;
++    glass.translatesAutoresizingMaskIntoConstraints = NO;
++    _search = BareField(@"");
++    _search.placeholderString = @"Search or type an emoji";
++    _search.font = [NSFont systemFontOfSize:13];
++    _search.delegate = self;
++    NSButton* const all = [NSButton
++        buttonWithImage:[NSImage imageWithSystemSymbolName:@"face.smiling"
++                                  accessibilityDescription:@"All Emoji"]
++                 target:self
++                 action:@selector(openAll:)];
++    all.bordered = NO;
++    all.toolTip = @"All Emoji";
++    all.contentTintColor = NSColor.secondaryLabelColor;
++    all.translatesAutoresizingMaskIntoConstraints = NO;
++
++    _scroll = [[NSScrollView alloc] init];
++    _scroll.drawsBackground = NO;
++    _scroll.hasVerticalScroller = YES;
++    _scroll.scrollerStyle = NSScrollerStyleOverlay;
++    _scroll.translatesAutoresizingMaskIntoConstraints = NO;
++    _list = [[BrowEmojiList alloc]
++        initWithFrame:NSMakeRect(0, 0, kGridWidth, kGridHeight)];
++    _scroll.documentView = _list;
++
++    [self addSubview:box];
++    [self addSubview:glass];
++    [self addSubview:_search];
++    [self addSubview:all];
++    [self addSubview:_scroll];
++    [NSLayoutConstraint activateConstraints:@[
++      [box.topAnchor constraintEqualToAnchor:self.topAnchor constant:kPadding],
++      [box.leadingAnchor constraintEqualToAnchor:self.leadingAnchor
++                                        constant:kPadding],
++      [box.trailingAnchor constraintEqualToAnchor:self.trailingAnchor
++                                         constant:-kPadding],
++      [box.heightAnchor constraintEqualToConstant:kFieldHeight],
++      [glass.leadingAnchor constraintEqualToAnchor:box.leadingAnchor
++                                          constant:9],
++      [glass.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
++      [_search.leadingAnchor constraintEqualToAnchor:glass.trailingAnchor
++                                            constant:5],
++      [_search.trailingAnchor constraintEqualToAnchor:all.leadingAnchor
++                                             constant:-6],
++      [_search.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
++      [all.trailingAnchor constraintEqualToAnchor:box.trailingAnchor
++                                         constant:-8],
++      [all.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
++      [all.widthAnchor constraintEqualToConstant:18],
++      [_scroll.topAnchor constraintEqualToAnchor:box.bottomAnchor constant:4],
++      [_scroll.leadingAnchor constraintEqualToAnchor:self.leadingAnchor
++                                            constant:kPadding],
++      [_scroll.trailingAnchor constraintEqualToAnchor:self.trailingAnchor
++                                             constant:-kPadding],
++      [_scroll.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
++    ]];
++
++    _cells = [NSMutableArray array];
++    _titles = [NSMutableArray array];
++    __weak BrowEmojiPicker* weakSelf = self;
++    NSInteger section = 0;
++    for (NSArray<NSString*>* part in EmojiSections()) {
++      NSTextField* const title = [NSTextField labelWithString:part[0]];
++      title.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
++      title.textColor = NSColor.secondaryLabelColor;
++      [_titles addObject:title];
++      [_list addSubview:title];
++      for (NSString* emoji in [part[1] componentsSeparatedByString:@" "]) {
++        BrowEmojiCell* const cell = [[BrowEmojiCell alloc]
++            initWithFrame:NSMakeRect(0, 0, kCell, kCell)];
++        cell.emoji = emoji;
++        cell.name = NameOf(emoji);
++        cell.toolTip = cell.name;
++        cell.chosen = [emoji isEqualToString:current];
++        cell.tag = section;
++        cell.run = ^(NSString* chosen) {
++          BrowEmojiPicker* const picker = weakSelf;
++          if (picker.picked) {
++            picker.picked(chosen);
++          }
++        };
++        [_cells addObject:cell];
++        [_list addSubview:cell];
++      }
++      ++section;
++    }
++    _nothing = [NSTextField
++        labelWithString:@"Not in this list. The smiley above has them all."];
++    _nothing.font = [NSFont systemFontOfSize:12];
++    _nothing.textColor = NSColor.secondaryLabelColor;
++    [_list addSubview:_nothing];
++    [self arrange:@""];
++  }
++  return self;
++}
++
++- (void)arrange:(NSString*)query {
++  const BOOL searching = query.length > 0;
++  CGFloat y = 0;
++  NSInteger found = 0;
++  for (NSUInteger section = 0; section < _titles.count; ++section) {
++    NSTextField* const title = _titles[section];
++    title.hidden = searching;
++    if (!searching) {
++      [title sizeToFit];
++      title.frameOrigin =
++          NSMakePoint(6, y + (kTitleHeight - NSHeight(title.frame)) / 2 + 1);
++      y += kTitleHeight;
++      found = 0;
++    }
++    const BOOL whole =
++        searching && [title.stringValue.lowercaseString hasPrefix:query];
++    for (BrowEmojiCell* cell in _cells) {
++      if (cell.tag != static_cast<NSInteger>(section)) {
++        continue;
++      }
++      cell.hidden = searching && !whole && ![cell.name containsString:query];
++      if (!cell.hidden) {
++        cell.frameOrigin = NSMakePoint((found % kPerRow) * kCell,
++                                       y + (found / kPerRow) * kCell);
++        ++found;
++      }
++    }
++    if (!searching) {
++      y += ((found + kPerRow - 1) / kPerRow) * kCell;
++    }
++  }
++  if (searching) {
++    y += ((found + kPerRow - 1) / kPerRow) * kCell;
++  }
++  _nothing.hidden = !searching || found > 0;
++  if (!_nothing.hidden) {
++    [_nothing sizeToFit];
++    _nothing.frameOrigin = NSMakePoint(6, 10);
++  }
++  _list.frameSize =
++      NSMakeSize(kGridWidth, std::max(y + kPadding, kGridHeight - 2));
++  [_list scrollPoint:NSZeroPoint];
++}
++
++- (void)controlTextDidChange:(NSNotification*)notification {
++  if (NSString* const emoji = LastEmoji(Trimmed(_search.stringValue))) {
++    if (self.picked) {
++      self.picked(emoji);
++    }
++    return;
++  }
++  [self arrange:Trimmed(_search.stringValue).lowercaseString];
++}
++
++- (BOOL)control:(NSControl*)control
++               textView:(NSTextView*)text
++    doCommandBySelector:(SEL)command {
++  if (command == @selector(cancelOperation:)) {
++    if (self.cancelled) {
++      self.cancelled();
++    }
++    return YES;
++  }
++  if (command == @selector(insertNewline:)) {
++    // The first one that is left.
++    if (Trimmed(_search.stringValue).length > 0) {
++      for (BrowEmojiCell* cell in _cells) {
++        if (!cell.hidden) {
++          [cell accessibilityPerformPress];
++          break;
++        }
++      }
++    }
++    return YES;
++  }
++  return NO;
++}
++
++// What you pick there is typed into the search field, which takes it.
++- (void)openAll:(id)sender {
++  if (self.openingAll) {
++    self.openingAll();
++  }
++  [self.window makeFirstResponder:_search];
++  [NSApp orderFrontCharacterPalette:_search];
++}
++@end
++
++void BrowShowEmojiDropDown(NSWindow* parent,
++                           NSRect anchor,
++                           NSString* current,
++                           void (^done)(NSString*),
++                           void (^closed)(void)) {
++  BrowEmojiPicker* const picker =
++      [[BrowEmojiPicker alloc] initWithCurrent:current];
++  BrowDropDown* const panel = [[BrowDropDown alloc]
++      initWithContent:picker
++                 size:NSMakeSize(kGridWidth + 2 * kPadding,
++                                 kPadding + kFieldHeight + 4 + kGridHeight)];
++  __weak BrowDropDown* weakPanel = panel;
++  picker.picked = ^(NSString* emoji) {
++    // Closing drops the picker and this block with it.
++    void (^run)(NSString*) = done;
++    [weakPanel dismiss:YES];
++    run(emoji);
++  };
++  picker.cancelled = ^{
++    [weakPanel dismiss:YES];
++  };
++  picker.openingAll = ^{
++    weakPanel.browStaysOpen = YES;
++  };
++  panel.closed = closed;
++  [panel showFor:parent anchor:anchor];
++  [panel makeFirstResponder:picker.search];
++}
++
++// ---- Names.
++
++// Ends with Return or by leaving (keep), or Esc.
++@interface BrowNameEditor : NSObject <NSTextFieldDelegate>
++@property(nonatomic, copy) void (^done)(NSString* name);
++@property(nonatomic, weak) NSTextField* field;
++- (void)finish:(BOOL)keep;
++@end
++
++@implementation BrowNameEditor
++@synthesize done = _done;
++@synthesize field = _field;
++
++- (void)finish:(BOOL)keep {
++  void (^done)(NSString*) = self.done;
++  self.done = nil;
++  if (done) {
++    NSString* const name = keep ? Trimmed(self.field.stringValue) : nil;
++    done(name.length > 0 ? name : nil);
++  }
++}
++- (void)controlTextDidEndEditing:(NSNotification*)notification {
++  [self finish:YES];
++}
++- (BOOL)control:(NSControl*)control
++               textView:(NSTextView*)text
++    doCommandBySelector:(SEL)command {
++  if (command == @selector(cancelOperation:) ||
++      command == @selector(insertNewline:)) {
++    [self finish:command == @selector(insertNewline:)];
++    return YES;
++  }
++  return NO;
++}
++@end
++
++namespace {
++// Only the cursor, behind the last letter; no selection.
++void PutCursorAtEnd(NSTextField* field) {
++  [field.window makeFirstResponder:field];
++  field.currentEditor.selectedRange = NSMakeRange(field.stringValue.length, 0);
++}
++}  // namespace
++
++void BrowShowNameDropDown(NSWindow* parent,
++                          NSRect anchor,
++                          NSString* name,
++                          void (^done)(NSString*),
++                          void (^closed)(void)) {
++  NSView* const content = [[NSView alloc] init];
++  NSTextField* const field = BareField(name);
++  field.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++  field.placeholderString = @"Name";
++  [content addSubview:field];
++  [NSLayoutConstraint activateConstraints:@[
++    [field.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
++                                        constant:12],
++    [field.trailingAnchor constraintEqualToAnchor:content.trailingAnchor
++                                         constant:-12],
++    [field.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
++  ]];
++  BrowDropDown* const panel =
++      [[BrowDropDown alloc] initWithContent:content size:NSMakeSize(200, 38)];
++  __weak BrowDropDown* weakPanel = panel;
++  // The block below keeps it for as long as the panel is open.
++  BrowNameEditor* const editor = [[BrowNameEditor alloc] init];
++  editor.field = field;
++  editor.done = ^(NSString* changed) {
++    [weakPanel dismiss:YES];
++    if (changed) {
++      done(changed);
++    }
++  };
++  field.delegate = editor;
++  panel.leaving = ^{
++    [editor finish:YES];
++  };
++  panel.closed = closed;
++  [panel showFor:parent anchor:anchor];
++  PutCursorAtEnd(field);
++}
++
++void BrowEditLabel(NSTextField* label, void (^done)(NSString*)) {
++  BrowNameEditor* const editor = [[BrowNameEditor alloc] init];
++  editor.field = label;
++  NSString* const before = label.stringValue;
++  __weak NSTextField* weakLabel = label;
++  label.editable = YES;
++  label.selectable = YES;
++  label.drawsBackground = NO;
++  label.focusRingType = NSFocusRingTypeNone;
++  label.usesSingleLineMode = YES;
++  label.cell.scrollable = YES;
++  label.delegate = editor;
++  // The label keeps it: a delegate alone is not held on to.
++  static char kEditor;
++  objc_setAssociatedObject(label, &kEditor, editor,
++                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  // A field you type in has no width of its own.
++  NSLayoutConstraint* const width = [label.widthAnchor
++      constraintEqualToConstant:std::max<CGFloat>(NSWidth(label.frame), 150)];
++  width.priority = NSLayoutPriorityDefaultHigh;
++  width.active = YES;
++  editor.done = ^(NSString* name) {
++    NSTextField* const field = weakLabel;
++    field.delegate = nil;
++    width.active = NO;
++    field.editable = NO;
++    field.selectable = NO;
++    if (!name) {
++      field.stringValue = before;
++    }
++    [field.window makeFirstResponder:nil];
++    done(name);
++  };
++  PutCursorAtEnd(label);
++}
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -15,7 +15,9 @@
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/context_menu_controller.h"
++#include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
++#include "ui/gfx/native_ui_types.h"
+ #include "ui/views/layout/box_layout_view.h"
+ 
+ class BrowserWindowInterface;
+@@ -27,8 +29,16 @@ class MenuRunner;
+ namespace brow {
+ 
+ // Small macOS prompts for a space: its name, its emoji, deleting it.
+-void PromptSpaceName(const std::string& space_id);
+-void PromptSpaceIcon(const std::string& space_id);
++// The first two are glass drop-downs under `anchor` (on the screen), over
++// `window`. `closed` runs when they go away, whatever you chose.
++void PromptSpaceName(const std::string& space_id,
++                     gfx::NativeWindow window,
++                     const gfx::Rect& anchor,
++                     base::OnceClosure closed);
++void PromptSpaceIcon(const std::string& space_id,
++                     gfx::NativeWindow window,
++                     const gfx::Rect& anchor,
++                     base::OnceClosure closed);
+ void PromptDeleteSpace(BrowserWindowInterface* browser,
+                        const std::string& space_id);
+ // Asks, then moves the space and its tabs to another profile. It can close
+@@ -67,6 +77,8 @@ class SpacesBar : public views::BoxLayou
+ 
+  private:
+   void Rebuild();
++  // Rename or Icon, once the menu is gone.
++  void Change(int command_id, const std::string& space);
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   base::CallbackListSubscription changed_subscription_;
+@@ -77,6 +89,7 @@ class SpacesBar : public views::BoxLayou
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+   std::unique_ptr<ui::SimpleMenuModel> profile_menu_model_;
+   std::unique_ptr<views::MenuRunner> menu_runner_;
++  base::WeakPtrFactory<SpacesBar> weak_factory_{this};
+ };
+ 
+ // The ＋ that makes a new space (bottom-right corner of the sidebar).
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -11,6 +11,7 @@
+ #include "base/i18n/case_conversion.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+@@ -19,13 +20,16 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/profiles/profile_picker.h"
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/image/image.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
+ #include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -286,8 +290,8 @@ void SpacesBar::ShowContextMenuForViewIm
+   profile_menu_model_->AddItem(kManageProfiles, u"Manage Profiles…");
+ 
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+-  menu_model_->AddItem(kRename, u"Rename Space…");
+-  menu_model_->AddItem(kIcon, u"Icon…");
++  menu_model_->AddItem(kRename, u"Rename Space");
++  menu_model_->AddItem(kIcon, u"Change Icon");
+   menu_model_->AddSubMenu(5, u"Profile", profile_menu_model_.get());
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kNewSpace, u"New Space");
+@@ -317,10 +321,11 @@ void SpacesBar::ExecuteCommand(int comma
+   SpacesController* spaces = SpacesController::Get();
+   switch (command_id) {
+     case kRename:
+-      PromptSpaceName(menu_space_);
+-      return;
+     case kIcon:
+-      PromptSpaceIcon(menu_space_);
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&SpacesBar::Change, weak_factory_.GetWeakPtr(),
++                         command_id, menu_space_));
+       return;
+     case kNewSpace:
+       spaces->AddSpace(browser_);
+@@ -339,70 +344,106 @@ void SpacesBar::ExecuteCommand(int comma
+   }
+ }
+ 
+-void PromptSpaceName(const std::string& space_id) {
+-  std::optional<Space> space = SpacesController::Get()->FindSpace(space_id);
+-  if (!space) {
++void SpacesBar::Change(int command_id, const std::string& space) {
++  if (!GetWidget()) {
+     return;
+   }
+-  // A plain macOS alert with a text field, like Finder's rename prompts.
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = @"Rename Space";
+-  [alert addButtonWithTitle:@"Rename"];
+-  [alert addButtonWithTitle:@"Cancel"];
+-  NSTextField* field =
+-      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 240, 24)];
+-  field.stringValue = base::SysUTF8ToNSString(space->name);
+-  alert.accessoryView = field;
+-  alert.window.initialFirstResponder = field;
+-  const std::string id = space->id;
+-  if ([alert runModal] == NSAlertFirstButtonReturn) {
+-    std::string name = base::SysNSStringToUTF8(field.stringValue);
+-    if (!name.empty()) {
+-      SpacesController::Get()->RenameSpace(id, name);
++  BrowserView* const browser_view =
++      BrowserView::GetBrowserViewForBrowser(browser_);
++  // The name of the space you're in stands above its tabs: type there.
++  if (command_id == kRename && browser_view &&
++      SpacesController::Get()->GetSpaceOf(browser_) == space &&
++      browser_view->RenameBrowSpaceInSidebar()) {
++    return;
++  }
++  gfx::Rect anchor = GetBoundsInScreen();
++  for (views::View* child : children()) {
++    if (views::IsViewClass<SpaceBadge>(child) &&
++        static_cast<SpaceBadge*>(child)->id() == space) {
++      anchor = child->GetBoundsInScreen();
+     }
+   }
++  // A floating sidebar stays out meanwhile.
++  base::OnceClosure closed;
++  if (browser_view) {
++    browser_view->HoldBrowSidebarForLibrary(true);
++    closed = base::BindOnce(
++        [](base::WeakPtr<BrowserWindowInterface> browser) {
++          BrowserView* const view =
++              browser ? BrowserView::GetBrowserViewForBrowser(browser.get())
++                      : nullptr;
++          if (view) {
++            view->HoldBrowSidebarForLibrary(false);
++          }
++        },
++        browser_->GetWeakPtr());
++  }
++  if (command_id == kRename) {
++    PromptSpaceName(space, GetWidget()->GetNativeWindow(), anchor,
++                    std::move(closed));
++  } else {
++    PromptSpaceIcon(space, GetWidget()->GetNativeWindow(), anchor,
++                    std::move(closed));
++  }
+ }
+ 
+-void PromptSpaceIcon(const std::string& space_id) {
+-  std::optional<Space> space = SpacesController::Get()->FindSpace(space_id);
+-  if (!space) {
++namespace {
++
++void (^RunOnce(base::OnceClosure closure))(void) {
++  __block base::OnceClosure run = std::move(closure);
++  return ^{
++    if (run) {
++      std::move(run).Run();
++    }
++  };
++}
++
++}  // namespace
++
++void PromptSpaceName(const std::string& space_id,
++                     gfx::NativeWindow window,
++                     const gfx::Rect& anchor,
++                     base::OnceClosure closed) {
++  const std::optional<Space> space =
++      SpacesController::Get()->FindSpace(space_id);
++  if (!space || !window) {
++    if (closed) {
++      std::move(closed).Run();
++    }
+     return;
+   }
+-  // A small prompt with the system emoji picker opened next to it: pick an
+-  // emoji (or type any character) and press Choose.
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = [NSString
+-      stringWithFormat:@"Icon for “%@”", base::SysUTF8ToNSString(space->name)];
+-  alert.informativeText = @"Pick an emoji.";
+-  [alert addButtonWithTitle:@"Choose"];
+-  [alert addButtonWithTitle:@"Cancel"];
+-  NSTextField* field =
+-      [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 80, 32)];
+-  field.font = [NSFont systemFontOfSize:22];
+-  field.alignment = NSTextAlignmentCenter;
+-  field.stringValue = base::SysUTF8ToNSString(space->icon);
+-  alert.accessoryView = field;
+-  alert.window.initialFirstResponder = field;
+-  NSWindow* alert_window = alert.window;
+-  dispatch_async(dispatch_get_main_queue(), ^{
+-    [alert_window makeFirstResponder:field];
+-    [field selectText:nil];
+-    [NSApp orderFrontCharacterPalette:field];
+-  });
+   const std::string id = space->id;
+-  if ([alert runModal] != NSAlertFirstButtonReturn) {
+-    return;
+-  }
+-  NSString* text = [field.stringValue
+-      stringByTrimmingCharactersInSet:NSCharacterSet
+-                                          .whitespaceAndNewlineCharacterSet];
+-  if (text.length == 0) {
++  BrowShowNameDropDown(
++      window.GetNativeNSWindow(), gfx::ScreenRectToNSRect(anchor),
++      base::SysUTF8ToNSString(space->name),
++      ^(NSString* name) {
++        SpacesController::Get()->RenameSpace(id,
++                                             base::SysNSStringToUTF8(name));
++      },
++      RunOnce(std::move(closed)));
++}
++
++void PromptSpaceIcon(const std::string& space_id,
++                     gfx::NativeWindow window,
++                     const gfx::Rect& anchor,
++                     base::OnceClosure closed) {
++  const std::optional<Space> space =
++      SpacesController::Get()->FindSpace(space_id);
++  if (!space || !window) {
++    if (closed) {
++      std::move(closed).Run();
++    }
+     return;
+   }
+-  // Keep the last character picked (an emoji can be several code units).
+-  NSRange last = [text rangeOfComposedCharacterSequenceAtIndex:text.length - 1];
+-  SpacesController::Get()->SetSpaceIcon(
+-      id, base::SysNSStringToUTF8([text substringWithRange:last]));
++  const std::string id = space->id;
++  BrowShowEmojiDropDown(
++      window.GetNativeNSWindow(), gfx::ScreenRectToNSRect(anchor),
++      base::SysUTF8ToNSString(space->icon),
++      ^(NSString* emoji) {
++        SpacesController::Get()->SetSpaceIcon(id,
++                                              base::SysNSStringToUTF8(emoji));
++      },
++      RunOnce(std::move(closed)));
+ }
+ 
+ void PromptDeleteSpace(BrowserWindowInterface* browser,
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -614,6 +614,10 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/welcome_window.mm",
+       "../brow/window_cross_fade_mac.h",
+       "../brow/window_cross_fade_mac.mm",
++      "../brow/rename_field.cc",
++      "../brow/rename_field.h",
++      "../brow/space_drop_down.h",
++      "../brow/space_drop_down.mm",
+       "../brow/spaces.cc",
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2254,6 +2254,11 @@ void BrowserView::HoldBrowSidebarForLibr
+   }
+ }
+ 
++bool BrowserView::RenameBrowSpaceInSidebar() {
++  return vertical_tab_strip_region_view_ &&
++         vertical_tab_strip_region_view_->RenameBrowSpace();
++}
++
+ bool BrowserView::CloseBrowLibrary() {
+   return vertical_tab_strip_region_view_ &&
+          vertical_tab_strip_region_view_->CloseBrowLibrary();
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -994,6 +994,9 @@ class BrowserView : public BrowserWindow
+   void EndBrowPopupHold();
+   // brow: the same while the Library is open over it.
+   void HoldBrowSidebarForLibrary(bool hold);
++  // brow: types right in the space's name above the tabs. False if it isn't in
++  // sight.
++  bool RenameBrowSpaceInSidebar();
+   // brow: false if the Library wasn't open.
+   bool CloseBrowLibrary();
+   // brow: ⌘S. Slides the sidebar in or out, and the page along with it.
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -73,7 +73,11 @@
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+ #include "chrome/browser/ui/views/brow/library_view.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/views/brow/rename_field.h"
+ #include "chrome/browser/ui/views/brow/space_swipe_mac.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "ui/views/controls/label.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #endif
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_focus_swipe_controller.h"
+@@ -302,6 +306,9 @@ VerticalTabStripRegionView::VerticalTabS
+ VerticalTabStripRegionView::~VerticalTabStripRegionView() {
+ #if BUILDFLAG(IS_MAC)
+   brow_space_swipe_.reset();
++  if (brow_rename_field_) {
++    brow_rename_field_->Forget();
++  }
+ #endif
+   for (const auto& lock : hover_locks_) {
+     lock->ClearRegionViewOnDestruction();
+@@ -935,6 +942,58 @@ void VerticalTabStripRegionView::ToggleB
+   brow_library_->Open(page.value_or(brow::LibraryView::LastPage()));
+ }
+ 
++bool VerticalTabStripRegionView::RenameBrowSpace() {
++  UnpinnedTabContainerView* const list =
++      brow_library_ ? nullptr : GetUnpinnedTabsContainer();
++  brow::SpacesController* const spaces = brow::SpacesController::Get();
++  const std::optional<brow::Space> space =
++      spaces->FindSpace(spaces->GetSpaceOf(browser_view()->browser()));
++  if (brow_rename_field_ || !list || !space || !IsDrawn()) {
++    return false;
++  }
++  const gfx::Rect name = list->BrowSpaceNameBounds();
++  // Scrolled away.
++  if (name.IsEmpty() || !list->GetVisibleBounds().Contains(name)) {
++    return false;
++  }
++  auto field = std::make_unique<brow::RenameField>(
++      base::UTF8ToUTF16(space->name),
++      views::Label::GetDefaultFontList().Derive(0, gfx::Font::NORMAL,
++                                                gfx::Font::Weight::SEMIBOLD),
++      base::BindOnce(&VerticalTabStripRegionView::OnBrowSpaceRenamed,
++                     base::Unretained(this)));
++  field->SetTextColorId(kColorTabForegroundInactiveFrameActive);
++  field->SetProperty(views::kViewIgnoredByLayoutKey, true);
++  // Over the list, and as soft as the name is drawn.
++  field->SetPaintToLayer();
++  field->layer()->SetFillsBoundsOpaquely(false);
++  field->layer()->SetOpacity(0xC0 / 255.0f);
++  field->SetBoundsRect(views::View::ConvertRectToTarget(list, this, name));
++  brow_rename_field_ = AddChildView(std::move(field));
++  list->BrowHideSpaceName(true);
++  brow_rename_field_->Start();
++  return true;
++}
++
++void VerticalTabStripRegionView::OnBrowSpaceRenamed(
++    const std::u16string& name) {
++  brow::RenameField* const field = std::exchange(brow_rename_field_, nullptr);
++  if (content::WebContents* const contents =
++          field->HasFocus() ? browser_view()->GetActiveWebContents()
++                            : nullptr) {
++    contents->Focus();
++  }
++  field->RemoveSoon();
++  if (!name.empty()) {
++    brow::SpacesController* const spaces = brow::SpacesController::Get();
++    spaces->RenameSpace(spaces->GetSpaceOf(browser_view()->browser()),
++                        base::UTF16ToUTF8(name));
++  }
++  if (UnpinnedTabContainerView* const list = GetUnpinnedTabsContainer()) {
++    list->BrowHideSpaceName(false);
++  }
++}
++
+ void VerticalTabStripRegionView::FocusPageAfterBrowLibrary() {
+   if (!GetFocusManager() ||
+       !brow_library_->Contains(GetFocusManager()->GetFocusedView())) {
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -56,6 +56,7 @@ namespace brow {
+ class SpaceSwipeMonitor;
+ class DownloadsCornerButton;
+ class LibraryView;
++class RenameField;
+ enum class LibraryPage;
+ }
+ 
+@@ -106,6 +107,8 @@ class VerticalTabStripRegionView final
+   void ToggleBrowLibrary(std::optional<brow::LibraryPage> page);
+   // False if it wasn't open.
+   bool CloseBrowLibrary(bool animate = true, bool focus_page = true);
++  // Types right where the space's name stands. False if it isn't in sight.
++  bool RenameBrowSpace();
+   bool IsBrowLibraryShowing() const { return brow_library_ != nullptr; }
+   bool IsBrowLibraryMoving() const;
+   // For the window's layout: how much wider than `sidebar_width` the sidebar
+@@ -308,6 +311,8 @@ class VerticalTabStripRegionView final
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<brow::SpaceSwipeMonitor> brow_space_swipe_;
+   raw_ptr<brow::LibraryView> brow_library_ = nullptr;
++  void OnBrowSpaceRenamed(const std::u16string& name);
++  raw_ptr<brow::RenameField> brow_rename_field_ = nullptr;
+   std::optional<BrowSlide> brow_slide_;
+   int brow_library_extra_ = 0;
+   int brow_library_width_ = 0;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -696,6 +696,29 @@ void UnpinnedTabContainerView::BrowSetDi
+   }
+ }
+ 
++gfx::Rect UnpinnedTabContainerView::BrowSpaceNameBounds() const {
++  if (brow_title_.find(u"  ") == std::u16string::npos ||
++      orientation_ != TabStripOrientation::kVertical ||
++      GetTabStripCollapseState() !=
++          tabs::VerticalTabStripCollapseState::kExpanded) {
++    return gfx::Rect();
++  }
++  // As in OnPaint.
++  const int pad =
++      GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
++  const int x = pad + 37;
++  return gfx::Rect(x, 4, std::max(0, width() - pad - 4 - x), 26);
++}
++
++void UnpinnedTabContainerView::BrowHideSpaceName(bool hide) {
++  if (brow_name_hidden_ != hide) {
++    brow_name_hidden_ = hide;
++    // It may have changed meanwhile.
++    BrowUpdateHeader();
++    SchedulePaint();
++  }
++}
++
+ int UnpinnedTabContainerView::BrowUpdateHeader() {
+ #if BUILDFLAG(IS_MAC)
+   if (orientation_ != TabStripOrientation::kVertical || !collection_node_ ||
+@@ -1563,7 +1586,9 @@ void UnpinnedTabContainerView::OnPaint(g
+     draw(brow_title_, pad + 12);
+   } else {
+     draw(brow_title_.substr(0, gap), pad + 12);
+-    draw(brow_title_.substr(gap + 2), pad + 37);
++    if (!brow_name_hidden_) {
++      draw(brow_title_.substr(gap + 2), pad + 37);
++    }
+   }
+   if (brow_divider_y_ >= 0) {
+     // While a drag would save the tab, the line lights up in the accent
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -121,6 +121,10 @@ class UnpinnedTabContainerView
+   static std::string BrowFilmIdOf(const views::View* child);
+   // brow: the strip a dragged tab came from, so it can rejoin while the
+   // drag lasts (it leaves the strip as soon as it is off the card).
++  // The space's name above the tabs: its place (empty if it isn't shown), and
++  // whether something else stands there while you rename it.
++  gfx::Rect BrowSpaceNameBounds() const;
++  void BrowHideSpaceName(bool hide);
+   void BrowRememberDragFilm(const std::string& id, double width) {
+     brow_drag_film_ = id;
+     brow_drag_film_width_ = width;
+@@ -236,6 +240,7 @@ class UnpinnedTabContainerView
+   int brow_divider_end_ = 0;
+   int brow_divider_x_ = -1;
+   std::u16string brow_title_;
++  bool brow_name_hidden_ = false;
+   int brow_divider_y_ = -1;
+   std::vector<BrowBox> brow_boxes_;
+   // The box that is being dragged (x, width and height; its y follows the
