@@ -1,0 +1,1768 @@
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1605,8 +1605,10 @@ void BrowserCommandController::HandleCom
+         if (browser_view->CloseBrowLibrary()) {
+           break;
+         }
+-#endif
++        browser_view->ToggleBrowSidebar();
++#else
+         browser_view->zen_mode().ToggleSideChrome();
++#endif
+         break;
+       }
+ 
+--- a/chrome/browser/ui/toasts/toast_view.cc
++++ b/chrome/browser/ui/toasts/toast_view.cc
+@@ -428,6 +428,9 @@ void ToastView::OnBeforeBubbleWidgetInit
+ 
+ void ToastView::AnimateIn() {
+   if (IsGlassToast()) {
++#if BUILDFLAG(IS_MAC)
++    views::DropInBubbleGlass(GetWidget());
++#endif
+     return;  // Fades in with its glass, like every other popup.
+   }
+   if (!gfx::Animation::ShouldRenderRichAnimation()) {
+@@ -536,10 +539,11 @@ void ToastView::AnimateOut(base::OnceClo
+ 
+ #if BUILDFLAG(IS_MAC)
+   if (IsGlassToast()) {
+-    views::FadeOutBubbleGlass(GetWidget(), kAnimationExitDuration);
++    constexpr int kGlassExitDuration = 90;
++    views::FadeOutBubbleGlass(GetWidget(), kGlassExitDuration);
+     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+         FROM_HERE, std::move(callback),
+-        base::Milliseconds(kAnimationExitDuration));
++        base::Milliseconds(kGlassExitDuration));
+     return;
+   }
+ #endif
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -382,22 +382,9 @@ class CommandBar : public views::BubbleD
+   // The empty field already offers recent sites, like Arc.
+   void Start() {
+     Query(std::u16string());
+-    // Arrives with a soft settle: the contents drift down a few points and
+-    // fade in while the glass appears (none with Reduce Motion).
+-    if (gfx::Animation::PrefersReducedMotion()) {
+-      return;
+-    }
++    // Simply there, like Arc's: it is for typing right away.
+     SetPaintToLayer();
+     layer()->SetFillsBoundsOpaquely(false);
+-    gfx::Transform start;
+-    start.Translate(0, -6);
+-    layer()->SetTransform(start);
+-    layer()->SetOpacity(0.0f);
+-    ui::ScopedLayerAnimationSettings settle(layer()->GetAnimator());
+-    settle.SetTransitionDuration(base::Milliseconds(220));
+-    settle.SetTweenType(gfx::Tween::EASE_OUT_3);
+-    layer()->SetTransform(gfx::Transform());
+-    layer()->SetOpacity(1.0f);
+   }
+ 
+   // views::BubbleDialogDelegateView: centred on the page, a little below
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -70,9 +70,9 @@ namespace brow {
+ namespace {
+ constexpr int kButtonSize = 38;
+ constexpr int kIconSize = 22;
+-constexpr base::TimeDelta kHoverDelay = base::Milliseconds(150);
+-constexpr base::TimeDelta kPointerCheck = base::Milliseconds(100);
+-constexpr base::TimeDelta kCloseDelay = base::Milliseconds(350);
++constexpr base::TimeDelta kHoverDelay = base::Milliseconds(125);
++constexpr base::TimeDelta kPointerCheck = base::Milliseconds(50);
++constexpr base::TimeDelta kCloseDelay = base::Milliseconds(100);
+ constexpr base::TimeDelta kNewDownloadHold = base::Seconds(4);
+ 
+ enum MenuCommand { kShowTabs = 1, kShowDownloads = 2 };
+--- a/chrome/browser/ui/views/brow/settings_kit.mm
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -941,14 +941,6 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+                            : NSZeroPoint];
+   [_scroll reflectScrolledClipView:clip];
+ 
+-  if (!same && _window.visible &&
+-      !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+-    document.alphaValue = 0;
+-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+-      context.duration = 0.16;
+-      document.animator.alphaValue = 1;
+-    }];
+-  }
+ }
+ 
+ - (void)reloadSoon {
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.h
+@@ -86,6 +86,10 @@ class SidebarDownloadsView : public view
+   bool hangs_down_ = false;
+   views::ViewTracker corner_row_;
+   gfx::SlideAnimation animation_{this};
++  // Seconds since the list began to open or close.
++  double GetElapsed() const;
++  // 0 = closed, 1 = open, as a whole.
++  double GetReveal() const;
+   base::RepeatingTimer refresh_timer_;
+   base::WeakPtrFactory<SidebarDownloadsView> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
+@@ -69,12 +69,18 @@ constexpr int kCardRadius = 10;
+ constexpr int kGapBelow = 2;
+ // The sidebar behind the list fades out over this distance above it.
+ constexpr int kSidebarFade = 170;
+-// How far a row rises as the list opens. The newest comes from the button.
+-constexpr double kRise = 40;
+-constexpr double kNewestRise = 48;
++// Arc's list, timed on a recording. Opening, every row is on a spring without
++// a bounce (kSpring, 1/s) and comes from further down the higher it sits.
++constexpr double kSpring = 45;
++constexpr double kRise = 24;
++constexpr double kRisePerRow = 42;
++// Closing, the rows fall and fade one after the other, the newest first.
++constexpr double kFall = 56;
++constexpr double kFallTime = 0.11;
++constexpr double kFallApart = 0.015;
+ constexpr base::TimeDelta kRefreshInterval = base::Seconds(1);
+-constexpr base::TimeDelta kOpenDuration = base::Milliseconds(260);
+-constexpr base::TimeDelta kCloseDuration = base::Milliseconds(200);
++constexpr base::TimeDelta kOpenDuration = base::Milliseconds(280);
++constexpr base::TimeDelta kCloseDuration = base::Milliseconds(160);
+ constexpr base::TimeDelta kListWindow = base::Days(30);
+ 
+ content::DownloadManager* GetManager(BrowserWindowInterface* browser) {
+@@ -454,6 +460,8 @@ void SidebarDownloadsView::SetExpanded(b
+     return;
+   }
+   expanded_ = expanded;
++  // Each way has its own motion, from its own beginning.
++  animation_.Reset(expanded ? 0.0 : 1.0);
+   animation_.SetSlideDuration(expanded ? kOpenDuration : kCloseDuration);
+   if (expanded) {
+     SetVisible(true);
+@@ -477,6 +485,23 @@ void SidebarDownloadsView::SetExpanded(b
+   }
+ }
+ 
++double SidebarDownloadsView::GetElapsed() const {
++  const double value = animation_.GetCurrentValue();
++  return expanded_ ? value * kOpenDuration.InSecondsF()
++                   : (1 - value) * kCloseDuration.InSecondsF();
++}
++
++double SidebarDownloadsView::GetReveal() const {
++  const double value = animation_.GetCurrentValue();
++  if (value == 0 || value == 1) {
++    return value;
++  }
++  const double t = GetElapsed();
++  return expanded_ ? 1 - (1 + kSpring * t) * std::exp(-kSpring * t)
++                   : 1 - gfx::Tween::CalculateValue(gfx::Tween::EASE_IN_OUT,
++                                                    1 - value);
++}
++
+ int SidebarDownloadsView::GetOpenHeight() const {
+   if (empty_) {
+     return empty_->GetPreferredSize({}).height();
+@@ -493,9 +518,7 @@ gfx::Size SidebarDownloadsView::Calculat
+     const views::SizeBounds& available_size) const {
+   return gfx::Size(
+       0, gfx::Tween::IntValueBetween(
+-             gfx::Tween::CalculateValue(gfx::Tween::EASE_OUT_3,
+-                                        animation_.GetCurrentValue()),
+-             0, GetOpenHeight()));
++             GetReveal(), 0, GetOpenHeight()));
+ }
+ 
+ void SidebarDownloadsView::Layout(PassKey) {
+@@ -517,12 +540,23 @@ void SidebarDownloadsView::Layout(PassKe
+     // 0 is the place next to the button.
+     const double place = from_button - scroll_ / kRowHeight;
+     const double turn = std::clamp(place, 0.0, kShownRows - 1.0);
+-    const double t = std::clamp(
+-        (animation_.GetCurrentValue() - 0.12 - 0.09 * turn) / 0.55, 0.0, 1.0);
+-    const double risen = 1 - std::pow(1 - t, 3);
+-    const bool newest = from_button == 0 && scroll_ == 0;
+-    const double scale = newest ? 0.6 + 0.4 * risen : 0.9 + 0.1 * risen;
+-    const double rise = (newest ? kNewestRise : kRise) * (1 - risen);
++    const double value = animation_.GetCurrentValue();
++    double rise = 0;
++    double solid = value;
++    if (value > 0 && value < 1) {
++      const double t = GetElapsed();
++      if (expanded_) {
++        const double left = (1 + kSpring * t) * std::exp(-kSpring * t);
++        rise = (kRise + kRisePerRow * turn) * left;
++        solid = std::min(1.0, t / 0.06);
++      } else {
++        const double gone =
++            std::clamp((t - kFallApart * turn) / kFallTime, 0.0, 1.0);
++        rise = kFall * gone * gone;
++        solid = 1 - gone;
++      }
++    }
++    const double scale = 1;
+     const double centre = kPictureInset + kPictureSize / 2.0;
+     gfx::Transform transform;
+     transform.Translate(
+@@ -534,7 +568,7 @@ void SidebarDownloadsView::Layout(PassKe
+     // Scrolled rows fade out before they reach the button, or the tabs above.
+     const double sight = std::clamp(
+         1 - 2 * std::max(-place, place - (kShownRows - 1)), 0.0, 1.0);
+-    row->layer()->SetOpacity(static_cast<float>(sight * std::min(1.0, 2 * t)));
++    row->layer()->SetOpacity(static_cast<float>(sight * solid));
+     // Rows out of sight aren't kept up to date (nor their pictures made).
+     const bool shown = sight > 0;
+     if (shown && !row->GetVisible()) {
+@@ -609,7 +643,7 @@ void SidebarDownloadsView::OnPaint(gfx::
+ 
+ void SidebarDownloadsView::AnimationProgressed(
+     const gfx::Animation* animation) {
+-  const double open = animation_.GetCurrentValue();
++  const double open = GetReveal();
+   layer()->SetOpacity(
+       hangs_down_ || empty_ ? static_cast<float>(open) : 1.0f);
+   if (hangs_down_) {
+@@ -632,8 +666,8 @@ void SidebarDownloadsView::PlaceOverSide
+   SetBounds(corner->x(), corner->y() - kGapBelow - open_height,
+             corner->width(), open_height);
+   // What's behind goes first and comes back last, so the names never mix.
+-  const double hidden =
+-      std::clamp(animation_.GetCurrentValue() / 0.5, 0.0, 1.0);
++  const double hidden = expanded_ ? std::min(1.0, GetReveal() * 1.6)
++                                  : GetReveal();
+   const double solid_until = y() - kSidebarFade;
+   for (views::View* const sibling : parent()->children()) {
+     if (sibling == this || sibling == corner || sibling->height() <= 0) {
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <numbers>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -36,13 +37,12 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/compositor/layer_animator.h"
+ #include "ui/display/screen.h"
+-#include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/image/image_skia.h"
+-#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/paint_info.h"
+ #include "ui/views/view.h"
+@@ -130,14 +130,18 @@ class SpacePicture : public views::View
+ BEGIN_METADATA(SpacePicture)
+ END_METADATA
+ 
+-class SpaceSwipeMonitorImpl : public SpaceSwipeMonitor,
+-                              public views::AnimationDelegateViews {
++class SpaceSwipeMonitorImpl : public SpaceSwipeMonitor {
+  public:
+   SpaceSwipeMonitorImpl(views::View* area, BrowserWindowInterface* browser)
+-      : views::AnimationDelegateViews(area),
+-        area_(area),
++      : area_(area),
+         browser_(browser),
+-        settle_(this) {
++        // Arc's: carries on at the speed of the fingers, no bounce.
++        settle_(area,
++                kSettleResponse,
++                /*damping=*/1.0,
++                base::BindRepeating(&SpaceSwipeMonitorImpl::OnSettleMoved,
++                                    base::Unretained(this)),
++                /*epsilon=*/1.0) {
+     SpaceSwipeMonitorImpl* self = this;
+     monitor_ = [NSEvent
+         addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
+@@ -152,25 +156,23 @@ class SpaceSwipeMonitorImpl : public Spa
+       [NSEvent removeMonitor:monitor_];
+     }
+     // The sidebar is going away, and the picture with it.
+-    settle_.Stop();
++    settle_.Reset(0);
+   }
+ 
+-  // views::AnimationDelegateViews:
+-  void AnimationProgressed(const gfx::Animation* animation) override {
+-    const double value = gfx::Tween::CalculateValue(
+-        gfx::Tween::EASE_OUT_3, animation->GetCurrentValue());
+-    SetOffset(settle_from_ + (settle_to_ - settle_from_) * value);
+-  }
+-  void AnimationEnded(const gfx::Animation* animation) override {
+-    if (settling_) {
++ private:
++  static constexpr double kSettleResponse = 0.205;
++
++  void OnSettleMoved(double value) {
++    if (!settling_) {
++      return;
++    }
++    if (settle_.is_animating()) {
++      SetOffset(value);
++    } else {
+       FinishSettling();
+     }
+   }
+-  void AnimationCanceled(const gfx::Animation* animation) override {
+-    AnimationEnded(animation);
+-  }
+ 
+- private:
+   // True = swallow the event.
+   bool Handle(NSEvent* event) {
+     // Only trackpad gestures (they have phases), only over our sidebar.
+@@ -412,22 +414,25 @@ class SpaceSwipeMonitorImpl : public Spa
+         (share >= kCommitShare ||
+          (share >= kFlickShare && speed > kFlickSpeed));
+     commit_to_ = commit ? side.id : std::string();
+-    settle_from_ = offset_;
+     settle_to_ = commit ? (offset_ < 0 ? -width_ : width_) : 0;
+-    const double distance = std::abs(settle_to_ - settle_from_) / width_;
++    const double distance = std::abs(settle_to_ - offset_) / width_;
+     settling_ = true;
+     if (distance < 0.005) {
+       FinishSettling();
+       return;
+     }
+-    settle_.SetDuration(gfx::Animation::RichAnimationDuration(
+-        base::Milliseconds(170 + 170 * std::min(1.0, distance))));
+-    settle_.Start();
++    // Never so fast that it would shoot past its place.
++    const double way = settle_to_ - offset_;
++    const double most =
++        2 * std::numbers::pi / kSettleResponse * std::abs(way);
++    settle_.Reset(offset_);
++    settle_.AnimateTo(settle_to_, std::clamp(speed_, way > 0 ? 0.0 : -most,
++                                             way > 0 ? most : 0.0));
+   }
+ 
+   void FinishSettling() {
+     settling_ = false;
+-    settle_.Stop();
++    settle_.Reset(settle_to_);
+     SetOffset(settle_to_);
+     const std::string id = std::exchange(commit_to_, std::string());
+     if (id.empty()) {
+@@ -475,7 +480,7 @@ class SpaceSwipeMonitorImpl : public Spa
+   raw_ptr<BrowserWindowInterface> browser_;
+   id __strong monitor_ = nil;
+   std::array<Side, 2> sides_ = {Side{-1}, Side{1}};
+-  gfx::LinearAnimation settle_;
++  views::BrowSpringAnimation settle_;
+   double width_ = 1;
+   // Where the list is now, and how fast the fingers go (points, points/s).
+   double offset_ = 0;
+@@ -483,7 +488,6 @@ class SpaceSwipeMonitorImpl : public Spa
+   double last_time_ = 0;
+   double dx_ = 0;
+   double dy_ = 0;
+-  double settle_from_ = 0;
+   double settle_to_ = 0;
+   std::string commit_to_;
+   bool tracking_ = false;
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -160,8 +160,7 @@ SplitPaneBar::SplitPaneBar(BrowserWindow
+     button->SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
+     button->GetViewAccessibility().SetName(name);
+     button->SetTooltipText(name);
+-    views::InkDrop::Get(button.get())->SetMode(views::InkDropHost::InkDropMode::ON);
+-    views::InstallCircleHighlightPathGenerator(button.get());
++    views::EnableBrowPressHighlight(button.get());
+     views::EnableBrowPressSpring(button.get());
+     return static_cast<views::ImageButton*>(AddChildView(std::move(button)));
+   };
+--- a/chrome/browser/ui/views/brow/window_cross_fade_mac.mm
++++ b/chrome/browser/ui/views/brow/window_cross_fade_mac.mm
+@@ -17,8 +17,8 @@ namespace {
+ 
+ // Time for the new window to draw its page before it can be seen.
+ constexpr base::TimeDelta kDrawTime = base::Milliseconds(80);
+-constexpr base::TimeDelta kFadeIn = base::Milliseconds(200);
+-constexpr base::TimeDelta kFadeOut = base::Milliseconds(110);
++constexpr base::TimeDelta kFadeIn = base::Milliseconds(160);
++constexpr base::TimeDelta kFadeOut = base::Milliseconds(90);
+ 
+ void FadeTo(NSWindow* window, double alpha, base::TimeDelta duration) {
+   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1942,7 +1942,7 @@ void BrowserView::PlayBrowSpaceArrival(i
+   };
+   if (vertical_tab_strip_region_view_ && direction != 0) {
+     slide_in(vertical_tab_strip_region_view_->GetTabStripView(),
+-             direction * 70.0f, 0.0f, base::Milliseconds(380));
++             direction * 70.0f, 0.0f, base::Milliseconds(280));
+   }
+   // (The page fades over with the window: brow::WindowCrossFade.)
+ #endif
+@@ -2147,7 +2147,7 @@ int BrowserView::GetBrowAddressFieldHeig
+ }
+ 
+ float BrowserView::GetBrowSidebarVisibility() const {
+-  if (!zen_mode_.IsEnabled() || zen_mode_.IsSideChromePinned()) {
++  if (!zen_mode_.IsEnabled() || GetBrowZenModeState().side_pinned) {
+     return 1.0f;
+   }
+   return GetBrowZenModeState().side_chrome_ratio;
+@@ -2158,6 +2158,19 @@ ZenModeState BrowserView::GetBrowZenMode
+   if (!state.enabled || !IsBrowToolbarInSidebar()) {
+     return state;
+   }
++#if BUILDFLAG(IS_MAC)
++  if (const auto& slide = vertical_tab_strip_region_view_->brow_slide()) {
++    // On its way in or out: the page has the whole window's width, as when
++    // the sidebar floats, and the layout pushes it aside.
++    if (!slide->in_place) {
++      state.side_chrome_ratio =
++          std::max(0.01f, static_cast<float>(slide->progress));
++    }
++    state.side_pinned = false;
++    state.top_chrome_ratio = 0.0f;
++    return state;
++  }
++#endif
+   if (!state.side_pinned) {
+     state.side_chrome_ratio =
+         std::max(state.side_chrome_ratio, state.top_chrome_ratio);
+@@ -2236,6 +2249,63 @@ bool BrowserView::CloseBrowLibrary() {
+   return vertical_tab_strip_region_view_ &&
+          vertical_tab_strip_region_view_->CloseBrowLibrary();
+ }
++
++void BrowserView::ToggleBrowSidebar() {
++  VerticalTabStripRegionView* const region = vertical_tab_strip_region_view_;
++  const bool was_pinned = zen_mode_.IsSideChromePinned();
++  const bool moving =
++      brow_sidebar_slide_ && brow_sidebar_slide_->is_animating();
++  const float shown = GetBrowZenModeState().side_chrome_ratio;
++  zen_mode_.ToggleSideChrome();
++  if (!region || !IsBrowToolbarInSidebar() ||
++      was_pinned == zen_mode_.IsSideChromePinned() ||
++      gfx::Animation::PrefersReducedMotion() ||
++      (side_panel_ && side_panel_->GetVisible())) {
++    if (region) {
++      region->SetBrowSlide(std::nullopt);
++      brow_sidebar_slide_.reset();
++    }
++    return;
++  }
++  // With the pointer over it the sidebar stays, floating: then only the page
++  // slides under it, or out from under it.
++  bool in_place = was_pinned ? zen_mode_.GetState().side_chrome_ratio > 0
++                             : shown > 0.5f;
++  if (moving && region->brow_slide()) {
++    in_place = region->brow_slide()->in_place;
++  }
++  if (!brow_sidebar_slide_) {
++    // The Library's spring: off at once, no bounce.
++    brow_sidebar_slide_ = std::make_unique<views::BrowSpringAnimation>(
++        this, /*response=*/0.25, /*damping=*/1.0,
++        base::BindRepeating(
++            [](BrowserView* self, double value) {
++              VerticalTabStripRegionView* const region =
++                  self->vertical_tab_strip_region_view_;
++              if (region && self->brow_sidebar_slide_->is_animating() &&
++                  region->brow_slide()) {
++                region->SetBrowSlide(VerticalTabStripRegionView::BrowSlide{
++                    std::clamp(value, 0.0, 1.0),
++                    region->brow_slide()->in_place});
++              } else if (region) {
++                region->SetBrowSlide(std::nullopt);
++              }
++              self->UpdateBrowTrafficLights();
++              self->InvalidateLayout();
++            },
++            // (The animation is this view's own.)
++            base::Unretained(this)),
++        /*epsilon=*/0.002);
++  }
++  if (!moving) {
++    brow_sidebar_slide_->Reset(was_pinned ? 1 : 0);
++  }
++  region->SetBrowSlide(VerticalTabStripRegionView::BrowSlide{
++      brow_sidebar_slide_->value(), in_place});
++  brow_sidebar_slide_->AnimateTo(was_pinned ? 0 : 1);
++  UpdateBrowTrafficLights();
++  InvalidateLayout();
++}
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ void BrowserView::DidChangeThemeColor() {
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -68,6 +68,7 @@
+ #include "ui/views/interaction/view_subregion_anchor.h"
+ #include "ui/views/widget/widget_delegate.h"
+ #include "ui/views/widget/widget_observer.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/window/client_view.h"
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -991,6 +992,8 @@ class BrowserView : public BrowserWindow
+   void HoldBrowSidebarForLibrary(bool hold);
+   // brow: false if the Library wasn't open.
+   bool CloseBrowLibrary();
++  // brow: ⌘S. Slides the sidebar in or out, and the page along with it.
++  void ToggleBrowSidebar();
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
+@@ -1537,6 +1540,7 @@ class BrowserView : public BrowserWindow
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
+   bool brow_library_hold_ = false;
++  std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
+   std::optional<SkColor> brow_bar_colour_;
+   std::optional<BrowserNativeWidget::BrowPageTint> brow_tint_;
+   // brow: saved tabs (above the line) of this window's space.
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -1598,7 +1598,16 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+     using FloatingStyle = VerticalTabStripRegionView::FloatingStyle;
+     FloatingStyle floating_style = FloatingStyle::kNone;
+     int floating_corner_radius = GetGenericFrameRadius();
+-    if (zen.floating_vertical_tab_strip) {
++    bool brow_sliding = false;
++#if BUILDFLAG(IS_MAC)
++    // brow: beside the page all along, so it looks like the pinned one.
++    const auto& brow_slide =
++        views().vertical_tab_strip_region_view->brow_slide();
++    brow_sliding = brow_slide && !brow_slide->in_place;
++#endif
++    if (brow_sliding) {
++      floating_style = FloatingStyle::kNone;
++    } else if (zen.floating_vertical_tab_strip) {
+       // brow: flush with the window edge, so only round the inner corners.
+       floating_style = vertical_right_aligned ? FloatingStyle::kAttachedTrailing
+                                               : FloatingStyle::kAttachedLeading;
+@@ -1641,6 +1650,30 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+                     is_scrim_visible);
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: ⌘S. The page is as wide as the window while the sidebar comes or
++  // goes, and moves aside with it, so it's laid out only once.
++  if (views().vertical_tab_strip_region_view &&
++      layout_data_->tab_strip_type == TabStripType::kVertical &&
++      views().vertical_tab_strip_region_view->brow_slide()) {
++    int push = 0;
++    for (const auto& [child, child_layout] : layout.children) {
++      if (child == views().vertical_tab_strip_region_view) {
++        push = base::ClampRound(
++            (child_layout.bounds.width() -
++             GetVerticalTabStripContentOverlap()) *
++            views().vertical_tab_strip_region_view->brow_slide()->progress);
++      }
++    }
++    for (auto& [child, child_layout] : layout.children) {
++      if (child != views().vertical_tab_strip_region_view &&
++          child != views().window_scrim) {
++        child_layout.bounds.Offset(vertical_right_aligned ? -push : push, 0);
++      }
++    }
++  }
++#endif
++
+   // brow: like Arc, the Library widens the sidebar and pushes the page aside.
+   // The page keeps its size, so it's moved and never laid out again; the
+   // window cuts off what doesn't fit. Over a floating sidebar the page stays.
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -269,7 +269,7 @@ class MultiContentsView::BrowFilmAnimato
+  public:
+   explicit BrowFilmAnimator(MultiContentsView* host)
+       : host_(host), animation_(this) {
+-    animation_.SetSlideDuration(base::Milliseconds(340));
++    animation_.SetSlideDuration(base::Milliseconds(280));
+     animation_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN_3);
+   }
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -98,6 +98,7 @@
+ #include "ui/views/layout/flex_layout.h"
+ #include "ui/views/layout/flex_layout_types.h"
+ #include "ui/views/layout/flex_layout_view.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view.h"
+@@ -480,6 +481,7 @@ void VerticalTabStripRegionView::AttachT
+           },
+           base::Unretained(this))));
+   toggle->SetVectorIcon(brow::NavSidebarIcon());
++  toggle->EnableBrowPress(/*slide=*/0, /*turn=*/0);
+   toggle->SetTooltipText(u"Show or hide the sidebar (\u2318S)");
+   toggle->GetViewAccessibility().SetName(u"Show or hide the sidebar");
+ 
+@@ -957,7 +959,7 @@ bool VerticalTabStripRegionView::CloseBr
+ }
+ 
+ bool VerticalTabStripRegionView::IsBrowLibraryMoving() const {
+-  return brow_library_ && brow_library_->moving();
++  return brow_slide_ || (brow_library_ && brow_library_->moving());
+ }
+ 
+ int VerticalTabStripRegionView::UpdateBrowLibraryExtra(int sidebar_width,
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -111,6 +111,13 @@ class VerticalTabStripRegionView final
+   // For the window's layout: how much wider than `sidebar_width` the sidebar
+   // is right now to make room for the Library.
+   int UpdateBrowLibraryExtra(int sidebar_width, int window_width);
++  // While the sidebar is being shown or hidden with ⌘S.
++  struct BrowSlide {
++    double progress = 0;  // 1 = the page is all the way beside the sidebar.
++    bool in_place = false;  // Already floating there: only the page moves.
++  };
++  void SetBrowSlide(std::optional<BrowSlide> slide) { brow_slide_ = slide; }
++  const std::optional<BrowSlide>& brow_slide() const { return brow_slide_; }
+ #endif
+   std::unique_ptr<views::View> DetachToolbar(
+       std::vector<std::unique_ptr<views::View>>* nav_buttons);
+@@ -301,6 +308,7 @@ class VerticalTabStripRegionView final
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<brow::SpaceSwipeMonitor> brow_space_swipe_;
+   raw_ptr<brow::LibraryView> brow_library_ = nullptr;
++  std::optional<BrowSlide> brow_slide_;
+   int brow_library_extra_ = 0;
+   int brow_library_width_ = 0;
+ #endif
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -143,8 +143,8 @@ FolderRowView::FolderRowView(BrowserWind
+   set_context_menu_controller(this);
+   GetViewAccessibility().SetName(u"Folder");
+   flap_.SetSlideDuration(
+-      gfx::Animation::RichAnimationDuration(base::Milliseconds(260)));
+-  flap_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
++      gfx::Animation::RichAnimationDuration(base::Milliseconds(200)));
++  flap_.SetTweenType(gfx::Tween::EASE_OUT);  // Together with the rows.
+   label_ = AddChildView(std::make_unique<views::Label>());
+   label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+   label_->SetElideBehavior(gfx::ELIDE_TAIL);
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -287,7 +287,7 @@ void DraggedTabsContainer::InitializeDra
+   base::TimeDelta drag_start_animation_duration =
+       gfx::Animation::RichAnimationDuration(kDragStartAnimationDuration);
+   static constexpr gfx::Tween::Type kStartDragAnimationTweenType =
+-      gfx::Tween::Type::EASE_IN_OUT;
++      gfx::Tween::Type::EASE_OUT;
+ 
+   const auto& drag_handler = GetDragHandler();
+   base::TimeDelta drag_time_elapsed =
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -5,12 +5,14 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h"
+ 
+ #include <algorithm>
++#include <map>
+ #include <vector>
+ 
+ #include "base/auto_reset.h"
+ #include "base/check_deref.h"
+ #include "base/containers/flat_map.h"
+ #include "base/containers/flat_set.h"
++#include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
+ #include "ui/base/class_property.h"
+@@ -130,6 +132,10 @@ bool TabCollectionAnimatingLayoutManager
+   return false;
+ }
+ 
++void TabCollectionAnimatingLayoutManager::Delegate::SetFoldedClip(
++    views::View& child_view,
++    int top) {}
++
+ bool TabCollectionAnimatingLayoutManager::Delegate::ShouldJumpToTarget(
+     const views::View& child_view) const {
+   return false;
+@@ -483,16 +489,41 @@ void TabCollectionAnimatingLayoutManager
+   if (is_animating_) {
+     UpdateCurrentLayout();
+     ApplyLayout(current_layout_);
++    ApplyBrowDrawerClips();
+   } else {
++    brow_drawer_lines_.clear();
+     // Ensure we are snapped to target.
+     current_layout_ = target_layout_;
+     SetStartingLayout(target_layout_);
+     ApplyLayout(target_layout_);
++    ApplyBrowDrawerClips();
+     RemoveNonAnimatingPendingDeleteViews();
+     ClearViewAnimationMetadata();
+   }
+ }
+ 
++void TabCollectionAnimatingLayoutManager::ApplyBrowDrawerClips() {
++  if (brow_drawer_lines_.empty() && brow_clipped_.empty()) {
++    return;
++  }
++  base::flat_map<raw_ptr<views::View>, int> clipped;
++  for (views::View* child : host_view()->children()) {
++    int top = 0;
++    if (const auto line = brow_drawer_lines_.find(child);
++        line != brow_drawer_lines_.end() && child->GetVisible()) {
++      top = std::clamp(line->second - child->y(), 0, child->height());
++    }
++    const bool was_clipped = brow_clipped_.contains(child);
++    if (top > 0) {
++      clipped.emplace(child, top);
++    }
++    if (top > 0 || was_clipped) {
++      delegate_->SetFoldedClip(*child, top);
++    }
++  }
++  brow_clipped_ = std::move(clipped);
++}
++
+ void TabCollectionAnimatingLayoutManager::OnInstalled(views::View* host) {
+   LayoutManagerBase::OnInstalled(host);
+   host->SetProperty(kHasAnimatingLayoutManagerKey, true);
+@@ -858,6 +889,46 @@ views::ProposedLayout TabCollectionAnima
+ 
+   const HostAnimationOffsets host_offsets = GetHostAnimationOffsets(value);
+ 
++  // brow: folders on their way open or shut. Their rows have no height, at the
++  // place just below the folder, when it's shut; the distance the block of
++  // rows travels is from there to its end.
++  struct Drawer {
++    int end = 0;
++  };
++  std::map<int, Drawer> opening;
++  std::map<int, Drawer> closing;
++  const auto drawer_state = [this](const views::View* child) {
++    // 1 = opening, -1 = closing.
++    if (animation_axis_ != AnimationAxis::kVertical ||
++        !delegate_->ShouldFoldAway(*child) ||
++        delegate_->IsViewDragging(*child) ||
++        delegate_->ShouldJumpToTarget(*child)) {
++      return 0;
++    }
++    const auto start = start_view_layout_map_.find(child);
++    const auto target = target_view_layout_map_.find(child);
++    if (start == start_view_layout_map_.end() ||
++        target == target_view_layout_map_.end()) {
++      return 0;
++    }
++    const int from = start->second.bounds.height();
++    const int to = target->second.bounds.height();
++    return from == 0 && to > 0 ? 1 : from > 0 && to == 0 ? -1 : 0;
++  };
++  const bool brow_vertical = animation_axis_ == AnimationAxis::kVertical;
++  if (brow_vertical && value < 1.0) {
++    for (const views::View* child : host_view()->children()) {
++      const int state = drawer_state(child);
++      if (state == 0) {
++        continue;
++      }
++      const gfx::Rect& from = start_view_layout_map_.at(child).bounds;
++      const gfx::Rect& to = target_view_layout_map_.at(child).bounds;
++      Drawer& drawer = state > 0 ? opening[from.y()] : closing[to.y()];
++      drawer.end = std::max(drawer.end, (state > 0 ? to : from).bottom());
++    }
++  }
++
+   for (views::View* child_view : host_view()->children()) {
+     auto target_it = target_view_layout_map_.find(child_view);
+     if (target_it != target_view_layout_map_.end()) {
+@@ -882,12 +953,34 @@ views::ProposedLayout TabCollectionAnima
+                 ? target_it->second.bounds
+                 : start_it->second.bounds,
+             target_it->second.bounds);
++        if (const int state = value < 1.0 ? drawer_state(child_view) : 0;
++            state != 0) {
++          // The gap below the last row goes along, so the rows below the
++          // folder move with the block.
++          constexpr int kRowGap = 4;
++          const bool opens = state > 0;
++          const gfx::Rect& full =
++              opens ? target_it->second.bounds : start_it->second.bounds;
++          const int line = opens ? start_it->second.bounds.y()
++                                 : target_it->second.bounds.y();
++          const int travel =
++              (opens ? opening : closing)[line].end + kRowGap - line;
++          interpolated_child.bounds.set_y(
++              full.y() - base::ClampRound(travel * (opens ? 1 - value : value)));
++          interpolated_child.bounds.set_height(full.height());
++          brow_drawer_lines_.insert_or_assign(child_view, line);
++        }
+         // Snap visibility to target.
+         interpolated_child.visible =
+             target_it->second.visible ||
+             (value < 1.0 && start_it->second.visible &&
+              !interpolated_child.bounds.IsEmpty() &&
+              delegate_->ShouldFoldAway(*child_view));
++        if (const auto line = brow_drawer_lines_.find(child_view);
++            line != brow_drawer_lines_.end() && value < 1.0 &&
++            interpolated_child.bounds.bottom() <= line->second) {
++          interpolated_child.visible = false;  // All of it behind the folder.
++        }
+         // In the case layouts are updated mid-animation, ensure any previously
+         // added views that are now treated as moved views are snapped to being
+         // opaque.
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
+@@ -110,6 +110,8 @@ class TabCollectionAnimatingLayoutManage
+     // brow: whether a child that gets hidden stays visible until it has
+     // shrunk away (the rows in a folder that closes).
+     virtual bool ShouldFoldAway(const views::View& child_view) const;
++    // brow: how much of the top of such a child is behind its folder.
++    virtual void SetFoldedClip(views::View& child_view, int top);
+     virtual bool ShouldAnimateOpacityForAddAndRemove(
+         const views::View& child_view) const;
+     virtual void OnAnimationEnded();
+@@ -328,6 +330,12 @@ class TabCollectionAnimatingLayoutManage
+   ChildViewLayoutMap start_view_layout_map_;
+   ChildViewLayoutMap target_view_layout_map_;
+ 
++  // brow: the rows of folders that are opening or closing slide out from under
++  // the folder as one, like a drawer. Where each one gets cut off.
++  mutable base::flat_map<raw_ptr<const views::View>, int> brow_drawer_lines_;
++  base::flat_map<raw_ptr<views::View>, int> brow_clipped_;
++  void ApplyBrowDrawerClips();
++
+   using ChildViewXMap = base::flat_map<raw_ptr<const views::View>, int>;
+   // Precomputed starting x values for adding tabs. When this is std::nullopt,
+   // it represents an invalidated cache that needs to be recomputed. Only used
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_utils.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_utils.cc
+@@ -7,13 +7,22 @@
+ #include <cmath>
+ 
+ #include "base/check_op.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+ #include "ui/base/class_property.h"
+ #include "ui/compositor/layer.h"
++#include "ui/compositor/layer_animator.h"
++#include "ui/compositor/scoped_layer_animation_settings.h"
+ #include "ui/events/event.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/geometry/transform.h"
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_tracker.h"
+ #include "ui/views/view_utils.h"
+ 
+ namespace {
+@@ -95,3 +104,36 @@ void ReleaseViewLayer(views::View* view)
+     view->SetProperty(kViewLayerRefCount, count - 1);
+   }
+ }
++
++void DipBrowRow(views::View* row) {
++  if (!row || gfx::Animation::PrefersReducedMotion()) {
++    return;
++  }
++  constexpr base::TimeDelta kDuration = base::Milliseconds(240);
++  constexpr float kDip = 0.9f;
++  AcquireViewLayer(row);
++  ui::Layer* const layer = row->layer();
++  gfx::Transform dip;
++  dip.Translate(row->width() / 2.0f, row->height() / 2.0f);
++  dip.Scale(kDip, kDip);
++  dip.Translate(-row->width() / 2.0f, -row->height() / 2.0f);
++  layer->GetAnimator()->StopAnimating();
++  layer->SetTransform(dip);
++  {
++    ui::ScopedLayerAnimationSettings settings(layer->GetAnimator());
++    settings.SetTransitionDuration(kDuration);
++    settings.SetTweenType(gfx::Tween::LINEAR_OUT_SLOW_IN);
++    layer->SetTransform(gfx::Transform());
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](std::unique_ptr<views::ViewTracker> tracker) {
++            if (views::View* const view = tracker->view()) {
++              view->layer()->GetAnimator()->StopAnimating();
++              ReleaseViewLayer(view);
++            }
++          },
++          std::make_unique<views::ViewTracker>(row)),
++      kDuration + base::Milliseconds(20));
++}
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_utils.h
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_utils.h
+@@ -49,6 +49,10 @@ bool CanScrollAlongAxis(const views::Vie
+ // Increments the layer reference count of `view`. When the count goes from
+ // zero to one, `view` is made to paint to a layer that does not fill its bounds
+ // opaquely.
++// brow: the row shrinks to 90% and comes back, like Arc's when a saved tab is
++// put to sleep.
++void DipBrowRow(views::View* row);
++
+ void AcquireViewLayer(views::View* view);
+ 
+ // Decrements the layer reference count of `view`. When the count reaches zero,
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -15,6 +15,7 @@
+ #include "cc/paint/paint_flags.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+ 
+@@ -820,6 +821,9 @@ bool TabView::OnMousePressed(const ui::M
+   brow_press_side_ =
+       brow_plain_click ? GetBrowSideAt(event.location()) : BrowSide::kNone;
+   brow_press_point_ = event.location();
++  if (event.IsOnlyLeftMouseButton()) {
++    SetBrowPressed(true);
++  }
+   brow::NotePressedTab(const_cast<tabs::TabInterface*>(GetTabInterface()));
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
+   RecordMousePressedInTab();
+@@ -873,6 +877,7 @@ void TabView::OnMouseReleased(const ui::
+ 
+   auto* controller = collection_node_->GetController();
+   base::WeakPtr<TabView> self = weak_ptr_factory_.GetWeakPtr();
++  SetBrowPressed(false);
+   if (event.IsOnlyMiddleMouseButton()) {
+     if (HitTestPoint(event.location())) {
+       controller->CloseTab(GetTabInterface(), CloseTabSource::kFromMouse);
+@@ -1191,6 +1196,16 @@ void TabView::OnPaint(gfx::Canvas* canva
+     return;
+   }
+ 
++  // brow: pressed, the row shrinks by a hair about its middle.
++  gfx::ScopedCanvas brow_scale(canvas);
++  if (brow_press_ && brow_press_->value() != 0) {
++    const float scale = static_cast<float>(
++        1 - (pinned_ ? 0.02 : 0.008) * brow_press_->value());
++    canvas->Translate(gfx::Vector2d(width() / 2, height() / 2));
++    canvas->Scale(scale, scale);
++    canvas->Translate(gfx::Vector2d(-width() / 2, -height() / 2));
++  }
++
+   // brow: pinned tabs are soft tiles; the selected one looks like a selected
+   // row.
+   if (orientation_ == TabStripOrientation::kVertical && pinned_ &&
+@@ -1297,7 +1312,7 @@ gfx::Size TabView::GetMinimumSize() cons
+ 
+ void TabView::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+   if (orientation_ == TabStripOrientation::kVertical) {
+-    SetClipPath(GetPath());
++    SetClipPath(GetBrowClipPath());
+     InvalidateLayout();
+     // Click-to-mute depends on whether a collapsed tab is expanded on hover.
+     alert_indicator_->UpdateEnabledForMuteToggle();
+@@ -1323,9 +1338,47 @@ void TabView::OnViewBlurred(views::View*
+   }
+ }
+ 
++SkPath TabView::GetBrowClipPath() const {
++  return brow_clip_top_ > 0
++             ? SkPath::Rect(
++                   SkRect::MakeLTRB(0, brow_clip_top_, width(), height()))
++             : GetPath();
++}
++
++void TabView::SetBrowClipTop(int top) {
++  if (top != brow_clip_top_) {
++    brow_clip_top_ = top;
++    SetClipPath(GetBrowClipPath());
++    SchedulePaint();
++  }
++}
++
++void TabView::SetBrowPressed(bool pressed) {
++#if BUILDFLAG(IS_MAC)
++  if (orientation_ != TabStripOrientation::kVertical ||
++      (!brow_press_ && !pressed)) {
++    return;
++  }
++  if (!brow_press_) {
++    brow_press_ = std::make_unique<views::BrowSpringAnimation>(
++        this, /*response=*/0.2, /*damping=*/0.5,
++        base::BindRepeating(
++            [](TabView* self, double) { self->SchedulePaint(); },
++            base::Unretained(this)),
++        /*epsilon=*/0.01);
++  }
++  brow_press_->AnimateTo(pressed ? 1 : 0);
++#endif
++}
++
++void TabView::OnMouseCaptureLost() {
++  SetBrowPressed(false);
++  views::View::OnMouseCaptureLost();
++}
++
+ void TabView::UpdateClipPathAndRoundedCorners() {
+   if (orientation_ == TabStripOrientation::kVertical) {
+-    SetClipPath(GetPath());
++    SetClipPath(GetBrowClipPath());
+     if (layer()) {
+       UpdateLayerRoundedCorners();
+     }
+@@ -1547,7 +1600,7 @@ void TabView::OnTabStateChanged() {
+ #if BUILDFLAG(IS_MAC)
+   if (!brow_active_fade_) {
+     brow_active_fade_ =
+-        std::make_unique<views::BrowFade>(this, base::Milliseconds(180));
++        std::make_unique<views::BrowFade>(this, base::Milliseconds(100));
+     brow_active_fade_->SetOn(active_, /*animate=*/false);
+   } else if (was_active != active_) {
+     brow_active_fade_->SetOn(active_, /*animate=*/true);
+@@ -1792,8 +1845,18 @@ void TabView::CloseButtonPressed(const u
+                                                    : "CloseTab_EndTabInSplit"));
+   }
+ 
++  // brow: − on a saved tab. The row stays, so it answers with a small dip.
++  const tabs::TabInterface* const brow_tab = GetTabInterface();
++  const bool brow_offloads = brow_tab && !brow_tab->IsPinned() &&
++                             orientation_ == TabStripOrientation::kVertical &&
++                             brow::IsSavedTab(brow_tab) &&
++                             !brow::IsOffloadedTab(brow_tab->GetContents());
++  if (brow_offloads) {
++    DipBrowRow(split_ ? parent() : this);
++  }
++
+   // Hide the interactive close button while the tab is animating out.
+-  if (close_button_) {
++  if (close_button_ && !brow_offloads) {
+     close_button_->SetVisible(false);
+   }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -66,6 +66,10 @@ class TabView : public views::View,
+   friend class TabStyleViewDelegateImpl;
+ 
+  public:
++  // brow: hides the top `top` points, behind the folder this row slides
++  // out of.
++  void SetBrowClipTop(int top);
++
+   static constexpr base::TimeDelta kGlowHoverAnimationDuration =
+       base::Milliseconds(50);
+ 
+@@ -147,6 +151,7 @@ class TabView : public views::View,
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   std::u16string GetRenderedTooltipText(const gfx::Point& p) const override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
++  void OnMouseCaptureLost() override;
+   void OnMouseMoved(const ui::MouseEvent& event) override;
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+   void OnMouseExited(const ui::MouseEvent& event) override;
+@@ -287,6 +292,11 @@ class TabView : public views::View,
+   std::unique_ptr<GlowHoverController> hover_controller_;
+   // brow: cross-fades the selected row's highlight on Mac.
+   std::unique_ptr<views::BrowFade> brow_active_fade_;
++  // brow: the row gives a little while the mouse button is down on it.
++  std::unique_ptr<views::BrowSpringAnimation> brow_press_;
++  void SetBrowPressed(bool pressed);
++  int brow_clip_top_ = 0;
++  SkPath GetBrowClipPath() const;
+   std::unique_ptr<ContainerTabAccent> container_accent_;
+   float hover_opacity_min_;
+   float hover_opacity_max_;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -1788,6 +1788,19 @@ bool UnpinnedTabContainerView::ShouldFol
+          !brow::GetFolderOf(GetTabOfChild(&child_view)).empty();
+ }
+ 
++void UnpinnedTabContainerView::SetFoldedClip(views::View& child_view,
++                                             int top) {
++  if (auto* const tab_view = views::AsViewClass<TabView>(&child_view)) {
++    tab_view->SetBrowClipTop(top);  // It has a clip of its own.
++    return;
++  }
++  child_view.SetClipPath(
++      top > 0 ? SkPath::Rect(SkRect::MakeLTRB(0, top, child_view.width(),
++                                              child_view.height()))
++              : SkPath());
++  child_view.SchedulePaint();
++}
++
+ bool UnpinnedTabContainerView::ShouldJumpToTarget(
+     const views::View& child_view) const {
+   return brow_jumping_.contains(&child_view);
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -92,6 +92,7 @@ class UnpinnedTabContainerView
+   bool ShouldSnapToTarget(const views::View& child_view) const override;
+   bool ShouldJumpToTarget(const views::View& child_view) const override;
+   bool ShouldFoldAway(const views::View& child_view) const override;
++  void SetFoldedClip(views::View& child_view, int top) override;
+   bool ShouldAnimateOpacityForAddAndRemove(
+       const views::View& child_view) const override;
+   bool ShouldAnimateLayout() override;
+--- a/chrome/browser/ui/views/toolbar/back_forward_button.cc
++++ b/chrome/browser/ui/views/toolbar/back_forward_button.cc
+@@ -31,6 +31,8 @@
+ #include "ui/base/window_open_disposition_utils.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/view_class_properties.h"
+ 
+ BackForwardButton::BackForwardButton(Direction direction,
+@@ -57,6 +59,10 @@ BackForwardButton::BackForwardButton(Dir
+                        : kBackArrowTouchOldIcon);
+ #if BUILDFLAG(IS_MAC)
+     SetVectorIcons(brow::NavBackIcon(), brow::NavBackIcon());
++    // Like Arc: the arrow goes its way a little while it is held.
++    EnableBrowPress(/*slide=*/-2.8, /*turn=*/0);
++    // Like Arc: the arrow goes its way a little while it is held.
++    EnableBrowPress(/*slide=*/-2.8, /*turn=*/0);
+ #endif
+     SetTooltipText(l10n_util::GetStringUTF16(IDS_TOOLTIP_BACK));
+     GetViewAccessibility().SetName(l10n_util::GetStringUTF16(IDS_ACCNAME_BACK));
+@@ -74,6 +80,8 @@ BackForwardButton::BackForwardButton(Dir
+                        : kForwardArrowTouchOldIcon);
+ #if BUILDFLAG(IS_MAC)
+     SetVectorIcons(brow::NavForwardIcon(), brow::NavForwardIcon());
++    EnableBrowPress(/*slide=*/2.8, /*turn=*/0);
++    EnableBrowPress(/*slide=*/2.8, /*turn=*/0);
+ #endif
+     SetTooltipText(l10n_util::GetStringUTF16(IDS_TOOLTIP_FORWARD));
+     GetViewAccessibility().SetName(
+--- a/chrome/browser/ui/views/toolbar/reload_button.cc
++++ b/chrome/browser/ui/views/toolbar/reload_button.cc
+@@ -38,6 +38,7 @@
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/metrics.h"
+ #include "ui/views/property_effects.h"
+ #include "ui/views/view_class_properties.h"
+@@ -93,6 +94,10 @@ ReloadButton::ReloadButton(Profile* prof
+   if (metrics_dispatcher_) {
+     metrics_dispatcher_->OnCreated();
+   }
++#if BUILDFLAG(IS_MAC)
++  // Like Arc: a quarter turn while it is held.
++  EnableBrowPress(/*slide=*/0, /*turn=*/90);
++#endif
+   SetVisibleMode(Mode::kReload);
+   SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON |
+                            ui::EF_MIDDLE_MOUSE_BUTTON);
+@@ -203,6 +208,11 @@ std::unique_ptr<ui::SimpleMenuModel> Rel
+ }
+ 
+ void ReloadButton::SetVisibleMode(Mode mode) {
++#if BUILDFLAG(IS_MAC)
++  if (mode != visible_mode_) {
++    views::SwapBrowIcon(this, GetImage(GetState()));
++  }
++#endif
+   const bool play_animation = features::IsToolbarGlowUpReloadEnabled() &&
+                               !ui::TouchUiController::Get()->touch_ui() &&
+                               animate_transitions_;
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -415,6 +415,9 @@ const gfx::Size ToolbarButton::GetTarget
+ 
+ void ToolbarButton::StateChanged(ButtonState old_state) {
+   LabelButton::StateChanged(old_state);
++  if (views::HasBrowIconPress(this)) {
++    return;  // It has no ink drop.
++  }
+   auto* const ink_drop = views::InkDrop::Get(this);
+ 
+   if (GetState() == STATE_DISABLED) {
+@@ -434,6 +437,20 @@ void ToolbarButton::OnBoundsChanged(cons
+   LabelButton::OnBoundsChanged(previous_bounds);
+ }
+ 
++void ToolbarButton::EnableBrowPress(double slide, double turn) {
++  views::EnableBrowIconPress(this, image_container_view(), slide, turn);
++}
++
++void ToolbarButton::OnPaintBackground(gfx::Canvas* canvas) {
++  LabelButton::OnPaintBackground(canvas);
++  if (views::HasBrowIconPress(this)) {
++    gfx::Rect highlight = GetLocalBounds();
++    highlight.Inset(GetToolbarInkDropInsets(this));
++    views::PaintBrowIconPress(this, canvas, highlight,
++                              GetRoundedCornerRadius());
++  }
++}
++
+ void ToolbarButton::OnThemeChanged() {
+   UpdateColorsAndInsets();
+   UpdateIcon();
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.h
+@@ -131,6 +131,10 @@ class ToolbarButton : public views::Labe
+   void StateChanged(ButtonState old_state) override;
+   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
+   void OnThemeChanged() override;
++  // brow: the highlight of the buttons that answer like Arc's.
++  void OnPaintBackground(gfx::Canvas* canvas) override;
++  // See views::EnableBrowIconPress().
++  void EnableBrowPress(double slide, double turn);
+   gfx::Rect GetAnchorBoundsInScreen() const override;
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   bool OnMouseDragged(const ui::MouseEvent& event) override;
+--- a/ui/views/animation/brow_motion.cc
++++ b/ui/views/animation/brow_motion.cc
+@@ -16,25 +16,29 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/animation/ink_drop_host.h"
+ #include "ui/views/background.h"
+ #include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/label_button.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_tracker.h"
+ 
+ namespace views {
+ 
+ namespace {
+ 
+-constexpr float kPressedScale = 0.94f;
++constexpr float kPressedScale = 0.93f;
+ 
+ // Press: quick and without bounce. Release: a soft spring with a little
+ // overshoot (Apple's "response"/"damping" spring parameters).
+-constexpr double kPressResponse = 0.16;
+-constexpr double kPressDamping = 1.0;
+-constexpr double kReleaseResponse = 0.42;
+-constexpr double kReleaseDamping = 0.55;
++constexpr double kPressResponse = 0.2;
++constexpr double kPressDamping = 0.95;
++constexpr double kReleaseResponse = 0.28;
++constexpr double kReleaseDamping = 0.63;
+ 
+ // Value of a damped spring moving from `from` to `to`, `t` seconds in.
+ double SpringValue(double from,
+@@ -53,8 +57,122 @@ double SpringValue(double from,
+                    damping * omega / omega_d * std::sin(omega_d * t));
+ }
+ 
++// Longest step taken at once, so a busy moment doesn't swallow the motion.
++constexpr double kLongestStep = 1.0 / 30;
++
+ }  // namespace
+ 
++void BrowSpring::Step(double seconds) {
++  const double omega = 2 * std::numbers::pi / response;
++  const double x = position - target;
++  if (damping >= 1.0) {
++    const double fall = std::exp(-omega * seconds);
++    const double pull = velocity + omega * x;
++    position = target + (x + pull * seconds) * fall;
++    velocity = (velocity - omega * pull * seconds) * fall;
++    return;
++  }
++  const double fall = std::exp(-damping * omega * seconds);
++  const double omega_d = omega * std::sqrt(1 - damping * damping);
++  const double b = (velocity + damping * omega * x) / omega_d;
++  const double c = std::cos(omega_d * seconds);
++  const double s = std::sin(omega_d * seconds);
++  const double swing = x * c + b * s;
++  position = target + fall * swing;
++  velocity =
++      fall * (omega_d * (b * c - x * s) - damping * omega * swing);
++}
++
++bool BrowSpring::IsSettled(double epsilon) const {
++  return std::abs(position - target) < epsilon &&
++         std::abs(velocity) < epsilon * 20;
++}
++
++BrowSpringAnimation::BrowSpringAnimation(View* view,
++                                         double response,
++                                         double damping,
++                                         Callback callback,
++                                         double epsilon)
++    : AnimationDelegateViews(view),
++      epsilon_(epsilon),
++      callback_(std::move(callback)) {
++  SetSpring(response, damping);
++}
++
++BrowSpringAnimation::~BrowSpringAnimation() {
++  animating_ = false;
++}
++
++void BrowSpringAnimation::SetSpring(double response, double damping) {
++  spring_.response = response;
++  spring_.damping = damping;
++}
++
++void BrowSpringAnimation::AnimateTo(double target) {
++  AnimateTo(target, spring_.velocity);
++}
++
++void BrowSpringAnimation::AnimateTo(double target, double velocity) {
++  spring_.target = target;
++  spring_.velocity = velocity;
++  if (gfx::Animation::PrefersReducedMotion() ||
++      spring_.IsSettled(epsilon_)) {
++    Arrive();
++    return;
++  }
++  if (animating_) {
++    return;
++  }
++  animating_ = true;
++  // The clock starts with the first step, so whatever else happens now
++  // doesn't eat into the beginning.
++  last_step_ = base::TimeTicks();
++  ticker_.SetDuration(base::Seconds(5));
++  ticker_.Start();
++}
++
++void BrowSpringAnimation::Reset(double value) {
++  animating_ = false;
++  ticker_.Stop();
++  spring_.position = value;
++  spring_.target = value;
++  spring_.velocity = 0;
++}
++
++void BrowSpringAnimation::Arrive() {
++  Reset(spring_.target);
++  callback_.Run(spring_.position);  // May delete this.
++}
++
++void BrowSpringAnimation::AnimationProgressed(
++    const gfx::Animation* animation) {
++  if (!animating_) {
++    return;
++  }
++  const base::TimeTicks now = base::TimeTicks::Now();
++  const double step =
++      last_step_.is_null()
++          ? 1.0 / 120
++          : std::min((now - last_step_).InSecondsF(), kLongestStep);
++  last_step_ = now;
++  spring_.Step(step);
++  if (spring_.IsSettled(epsilon_)) {
++    Arrive();
++    return;
++  }
++  callback_.Run(spring_.position);  // May delete this.
++}
++
++void BrowSpringAnimation::AnimationEnded(const gfx::Animation* animation) {
++  if (animating_) {
++    Arrive();
++  }
++}
++
++void BrowSpringAnimation::AnimationCanceled(const gfx::Animation* animation) {
++  AnimationEnded(animation);
++}
++
+ class BrowPressSpring : public AnimationDelegateViews {
+  public:
+   explicit BrowPressSpring(Button* button)
+@@ -92,7 +210,7 @@ class BrowPressSpring : public Animation
+     target_ = target;
+     response_ = pressed ? kPressResponse : kReleaseResponse;
+     damping_ = pressed ? kPressDamping : kReleaseDamping;
+-    duration_ = base::Seconds(pressed ? 0.3 : 0.9);
++    duration_ = base::Seconds(pressed ? 0.3 : 0.6);
+     animation_.Stop();
+     animation_.SetDuration(duration_);
+     animation_.Start();
+@@ -138,6 +256,194 @@ void EnableBrowPressSpring(Button* butto
+   }
+ }
+ 
++class BrowIconPress : public AnimationDelegateViews {
++ public:
++  BrowIconPress(LabelButton* button, View* icon, double slide, double turn)
++      : AnimationDelegateViews(button),
++        button_(button),
++        icon_(icon),
++        slide_(slide),
++        turn_(turn),
++        hover_(button, base::Milliseconds(100)),
++        press_(button,
++               kPressResponse,
++               kPressDamping,
++               base::BindRepeating(&BrowIconPress::OnPressMoved,
++                                   base::Unretained(this)),
++               0.003) {
++    swap_.SetDuration(base::Milliseconds(110));
++    subscription_ = button->AddStateChangedCallback(base::BindRepeating(
++        &BrowIconPress::OnStateChanged, base::Unretained(this)));
++  }
++  BrowIconPress(const BrowIconPress&) = delete;
++  BrowIconPress& operator=(const BrowIconPress&) = delete;
++  ~BrowIconPress() override = default;
++
++  void Paint(gfx::Canvas* canvas, const gfx::Rect& highlight, float radius) {
++    if (hover_.value() > 0 && button_->GetColorProvider()) {
++      const double pressed = std::clamp(press_.value(), 0.0, 1.0);
++      const double scale = 1 - (1 - kPressedScale) * press_.value();
++      gfx::RectF rect(highlight);
++      rect.Inset(gfx::InsetsF::VH(rect.height() * (1 - scale) / 2,
++                                  rect.width() * (1 - scale) / 2));
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(SkColorSetA(
++          button_->GetColorProvider()->GetColor(ui::kColorLabelForeground),
++          static_cast<U8CPU>((0.09 + 0.05 * pressed) * hover_.value() * 255)));
++      canvas->DrawRoundRect(rect, radius * scale, flags);
++    }
++    if (swap_.is_animating() && !old_icon_.isNull()) {
++      const double gone = SwapValue();
++      const gfx::PointF centre(
++          icon_.view() ? icon_.view()->bounds().CenterPoint()
++                       : button_->GetLocalBounds().CenterPoint());
++      canvas->Save();
++      gfx::Transform turned = IconTransform(old_press_);
++      const float scale = static_cast<float>(1 - 0.3 * gone);
++      canvas->Translate(gfx::Vector2d(centre.x(), centre.y()));
++      canvas->Transform(turned);
++      canvas->Scale(scale, scale);
++      cc::PaintFlags flags;
++      flags.setAlphaf(static_cast<float>(1 - gone));
++      canvas->DrawImageInt(old_icon_, -old_icon_.width() / 2,
++                           -old_icon_.height() / 2, flags);
++      canvas->Restore();
++    }
++  }
++
++  void Swap(const gfx::ImageSkia& old_icon) {
++    if (gfx::Animation::PrefersReducedMotion() || !button_->GetWidget() ||
++        !button_->IsDrawn()) {
++      return;
++    }
++    swap_.Stop();  // (Which forgets the icon before.)
++    old_icon_ = old_icon;
++    old_press_ = press_.value();
++    // The new icon has nothing to turn back from.
++    press_.Reset(button_->GetState() == Button::STATE_PRESSED ? 1 : 0);
++    swap_.Start();
++    MoveIcon();
++  }
++
++  // AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    MoveIcon();
++  }
++  void AnimationEnded(const gfx::Animation* animation) override {
++    old_icon_ = gfx::ImageSkia();
++    MoveIcon();
++  }
++  void AnimationCanceled(const gfx::Animation* animation) override {
++    MoveIcon();
++  }
++
++ private:
++  void OnStateChanged() {
++    const Button::ButtonState state = button_->GetState();
++    const bool pressed = state == Button::STATE_PRESSED;
++    hover_.SetOn(pressed || state == Button::STATE_HOVERED, /*animate=*/true);
++    const double target = pressed ? 1 : 0;
++    if (press_.target() == target) {
++      return;
++    }
++    // (Reload overshoots on its way in too.)
++    const bool bouncy = !pressed || turn_ != 0;
++    press_.SetSpring(bouncy ? kReleaseResponse : kPressResponse,
++                     bouncy ? kReleaseDamping : kPressDamping);
++    press_.AnimateTo(target);
++  }
++
++  void OnPressMoved(double value) { MoveIcon(); }
++
++  double SwapValue() const {
++    return gfx::Tween::CalculateValue(gfx::Tween::EASE_IN_OUT,
++                                      swap_.GetCurrentValue());
++  }
++
++  // About the icon's middle.
++  gfx::Transform IconTransform(double press) const {
++    gfx::Transform transform;
++    transform.Translate(slide_ * press, 0);
++    if (turn_ != 0 && press != 0) {
++      transform.Rotate(turn_ * press);
++    }
++    return transform;
++  }
++
++  void MoveIcon() {
++    View* const icon = icon_.view();
++    if (!icon || !icon->layer()) {
++      return;
++    }
++    const bool swapping = swap_.is_animating();
++    const double grown = swapping ? SwapValue() : 1;
++    const gfx::PointF centre(icon->width() / 2.0f, icon->height() / 2.0f);
++    gfx::Transform transform;
++    transform.Translate(centre.x(), centre.y());
++    transform.PreConcat(IconTransform(press_.value()));
++    transform.Scale(0.7 + 0.3 * grown, 0.7 + 0.3 * grown);
++    transform.Translate(-centre.x(), -centre.y());
++    icon->SetTransform(press_.value() == 0 && !swapping ? gfx::Transform()
++                                                        : transform);
++    icon->layer()->SetOpacity(static_cast<float>(grown));
++    button_->SchedulePaint();
++  }
++
++  raw_ptr<LabelButton> button_;
++  ViewTracker icon_;
++  const double slide_;
++  const double turn_;
++  BrowFade hover_;
++  BrowSpringAnimation press_;
++  gfx::LinearAnimation swap_{this};
++  gfx::ImageSkia old_icon_;
++  double old_press_ = 0;
++  base::CallbackListSubscription subscription_;
++};
++
++}  // namespace views
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(views::BrowIconPress*)
++
++namespace views {
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(BrowIconPress, kBrowIconPressKey)
++
++void EnableBrowIconPress(LabelButton* button,
++                         View* icon,
++                         double slide,
++                         double turn) {
++  if (button->GetProperty(kBrowIconPressKey)) {
++    return;
++  }
++  InkDrop::Get(button)->SetMode(InkDropHost::InkDropMode::OFF);
++  // The icon moves on its own, over the highlight.
++  icon->SetPaintToLayer();
++  icon->layer()->SetFillsBoundsOpaquely(false);
++  button->SetProperty(kBrowIconPressKey,
++                      std::make_unique<BrowIconPress>(button, icon, slide, turn));
++}
++
++bool HasBrowIconPress(const View* button) {
++  return button->GetProperty(kBrowIconPressKey) != nullptr;
++}
++
++void PaintBrowIconPress(View* button,
++                        gfx::Canvas* canvas,
++                        const gfx::Rect& highlight,
++                        float radius) {
++  if (BrowIconPress* const press = button->GetProperty(kBrowIconPressKey)) {
++    press->Paint(canvas, highlight, radius);
++  }
++}
++
++void SwapBrowIcon(LabelButton* button, const gfx::ImageSkia& old_icon) {
++  if (BrowIconPress* const press = button->GetProperty(kBrowIconPressKey)) {
++    press->Swap(old_icon);
++  }
++}
++
+ namespace {
+ 
+ class PressHighlight : public Background {
+--- a/ui/views/animation/brow_motion.h
++++ b/ui/views/animation/brow_motion.h
+@@ -5,21 +5,112 @@
+ #ifndef UI_VIEWS_ANIMATION_BROW_MOTION_H_
+ #define UI_VIEWS_ANIMATION_BROW_MOTION_H_
+ 
++#include <optional>
++
+ #include "base/callback_list.h"
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
+ #include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/views/animation/animation_delegate_views.h"
+ #include "ui/views/views_export.h"
+ 
++namespace gfx {
++class Canvas;
++class ImageSkia;
++class Rect;
++}  // namespace gfx
++
+ namespace views {
+ 
+ class Button;
++class LabelButton;
+ class View;
+ 
+-// brow: Apple-style motion shared by brow's buttons and sidebar rows.
++// brow: Apple-style motion shared by brow's buttons and sidebar rows. The
++// figures are those of Arc, timed frame by frame from screen recordings.
++
++// A damped spring, worked out exactly for each step, so it looks the same at
++// 60 and 120 frames a second. `response` is how long it takes (seconds),
++// `damping` how little it bounces (1 = not at all), as in SwiftUI.
++struct VIEWS_EXPORT BrowSpring {
++  double response = 0.25;
++  double damping = 0.9;
++
++  double position = 0;
++  double velocity = 0;
++  double target = 0;
++
++  void Step(double seconds);
++  // Within `epsilon` of the target and as good as still.
++  bool IsSettled(double epsilon) const;
++};
++
++// Moves a value with a spring. A new target continues from where the value is,
++// at the speed it has. Jumps when the user asks for reduced motion.
++class VIEWS_EXPORT BrowSpringAnimation : public AnimationDelegateViews {
++ public:
++  using Callback = base::RepeatingCallback<void(double value)>;
++
++  // `callback` is run for each step, last with the target itself.
++  BrowSpringAnimation(View* view,
++                      double response,
++                      double damping,
++                      Callback callback,
++                      double epsilon = 0.001);
++  BrowSpringAnimation(const BrowSpringAnimation&) = delete;
++  BrowSpringAnimation& operator=(const BrowSpringAnimation&) = delete;
++  ~BrowSpringAnimation() override;
++
++  void AnimateTo(double target);
++  // Sets off at `velocity` (per second), e.g. that of the fingers.
++  void AnimateTo(double target, double velocity);
++  void SetSpring(double response, double damping);
++  // At once, without running the callback.
++  void Reset(double value);
++
++  double value() const { return spring_.position; }
++  double target() const { return spring_.target; }
++  bool is_animating() const { return animating_; }
++
++  // AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++  void AnimationCanceled(const gfx::Animation* animation) override;
++
++ private:
++  void Arrive();
++
++  BrowSpring spring_;
++  const double epsilon_;
++  Callback callback_;
++  bool animating_ = false;
++  base::TimeTicks last_step_;
++  gfx::LinearAnimation ticker_{this};
++};
++
++// The way a button in the sidebar's top row answers, like Arc's: the
++// highlight fades in under the pointer and shrinks a little when pressed. The
++// icon keeps its size and moves by `slide` points sideways, or turns by `turn`
++// degrees, for as long as it is held; both spring back. In place of
++// Chromium's ink drop.
++VIEWS_EXPORT void EnableBrowIconPress(LabelButton* button,
++                                      View* icon,
++                                      double slide,
++                                      double turn);
++VIEWS_EXPORT bool HasBrowIconPress(const View* button);
++// To be called while the button paints its background.
++VIEWS_EXPORT void PaintBrowIconPress(View* button,
++                                     gfx::Canvas* canvas,
++                                     const gfx::Rect& highlight,
++                                     float radius);
++// The icon is about to change from `old_icon`: that shrinks and fades while
++// the new one grows in its place.
++VIEWS_EXPORT void SwapBrowIcon(LabelButton* button,
++                               const gfx::ImageSkia& old_icon);
+ 
+-// Gives `button` a press response like macOS: while pressed it dips to ~94%,
++// Gives `button` a press response like macOS: while pressed it dips to ~93%,
+ // and on release it springs back with a small bounce (a real damped spring,
+ // not a fixed curve). Off when the user asks for reduced motion.
+ VIEWS_EXPORT void EnableBrowPressSpring(Button* button);
+--- a/ui/views/bubble/bubble_glass_mac.h
++++ b/ui/views/bubble/bubble_glass_mac.h
+@@ -23,6 +23,10 @@ VIEWS_EXPORT bool InstallBubbleGlass(Wid
+ // once `duration_ms` have passed.
+ VIEWS_EXPORT void FadeOutBubbleGlass(Widget* widget, int duration_ms);
+ 
++// Lets the popup, which is already in its place, drop in from a little higher
++// with a small bounce while it fades in. For toasts.
++VIEWS_EXPORT void DropInBubbleGlass(Widget* widget);
++
+ }  // namespace views
+ 
+ #endif  // UI_VIEWS_BUBBLE_BUBBLE_GLASS_MAC_H_
+--- a/ui/views/bubble/bubble_glass_mac.mm
++++ b/ui/views/bubble/bubble_glass_mac.mm
+@@ -101,7 +101,7 @@ class BubbleAppearFade : public WidgetOb
+       return;
+     }
+     [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+-      context.duration = 0.14;
++      context.duration = 0.1;
+       context.timingFunction = [CAMediaTimingFunction
+           functionWithName:kCAMediaTimingFunctionEaseOut];
+       window.animator.alphaValue = 1.0;
+@@ -151,6 +151,36 @@ bool InstallBubbleGlass(Widget* widget,
+   return false;
+ }
+ 
++void DropInBubbleGlass(Widget* widget) {
++  NSWindow* const window = widget->GetNativeWindow().GetNativeNSWindow();
++  if (!window ||
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    return;
++  }
++  constexpr CGFloat kDrop = 18;
++  const NSRect high = NSOffsetRect(window.frame, 0, kDrop);
++  [window setFrame:high display:NO];
++  NSWindow* __weak weak_window = window;
++  // Together with the fade.
++  dispatch_after(
++      dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC),
++      dispatch_get_main_queue(), ^{
++        NSWindow* const strong_window = weak_window;
++        // Moved in the meantime: then it is where it should be.
++        if (!strong_window || !NSEqualRects(strong_window.frame, high)) {
++          return;
++        }
++        [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++          context.duration = 0.34;
++          // Overshoots by about 6%, like Arc's toasts.
++          context.timingFunction =
++              [CAMediaTimingFunction functionWithControlPoints:0.3:1.5:0.5:1];
++          [strong_window.animator setFrame:NSOffsetRect(high, 0, -kDrop)
++                                   display:YES];
++        }];
++      });
++}
++
+ void FadeOutBubbleGlass(Widget* widget, int duration_ms) {
+   NSWindow* window = widget->GetNativeWindow().GetNativeNSWindow();
+   if (!window) {

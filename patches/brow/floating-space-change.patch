@@ -1,0 +1,215 @@
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -51,12 +51,17 @@ namespace brow {
+ 
+ namespace {
+ SpaceArrivalHook g_arrival_hook = nullptr;
++SpaceHandoverHook g_handover_hook = nullptr;
+ }  // namespace
+ 
+ void SetSpaceArrivalHook(SpaceArrivalHook hook) {
+   g_arrival_hook = hook;
+ }
+ 
++void SetSpaceHandoverHook(SpaceHandoverHook hook) {
++  g_handover_hook = hook;
++}
++
+ namespace {
+ 
+ // Registered in browser_ui_prefs.cc (Local State).
+@@ -453,6 +458,9 @@ void SpacesController::FadeOver(BrowserW
+     return;
+   }
+   SetAway(from, true);
++  if (g_handover_hook) {
++    g_handover_hook(from, to);
++  }
+   fade_.Begin(from->GetWindow()->GetNativeWindow(),
+               to->GetWindow()->GetNativeWindow(),
+               base::BindOnce(&SpacesController::HideIfStillOpen,
+@@ -655,6 +663,10 @@ void SpacesController::SwitchTo(BrowserW
+     NotifyChanged();
+     return;
+   }
++  // (Making the window takes a moment.)
++  if (g_handover_hook) {
++    g_handover_hook(from, nullptr);
++  }
+   OpenWindow(id, bounds, {}, /*show=*/true, from);
+ }
+ 
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -49,6 +49,12 @@ using SpaceArrivalHook = void (*)(Browse
+                                   int direction);
+ void SetSpaceArrivalHook(SpaceArrivalHook hook);
+ 
++// Also set by the browser window code: `from` is about to give way to `to`, the
++// window of another space (null: it has yet to be made). A floating sidebar that is out stays out.
++using SpaceHandoverHook = void (*)(BrowserWindowInterface* from,
++                                   BrowserWindowInterface* to);
++void SetSpaceHandoverHook(SpaceHandoverHook hook);
++
+ class SpacesController {
+  public:
+   static SpacesController* Get();
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2171,6 +2171,11 @@ ZenModeState BrowserView::GetBrowZenMode
+     return state;
+   }
+ #endif
++#if BUILDFLAG(IS_MAC)
++  if (!state.side_pinned && brow_space_hold_) {
++    state.side_chrome_ratio = 1.0f;
++  }
++#endif
+   if (!state.side_pinned) {
+     state.side_chrome_ratio =
+         std::max(state.side_chrome_ratio, state.top_chrome_ratio);
+@@ -2223,7 +2228,7 @@ void BrowserView::EndBrowPopupHold() {
+     return;
+   }
+   brow_popup_hold_.reset();
+-  if (brow_library_hold_) {
++  if (brow_library_hold_ || brow_space_hold_) {
+     return;
+   }
+   // Resumes, then slides the sidebar away if the pointer has left it.
+@@ -2235,7 +2240,7 @@ void BrowserView::HoldBrowSidebarForLibr
+     return;
+   }
+   brow_library_hold_ = hold;
+-  if (brow_popup_hold_) {
++  if (brow_popup_hold_ || brow_space_hold_) {
+     return;
+   }
+   if (hold) {
+@@ -2250,6 +2255,73 @@ bool BrowserView::CloseBrowLibrary() {
+          vertical_tab_strip_region_view_->CloseBrowLibrary();
+ }
+ 
++void BrowserView::HandBrowSidebarOver(BrowserView* to) {
++  const ZenModeState state = GetBrowZenModeState();
++  if (!state.enabled || state.side_pinned || !IsBrowToolbarInSidebar() ||
++      state.side_chrome_ratio < 0.5f) {
++    return;
++  }
++  // Here it stays until the window has faded: losing the focus would tuck it
++  // away.
++  HoldBrowSidebarForSpaceChange();
++  if (to) {
++    to->HoldBrowSidebarForSpaceChange();
++  }
++}
++
++void BrowserView::HoldBrowSidebarForSpaceChange() {
++  if (!zen_mode_.IsEnabled() || zen_mode_.IsSideChromePinned() ||
++      !IsBrowToolbarInSidebar()) {
++    return;
++  }
++  brow_space_hold_ = true;
++  brow_space_hold_checks_ = 0;
++  RevealBrowSidebarForSpaceChange();
++  brow_space_hold_timer_.Start(FROM_HERE, base::Milliseconds(700), this,
++                               &BrowserView::CheckBrowSpaceHold);
++  UpdateBrowTrafficLights();
++  InvalidateLayout();
++}
++
++void BrowserView::RevealBrowSidebarForSpaceChange() {
++  if (brow_popup_hold_ || brow_library_hold_) {
++    return;  // Kept out already.
++  }
++  // A window that was just made tucks its sidebar away the first time this
++  // runs, so that has to be over with.
++  zen_mode_.OnFullscreenStateChanged();
++  // As if the pointer were at the sidebar's edge, so that it is really out by
++  // the time the hold ends. (Not at the top, which has an edge of its own.)
++  zen_mode_.UpdateRevealForDrag(gfx::Point(
++      IsVerticalTabStripRightAligned() != base::i18n::IsRTL() ? width() - 1 : 0,
++      std::max(height() / 2, 200)));
++  zen_mode_.OnFullscreenStateChanging();
++}
++
++void BrowserView::CheckBrowSpaceHold() {
++  // The first time a space opens, its window can take a while to appear, and
++  // nothing moves before that. (Not for ever, should it never get there.)
++  constexpr int kMaxChecks = 30;
++  if (IsVisible() && ++brow_space_hold_checks_ < kMaxChecks &&
++      !brow_popup_hold_ && !brow_library_hold_ &&
++      zen_mode_.GetState().side_chrome_ratio < 1.0f) {
++    RevealBrowSidebarForSpaceChange();
++    brow_space_hold_timer_.Start(FROM_HERE, base::Milliseconds(250), this,
++                                 &BrowserView::CheckBrowSpaceHold);
++    return;
++  }
++  brow_space_hold_ = false;
++  if (!brow_popup_hold_ && !brow_library_hold_) {
++    // The pointer decides again.
++    zen_mode_.OnFullscreenStateChanged();
++    if (!IsVisible()) {
++      zen_mode_.OnWindowDeactivated();  // The space that was left.
++    }
++  }
++  UpdateBrowTrafficLights();
++  InvalidateLayout();
++}
++
+ void BrowserView::ToggleBrowSidebar() {
+   VerticalTabStripRegionView* const region = vertical_tab_strip_region_view_;
+   const bool was_pinned = zen_mode_.IsSideChromePinned();
+@@ -6116,6 +6188,15 @@ void BrowserView::AddedToWidget() {
+       view->PlayBrowSpaceArrival(direction);
+     }
+   });
++  brow::SetSpaceHandoverHook(
++      [](BrowserWindowInterface* from, BrowserWindowInterface* to) {
++        BrowserView* const old_view = BrowserView::GetBrowserViewForBrowser(from);
++        BrowserView* const new_view =
++            to ? BrowserView::GetBrowserViewForBrowser(to) : nullptr;
++        if (old_view) {
++          old_view->HandBrowSidebarOver(new_view);
++        }
++      });
+ #endif
+   // BrowserView may be added to a widget more than once if the user changes
+   // themes after starting the browser. Do not re-initialize BrowserView in
+@@ -6360,6 +6441,8 @@ void BrowserView::AddedToWidget() {
+ }
+ 
+ void BrowserView::RemovedFromWidget() {
++  brow_space_hold_timer_.Stop();
++  brow_space_hold_ = false;
+   zen_mode_.RemovedFromWidget();
+   CHECK(GetFocusManager());
+ #if BUILDFLAG(IS_WIN)
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -963,6 +963,10 @@ class BrowserView : public BrowserWindow
+   // brow: the space this window shows just arrived (switched to): its tabs
+   // slide in from `direction` (+1 right, -1 left) and the page fades up.
+   void PlayBrowSpaceArrival(int direction);
++  // brow: this window gives way to `to`, another space's. If the sidebar
++  // floats over the page here, it is out over there too, from the start. Null:
++  // that window is still to be made.
++  void HandBrowSidebarOver(BrowserView* to);
+ 
+  public:
+   // brow: true when the toolbar lives at the top of the sidebar.
+@@ -1541,6 +1545,14 @@ class BrowserView : public BrowserWindow
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
+   bool brow_library_hold_ = false;
+   std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
++  // Keeps the floating sidebar out while one space's window takes over from
++  // another's.
++  void HoldBrowSidebarForSpaceChange();
++  void RevealBrowSidebarForSpaceChange();
++  void CheckBrowSpaceHold();
++  bool brow_space_hold_ = false;
++  int brow_space_hold_checks_ = 0;
++  base::OneShotTimer brow_space_hold_timer_;
+   std::optional<SkColor> brow_bar_colour_;
+   std::optional<BrowserNativeWidget::BrowPageTint> brow_tint_;
+   // brow: saved tabs (above the line) of this window's space.
