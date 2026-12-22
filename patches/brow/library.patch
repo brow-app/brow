@@ -1,0 +1,4366 @@
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1594,6 +1594,12 @@ void BrowserCommandController::HandleCom
+       if (browser_view && browser_view->zen_mode().IsEnabled() &&
+           browser_view->ShouldDrawVerticalTabStrip() &&
+           ShouldToggleVerticalCollapse(prefs)) {
++#if BUILDFLAG(IS_MAC)
++        // brow: with the Library open, the sidebar button closes that first.
++        if (browser_view->CloseBrowLibrary()) {
++          break;
++        }
++#endif
+         browser_view->zen_mode().ToggleSideChrome();
+         break;
+       }
+--- a/chrome/browser/ui/views/brow/archive_panel.h
++++ b/chrome/browser/ui/views/brow/archive_panel.h
+@@ -5,9 +5,12 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_ARCHIVE_PANEL_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_ARCHIVE_PANEL_H_
+ 
++#include <memory>
++
+ #include "base/memory/weak_ptr.h"
+ 
+ class BrowserWindowInterface;
++class PrefService;
+ 
+ namespace gfx {
+ struct VectorIcon;
+@@ -30,6 +33,9 @@ const gfx::VectorIcon& GetArchiveIcon();
+ base::WeakPtr<views::Widget> ShowArchivePanel(BrowserWindowInterface* browser,
+                                               views::View* anchor);
+ 
++// "Archive tabs after: 12 hours", as shown under the list of closed tabs.
++std::unique_ptr<views::View> CreateArchiveTimingRow(PrefService* prefs);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_ARCHIVE_PANEL_H_
+--- a/chrome/browser/ui/views/brow/archive_panel.mm
++++ b/chrome/browser/ui/views/brow/archive_panel.mm
+@@ -121,31 +121,7 @@ class ArchiveListView : public views::Bo
+     list_->SetCrossAxisAlignment(
+         views::BoxLayout::CrossAxisAlignment::kStretch);
+ 
+-    auto* timing_row = AddChildView(std::make_unique<views::BoxLayoutView>());
+-    timing_row->SetBetweenChildSpacing(8);
+-    timing_row->SetCrossAxisAlignment(
+-        views::BoxLayout::CrossAxisAlignment::kCenter);
+-    auto* timing_label = timing_row->AddChildView(
+-        std::make_unique<views::Label>(u"Archive tabs after"));
+-    timing_row->SetFlexForView(timing_label, 1);
+-    timing_label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-    auto* combobox = timing_row->AddChildView(
+-        std::make_unique<views::Combobox>(std::make_unique<TimingModel>()));
+-    combobox->GetViewAccessibility().SetName(u"Archive tabs after");
+-    const int hours = prefs()->GetInteger(kArchiveAfterHoursPref);
+-    for (size_t i = 0; i < kTimings.size(); ++i) {
+-      if (kTimings[i].hours == hours) {
+-        combobox->SetSelectedIndex(i);
+-      }
+-    }
+-    combobox->SetCallback(base::BindRepeating(
+-        [](ArchiveListView* self, views::Combobox* combobox) {
+-          if (auto index = combobox->GetSelectedIndex()) {
+-            self->prefs()->SetInteger(kArchiveAfterHoursPref,
+-                                      kTimings[*index].hours);
+-          }
+-        },
+-        base::Unretained(this), base::Unretained(combobox)));
++    AddChildView(CreateArchiveTimingRow(prefs()));
+ 
+     Rebuild();
+   }
+@@ -327,6 +303,33 @@ const gfx::VectorIcon& GetArchiveIcon()
+   return kBrowArchiveIcon;
+ }
+ 
++std::unique_ptr<views::View> CreateArchiveTimingRow(PrefService* prefs) {
++  auto row = std::make_unique<views::BoxLayoutView>();
++  row->SetBetweenChildSpacing(8);
++  row->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++  auto* label =
++      row->AddChildView(std::make_unique<views::Label>(u"Archive tabs after"));
++  row->SetFlexForView(label, 1);
++  label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  auto* combobox = row->AddChildView(
++      std::make_unique<views::Combobox>(std::make_unique<TimingModel>()));
++  combobox->GetViewAccessibility().SetName(u"Archive tabs after");
++  const int hours = prefs->GetInteger(kArchiveAfterHoursPref);
++  for (size_t i = 0; i < kTimings.size(); ++i) {
++    if (kTimings[i].hours == hours) {
++      combobox->SetSelectedIndex(i);
++    }
++  }
++  combobox->SetCallback(base::BindRepeating(
++      [](PrefService* prefs, views::Combobox* combobox) {
++        if (auto index = combobox->GetSelectedIndex()) {
++          prefs->SetInteger(kArchiveAfterHoursPref, kTimings[*index].hours);
++        }
++      },
++      base::Unretained(prefs), base::Unretained(combobox)));
++  return row;
++}
++
+ base::WeakPtr<views::Widget> ShowArchivePanel(BrowserWindowInterface* browser,
+                                               views::View* anchor) {
+   auto panel = std::make_unique<base::WeakPtr<views::Widget>>();
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -5,15 +5,19 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOADS_CORNER_BUTTON_H_
+ 
++#include <optional>
++
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "chrome/browser/ui/views/brow/library_icons.h"
+ #include "components/download/content/public/all_download_item_notifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/menus/simple_menu_model.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
+ class BrowserWindowInterface;
+@@ -116,6 +120,11 @@ class DownloadsCornerButton
+   // The last finished download, shown on the button (Quick Look preview).
+   void RefreshPreview();
+   void PaintPreview(gfx::Canvas* canvas);
++  // The archive box. Its lid stands open under the pointer.
++  void PaintBox(gfx::Canvas* canvas);
++  // Opens the Library over the sidebar; false with tabs on top.
++  bool ToggleLibrary(std::optional<LibraryPage> page);
++  views::BrowFade lid_{this, base::Milliseconds(180)};
+   base::FilePath preview_path_;
+   gfx::ImageSkia preview_;
+ 
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -62,6 +62,8 @@
+ #include "ui/views/bubble/bubble_dialog_model_host.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/widget/widget.h"
++#include "ui/views/view_utils.h"
++#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ 
+ namespace brow {
+ 
+@@ -158,6 +160,7 @@ void DownloadsCornerButton::AddedToWidge
+ 
+ void DownloadsCornerButton::OnMouseEntered(const ui::MouseEvent& event) {
+   views::ImageButton::OnMouseEntered(event);
++  lid_.SetOn(true, /*animate=*/true);
+   hover_timer_.Start(FROM_HERE, kHoverDelay,
+                      base::BindOnce(&DownloadsCornerButton::Expand,
+                                     base::Unretained(this)));
+@@ -165,12 +168,16 @@ void DownloadsCornerButton::OnMouseEnter
+ 
+ void DownloadsCornerButton::OnMouseExited(const ui::MouseEvent& event) {
+   views::ImageButton::OnMouseExited(event);
++  lid_.SetOn(false, /*animate=*/true);
+   hover_timer_.Stop();
+ }
+ 
+ void DownloadsCornerButton::OnPressed() {
+   hover_timer_.Stop();
+   Collapse();
++  if (ToggleLibrary(std::nullopt)) {
++    return;
++  }
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+   menu_model_->AddItemWithIcon(
+       kShowTabs, u"Tabs",
+@@ -210,6 +217,9 @@ bool DownloadsCornerButton::ShowArchive(
+   }
+   hover_timer_.Stop();
+   Collapse();
++  if (ToggleLibrary(LibraryPage::kArchive)) {
++    return true;
++  }
+   if (archive_panel_) {
+     archive_panel_->Close();
+   }
+@@ -638,13 +648,37 @@ void DownloadsCornerButton::UpdateProgre
+   SchedulePaint();
+ }
+ 
++void DownloadsCornerButton::PaintBox(gfx::Canvas* canvas) {
++  PaintLibraryIcon(canvas, LibraryPage::kArchive,
++                   gfx::RectF(GetLocalBounds()).CenterPoint(), kIconSize,
++                   GetColorProvider()->GetColor(kColorToolbarButtonIcon),
++                   std::nullopt, 0.5 * lid_.value());
++}
++
++bool DownloadsCornerButton::ToggleLibrary(std::optional<LibraryPage> page) {
++  // In the sidebar only: with tabs on top there's nothing to slide over.
++  if (!list_ || !list_->parent() || !list_->parent()->Contains(this)) {
++    return false;
++  }
++  BrowserView* const window = BrowserView::GetBrowserViewForBrowser(browser_);
++  auto* const sidebar =
++      window ? views::AsViewClass<VerticalTabStripRegionView>(
++                   window->tab_strip_view())
++             : nullptr;
++  if (!sidebar) {
++    return false;
++  }
++  sidebar->ToggleBrowLibrary(page);
++  return true;
++}
++
+ void DownloadsCornerButton::PaintButtonContents(gfx::Canvas* canvas) {
+   if (!downloading_ && !preview_.isNull()) {
+     PaintPreview(canvas);
+     return;
+   }
+   if (!downloading_) {
+-    views::ImageButton::PaintButtonContents(canvas);
++    PaintBox(canvas);
+     return;
+   }
+   // While downloading the box shrinks so it sits well inside the ring with
+@@ -663,7 +697,7 @@ void DownloadsCornerButton::PaintButtonC
+     canvas->sk_canvas()->scale(scale, scale);
+     canvas->Translate(gfx::Vector2d(-bounds.CenterPoint().x(),
+                                     -bounds.CenterPoint().y()));
+-    views::ImageButton::PaintButtonContents(canvas);
++    PaintBox(canvas);
+   }
+   // A thin ring hugging the box, filled clockwise from the top in the
+   // system accent colour, like a download in Finder or Safari. (The symbol
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_icons.cc
+@@ -0,0 +1,176 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/library_icons.h"
++
++#include <cmath>
++#include <numbers>
++
++#include "base/memory/raw_ptr.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_flags.h"
++#include "third_party/skia/include/core/SkMatrix.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/scoped_canvas.h"
++
++namespace brow {
++
++namespace {
++
++// The icons are drawn in a box of 24 x 24.
++constexpr float kBox = 24;
++constexpr float kLine = 1.7f;
++
++SkPath Card(float x, float y, float w, float h, float radius) {
++  return SkPath::RRect(
++      SkRRect::MakeRectXY(SkRect::MakeXYWH(x, y, w, h), radius, radius));
++}
++
++SkPath Turned(const SkPath& path, float degrees, float x, float y) {
++  return path.makeTransform(SkMatrix::RotateDeg(degrees, {x, y}));
++}
++
++class Pen {
++ public:
++  Pen(cc::PaintCanvas* canvas, SkColor line, std::optional<SkColor> fill)
++      : canvas_(canvas), fill_colour_(fill) {
++    line_.setAntiAlias(true);
++    line_.setStyle(cc::PaintFlags::kStroke_Style);
++    line_.setStrokeWidth(kLine);
++    line_.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    line_.setStrokeJoin(cc::PaintFlags::kRound_Join);
++    line_.setColor(line);
++    solid_.setAntiAlias(true);
++    solid_.setColor(line);
++  }
++
++  // An outline, filled when the icon is.
++  void Shape(const SkPath& path) {
++    if (fill_colour_) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(*fill_colour_);
++      canvas_->drawPath(path, flags);
++    }
++    canvas_->drawPath(path, line_);
++  }
++  void Stroke(const SkPath& path) { canvas_->drawPath(path, line_); }
++  void Solid(const SkPath& path) { canvas_->drawPath(path, solid_); }
++
++ private:
++  raw_ptr<cc::PaintCanvas> canvas_;
++  std::optional<SkColor> fill_colour_;
++  cc::PaintFlags line_;
++  cc::PaintFlags solid_;
++};
++
++// `back` peeks out from behind `front`, with a hairline of space between.
++void TwoCards(cc::PaintCanvas* canvas,
++              Pen& pen,
++              const SkPath& back,
++              const SkPath& front) {
++  canvas->save();
++  canvas->clipPath(front, SkClipOp::kDifference, true);
++  pen.Shape(back);
++  canvas->restore();
++  pen.Shape(front);
++}
++
++}  // namespace
++
++void PaintLibraryIcon(gfx::Canvas* canvas,
++                      LibraryPage page,
++                      const gfx::PointF& centre,
++                      float size,
++                      SkColor line,
++                      std::optional<SkColor> fill,
++                      double motion) {
++  gfx::ScopedCanvas scoped(canvas);
++  cc::PaintCanvas* const sk = canvas->sk_canvas();
++  sk->translate(centre.x() - size / 2, centre.y() - size / 2);
++  sk->scale(size / kBox, size / kBox);
++  Pen pen(sk, line, fill);
++  // Out and back.
++  const float out =
++      static_cast<float>(std::sin(std::numbers::pi * motion) *
++                         (1 - 0.25 * motion));
++
++  switch (page) {
++    case LibraryPage::kArchive: {
++      pen.Shape(SkPathBuilder()
++                    .moveTo(4.8f, 9.8f)
++                    .lineTo(4.8f, 17.6f)
++                    .quadTo(4.8f, 20.4f, 7.6f, 20.4f)
++                    .lineTo(16.4f, 20.4f)
++                    .quadTo(19.2f, 20.4f, 19.2f, 17.6f)
++                    .lineTo(19.2f, 9.8f)
++                    .close()
++                    .detach());
++      pen.Stroke(SkPathBuilder()
++                     .moveTo(9.7f, 13.6f)
++                     .lineTo(14.3f, 13.6f)
++                     .detach());
++      const SkPath lid = Turned(Card(3, 4.8f, 18, 5, 1.6f), -11 * out, 3, 9.8f);
++      pen.Shape(lid.makeTransform(SkMatrix::Translate(0, -2.2f * out)));
++      break;
++    }
++    case LibraryPage::kDownloads: {
++      const SkPath disc = SkPath::Circle(12, 12, 8.8f);
++      pen.Shape(disc);
++      // The arrow leaves at the bottom and comes back in from the top.
++      const float eased = static_cast<float>(motion * motion * (3 - 2 * motion));
++      const float drop = eased < 0.5f ? eased * 28 : (eased - 1) * 28;
++      sk->save();
++      sk->clipPath(SkPath::Circle(12, 12, 7.6f), SkClipOp::kIntersect, true);
++      sk->translate(0, drop);
++      pen.Stroke(SkPathBuilder()
++                     .moveTo(12, 8)
++                     .lineTo(12, 15.8f)
++                     .moveTo(8.8f, 12.7f)
++                     .lineTo(12, 15.8f)
++                     .lineTo(15.2f, 12.7f)
++                     .detach());
++      sk->restore();
++      break;
++    }
++    case LibraryPage::kSpaces: {
++      const SkPath back =
++          Turned(Card(4, 3.6f, 10, 14.4f, 2.4f), -15 - 11 * out, 9, 18);
++      const SkPath front =
++          Turned(Card(9.4f, 6, 10.6f, 14.6f, 2.4f), 7 * out, 14.7f, 20.6f);
++      TwoCards(sk, pen, back, front);
++      break;
++    }
++    case LibraryPage::kMedia: {
++      const float tilt = 4 * out;
++      const SkPath back =
++          Turned(Card(3, 4.4f, 14.4f, 11, 2.3f), -9 - 9 * out, 10, 15);
++      const SkPath frame = Card(6.4f, 8.2f, 15.2f, 11.8f, 2.3f);
++      const SkPath front = Turned(frame, tilt, 14, 20);
++      TwoCards(sk, pen, back, front);
++      // The hills and the sun.
++      sk->save();
++      sk->clipPath(front, SkClipOp::kIntersect, true);
++      pen.Solid(Turned(SkPathBuilder()
++                           .moveTo(6, 20.4f)
++                           .lineTo(6, 18.2f)
++                           .lineTo(9.7f, 15.6f)
++                           .lineTo(12.6f, 17.6f)
++                           .lineTo(16.6f, 13.6f)
++                           .lineTo(22, 18.2f)
++                           .lineTo(22, 20.4f)
++                           .close()
++                           .detach(),
++                       tilt, 14, 20));
++      pen.Solid(Turned(SkPath::Circle(10.8f, 12.1f, 1.5f), tilt, 14, 20));
++      sk->restore();
++      break;
++    }
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_icons.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_ICONS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_ICONS_H_
++
++#include <optional>
++
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/geometry/point_f.h"
++
++namespace gfx {
++class Canvas;
++}  // namespace gfx
++
++namespace brow {
++
++// The Library's pages, in the order of its rail.
++enum class LibraryPage { kMedia, kDownloads, kSpaces, kArchive };
++
++// brow: the Library's own icons: rounded outlines that can be filled, each
++// with a small move of its own (the box's lid lifts, the cards fan out, the
++// arrow drops through). `motion` runs from 0 to 1 and is at rest at both ends.
++void PaintLibraryIcon(gfx::Canvas* canvas,
++                      LibraryPage page,
++                      const gfx::PointF& centre,
++                      float size,
++                      SkColor line,
++                      std::optional<SkColor> fill,
++                      double motion);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_ICONS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_view.h
+@@ -0,0 +1,172 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_VIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_VIEW_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/views/brow/library_icons.h"
++#include "components/download/content/public/all_download_item_notifier.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace history {
++class QueryResults;
++}  // namespace history
++
++namespace views {
++class BoxLayoutView;
++class ScrollView;
++class Textfield;
++}  // namespace views
++
++namespace brow {
++
++class LibraryRailButton;
++class LibrarySpaces;
++class LibraryRow;
++
++// brow: the Library, Arc's: it slides in from the window's edge over the
++// sidebar and pushes the page aside. A rail of pages on the left, the chosen
++// page beside it. The sidebar (VerticalTabStripRegionView) owns and places
++// it, by progress().
++class LibraryView : public views::View,
++                    public views::AnimationDelegateViews,
++                    public views::TextfieldController,
++                    public download::AllDownloadItemNotifier::Observer {
++  METADATA_HEADER(LibraryView, views::View)
++
++ public:
++  // `on_moved` runs for every step of the way in and out, `on_closed` once
++  // it's out of sight (and may delete this).
++  LibraryView(BrowserWindowInterface* browser,
++              base::RepeatingClosure on_moved,
++              base::RepeatingClosure on_closed);
++  LibraryView(const LibraryView&) = delete;
++  LibraryView& operator=(const LibraryView&) = delete;
++  ~LibraryView() override;
++
++  // The page it was last on, in any window.
++  static LibraryPage LastPage();
++
++  void Open(LibraryPage page);
++  void Close(bool animate);
++  bool open() const { return target_ == 1; }
++  // 0 out of sight, 1 all the way in.
++  double progress() const { return position_; }
++  bool moving() const {
++    return position_ != target_ || width_ != width_target_;
++  }
++  // How wide it wants to be over a sidebar this wide.
++  int GetPanelWidth(int sidebar_width) const;
++  // Whether the window can be dragged by this point.
++  bool IsCaption(const gfx::Point& point) const;
++
++  // views::View:
++  void Layout(PassKey) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++  void OnThemeChanged() override;
++  bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++
++  // views::AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override;
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& key_event) override;
++
++  // download::AllDownloadItemNotifier::Observer:
++  void OnManagerGoingDown(content::DownloadManager* manager) override;
++  void OnDownloadCreated(content::DownloadManager* manager,
++                         download::DownloadItem* item) override;
++  void OnDownloadUpdated(content::DownloadManager* manager,
++                         download::DownloadItem* item) override;
++  void OnDownloadRemoved(content::DownloadManager* manager,
++                         download::DownloadItem* item) override;
++
++ private:
++  void MoveTo(double target);
++  // How wide the page on show wants the Library.
++  void AimWidth();
++  void StartMoving();
++  void Arrive();
++  void ShowPage(LibraryPage page);
++  // Fills the list for the page and the search text.
++  void Rebuild();
++  void RebuildSoon();
++  void AddDownloads(const std::u16string& query);
++  void AddMedia(const std::u16string& query);
++  // The downloads to list, newest first.
++  std::vector<download::DownloadItem*> FindDownloads(
++      const std::u16string& query,
++      bool only_media);
++  void AddArchive(const std::u16string& query);
++  void OnHistory(history::QueryResults results);
++  void AddHeader(const std::u16string& text);
++  LibraryRow* AddPageRow(const GURL& url,
++                         const std::u16string& title,
++                         base::Time time,
++                         base::RepeatingClosure open);
++  void ShowEmpty(const std::u16string& title, const std::u16string& text);
++  void OpenPage(const GURL& url);
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  base::RepeatingClosure on_moved_;
++  base::RepeatingClosure on_closed_;
++
++  LibraryPage page_ = LibraryPage::kDownloads;
++  std::vector<raw_ptr<LibraryRailButton>> rail_;
++  raw_ptr<views::View> back_ = nullptr;
++  // The page beside the rail. Its own layer: it fades in on the way.
++  raw_ptr<views::View> body_ = nullptr;
++  raw_ptr<views::View> field_box_ = nullptr;
++  raw_ptr<views::Textfield> search_ = nullptr;
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
++  raw_ptr<views::BoxLayoutView> list_ = nullptr;
++  raw_ptr<views::View> empty_ = nullptr;
++  raw_ptr<views::View> footer_ = nullptr;
++  raw_ptr<LibrarySpaces> spaces_ = nullptr;
++  std::vector<raw_ptr<LibraryRow>> download_rows_;
++  std::vector<GURL> shown_urls_;
++
++  // The spring it moves on.
++  double position_ = 0;
++  double speed_ = 0;
++  double target_ = 0;
++  // The panel's width, which moves on one too.
++  double width_ = 0;
++  double width_speed_ = 0;
++  double width_target_ = 0;
++  base::TimeTicks last_step_;
++  gfx::LinearAnimation ticker_{this};
++
++  base::OneShotTimer rebuild_timer_;
++  base::CancelableTaskTracker favicon_tracker_;
++  base::CancelableTaskTracker history_tracker_;
++  std::unique_ptr<download::AllDownloadItemNotifier> download_notifier_;
++  base::WeakPtrFactory<LibraryView> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_VIEW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -0,0 +1,1529 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/library_view.h"
++
++#import <AppKit/AppKit.h>
++#import <QuickLookThumbnailing/QuickLookThumbnailing.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/i18n/case_conversion.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/download/drag_download_item.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
++#include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_nav_icons.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/views/brow/archive_panel.h"
++#include "chrome/browser/ui/views/brow/library_spaces.h"
++#include "chrome/browser/ui/views/brow/tab_archive.h"
++#include "components/download/public/common/download_item.h"
++#include "components/favicon/core/favicon_service.h"
++#include "components/history/core/browser/history_service.h"
++#include "components/history/core/browser/history_types.h"
++#include "components/keyed_service/core/service_access_type.h"
++#include "components/prefs/pref_service.h"
++#include "components/url_formatter/elide_url.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/download_manager.h"
++#include "ui/base/accelerators/accelerator.h"
++#include "ui/base/l10n/time_format.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/events/event.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/border.h"
++#include "ui/views/context_menu_controller.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/box_layout_view.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++// Sizes in points, from Arc's Library.
++constexpr int kRailWidth = 104;
++constexpr int kBodyWidth = 290;
++constexpr int kTileWidth = 90;
++constexpr int kTileHeight = 76;
++constexpr int kTilePitch = 95;
++constexpr int kRailIconSize = 24;
++constexpr int kBodyInset = 8;
++constexpr int kFieldTop = 10;
++constexpr int kFieldHeight = 36;
++constexpr int kFieldRadius = 10;
++constexpr int kListTop = 57;
++constexpr int kRowHeight = 56;
++constexpr int kPictureSize = 24;
++constexpr int kFaviconSize = 18;
++constexpr int kCardRadius = 10;
++constexpr int kFooterHeight = 48;
++constexpr int kTilesPerRow = 2;
++constexpr int kTileGap = 8;
++constexpr int kPictureHeight = 100;
++constexpr size_t kMaxDownloads = 200;
++constexpr int kMaxArchived = 100;
++
++// Arc's opening, measured on a 120 Hz recording: a spring without a bounce,
++// 80% of the way in a tenth of a second and settled after a third.
++constexpr double kSpring = 22;
++// A slow frame counts as this at most, so it doesn't jump.
++constexpr double kLongestStep = 1.0 / 40;
++
++LibraryPage g_last_page = LibraryPage::kDownloads;
++
++struct RailItem {
++  LibraryPage page;
++  const char16_t* name;
++};
++constexpr std::array<RailItem, 4> kRail = {{
++    {LibraryPage::kMedia, u"Media"},
++    {LibraryPage::kDownloads, u"Downloads"},
++    {LibraryPage::kSpaces, u"Spaces"},
++    {LibraryPage::kArchive, u"Archived Tabs"},
++}};
++
++SkColor TextColour(const views::View* view, U8CPU alpha) {
++  return SkColorSetA(
++      view->GetColorProvider()->GetColor(ui::kColorLabelForeground), alpha);
++}
++
++content::DownloadManager* GetManager(BrowserWindowInterface* browser) {
++  Profile* profile = browser ? browser->GetProfile() : nullptr;
++  return profile ? profile->GetDownloadManager() : nullptr;
++}
++
++std::u16string HostOf(const GURL& url) {
++  std::string_view host = url.host();
++  if (base::StartsWith(host, "www.")) {
++    host.remove_prefix(4);
++  }
++  return base::UTF8ToUTF16(host);
++}
++
++bool Matches(const std::u16string& text, const std::u16string& query) {
++  return text.find(query) != std::u16string::npos;
++}
++
++// The heading a time falls under.
++std::u16string AgeOf(base::Time time) {
++  const int days =
++      (base::Time::Now().LocalMidnight() - time.LocalMidnight() +
++       base::Hours(2))
++          .InDays();
++  if (days <= 0) {
++    return u"Today";
++  }
++  if (days == 1) {
++    return u"Yesterday";
++  }
++  const auto ago = [](int count, const char16_t* unit) {
++    return base::StrCat({base::NumberToString16(count), u" ", unit,
++                         count == 1 ? u" ago" : u"s ago"});
++  };
++  if (days < 7) {
++    return ago(days, u"day");
++  }
++  if (days < 30) {
++    return ago(days / 7, u"week");
++  }
++  if (days < 365) {
++    return ago(days / 30, u"month");
++  }
++  return ago(days / 365, u"year");
++}
++
++UTType* TypeOf(const base::FilePath& path) {
++  NSString* extension = base::SysUTF8ToNSString(path.value()).pathExtension;
++  return extension.length ? [UTType typeWithFilenameExtension:extension] : nil;
++}
++
++// "Image", "PDF"...: what a file is, in a word.
++std::u16string KindOf(const base::FilePath& path) {
++  UTType* type = TypeOf(path);
++  if ([type conformsToType:UTTypeImage]) {
++    return u"Image";
++  }
++  if ([type conformsToType:UTTypePDF]) {
++    return u"PDF";
++  }
++  if ([type conformsToType:UTTypeAudio]) {
++    return u"Audio";
++  }
++  if ([type conformsToType:UTTypeAudiovisualContent]) {
++    return u"Video";
++  }
++  if ([type conformsToType:UTTypeArchive] ||
++      [type conformsToType:UTTypeDiskImage] ||
++      path.MatchesFinalExtension(".pkg")) {
++    return u"Archive";
++  }
++  return u"Download";
++}
++
++// The file's Finder icon: of the file itself when it exists, else of its type.
++gfx::Image FinderIcon(const base::FilePath& path) {
++  NSString* ns_path = base::SysUTF8ToNSString(path.value());
++  NSImage* icon =
++      [NSFileManager.defaultManager fileExistsAtPath:ns_path]
++          ? [NSWorkspace.sharedWorkspace iconForFile:ns_path]
++          : [NSWorkspace.sharedWorkspace
++                iconForContentType:TypeOf(path) ?: UTTypeData];
++  if (!icon) {
++    return gfx::Image();
++  }
++  icon = [icon copy];
++  icon.size = NSMakeSize(kPictureSize, kPictureSize);
++  return gfx::Image(icon);
++}
++
++// `picture` cut to fill a media tile.
++gfx::Image Filling(NSImage* picture, const NSSize& tile) {
++  return gfx::Image([NSImage
++       imageWithSize:tile
++             flipped:NO
++      drawingHandler:^BOOL(NSRect rect) {
++        const NSSize size = picture.size;
++        const CGFloat scale =
++            std::max(tile.width / size.width, tile.height / size.height);
++        const NSSize drawn =
++            NSMakeSize(size.width * scale, size.height * scale);
++        [picture drawInRect:NSMakeRect((tile.width - drawn.width) / 2,
++                                       (tile.height - drawn.height) / 2,
++                                       drawn.width, drawn.height)];
++        return YES;
++      }]);
++}
++
++bool IsMedia(download::DownloadItem* item) {
++  const std::u16string kind = KindOf(item->GetTargetFilePath());
++  return item->GetState() == download::DownloadItem::COMPLETE &&
++         !item->GetFileExternallyRemoved() &&
++         (kind == u"Image" || kind == u"Video");
++}
++
++// `picture` whole, in its own shape, centred in a square with soft corners.
++gfx::Image Framed(NSImage* picture) {
++  const CGFloat side = kPictureSize;
++  return gfx::Image([NSImage
++       imageWithSize:NSMakeSize(side, side)
++             flipped:NO
++      drawingHandler:^BOOL(NSRect rect) {
++        const NSSize size = picture.size;
++        const CGFloat scale = std::min(side / size.width, side / size.height);
++        const NSSize drawn =
++            NSMakeSize(size.width * scale, size.height * scale);
++        const NSRect frame =
++            NSMakeRect((side - drawn.width) / 2, (side - drawn.height) / 2,
++                       drawn.width, drawn.height);
++        [[NSBezierPath bezierPathWithRoundedRect:frame xRadius:2 yRadius:2]
++            addClip];
++        [picture drawInRect:frame];
++        return YES;
++      }]);
++}
++
++std::u16string StatusOf(download::DownloadItem* item) {
++  switch (item->GetState()) {
++    case download::DownloadItem::IN_PROGRESS: {
++      if (item->IsPaused()) {
++        return u"Paused";
++      }
++      const int percent = item->PercentComplete();
++      std::u16string text =
++          percent < 0 ? std::u16string(u"Downloading\u2026")
++                      : base::StrCat({base::NumberToString16(percent), u"%"});
++      base::TimeDelta remaining;
++      if (item->TimeRemaining(&remaining)) {
++        text += u" \u00b7 " +
++                ui::TimeFormat::Simple(ui::TimeFormat::FORMAT_REMAINING,
++                                       ui::TimeFormat::LENGTH_SHORT, remaining);
++      }
++      return text;
++    }
++    case download::DownloadItem::CANCELLED:
++      return u"Cancelled";
++    case download::DownloadItem::INTERRUPTED:
++      return u"Failed";
++    default:
++      break;
++  }
++  if (item->GetFileExternallyRemoved()) {
++    return u"Moved or deleted";
++  }
++  const std::u16string kind = KindOf(item->GetTargetFilePath());
++  std::u16string site = HostOf(item->GetTabUrl());
++  if (site.empty()) {
++    site = HostOf(item->GetURL());
++  }
++  return site.empty() ? kind : base::StrCat({kind, u" from ", site});
++}
++
++}  // namespace
++
++// One page's tile on the rail.
++class LibraryRailButton : public views::Button {
++  METADATA_HEADER(LibraryRailButton, views::Button)
++
++ public:
++  LibraryRailButton(LibraryPage page,
++                    const std::u16string& name,
++                    PressedCallback callback)
++      : views::Button(std::move(callback)),
++        page_(page),
++        name_(name) {
++    GetViewAccessibility().SetName(name);
++    motion_.SetDuration(base::Milliseconds(480));
++  }
++
++  LibraryPage page() const { return page_; }
++
++  void SetChosen(bool chosen, bool animate) {
++    if (chosen == chosen_) {
++      return;
++    }
++    chosen_ = chosen;
++    chosen_fade_.SetOn(chosen, animate);
++    if (chosen && animate && !gfx::Animation::PrefersReducedMotion()) {
++      motion_.Start();
++    }
++    SchedulePaint();
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    hover_fade_.SetOn(
++        GetState() == STATE_HOVERED || GetState() == STATE_PRESSED, true);
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const double chosen = chosen_fade_.value();
++    const double hover = hover_fade_.value() * (1 - chosen);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(
++        TextColour(this, static_cast<U8CPU>(0x1C * chosen + 0x0E * hover)));
++    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), kCardRadius, flags);
++
++    const SkColor colour =
++        TextColour(this, static_cast<U8CPU>(0xA0 + 0x5F * chosen));
++    std::optional<SkColor> fill;
++    if (chosen > 0) {
++      // The inside of the chosen icon stands out against its lines.
++      const bool light_lines = !color_utils::IsDark(colour);
++      fill = SkColorSetA(light_lines ? SK_ColorBLACK : SK_ColorWHITE,
++                         static_cast<U8CPU>((light_lines ? 0x90 : 0xE0) *
++                                            chosen));
++    }
++    PaintLibraryIcon(canvas, page_, gfx::PointF(width() / 2.0f, 29),
++                     kRailIconSize, colour, fill,
++                     motion_.is_animating() ? motion_.GetCurrentValue() : 0);
++    canvas->DrawStringRectWithFlags(
++        name_, font_, colour, gfx::Rect(0, 49, width(), 16),
++        gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_ELLIPSIS);
++  }
++
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    views::Button::AnimationProgressed(animation);
++    SchedulePaint();
++  }
++  void AnimationEnded(const gfx::Animation* animation) override {
++    views::Button::AnimationEnded(animation);
++    SchedulePaint();
++  }
++
++ private:
++  const LibraryPage page_;
++  const std::u16string name_;
++  const gfx::FontList font_ = gfx::FontList().Derive(
++      -2, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
++  bool chosen_ = false;
++  views::BrowFade chosen_fade_{this, base::Milliseconds(160)};
++  views::BrowFade hover_fade_{this, base::Milliseconds(120)};
++  gfx::LinearAnimation motion_{this};
++};
++
++BEGIN_METADATA(LibraryRailButton)
++END_METADATA
++
++// A file or a web page: picture, name and a line about it.
++class LibraryRow : public views::Button,
++                   public views::ContextMenuController,
++                   public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(LibraryRow, views::Button)
++
++ public:
++  LibraryRow(PressedCallback callback, int picture_size)
++      : views::Button(std::move(callback)) {
++    const int side = kPictureSize;
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal,
++        gfx::Insets::TLBR(0, 11, 0, 6), 8));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetPreferredSize(gfx::Size(0, kRowHeight));
++
++    picture_ = AddChildView(std::make_unique<views::ImageView>());
++    picture_->SetImageSize(gfx::Size(picture_size, picture_size));
++    picture_->SetPreferredSize(gfx::Size(side, side));
++    picture_->SetCanProcessEventsWithinSubtree(false);
++
++    auto* texts = AddChildView(std::make_unique<views::BoxLayoutView>());
++    texts->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    texts->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kStretch);
++    texts->SetCanProcessEventsWithinSubtree(false);
++    layout->SetFlexForView(texts, 1);
++    title_ = texts->AddChildView(std::make_unique<views::Label>());
++    title_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    title_->SetElideBehavior(gfx::ELIDE_TAIL);
++    title_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
++    detail_ = texts->AddChildView(std::make_unique<views::Label>());
++    detail_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    detail_->SetElideBehavior(gfx::ELIDE_TAIL);
++    detail_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    detail_->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++    SetNotifyEnterExitOnChild(true);
++  }
++
++  void SetTexts(const std::u16string& title, const std::u16string& detail) {
++    title_->SetText(title);
++    detail_->SetText(detail);
++    GetViewAccessibility().SetName(base::StrCat({title, u", ", detail}));
++  }
++  void SetPicture(const ui::ImageModel& image) { picture_->SetImage(image); }
++
++  // Runs the first time the row scrolls into sight.
++  void SetWhenSeen(base::OnceClosure when_seen) {
++    when_seen_ = std::move(when_seen);
++  }
++  // A small button at the end, shown while the pointer is on the row.
++  void SetAction(const gfx::VectorIcon& icon,
++                 const std::u16string& name,
++                 PressedCallback callback) {
++    action_ = AddChildView(
++        std::make_unique<views::ImageButton>(std::move(callback)));
++    views::ConfigureVectorImageButton(action_);
++    views::SetImageFromVectorIconWithColor(
++        action_, icon, 18,
++        views::IconColors(ui::kColorIcon, ui::kColorIconDisabled));
++    action_->SetPreferredSize(gfx::Size(28, 28));
++    action_->GetViewAccessibility().SetName(name);
++    action_->SetTooltipText(name);
++    views::EnableBrowPressHighlight(action_);
++    action_->SetVisible(false);
++  }
++  // The right-click menu.
++  void AddMenuItem(const std::u16string& name, base::RepeatingClosure run) {
++    menu_items_.emplace_back(name, std::move(run));
++    set_context_menu_controller(this);
++  }
++  void SetDrag(base::RepeatingClosure drag) { drag_ = std::move(drag); }
++  bool dragging() const { return dragging_; }
++
++  // views::Button:
++  bool GetNeedsNotificationWhenVisibleBoundsChange() const override {
++    return true;
++  }
++  void OnVisibleBoundsChanged() override {
++    if (when_seen_ && !GetVisibleBounds().IsEmpty()) {
++      // Posted: it may change what's in the row, which is being laid out.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&LibraryRow::Seen,
++                                    weak_factory_.GetWeakPtr()));
++    }
++  }
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    if (action_) {
++      action_->SetVisible(GetState() == STATE_HOVERED ||
++                          GetState() == STATE_PRESSED);
++    }
++    SchedulePaint();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (GetState() != STATE_HOVERED && GetState() != STATE_PRESSED) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(TextColour(this, GetState() == STATE_PRESSED ? 0x24 : 0x14));
++    gfx::Rect card = GetLocalBounds();
++    card.Inset(gfx::Insets::VH(3, 0));
++    canvas->DrawRoundRect(card, kCardRadius, flags);
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    press_point_ = event.location();
++    dragging_ = false;
++    return views::Button::OnMousePressed(event);
++  }
++  bool OnMouseDragged(const ui::MouseEvent& event) override {
++    if (drag_ && !dragging_ && event.IsOnlyLeftMouseButton() &&
++        ExceededDragThreshold(event.location() - press_point_)) {
++      dragging_ = true;
++      SetState(STATE_NORMAL);
++      drag_.Run();
++      return true;
++    }
++    return views::Button::OnMouseDragged(event);
++  }
++
++  // views::ContextMenuController:
++  void ShowContextMenuForViewImpl(
++      views::View* source,
++      const gfx::Point& point,
++      ui::mojom::MenuSourceType source_type) override {
++    menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++    for (size_t i = 0; i < menu_items_.size(); ++i) {
++      menu_model_->AddItem(static_cast<int>(i), menu_items_[i].first);
++    }
++    menu_runner_ = std::make_unique<views::MenuRunner>(
++        menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++    menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
++                            views::MenuAnchorPosition::kTopLeft, source_type);
++  }
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override {
++    // Posted: it may take this row away, menu and all.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, menu_items_[command_id].second);
++  }
++
++ protected:
++  // For a row that draws itself.
++  void HideParts() {
++    for (views::View* child : children()) {
++      child->SetVisible(false);
++    }
++    action_ = nullptr;
++  }
++
++ private:
++  void Seen() {
++    if (when_seen_) {
++      std::move(when_seen_).Run();
++    }
++  }
++
++  raw_ptr<views::ImageView> picture_;
++  raw_ptr<views::Label> title_;
++  raw_ptr<views::Label> detail_;
++  raw_ptr<views::ImageButton> action_ = nullptr;
++  base::OnceClosure when_seen_;
++  base::RepeatingClosure drag_;
++  gfx::Point press_point_;
++  bool dragging_ = false;
++  std::vector<std::pair<std::u16string, base::RepeatingClosure>> menu_items_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++  base::WeakPtrFactory<LibraryRow> weak_factory_{this};
++};
++
++BEGIN_METADATA(LibraryRow)
++END_METADATA
++
++namespace {
++
++// A downloaded file's row.
++class DownloadRow : public LibraryRow {
++  METADATA_HEADER(DownloadRow, LibraryRow)
++
++ public:
++  DownloadRow(BrowserWindowInterface* browser, download::DownloadItem* item)
++      : LibraryRow(base::BindRepeating(&DownloadRow::Open,
++                                       base::Unretained(this)),
++                   kPictureSize),
++        browser_(browser),
++        guid_(item->GetGuid()) {
++    SetAction(vector_icons::kFolderChromeRefreshOldIcon, u"Show in Finder",
++              base::BindRepeating(&DownloadRow::ShowInFinder,
++                                  base::Unretained(this)));
++    // The menu runs its items later, when the row may be gone.
++    base::WeakPtr<DownloadRow> weak = weak_factory_.GetWeakPtr();
++    AddMenuItem(u"Open", base::BindRepeating(&DownloadRow::Open, weak));
++    AddMenuItem(u"Show in Finder",
++                base::BindRepeating(&DownloadRow::ShowInFinder, weak));
++    AddMenuItem(u"Remove from Library",
++                base::BindRepeating(&DownloadRow::Forget, weak));
++    SetDrag(
++        base::BindRepeating(&DownloadRow::DragOut, base::Unretained(this)));
++    SetWhenSeen(
++        base::BindOnce(&DownloadRow::LoadPicture, base::Unretained(this)));
++    Update();
++  }
++
++  const std::string& guid() const { return guid_; }
++  // Whether the picture shows what's in the file (not just its icon).
++  bool has_preview() const { return has_preview_; }
++
++  void Update() {
++    download::DownloadItem* item = GetItem();
++    if (!item) {
++      return;
++    }
++    SetTexts(item->GetFileNameToReportUser().LossyDisplayName(),
++             StatusOf(item));
++    const bool done = item->GetState() == download::DownloadItem::COMPLETE;
++    if (seen_ && done && !was_done_) {
++      LoadPicture();  // It has something to show now.
++    }
++    was_done_ = done;
++  }
++
++ protected:
++  // The picture to show, given Quick Look's.
++  virtual gfx::Image Fit(NSImage* picture) { return Framed(picture); }
++  virtual gfx::Size PictureSize() const {
++    return gfx::Size(kPictureSize, kPictureSize);
++  }
++  virtual void PictureChanged() {
++    SetPicture(ui::ImageModel::FromImage(image_));
++  }
++  const gfx::Image& image() const { return image_; }
++
++  download::DownloadItem* GetItem() {
++    content::DownloadManager* manager = GetManager(browser_);
++    return manager ? manager->GetDownloadByGuid(guid_) : nullptr;
++  }
++
++ private:
++  void LoadPicture() {
++    seen_ = true;
++    download::DownloadItem* item = GetItem();
++    if (!item) {
++      return;
++    }
++    const base::FilePath path = item->GetTargetFilePath();
++    image_ = FinderIcon(path);
++    if (!image_.IsEmpty()) {
++      PictureChanged();
++    }
++    if (item->GetState() != download::DownloadItem::COMPLETE ||
++        item->GetFileExternallyRemoved()) {
++      return;
++    }
++    // What's in the file, as in Finder. Quick Look makes it, on this Mac and
++    // off the main thread.
++    QLThumbnailGenerationRequest* request =
++        [[QLThumbnailGenerationRequest alloc]
++              initWithFileAtURL:[NSURL fileURLWithPath:base::SysUTF8ToNSString(
++                                                           path.value())]
++                           size:PictureSize().ToCGSize()
++                          scale:2.0
++            representationTypes:
++                QLThumbnailGenerationRequestRepresentationTypeAll];
++    base::WeakPtr<DownloadRow> weak = weak_factory_.GetWeakPtr();
++    [QLThumbnailGenerator.sharedGenerator
++        generateBestRepresentationForRequest:request
++                           completionHandler:^(
++                               QLThumbnailRepresentation* thumbnail,
++                               NSError* error) {
++                             NSImage* picture = thumbnail.NSImage;
++                             // An icon (no real preview) keeps Finder's.
++                             if (!picture || picture.size.width <= 0 ||
++                                 picture.size.height <= 0 ||
++                                 thumbnail.type !=
++                                     QLThumbnailRepresentationTypeThumbnail) {
++                               return;
++                             }
++                             dispatch_async(dispatch_get_main_queue(), ^{
++                               if (weak) {
++                                 weak->has_preview_ = true;
++                                 weak->image_ = weak->Fit(picture);
++                                 weak->PictureChanged();
++                               }
++                             });
++                           }];
++  }
++
++  bool HasFile() {
++    download::DownloadItem* item = GetItem();
++    return item && item->GetState() == download::DownloadItem::COMPLETE &&
++           !item->GetFileExternallyRemoved();
++  }
++  void Open() {
++    if (!dragging() && HasFile()) {
++      GetItem()->OpenDownload();
++    }
++  }
++  void ShowInFinder() {
++    if (HasFile()) {
++      GetItem()->ShowDownloadInShell();
++    }
++  }
++  // Takes it off the list; the file stays where it is.
++  void Forget() {
++    if (download::DownloadItem* item = GetItem()) {
++      item->Remove();
++    }
++  }
++  void DragOut() {
++    if (HasFile()) {
++      DragDownloadItem(GetItem(), image_.IsEmpty() ? nullptr : &image_,
++                       GetWidget()->GetNativeView());
++    }
++  }
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  const std::string guid_;
++  bool seen_ = false;
++  bool was_done_ = false;
++  bool has_preview_ = false;
++  gfx::Image image_;
++  base::WeakPtrFactory<DownloadRow> weak_factory_{this};
++};
++
++BEGIN_METADATA(DownloadRow)
++END_METADATA
++
++// A downloaded picture or video on the Media page.
++class MediaTile : public DownloadRow {
++  METADATA_HEADER(MediaTile, DownloadRow)
++
++ public:
++  MediaTile(BrowserWindowInterface* browser, download::DownloadItem* item)
++      : DownloadRow(browser, item),
++        video_(KindOf(item->GetTargetFilePath()) == u"Video") {
++    HideParts();
++    SetPreferredSize(PictureSize());
++    SetTooltipText(item->GetFileNameToReportUser().LossyDisplayName());
++  }
++
++  void OnPaintBackground(gfx::Canvas* canvas) override {}
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const gfx::RectF box(GetLocalBounds());
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(TextColour(this, 0x14));
++    canvas->DrawRoundRect(box, kCardRadius, flags);
++    {
++      gfx::ScopedCanvas scoped(canvas);
++      canvas->ClipPath(SkPath::RRect(gfx::RectFToSkRect(box), kCardRadius,
++                                     kCardRadius),
++                       /*do_anti_alias=*/true);
++      const gfx::ImageSkia picture = image().AsImageSkia();
++      if (has_preview()) {
++        canvas->DrawImageInt(picture, 0, 0, picture.width(), picture.height(),
++                             0, 0, width(), height(), true);
++      } else if (!picture.isNull()) {
++        canvas->DrawImageInt(picture, (width() - picture.width()) / 2,
++                             (height() - picture.height()) / 2);
++      }
++      if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
++        canvas->FillRect(GetLocalBounds(),
++                         SkColorSetA(SK_ColorBLACK,
++                                     GetState() == STATE_PRESSED ? 0x48 : 0x24));
++      }
++    }
++    if (video_) {
++      // A play mark.
++      const gfx::PointF centre = box.CenterPoint();
++      flags.setColor(SkColorSetA(SK_ColorBLACK, 0x80));
++      canvas->DrawCircle(centre, 15, flags);
++      flags.setColor(SK_ColorWHITE);
++      const SkPoint corners[] = {{centre.x() - 4, centre.y() - 6.5f},
++                                 {centre.x() + 7, centre.y()},
++                                 {centre.x() - 4, centre.y() + 6.5f}};
++      canvas->DrawPath(SkPath::Polygon(corners, /*isClosed=*/true), flags);
++    }
++    // A thin edge, so that a picture the colour of the glass has a shape.
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1);
++    flags.setColor(TextColour(this, 0x1C));
++    gfx::RectF edge = box;
++    edge.Inset(0.5f);
++    canvas->DrawRoundRect(edge, kCardRadius - 0.5f, flags);
++  }
++
++ protected:
++  gfx::Image Fit(NSImage* picture) override {
++    return Filling(picture, NSSizeFromCGSize(PictureSize().ToCGSize()));
++  }
++  gfx::Size PictureSize() const override {
++    return gfx::Size((kBodyWidth - 2 * kBodyInset - kTileGap) / kTilesPerRow,
++                     kPictureHeight);
++  }
++  void PictureChanged() override { SchedulePaint(); }
++
++ private:
++  const bool video_;
++};
++
++BEGIN_METADATA(MediaTile)
++END_METADATA
++
++// The sunk box around the search field.
++class FieldBox : public views::BoxLayoutView {
++  METADATA_HEADER(FieldBox, views::BoxLayoutView)
++
++ public:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(TextColour(this, 0x14));
++    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), kFieldRadius, flags);
++  }
++};
++
++BEGIN_METADATA(FieldBox)
++END_METADATA
++
++// "Nothing here yet": the page's icon and a few words.
++class EmptyPage : public views::BoxLayoutView {
++  METADATA_HEADER(EmptyPage, views::BoxLayoutView)
++
++ public:
++  EmptyPage(LibraryPage page,
++            const std::u16string& title,
++            const std::u16string& text)
++      : page_(page) {
++    SetOrientation(views::BoxLayout::Orientation::kVertical);
++    SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetInsideBorderInsets(gfx::Insets::TLBR(56, 24, 0, 24));
++    SetBetweenChildSpacing(5);
++    auto* heading = AddChildView(std::make_unique<views::Label>(title));
++    heading->SetFontList(gfx::FontList().Derive(1, gfx::Font::NORMAL,
++                                                gfx::Font::Weight::SEMIBOLD));
++    auto* words = AddChildView(std::make_unique<views::Label>(text));
++    words->SetMultiLine(true);
++    words->SetMaximumWidth(kBodyWidth - 70);
++    words->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    words->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    words->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    views::BoxLayoutView::OnPaint(canvas);
++    PaintLibraryIcon(canvas, page_, gfx::PointF(width() / 2.0f, 24), 42,
++                     TextColour(this, 0x70), std::nullopt, 0);
++  }
++
++ private:
++  const LibraryPage page_;
++};
++
++BEGIN_METADATA(EmptyPage)
++END_METADATA
++
++}  // namespace
++
++// static
++LibraryPage LibraryView::LastPage() {
++  return g_last_page;
++}
++
++LibraryView::LibraryView(BrowserWindowInterface* browser,
++                         base::RepeatingClosure on_moved,
++                         base::RepeatingClosure on_closed)
++    : views::AnimationDelegateViews(this),
++      browser_(browser),
++      on_moved_(std::move(on_moved)),
++      on_closed_(std::move(on_closed)) {
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  GetViewAccessibility().SetRole(ax::mojom::Role::kPane);
++  GetViewAccessibility().SetName(u"Library");
++  AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
++  SetFocusBehavior(FocusBehavior::ALWAYS);
++
++  for (const RailItem& item : kRail) {
++    rail_.push_back(AddChildView(std::make_unique<LibraryRailButton>(
++        item.page, item.name,
++        base::BindRepeating(&LibraryView::ShowPage, base::Unretained(this),
++                            item.page))));
++  }
++  auto back = std::make_unique<views::ImageButton>(base::BindRepeating(
++      &LibraryView::Close, base::Unretained(this), /*animate=*/true));
++  views::ConfigureVectorImageButton(back.get());
++  views::SetImageFromVectorIconWithColor(
++      back.get(), NavBackIcon(), 20,
++      views::IconColors(ui::kColorIcon, ui::kColorIconDisabled));
++  back->GetViewAccessibility().SetName(u"Close Library");
++  back->SetTooltipText(u"Close Library");
++  views::EnableBrowPressHighlight(back.get());
++  back_ = AddChildView(std::move(back));
++
++  body_ = AddChildView(std::make_unique<views::View>());
++  body_->SetPaintToLayer();
++  body_->layer()->SetFillsBoundsOpaquely(false);
++
++  auto box = std::make_unique<FieldBox>();
++  box->SetInsideBorderInsets(gfx::Insets::TLBR(0, 12, 0, 8));
++  box->SetBetweenChildSpacing(8);
++  box->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++  auto* glass = box->AddChildView(std::make_unique<views::ImageView>());
++  glass->SetImage(ui::ImageModel::FromVectorIcon(
++      vector_icons::kSearchIcon, ui::kColorLabelForegroundSecondary, 20));
++  search_ = box->AddChildView(std::make_unique<views::Textfield>());
++  box->SetFlexForView(search_, 1);
++  search_->set_controller(this);
++  search_->SetBorder(nullptr);
++  search_->SetBackgroundEnabled(false);
++  search_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
++  field_box_ = body_->AddChildView(std::move(box));
++
++  scroll_ = body_->AddChildView(std::make_unique<views::ScrollView>(
++      views::ScrollView::ScrollWithLayers::kEnabled));
++  scroll_->SetHorizontalScrollBarMode(
++      views::ScrollView::ScrollBarMode::kDisabled);
++  scroll_->SetDrawOverflowIndicator(false);
++  scroll_->SetBackgroundColor(std::nullopt);
++  list_ = scroll_->SetContents(std::make_unique<views::BoxLayoutView>());
++  list_->SetOrientation(views::BoxLayout::Orientation::kVertical);
++  list_->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStretch);
++  list_->SetInsideBorderInsets(
++      gfx::Insets::TLBR(4, kBodyInset, kBodyInset, kBodyInset));
++
++  if (content::DownloadManager* manager = GetManager(browser_)) {
++    download_notifier_ =
++        std::make_unique<download::AllDownloadItemNotifier>(manager, this);
++  }
++}
++
++LibraryView::~LibraryView() {
++  ticker_.Stop();
++  // The rows go before what they look things up with.
++  if (spaces_) {
++    body_->RemoveChildViewT(std::exchange(spaces_, nullptr));
++  }
++  download_rows_.clear();
++}
++
++void LibraryView::Open(LibraryPage page) {
++  ShowPage(page);
++  if (position_ == 0) {
++    // Out of sight: it comes in at its width.
++    width_ = width_target_;
++    width_speed_ = 0;
++  }
++  MoveTo(1);
++}
++
++void LibraryView::Close(bool animate) {
++  if (target_ == 0 && animate) {
++    return;
++  }
++  MoveTo(0);
++  if (!animate) {
++    Arrive();
++  }
++}
++
++int LibraryView::GetPanelWidth(int sidebar_width) const {
++  return std::max(base::ClampRound(width_), sidebar_width + kTileWidth);
++}
++
++bool LibraryView::IsCaption(const gfx::Point& point) const {
++  return point.y() < kFieldTop || (point.x() < kRailWidth && point.y() < 52);
++}
++
++void LibraryView::MoveTo(double target) {
++  if (target == target_) {
++    return;
++  }
++  target_ = target;
++  StartMoving();
++}
++
++void LibraryView::AimWidth() {
++  const int width =
++      kRailWidth + (spaces_ ? spaces_->GetFullWidth() : kBodyWidth);
++  if (width == width_target_) {
++    return;
++  }
++  width_target_ = width;
++  if (position_ == 0) {
++    width_ = width_target_;
++  } else {
++    StartMoving();
++  }
++}
++
++void LibraryView::StartMoving() {
++  if (gfx::Animation::PrefersReducedMotion()) {
++    Arrive();
++    return;
++  }
++  // From where it is, at the speed it has. The clock starts with the first
++  // step, so building the page doesn't eat into the way in.
++  last_step_ = base::TimeTicks();
++  ticker_.SetDuration(base::Seconds(2));
++  ticker_.Start();
++}
++
++void LibraryView::AnimationProgressed(const gfx::Animation* animation) {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  const double step =
++      last_step_.is_null()
++          ? 1.0 / 120
++          : std::min((now - last_step_).InSecondsF(), kLongestStep);
++  last_step_ = now;
++  // A critically damped spring, worked out exactly for the step.
++  const double fall = std::exp(-kSpring * step);
++  const auto spring = [&](double& position, double& speed, double target) {
++    const double from = position - target;
++    const double pull = speed + kSpring * from;
++    position = target + (from + pull * step) * fall;
++    speed = (speed - kSpring * pull * step) * fall;
++  };
++  spring(position_, speed_, target_);
++  spring(width_, width_speed_, width_target_);
++  if (std::abs(position_ - target_) < 0.0015 && std::abs(speed_) < 0.05 &&
++      std::abs(width_ - width_target_) < 0.5 && std::abs(width_speed_) < 10) {
++    Arrive();
++    return;
++  }
++  body_->layer()->SetOpacity(
++      static_cast<float>(std::clamp((position_ - 0.3) / 0.7, 0.0, 1.0)));
++  on_moved_.Run();
++}
++
++void LibraryView::AnimationEnded(const gfx::Animation* animation) {
++  if (moving()) {
++    Arrive();
++  }
++}
++
++void LibraryView::Arrive() {
++  position_ = target_;
++  speed_ = 0;
++  width_ = width_target_;
++  width_speed_ = 0;
++  ticker_.Stop();
++  body_->layer()->SetOpacity(static_cast<float>(position_));
++  on_moved_.Run();
++  if (position_ == 0) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<LibraryView> self) {
++                         // Unless it was opened again in the meantime.
++                         if (self && !self->open()) {
++                           // A copy: it deletes this view.
++                           base::RepeatingClosure closed = self->on_closed_;
++                           closed.Run();
++                         }
++                       },
++                       weak_factory_.GetWeakPtr()));
++  }
++}
++
++void LibraryView::ShowPage(LibraryPage page) {
++  page_ = page;
++  g_last_page = page;
++  for (LibraryRailButton* button : rail_) {
++    button->SetChosen(button->page() == page, /*animate=*/true);
++  }
++  const bool searchable = page != LibraryPage::kSpaces;
++  search_->SetText(u"");
++  const std::u16string hint =
++      page == LibraryPage::kArchive ? u"Search Archived Tabs\u2026"
++      : page == LibraryPage::kMedia ? u"Search Media\u2026"
++                                    : u"Search Downloads\u2026";
++  search_->SetPlaceholderText(hint);
++  search_->GetViewAccessibility().SetName(hint);
++  if (!searchable) {
++    // Hiding a focused field hands the keyboard to the next view in line,
++    // which is in the sidebar underneath.
++    RequestFocus();
++  }
++  field_box_->SetVisible(searchable);
++
++  if (footer_) {
++    body_->RemoveChildViewT(std::exchange(footer_, nullptr));
++  }
++  if (page == LibraryPage::kArchive) {
++    footer_ = body_->AddChildView(
++        CreateArchiveTimingRow(browser_->GetProfile()->GetPrefs()));
++  }
++  if (spaces_ && page != LibraryPage::kSpaces) {
++    body_->RemoveChildViewT(std::exchange(spaces_, nullptr));
++  } else if (!spaces_ && page == LibraryPage::kSpaces) {
++    spaces_ = body_->AddChildView(std::make_unique<LibrarySpaces>(
++        browser_,
++        base::BindRepeating(
++            [](base::WeakPtr<LibraryView> self) {
++              // Not yet while it's being made: AimWidth() below.
++              if (self && self->spaces_) {
++                self->AimWidth();
++              }
++            },
++            weak_factory_.GetWeakPtr()),
++        base::BindRepeating(&LibraryView::Close,
++                            weak_factory_.GetWeakPtr())));
++  }
++  scroll_->SetVisible(!spaces_);
++  AimWidth();
++  if (page == LibraryPage::kDownloads || page == LibraryPage::kMedia) {
++    // Files that were moved or deleted since.
++    if (content::DownloadManager* manager = GetManager(browser_)) {
++      manager->CheckForHistoryFilesRemoval();
++    }
++  }
++  scroll_->ScrollToOffset(gfx::PointF());
++  Rebuild();
++  if (searchable) {
++    search_->RequestFocus();
++  }
++  InvalidateLayout();
++  SchedulePaint();
++}
++
++void LibraryView::RebuildSoon() {
++  rebuild_timer_.Start(
++      FROM_HERE, base::Milliseconds(80),
++      base::BindOnce(&LibraryView::Rebuild, base::Unretained(this)));
++}
++
++void LibraryView::Rebuild() {
++  rebuild_timer_.Stop();
++  favicon_tracker_.TryCancelAll();
++  history_tracker_.TryCancelAll();
++  download_rows_.clear();
++  shown_urls_.clear();
++  empty_ = nullptr;
++  list_->RemoveAllChildViews();
++  const std::u16string query = base::i18n::ToLower(search_->GetText());
++  switch (page_) {
++    case LibraryPage::kDownloads:
++      AddDownloads(query);
++      break;
++    case LibraryPage::kArchive:
++      AddArchive(query);
++      break;
++    case LibraryPage::kMedia:
++      AddMedia(query);
++      break;
++    case LibraryPage::kSpaces:
++      break;
++  }
++  list_->InvalidateLayout();
++  body_->InvalidateLayout();
++  InvalidateLayout();
++}
++
++std::vector<download::DownloadItem*> LibraryView::FindDownloads(
++    const std::u16string& query,
++    bool only_media) {
++  std::vector<download::DownloadItem*> items;
++  if (content::DownloadManager* manager = GetManager(browser_)) {
++    download::SimpleDownloadManager::DownloadVector all;
++    manager->GetAllDownloads(&all);
++    for (download::DownloadItem* item : all) {
++      if (item->IsTemporary() || item->IsTransient() ||
++          item->GetState() == download::DownloadItem::CANCELLED ||
++          item->GetTargetFilePath().empty() ||
++          (only_media && !IsMedia(item))) {
++        continue;
++      }
++      if (!query.empty() &&
++          !Matches(
++              base::i18n::ToLower(base::StrCat(
++                  {item->GetFileNameToReportUser().LossyDisplayName(), u" ",
++                   StatusOf(item)})),
++              query)) {
++        continue;
++      }
++      items.push_back(item);
++    }
++  }
++  std::sort(items.begin(), items.end(), [](auto* a, auto* b) {
++    return a->GetStartTime() > b->GetStartTime();
++  });
++  if (items.size() > kMaxDownloads) {
++    items.resize(kMaxDownloads);
++  }
++  return items;
++}
++
++void LibraryView::AddMedia(const std::u16string& query) {
++  const std::vector<download::DownloadItem*> items =
++      FindDownloads(query, /*only_media=*/true);
++  std::u16string age;
++  views::BoxLayoutView* row = nullptr;
++  size_t in_row = 0;
++  // An empty place keeps a single tile at its width.
++  const auto fill_row = [&] {
++    for (; row && in_row < kTilesPerRow; ++in_row) {
++      row->SetFlexForView(row->AddChildView(std::make_unique<views::View>()),
++                          1);
++    }
++  };
++  for (download::DownloadItem* item : items) {
++    if (std::u16string next = AgeOf(item->GetStartTime()); next != age) {
++      fill_row();
++      row = nullptr;
++      age = std::move(next);
++      AddHeader(age);
++    }
++    if (!row || in_row == kTilesPerRow) {
++      row = list_->AddChildView(std::make_unique<views::BoxLayoutView>());
++      row->SetBetweenChildSpacing(kTileGap);
++      row->SetInsideBorderInsets(gfx::Insets::TLBR(0, 0, kTileGap, 0));
++      in_row = 0;
++    }
++    auto* const tile =
++        row->AddChildView(std::make_unique<MediaTile>(browser_, item));
++    row->SetFlexForView(tile, 1);
++    download_rows_.push_back(tile);
++    ++in_row;
++  }
++  fill_row();
++  if (items.empty()) {
++    ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
++              query.empty() ? u"Pictures and videos you download show up here."
++                            : u"Try another word.");
++  }
++}
++
++void LibraryView::AddDownloads(const std::u16string& query) {
++  const std::vector<download::DownloadItem*> items =
++      FindDownloads(query, /*only_media=*/false);
++  std::u16string age;
++  for (download::DownloadItem* item : items) {
++    if (std::u16string next = AgeOf(item->GetStartTime()); next != age) {
++      age = std::move(next);
++      AddHeader(age);
++    }
++    download_rows_.push_back(
++        list_->AddChildView(std::make_unique<DownloadRow>(browser_, item)));
++  }
++  if (items.empty()) {
++    ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
++              query.empty() ? u"Files you download show up here."
++                            : u"Try another word.");
++  }
++}
++
++void LibraryView::AddArchive(const std::u16string& query) {
++  PrefService* const prefs = browser_->GetProfile()->GetPrefs();
++  std::u16string age;
++  int shown = 0;
++  for (const ArchivedTab& tab : GetArchivedTabs(prefs)) {
++    if (!query.empty() &&
++        !Matches(base::i18n::ToLower(base::StrCat(
++                            {tab.title, u" ", HostOf(tab.url)})),
++                        query)) {
++      continue;
++    }
++    if (++shown > kMaxArchived) {
++      break;
++    }
++    if (std::u16string next = AgeOf(tab.archived_at); next != age) {
++      age = std::move(next);
++      AddHeader(age);
++    }
++    base::WeakPtr<LibraryView> weak = weak_factory_.GetWeakPtr();
++    LibraryRow* const row =
++        AddPageRow(tab.url, tab.title, tab.archived_at,
++                   base::BindRepeating(
++                       [](base::WeakPtr<LibraryView> self, ArchivedTab tab) {
++                         if (self) {
++                           RemoveArchivedTab(
++                               self->browser_->GetProfile()->GetPrefs(), tab);
++                           self->OpenPage(tab.url);
++                         }
++                       },
++                       weak, tab));
++    row->AddMenuItem(u"Remove from Archive",
++                     base::BindRepeating(
++                         [](base::WeakPtr<LibraryView> self, ArchivedTab tab) {
++                           if (self) {
++                             RemoveArchivedTab(
++                                 self->browser_->GetProfile()->GetPrefs(),
++                                 tab);
++                             self->Rebuild();
++                           }
++                         },
++                         weak, tab));
++  }
++  if (!shown) {
++    ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
++              query.empty() ? u"Tabs you close show up here."
++                            : u"Try another word.");
++  }
++  // Browsing history below: the latest pages, or what matches.
++  if (auto* history = HistoryServiceFactory::GetForProfile(
++          browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS)) {
++    history::QueryOptions options;
++    options.max_count = query.empty() ? 30 : 60;
++    options.duplicate_policy = history::QueryOptions::REMOVE_ALL_DUPLICATES;
++    history->QueryHistory(
++        std::u16string(search_->GetText()), options,
++        base::BindOnce(&LibraryView::OnHistory, base::Unretained(this)),
++        &history_tracker_);
++  }
++}
++
++void LibraryView::OnHistory(history::QueryResults results) {
++  bool first = true;
++  for (const history::URLResult& result : results) {
++    const GURL url = result.url();
++    if (std::ranges::contains(shown_urls_, url)) {
++      continue;
++    }
++    if (first) {
++      first = false;
++      if (empty_) {
++        list_->RemoveChildViewT(std::exchange(empty_, nullptr));
++      }
++      AddHeader(u"History");
++    }
++    AddPageRow(url, result.title(), result.visit_time(),
++               base::BindRepeating(&LibraryView::OpenPage,
++                                   weak_factory_.GetWeakPtr(), url));
++  }
++  list_->InvalidateLayout();
++  body_->InvalidateLayout();
++  InvalidateLayout();
++}
++
++void LibraryView::AddHeader(const std::u16string& text) {
++  auto* header = list_->AddChildView(std::make_unique<views::Label>(text));
++  header->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  header->SetFontList(gfx::FontList().Derive(-1, gfx::Font::NORMAL,
++                                             gfx::Font::Weight::SEMIBOLD));
++  header->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++  header->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(8, 6, 4, 6)));
++}
++
++LibraryRow* LibraryView::AddPageRow(const GURL& url,
++                                    const std::u16string& title,
++                                    base::Time time,
++                                    base::RepeatingClosure open) {
++  const std::u16string site = HostOf(url);
++  auto* row =
++      list_->AddChildView(std::make_unique<LibraryRow>(open, kFaviconSize));
++  row->SetPicture(ui::ImageModel::FromVectorIcon(
++      vector_icons::kGlobeIcon, ui::kColorIcon, kFaviconSize));
++  row->SetTexts(
++      title.empty() ? site : title,
++      base::StrCat({site, u" \u00b7 ",
++                    ui::TimeFormat::Simple(ui::TimeFormat::FORMAT_ELAPSED,
++                                           ui::TimeFormat::LENGTH_SHORT,
++                                           base::Time::Now() - time)}));
++  row->AddMenuItem(u"Open", open);
++  shown_urls_.push_back(url);
++  // The logo comes from this Mac's own store, once the row is in sight.
++  row->SetWhenSeen(base::BindOnce(
++      [](LibraryView* self, LibraryRow* row, GURL url) {
++        auto* favicons = FaviconServiceFactory::GetForProfile(
++            self->browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
++        if (!favicons) {
++          return;
++        }
++        // Cancelled when the list is rebuilt.
++        favicons->GetFaviconImageForPageURL(
++            url,
++            base::BindOnce(
++                [](LibraryRow* row,
++                   const favicon_base::FaviconImageResult& result) {
++                  if (!result.image.IsEmpty()) {
++                    row->SetPicture(ui::ImageModel::FromImage(result.image));
++                  }
++                },
++                base::Unretained(row)),
++            &self->favicon_tracker_);
++      },
++      base::Unretained(this), base::Unretained(row), url));
++  return row;
++}
++
++void LibraryView::ShowEmpty(const std::u16string& title,
++                            const std::u16string& text) {
++  empty_ =
++      list_->AddChildView(std::make_unique<EmptyPage>(page_, title, text));
++  empty_->SetProperty(views::kMarginsKey, gfx::Insets::TLBR(150, 0, 16, 0));
++}
++
++void LibraryView::OpenPage(const GURL& url) {
++  NavigateParams params(browser_, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  Navigate(&params);
++  Close(/*animate=*/true);
++}
++
++void LibraryView::Layout(PassKey) {
++  // The tiles sit in the middle, closer together in a low window.
++  const int count = static_cast<int>(rail_.size());
++  constexpr int kTopRoom = 54;
++  constexpr int kBottomRoom = 46;
++  const int room = height() - kTopRoom - kBottomRoom;
++  const int pitch = std::clamp(room / count, kTileHeight, kTilePitch);
++  int y = std::max(kTopRoom, (height() - pitch * count) / 2);
++  for (LibraryRailButton* button : rail_) {
++    button->SetBounds((kRailWidth - kTileWidth) / 2, y, kTileWidth,
++                      kTileHeight);
++    y += pitch;
++  }
++  back_->SetBounds(8, height() - 40, 32, 32);
++
++  body_->SetBounds(kRailWidth, 0, std::max(0, width() - kRailWidth), height());
++  const int inner = std::max(0, body_->width() - 2 * kBodyInset);
++  field_box_->SetBounds(kBodyInset, kFieldTop, inner, kFieldHeight);
++  const int top = field_box_->GetVisible() ? kListTop : 0;
++  const int bottom = height() - (footer_ ? kFooterHeight : 0);
++  if (spaces_) {
++    spaces_->SetBoundsRect(body_->GetLocalBounds());
++  }
++  scroll_->SetBounds(0, top, body_->width(), std::max(0, bottom - top));
++  // As tall as its rows, and as wide as the page.
++  const int list_height =
++      list_->GetPreferredSize(views::SizeBounds(body_->width(), {})).height();
++  list_->SetSize(gfx::Size(body_->width(), list_height));
++  if (footer_) {
++    footer_->SetBounds(kBodyInset + 6, bottom, std::max(0, inner - 6),
++                       kFooterHeight);
++  }
++}
++
++void LibraryView::OnPaint(gfx::Canvas* canvas) {
++  views::View::OnPaint(canvas);
++  const bool dark = color_utils::IsDark(
++      GetColorProvider()->GetColor(ui::kColorSysBase));
++  // The rail is a shade lighter than the page beside it.
++  canvas->FillRect(gfx::Rect(0, 0, kRailWidth, height()),
++                   SkColorSetA(SK_ColorWHITE, dark ? 0x0F : 0x30));
++  canvas->FillRect(gfx::Rect(kRailWidth - 1, 0, 1, height()),
++                   SkColorSetA(SK_ColorBLACK, dark ? 0x24 : 0x10));
++  if (field_box_->GetVisible()) {
++    canvas->FillRect(
++        gfx::Rect(kRailWidth, kListTop - 1, width() - kRailWidth, 1),
++        TextColour(this, 0x14));
++  }
++}
++
++void LibraryView::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  SchedulePaint();
++}
++
++bool LibraryView::AcceleratorPressed(const ui::Accelerator& accelerator) {
++  if (!open()) {
++    return false;
++  }
++  Close(/*animate=*/true);
++  return true;
++}
++
++bool LibraryView::OnMousePressed(const ui::MouseEvent& event) {
++  // Clicks beside the rows stay here: the sidebar is underneath.
++  return true;
++}
++
++void LibraryView::ContentsChanged(views::Textfield* sender,
++                                  const std::u16string& new_contents) {
++  scroll_->ScrollToOffset(gfx::PointF());
++  Rebuild();
++}
++
++bool LibraryView::HandleKeyEvent(views::Textfield* sender,
++                                 const ui::KeyEvent& key_event) {
++  if (key_event.type() == ui::EventType::kKeyPressed &&
++      key_event.key_code() == ui::VKEY_ESCAPE) {
++    Close(/*animate=*/true);
++    return true;
++  }
++  return false;
++}
++
++void LibraryView::OnManagerGoingDown(content::DownloadManager* manager) {
++  rebuild_timer_.Stop();
++}
++
++void LibraryView::OnDownloadCreated(content::DownloadManager* manager,
++                                    download::DownloadItem* item) {
++  if (page_ == LibraryPage::kDownloads) {
++    RebuildSoon();
++  }
++}
++
++void LibraryView::OnDownloadUpdated(content::DownloadManager* manager,
++                                    download::DownloadItem* item) {
++  if (page_ == LibraryPage::kMedia) {
++    // Only whole files are here, so just look for ones to add or take away.
++    const bool listed =
++        std::ranges::any_of(download_rows_, [&](LibraryRow* row) {
++          return static_cast<DownloadRow*>(row)->guid() == item->GetGuid();
++        });
++    if (listed ? !IsMedia(item)
++               : IsMedia(item) && search_->GetText().empty() &&
++                     download_rows_.size() < kMaxDownloads) {
++      RebuildSoon();
++    }
++    return;
++  }
++  if (page_ != LibraryPage::kDownloads) {
++    return;
++  }
++  for (LibraryRow* row : download_rows_) {
++    auto* const download_row = static_cast<DownloadRow*>(row);
++    if (download_row->guid() == item->GetGuid()) {
++      if (item->GetState() == download::DownloadItem::CANCELLED) {
++        RebuildSoon();
++      } else {
++        download_row->Update();
++      }
++      return;
++    }
++  }
++  // Not on the list yet: it had no file name when it began.
++  if (search_->GetText().empty() && !item->GetTargetFilePath().empty() &&
++      !item->IsTemporary() && !item->IsTransient() &&
++      item->GetState() == download::DownloadItem::IN_PROGRESS) {
++    RebuildSoon();
++  }
++}
++
++void LibraryView::OnDownloadRemoved(content::DownloadManager* manager,
++                                    download::DownloadItem* item) {
++  if (page_ == LibraryPage::kDownloads || page_ == LibraryPage::kMedia) {
++    RebuildSoon();
++  }
++}
++
++BEGIN_METADATA(LibraryView)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -240,6 +240,12 @@ class SpaceSwipeMonitorImpl : public Spa
+ 
+   bool IsOverArea(NSEvent* event) {
+     views::Widget* widget = area_->GetWidget();
++    // Not over the Library, which covers the tabs.
++    if (auto* const sidebar =
++            views::AsViewClass<VerticalTabStripRegionView>(area_.get());
++        sidebar && sidebar->IsBrowLibraryShowing()) {
++      return false;
++    }
+     if (!widget || !area_->IsDrawn() ||
+         event.window != widget->GetNativeWindow().GetNativeNSWindow()) {
+       return false;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -584,6 +584,12 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/downloads_corner_button.mm",
+       "../brow/film_notice.cc",
+       "../brow/film_notice.h",
++      "../brow/library_icons.cc",
++      "../brow/library_icons.h",
++      "../brow/library_spaces.h",
++      "../brow/library_spaces.mm",
++      "../brow/library_view.h",
++      "../brow/library_view.mm",
+       "../brow/sidebar_downloads_view.h",
+       "../brow/sidebar_downloads_view.mm",
+       "../brow/sidebar_now_playing_view.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2205,9 +2205,32 @@ void BrowserView::EndBrowPopupHold() {
+     return;
+   }
+   brow_popup_hold_.reset();
++  if (brow_library_hold_) {
++    return;
++  }
+   // Resumes, then slides the sidebar away if the pointer has left it.
+   zen_mode_.OnFullscreenStateChanged();
+ }
++
++void BrowserView::HoldBrowSidebarForLibrary(bool hold) {
++  if (hold == brow_library_hold_) {
++    return;
++  }
++  brow_library_hold_ = hold;
++  if (brow_popup_hold_) {
++    return;
++  }
++  if (hold) {
++    zen_mode_.OnFullscreenStateChanging();
++  } else {
++    zen_mode_.OnFullscreenStateChanged();
++  }
++}
++
++bool BrowserView::CloseBrowLibrary() {
++  return vertical_tab_strip_region_view_ &&
++         vertical_tab_strip_region_view_->CloseBrowLibrary();
++}
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+ void BrowserView::DidChangeThemeColor() {
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -987,6 +987,10 @@ class BrowserView : public BrowserWindow
+   views::Widget* FindBrowSidebarPopup() const;
+   void MaybeStartBrowPopupHold();
+   void EndBrowPopupHold();
++  // brow: the same while the Library is open over it.
++  void HoldBrowSidebarForLibrary(bool hold);
++  // brow: false if the Library wasn't open.
++  bool CloseBrowLibrary();
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
+@@ -1532,6 +1536,7 @@ class BrowserView : public BrowserWindow
+ 
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
++  bool brow_library_hold_ = false;
+   std::optional<SkColor> brow_bar_colour_;
+   std::optional<BrowserNativeWidget::BrowPageTint> brow_tint_;
+   // brow: saved tabs (above the line) of this window's space.
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -1017,6 +1017,7 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+   const VerticalTabStripAnimation& vertical_tab_strip_animation =
+       layout_data_->vertical_tab_strip_animation;
+   gfx::Rect vertical_tab_strip_bounds;
++  int brow_library_extra = 0;
+   if (IsParentedTo(views().vertical_tab_strip_region_view,
+                    views().browser_view)) {
+     if (layout_data_->tab_strip_type == TabStripType::kVertical) {
+@@ -1100,6 +1101,13 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+             gfx::Outsets::TLBR(0, 0, 0, extra_amount));
+       }
+ 
++#if BUILDFLAG(IS_MAC)
++      brow_library_extra =
++          views().vertical_tab_strip_region_view->UpdateBrowLibraryExtra(
++              vertical_tab_strip_bounds.width(),
++              params.visual_client_area.width());
++#endif
++
+       vertical_tab_strip_width = vertical_tab_strip_bounds.width();
+       if (!zen.floating_vertical_tab_strip) {
+         // Expand on hover overlaps the contents instead of resizing them.
+@@ -1474,14 +1482,22 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+   // Update the multi-contents view about if we will be animating content
+   // bounds. This is to make optimizations during animations e.g. avoid
+   // repositioning status bubble.
++  bool brow_library_moving = false;
++#if BUILDFLAG(IS_MAC)
++  brow_library_moving = layout_data_->tab_strip_type == TabStripType::kVertical &&
++                        views().vertical_tab_strip_region_view &&
++                        views().vertical_tab_strip_region_view
++                            ->IsBrowLibraryMoving();
++#endif
+   const bool is_origin_changing =
+       (side_panel_is_animating && !views().side_panel->IsRightAligned()) ||
+       (vertical_tab_strip_animation.is_expanding_or_collapsing() &&
+        !base::i18n::IsRTL());
+   views().multi_contents_view->SetIsAnimatingContent(
+       side_panel_is_animating ||
+-          vertical_tab_strip_animation.is_expanding_or_collapsing(),
+-      is_origin_changing);
++          vertical_tab_strip_animation.is_expanding_or_collapsing() ||
++          brow_library_moving,
++      is_origin_changing || (brow_library_moving && !vertical_right_aligned));
+ 
+   // Lay out contents container. The contents container contains the multi-
+   // contents view when multi-contents are enabled. The checks here are to
+@@ -1625,6 +1641,26 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+                     is_scrim_visible);
+   }
+ 
++  // brow: like Arc, the Library widens the sidebar and pushes the page aside.
++  // The page keeps its size, so it's moved and never laid out again; the
++  // window cuts off what doesn't fit. Over a floating sidebar the page stays.
++  if (brow_library_extra > 0) {
++    const int push =
++        vertical_right_aligned ? -brow_library_extra : brow_library_extra;
++    for (auto& [child, child_layout] : layout.children) {
++      if (child == views().vertical_tab_strip_region_view) {
++        child_layout.bounds.set_width(child_layout.bounds.width() +
++                                      brow_library_extra);
++        if (vertical_right_aligned) {
++          child_layout.bounds.Offset(-brow_library_extra, 0);
++        }
++      } else if (!zen.floating_vertical_tab_strip &&
++                 child != views().window_scrim) {
++        child_layout.bounds.Offset(push, 0);
++      }
++    }
++  }
++
+   return layout;
+ }
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -72,6 +72,7 @@
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
++#include "chrome/browser/ui/views/brow/library_view.h"
+ #include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #endif
+@@ -383,6 +384,13 @@ bool VerticalTabStripRegionView::IsPosit
+     return false;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (brow_library_ && IsHitInView(brow_library_, point)) {
++    return brow_library_->IsCaption(
++        views::View::ConvertPointToTarget(this, brow_library_, point));
++  }
++#endif
++
+   if (content_area_view_->GetVisible() &&
+       IsHitInView(bottom_button_container_, point)) {
+     gfx::Point point_in_child = point;
+@@ -577,6 +585,9 @@ std::unique_ptr<views::View> VerticalTab
+     std::vector<std::unique_ptr<views::View>>* nav_buttons) {
+   CHECK(attached_toolbar_);
+   CHECK(!brow_toolbar_lent_);
++#if BUILDFLAG(IS_MAC)
++  CloseBrowLibrary(/*animate=*/false);
++#endif
+   if (brow_nav_row_) {
+     for (auto& button : brow_nav_buttons_) {
+       nav_buttons->push_back(brow_nav_row_->RemoveChildViewT(button.get()));
+@@ -719,6 +730,16 @@ views::ProposedLayout VerticalTabStripRe
+           std::max(tab_strip_size.height(), organizer_panel_size.height()) +
+           interior_margin_.height()));
+   gfx::Rect available(layout.host_size);
++#if BUILDFLAG(IS_MAC)
++  // brow: the sidebar's own things keep their width under the Library.
++  if (brow_library_extra_ > 0 && size_bounds.width().is_bounded()) {
++    available.set_width(
++        std::max(0, available.width() - brow_library_extra_));
++    if (state_controller_->IsTabStripRightAligned()) {
++      available.Offset(brow_library_extra_, 0);
++    }
++  }
++#endif
+ 
+   available.Inset(interior_margin_);
+ 
+@@ -761,6 +782,17 @@ void VerticalTabStripRegionView::Layout(
+       gfx::Rect(resize_area_x, 0, resize_area_width_, bounds().height()));
+   resize_area_->SetVisible(ShouldShowResizeArea());
+   shadow_frame_->SetBoundsRect(GetLocalBounds());
++#if BUILDFLAG(IS_MAC)
++  if (brow_library_) {
++    // Comes in from the window's edge, moved and not resized on the way.
++    const int out =
++        base::ClampRound(brow_library_width_ * (1 - brow_library_->progress()));
++    brow_library_->SetBounds(state_controller_->IsTabStripRightAligned()
++                                 ? width() - brow_library_width_ + out
++                                 : -out,
++                             0, brow_library_width_, height());
++  }
++#endif
+ 
+   // Ensure that we update the drop arrow position so that it does not render in
+   // the collapsed state when expand on hover is active.
+@@ -871,6 +903,119 @@ bool VerticalTabStripRegionView::HasOrga
+   return organizer_panel_view_ != nullptr;
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void VerticalTabStripRegionView::ToggleBrowLibrary(
++    std::optional<brow::LibraryPage> page) {
++  if (!browser_view() || !content_area_view_) {
++    return;
++  }
++  if (brow_library_ && brow_library_->open() &&
++      (!page || *page == brow::LibraryView::LastPage())) {
++    CloseBrowLibrary();
++    return;
++  }
++  if (!brow_library_) {
++    browser_view()->HoldBrowSidebarForLibrary(true);
++    // The width it will have, until the window's layout says better.
++    const int sidebar_width = width();
++    auto library = std::make_unique<brow::LibraryView>(
++        browser_view()->browser(),
++        base::BindRepeating(&VerticalTabStripRegionView::OnBrowLibraryMoved,
++                            base::Unretained(this)),
++        base::BindRepeating(&VerticalTabStripRegionView::OnBrowLibraryClosed,
++                            base::Unretained(this)));
++    library->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    brow_library_width_ = library->GetPanelWidth(sidebar_width);
++    library->SetBounds(-brow_library_width_, 0, brow_library_width_, height());
++    brow_library_ = AddChildView(std::move(library));
++    resize_area_->SetVisible(ShouldShowResizeArea());
++  }
++  brow_library_->Open(page.value_or(brow::LibraryView::LastPage()));
++}
++
++void VerticalTabStripRegionView::FocusPageAfterBrowLibrary() {
++  if (!GetFocusManager() ||
++      !brow_library_->Contains(GetFocusManager()->GetFocusedView())) {
++    return;
++  }
++  if (content::WebContents* contents =
++          browser_view()->GetActiveWebContents()) {
++    contents->Focus();
++  }
++}
++
++bool VerticalTabStripRegionView::CloseBrowLibrary(bool animate,
++                                                  bool focus_page) {
++  if (!brow_library_ || !brow_library_->open()) {
++    return false;
++  }
++  if (focus_page) {
++    FocusPageAfterBrowLibrary();
++  }
++  brow_library_->Close(animate);
++  return true;
++}
++
++bool VerticalTabStripRegionView::IsBrowLibraryMoving() const {
++  return brow_library_ && brow_library_->moving();
++}
++
++int VerticalTabStripRegionView::UpdateBrowLibraryExtra(int sidebar_width,
++                                                       int window_width) {
++  int extra = 0;
++  if (brow_library_) {
++    // Some of the page always stays in sight.
++    constexpr int kPageLeft = 60;
++    brow_library_width_ =
++        std::max(sidebar_width,
++                 std::min(brow_library_->GetPanelWidth(sidebar_width),
++                          window_width - kPageLeft));
++    extra = base::ClampRound((brow_library_width_ - sidebar_width) *
++                             brow_library_->progress());
++  }
++  if (extra != brow_library_extra_) {
++    brow_library_extra_ = extra;
++    InvalidateLayout(/*avoid_propagate_during_layout=*/true);
++  }
++  return extra;
++}
++
++void VerticalTabStripRegionView::OnBrowLibraryMoved() {
++  if (!brow_library_) {
++    return;
++  }
++  // Like Arc: the sidebar sinks back a little and is gone by halfway.
++  const double progress = brow_library_->progress();
++  constexpr double kSink = 0.17;
++  gfx::Transform sink;
++  if (progress > 0) {
++    const gfx::Point centre = content_area_view_->GetLocalBounds().CenterPoint();
++    const double scale = 1 - kSink * std::min(1.0, progress);
++    sink.Translate(centre.x(), centre.y());
++    sink.Scale(scale, scale);
++    sink.Translate(-centre.x(), -centre.y());
++  }
++  content_area_view_->SetTransform(sink);
++  UpdatePanelClipAndOpacity();
++  InvalidateLayout();
++  browser_view()->InvalidateLayout();
++}
++
++void VerticalTabStripRegionView::OnBrowLibraryClosed() {
++  if (!brow_library_) {
++    return;
++  }
++  FocusPageAfterBrowLibrary();
++  RemoveChildViewT(std::exchange(brow_library_, nullptr));
++  content_area_view_->SetTransform(gfx::Transform());
++  UpdatePanelClipAndOpacity();
++  resize_area_->SetVisible(ShouldShowResizeArea());
++  InvalidateLayout();
++  browser_view()->InvalidateLayout();
++  browser_view()->HoldBrowSidebarForLibrary(false);
++}
++#endif  // BUILDFLAG(IS_MAC)
++
+ void VerticalTabStripRegionView::HandleMouseExited() {
+   // On Windows, we get mouse exit events when moving between the caption area
+   // and client as well as when we transition between web contents area
+@@ -1104,7 +1249,14 @@ void VerticalTabStripRegionView::UpdateP
+     bg->ClipViewToBackground(organizer_panel_view_);
+     organizer_panel_view_->layer()->SetOpacity(organizer_panel_show_percent_);
+   }
+-  content_area_view_->layer()->SetOpacity(1.0 - organizer_panel_show_percent_);
++  double opacity = 1.0 - organizer_panel_show_percent_;
++#if BUILDFLAG(IS_MAC)
++  // brow: gone by the time the Library is halfway in.
++  if (brow_library_) {
++    opacity *= std::clamp(1 - 2 * brow_library_->progress(), 0.0, 1.0);
++  }
++#endif
++  content_area_view_->layer()->SetOpacity(static_cast<float>(opacity));
+ }
+ 
+ VerticalTabStripRegionView::RegionViewFocusListener::RegionViewFocusListener(
+@@ -1114,6 +1266,13 @@ VerticalTabStripRegionView::RegionViewFo
+ void VerticalTabStripRegionView::RegionViewFocusListener::OnDidChangeFocus(
+     views::View* focused_before,
+     views::View* focused_now) {
++#if BUILDFLAG(IS_MAC)
++  // brow: Command-L and the like go to the sidebar under the Library.
++  if (focused_now && region_view_->brow_library_ &&
++      region_view_->content_area_view_->Contains(focused_now)) {
++    region_view_->CloseBrowLibrary();
++  }
++#endif
+   if ((focused_before && region_view_->Contains(focused_before)) ||
+       (focused_now && region_view_->Contains(focused_now))) {
+     region_view_->UpdateExpandOnHoverState();
+@@ -1235,6 +1394,11 @@ bool VerticalTabStripRegionView::ShouldS
+       organizer_panel_show_percent_ > 0.0) {
+     return false;
+   }
++#if BUILDFLAG(IS_MAC)
++  if (brow_library_) {
++    return false;
++  }
++#endif
+   const bool collapsed = state_controller_->GetCollapseState() !=
+                          tabs::VerticalTabStripCollapseState::kExpanded;
+   return !collapsed || !state_controller_->IsExpandOnHoverEnabled() ||
+@@ -1514,6 +1678,11 @@ void VerticalTabStripRegionView::OnOmnib
+ void VerticalTabStripRegionView::OnActiveTabChanged(
+     const tabs::TabInterface* active_tab) {
+   BaseTabStripRegionView::OnActiveTabChanged(active_tab);
++#if BUILDFLAG(IS_MAC)
++  // brow: the page beside the Library is another one now: back to the tabs.
++  // The focus waits until it's closed: this is the middle of a tab switch.
++  CloseBrowLibrary(/*animate=*/true, /*focus_page=*/false);
++#endif
+   omnibox_tab_helper_observation_.Reset();
+   OnOmniboxPopupVisibilityChanged(false);
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -55,6 +55,8 @@ class View;
+ namespace brow {
+ class SpaceSwipeMonitor;
+ class DownloadsCornerButton;
++class LibraryView;
++enum class LibraryPage;
+ }
+ 
+ class VerticalTabStripRegionView final
+@@ -99,6 +101,16 @@ class VerticalTabStripRegionView final
+   // sidebar isn't shown (tabs on top), and comes back.
+   std::unique_ptr<views::View> TakeBrowCornerButton();
+   void RestoreBrowCornerButton(std::unique_ptr<views::View> button);
++  // brow: the Library slides in over the sidebar and pushes the page aside.
++  // Toggle closes it if it's open on that page (or on any, without one).
++  void ToggleBrowLibrary(std::optional<brow::LibraryPage> page);
++  // False if it wasn't open.
++  bool CloseBrowLibrary(bool animate = true, bool focus_page = true);
++  bool IsBrowLibraryShowing() const { return brow_library_ != nullptr; }
++  bool IsBrowLibraryMoving() const;
++  // For the window's layout: how much wider than `sidebar_width` the sidebar
++  // is right now to make room for the Library.
++  int UpdateBrowLibraryExtra(int sidebar_width, int window_width);
+ #endif
+   std::unique_ptr<views::View> DetachToolbar(
+       std::vector<std::unique_ptr<views::View>>* nav_buttons);
+@@ -212,6 +224,13 @@ class VerticalTabStripRegionView final
+   std::unique_ptr<views::View> TakeOrganizerPanelView() override;
+   bool HasOrganizerPanelView() const override;
+ 
++#if BUILDFLAG(IS_MAC)
++  void OnBrowLibraryMoved();
++  void OnBrowLibraryClosed();
++  // Gives the page the keyboard if the Library has it.
++  void FocusPageAfterBrowLibrary();
++#endif
++
+   void HandleMouseExited();
+ 
+   void AddTabStripView(std::unique_ptr<views::View> view) override;
+@@ -281,6 +300,9 @@ class VerticalTabStripRegionView final
+   raw_ptr<brow::DownloadsCornerButton> brow_corner_button_ = nullptr;
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<brow::SpaceSwipeMonitor> brow_space_swipe_;
++  raw_ptr<brow::LibraryView> brow_library_ = nullptr;
++  int brow_library_extra_ = 0;
++  int brow_library_width_ = 0;
+ #endif
+   raw_ptr<views::View> gemini_button_ = nullptr;
+   raw_ptr<views::ResizeArea> resize_area_ = nullptr;
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_spaces.h
+@@ -0,0 +1,138 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_SPACES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_SPACES_H_
++
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/tabs/public/tab_interface.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/events/event_handler.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/animation/bounds_animator.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++
++namespace content {
++class WebContents;
++}
++
++namespace views {
++class MenuRunner;
++}
++
++namespace brow {
++
++class LibrarySpaceColumn;
++
++// brow: the Library's Spaces page: every space side by side, each a glass
++// column tinted by its own websites, with its tabs, folders and profile.
++// Scrolls sideways when they don't all fit.
++class LibrarySpaces : public views::View,
++                      public TabStripModelObserver,
++                      public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(LibrarySpaces, views::View)
++
++ public:
++  // `on_resized` runs when there are more or fewer columns. `close` closes the
++  // Library, at once or (true) with its animation.
++  LibrarySpaces(BrowserWindowInterface* browser,
++                base::RepeatingClosure on_resized,
++                base::RepeatingCallback<void(bool)> close);
++  LibrarySpaces(const LibrarySpaces&) = delete;
++  LibrarySpaces& operator=(const LibrarySpaces&) = delete;
++  ~LibrarySpaces() override;
++
++  // Wide enough for every column.
++  int GetFullWidth() const;
++
++  // From the columns:
++  void OpenTab(const std::string& space, tabs::TabHandle tab);
++  void OpenSpace(const std::string& space);
++  void ClearSpace(const std::string& space);
++  void ToggleFolder(const std::string& space, const std::string& folder);
++  void ShowProfileMenu(const std::string& space, views::View* anchor);
++  void ShowSpaceMenu(const std::string& space, views::View* anchor);
++  void StartMoving(LibrarySpaceColumn* column, int screen_x);
++  void ContinueMoving(int screen_x);
++  void StopMoving();
++
++  // views::View:
++  void Layout(PassKey) override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* tab_strip_model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++  void OnTabChangedAt(tabs::TabInterface* tab,
++                      TabChangeType change_type) override;
++  void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override;
++  bool IsCommandIdEnabled(int command_id) const override;
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++ private:
++  // Two fingers sideways move the row of columns, wherever the pointer is.
++  class SidewaysScroll : public ui::EventHandler {
++   public:
++    explicit SidewaysScroll(LibrarySpaces* page) : page_(page) {}
++    void OnScrollEvent(ui::ScrollEvent* event) override;
++    void OnMouseEvent(ui::MouseEvent* event) override;
++
++   private:
++    const raw_ptr<LibrarySpaces> page_;
++  };
++
++  void Rebuild();
++  void RebuildSoon();
++  void ScrollBy(int distance);
++  int ColumnX(size_t index) const;
++  void OnNewSpace();
++  void AddProfiles(ui::SimpleMenuModel* model, int first_command);
++  void RunMenu(views::View* anchor);
++  void Run(int command_id);
++  void UseProfile(const std::string& space, const base::FilePath& profile_dir);
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const base::RepeatingClosure on_resized_;
++  const base::RepeatingCallback<void(bool)> close_;
++
++  std::vector<raw_ptr<LibrarySpaceColumn>> columns_;
++  raw_ptr<views::View> add_ = nullptr;
++  int offset_ = 0;
++  SidewaysScroll scroll_{this};
++
++  // The column being moved by its handle.
++  raw_ptr<LibrarySpaceColumn> moving_ = nullptr;
++  int grab_x_ = 0;
++  views::BoundsAnimator animator_{this};
++
++  std::string menu_space_;
++  std::vector<base::FilePath> menu_profiles_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++
++  base::OneShotTimer rebuild_timer_;
++  std::vector<base::CallbackListSubscription> subscriptions_;
++  base::WeakPtrFactory<LibrarySpaces> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_SPACES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -0,0 +1,1153 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/library_spaces.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/strcat.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/profiles/profile_picker.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/brow/website_colour.h"
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/events/event.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/image/image_skia_operations.h"
++#include "ui/gfx/text_utils.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/layout/box_layout_view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++// Sizes in points, from Arc's.
++constexpr int kColumnWidth = 228;
++constexpr int kColumnGap = 25;
++constexpr int kColumnTop = 38;
++constexpr int kColumnBottom = 44;
++constexpr int kColumnRadius = 12;
++constexpr int kHeaderHeight = 44;
++constexpr int kFooterHeight = 42;
++constexpr int kRowHeight = 36;
++constexpr int kRowInset = 8;
++constexpr int kIconX = 10;
++constexpr int kIconSize = 16;
++constexpr int kTextX = 36;
++constexpr int kIndent = 16;
++constexpr int kPinsPerRow = 4;
++constexpr int kPinGap = 6;
++constexpr int kPinHeight = 38;
++constexpr int kAddSize = 30;
++
++enum Command {
++  kRename = 1,
++  kIcon,
++  kMoveLeft,
++  kMoveRight,
++  kDelete,
++  kManageProfiles,
++  kProfileFirst = 100,
++  kNewSpaceFirst = 1000,
++};
++
++SkColor Ink(const views::View* view, U8CPU alpha) {
++  return SkColorSetA(
++      view->GetColorProvider()->GetColor(ui::kColorLabelForeground), alpha);
++}
++
++const gfx::FontList& BodyFont() {
++  static const base::NoDestructor<gfx::FontList> font;
++  return *font;
++}
++const gfx::FontList& BoldFont() {
++  static const base::NoDestructor<gfx::FontList> font(gfx::FontList().Derive(
++      0, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD));
++  return *font;
++}
++const gfx::FontList& SmallFont() {
++  static const base::NoDestructor<gfx::FontList> font(gfx::FontList().Derive(
++      -2, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD));
++  return *font;
++}
++
++void DrawText(gfx::Canvas* canvas,
++              const std::u16string& text,
++              const gfx::FontList& font,
++              SkColor colour,
++              const gfx::Rect& box,
++              int align = gfx::Canvas::TEXT_ALIGN_LEFT) {
++  canvas->DrawStringRectWithFlags(text, font, colour, box, align);
++}
++
++std::u16string ProfileName(const base::FilePath& profile_dir) {
++  ProfileManager* const manager = g_browser_process->profile_manager();
++  ProfileAttributesEntry* const entry =
++      manager ? manager->GetProfileAttributesStorage()
++                    .GetProfileAttributesWithPath(
++                        manager->user_data_dir().Append(profile_dir))
++              : nullptr;
++  return entry ? entry->GetName() : u"Profile";
++}
++
++// A button that draws itself, with a soft highlight under the pointer.
++class QuietButton : public views::Button {
++  METADATA_HEADER(QuietButton, views::Button)
++
++ public:
++  QuietButton(PressedCallback callback, const std::u16string& name)
++      : views::Button(std::move(callback)) {
++    GetViewAccessibility().SetName(name);
++  }
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++
++ protected:
++  bool Hot() const {
++    return GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++  }
++  void PaintCard(gfx::Canvas* canvas, float radius, int resting = 0) {
++    const int alpha = GetState() == STATE_PRESSED ? resting + 0x1C
++                      : Hot()                     ? resting + 0x12
++                                                  : resting;
++    if (alpha > 0) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(Ink(this, alpha));
++      canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), radius, flags);
++    }
++  }
++};
++
++BEGIN_METADATA(QuietButton)
++END_METADATA
++
++// The site's logo, at `size`.
++void PaintLogo(gfx::Canvas* canvas,
++               const views::View* view,
++               tabs::TabInterface* tab,
++               const gfx::Point& at) {
++  content::WebContents* const contents = tab->GetContents();
++  gfx::ImageSkia logo;
++  if (IsAwayFromSavedPage(contents)) {
++    logo = GetSavedPageLogo(contents).AsImageSkia();
++  }
++  if (logo.isNull()) {
++    if (TabUIHelper* const helper = TabUIHelper::From(tab)) {
++      logo = helper->GetFavicon().Rasterize(view->GetColorProvider());
++    }
++  }
++  if (!logo.isNull()) {
++    canvas->DrawImageInt(logo, 0, 0, logo.width(), logo.height(), at.x(),
++                         at.y(), kIconSize, kIconSize, true);
++  }
++}
++
++// A tab, or (no tab) a folder.
++class SpaceRow : public QuietButton {
++  METADATA_HEADER(SpaceRow, QuietButton)
++
++ public:
++  SpaceRow(PressedCallback callback,
++           tabs::TabHandle tab,
++           const std::u16string& name,
++           int depth,
++           bool front,
++           bool open)
++      : QuietButton(std::move(callback), name),
++        tab_(tab),
++        name_(name),
++        depth_(depth),
++        front_(front),
++        open_(open) {
++    SetPreferredSize(gfx::Size(0, kRowHeight));
++  }
++
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    PaintCard(canvas, 9, front_ ? 0x1C : 0);
++    const int x = kIconX + depth_ * kIndent;
++    const int icon_y = (height() - kIconSize) / 2;
++    std::u16string text = name_;
++    if (tabs::TabInterface* const tab = tab_.Get()) {
++      PaintLogo(canvas, this, tab, gfx::Point(x, icon_y));
++      if (TabUIHelper* const helper = TabUIHelper::From(tab)) {
++        text = helper->GetTitle();
++      }
++      if (IsAwayFromSavedPage(tab->GetContents())) {
++        text = u"/  " + text;
++      }
++    } else {
++      PaintFolderIcon(canvas, gfx::PointF(x - 1.5f, height() / 2.0f - 8),
++                      Ink(this, 0xE0), open_);
++    }
++    const int text_x = kTextX + depth_ * kIndent;
++    DrawText(canvas, text, tab_.Get() ? BodyFont() : BoldFont(),
++             Ink(this, 0xF0),
++             gfx::Rect(text_x, 0, std::max(0, width() - text_x - 8),
++                       height()));
++  }
++
++ private:
++  const tabs::TabHandle tab_;
++  const std::u16string name_;
++  const int depth_;
++  const bool front_;
++  const bool open_;
++};
++
++BEGIN_METADATA(SpaceRow)
++END_METADATA
++
++// A pinned tab.
++class SpacePin : public QuietButton {
++  METADATA_HEADER(SpacePin, QuietButton)
++
++ public:
++  SpacePin(PressedCallback callback,
++           tabs::TabHandle tab,
++           const std::u16string& name)
++      : QuietButton(std::move(callback), name), tab_(tab) {
++    SetTooltipText(name);
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    PaintCard(canvas, 9, 0x16);
++    if (tabs::TabInterface* const tab = tab_.Get()) {
++      PaintLogo(canvas, this, tab,
++                gfx::Point((width() - kIconSize) / 2,
++                           (height() - kIconSize) / 2));
++    }
++  }
++
++ private:
++  const tabs::TabHandle tab_;
++};
++
++BEGIN_METADATA(SpacePin)
++END_METADATA
++
++class PinGrid : public views::View {
++  METADATA_HEADER(PinGrid, views::View)
++
++ public:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    const int count = static_cast<int>(children().size());
++    const int rows = (count + kPinsPerRow - 1) / kPinsPerRow;
++    return gfx::Size(0, rows * (kPinHeight + kPinGap));
++  }
++  void Layout(PassKey) override {
++    const int tile =
++        (width() - (kPinsPerRow - 1) * kPinGap) / kPinsPerRow;
++    int index = 0;
++    for (views::View* child : children()) {
++      child->SetBounds((index % kPinsPerRow) * (tile + kPinGap),
++                       (index / kPinsPerRow) * (kPinHeight + kPinGap), tile,
++                       kPinHeight);
++      ++index;
++    }
++  }
++};
++
++BEGIN_METADATA(PinGrid)
++END_METADATA
++
++// The line between saved and session tabs, with Clear at its end.
++class ClearLine : public views::View {
++  METADATA_HEADER(ClearLine, views::View)
++
++ public:
++  explicit ClearLine(views::Button::PressedCallback clear) {
++    SetPreferredSize(gfx::Size(0, 22));
++    if (clear) {
++      button_ = AddChildView(std::unique_ptr<QuietButton>(
++          std::make_unique<Clear>(std::move(clear))));
++    }
++  }
++  void Layout(PassKey) override {
++    if (button_) {
++      button_->SetBounds(width() - 52, 2, 52, 18);
++    }
++  }
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->FillRect(gfx::Rect(kIconX, height() / 2,
++                               width() - kIconX - (button_ ? 58 : kIconX), 1),
++                     Ink(this, 0x38));
++  }
++
++ private:
++  class Clear : public QuietButton {
++   public:
++    explicit Clear(PressedCallback callback)
++        : QuietButton(std::move(callback), u"Clear") {}
++    void PaintButtonContents(gfx::Canvas* canvas) override {
++      DrawText(canvas, u"\u2193 Clear", SmallFont(), Ink(this, Hot() ? 0xF0 : 0x90),
++               GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER);
++    }
++  };
++  raw_ptr<views::View> button_ = nullptr;
++};
++
++BEGIN_METADATA(ClearLine)
++END_METADATA
++
++// The space's profile, on a small pill.
++class ProfilePill : public QuietButton {
++  METADATA_HEADER(ProfilePill, QuietButton)
++
++ public:
++  ProfilePill(PressedCallback callback, const std::u16string& profile)
++      : QuietButton(std::move(callback),
++                    base::StrCat({u"Profile: ", profile})),
++        profile_(profile) {
++    SetTooltipText(u"Choose this space's profile");
++    SetPreferredSize(gfx::Size(
++        std::min(100, gfx::GetStringWidth(profile, SmallFont()) + 32), 22));
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    PaintCard(canvas, height() / 2.0f, 0x20);
++    // A head and shoulders.
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(Ink(this, 0xB8));
++    const float y = height() / 2.0f;
++    canvas->DrawCircle(gfx::PointF(13, y - 2.4f), 2.4f, flags);
++    canvas->DrawRoundRect(gfx::RectF(8.8f, y + 1.2f, 8.4f, 3.8f), 1.9f, flags);
++    DrawText(canvas, profile_, SmallFont(), Ink(this, 0xC8),
++             gfx::Rect(21, 0, width() - 29, height()));
++  }
++
++ private:
++  const std::u16string profile_;
++};
++
++BEGIN_METADATA(ProfilePill)
++END_METADATA
++
++enum class Glyph { kMore, kMove, kPlus };
++
++void PaintGlyph(gfx::Canvas* canvas,
++                Glyph glyph,
++                const gfx::PointF& centre,
++                SkColor colour) {
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(colour);
++  if (glyph == Glyph::kMore) {
++    for (int i = -1; i <= 1; ++i) {
++      canvas->DrawCircle(gfx::PointF(centre.x() + i * 4.6f, centre.y()), 1.4f,
++                         flags);
++    }
++    return;
++  }
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(1.5f);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  const auto line = [&](float x1, float y1, float x2, float y2) {
++    canvas->DrawLine(gfx::PointF(centre.x() + x1, centre.y() + y1),
++                     gfx::PointF(centre.x() + x2, centre.y() + y2), flags);
++  };
++  const float reach = glyph == Glyph::kMove ? 6.5f : 5.5f;
++  line(-reach, 0, reach, 0);
++  line(0, -reach, 0, reach);
++  if (glyph == Glyph::kMove) {
++    constexpr float kHead = 2.1f;
++    for (int side : {-1, 1}) {
++      const float tip = side * reach;
++      const float back = side * (reach - kHead);
++      line(tip, 0, back, -kHead);
++      line(tip, 0, back, kHead);
++      line(0, tip, -kHead, back);
++      line(0, tip, kHead, back);
++    }
++  }
++}
++
++class GlyphButton : public QuietButton {
++  METADATA_HEADER(GlyphButton, QuietButton)
++
++ public:
++  GlyphButton(PressedCallback callback,
++              const std::u16string& name,
++              Glyph glyph,
++              int resting = 0)
++      : QuietButton(std::move(callback), name),
++        glyph_(glyph),
++        resting_(resting) {
++    SetTooltipText(name);
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    PaintCard(canvas, height() / 2.0f, resting_);
++    PaintGlyph(canvas, glyph_,
++               gfx::RectF(GetLocalBounds()).CenterPoint(), Ink(this, 0xC8));
++  }
++
++ private:
++  const Glyph glyph_;
++  const int resting_;
++};
++
++BEGIN_METADATA(GlyphButton)
++END_METADATA
++
++}  // namespace
++
++// One space.
++class LibrarySpaceColumn : public views::View {
++  METADATA_HEADER(LibrarySpaceColumn, views::View)
++
++ public:
++  LibrarySpaceColumn(LibrarySpaces* page, const Space& space, bool current)
++      : page_(page),
++        id_(space.id),
++        name_(base::UTF8ToUTF16(space.name)),
++        icon_(base::UTF8ToUTF16(space.icon)),
++        current_(current) {
++    // Over the other columns while it's moved.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
++    GetViewAccessibility().SetName(name_);
++
++    title_ = AddChildView(std::unique_ptr<QuietButton>(std::make_unique<Title>(
++        base::BindRepeating(&LibrarySpaces::OpenSpace, base::Unretained(page),
++                            id_),
++        name_, icon_)));
++    pill_ = AddChildView(std::make_unique<ProfilePill>(
++        views::Button::PressedCallback(), ProfileName(space.profile_dir)));
++    static_cast<views::Button*>(pill_)->SetCallback(
++        base::BindRepeating(&LibrarySpaces::ShowProfileMenu,
++                            base::Unretained(page), id_, pill_.get()));
++    more_ = AddChildView(std::make_unique<GlyphButton>(
++        views::Button::PressedCallback(), u"More", Glyph::kMore));
++    static_cast<views::Button*>(more_)->SetCallback(
++        base::BindRepeating(&LibrarySpaces::ShowSpaceMenu,
++                            base::Unretained(page), id_, more_.get()));
++    handle_ = AddChildView(std::unique_ptr<GlyphButton>(
++        std::make_unique<Handle>(this)));
++
++    scroll_ = AddChildView(std::make_unique<views::ScrollView>(
++        views::ScrollView::ScrollWithLayers::kEnabled));
++    scroll_->SetHorizontalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kDisabled);
++    scroll_->SetDrawOverflowIndicator(false);
++    scroll_->SetBackgroundColor(std::nullopt);
++    list_ = scroll_->SetContents(std::make_unique<views::BoxLayoutView>());
++    list_->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    list_->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kStretch);
++    list_->SetBetweenChildSpacing(2);
++    list_->SetInsideBorderInsets(gfx::Insets::TLBR(0, kRowInset, 6, kRowInset));
++    Fill();
++  }
++
++  const std::string& id() const { return id_; }
++  LibrarySpaces* page() { return page_; }
++  float GetScroll() const { return scroll_->GetVisibleRect().y(); }
++  void SetScroll(float y) { scroll_->ScrollToOffset(gfx::PointF(0, y)); }
++
++  // Each view keeps its own drawing, so each one has to be asked.
++  void RepaintRows() {
++    for (views::View* row : list_->children()) {
++      row->SchedulePaint();
++      for (views::View* pin : row->children()) {
++        pin->SchedulePaint();
++      }
++    }
++  }
++
++  // Reads the colours of the space's websites again.
++  void UpdateColours() {
++    colours_.clear();
++    BrowserWindowInterface* const window =
++        SpacesController::Get()->GetWindowOf(id_);
++    TabStripModel* const model = window ? window->GetTabStripModel() : nullptr;
++    if (model) {
++      // The page in front first, then the first other one with a colour.
++      const auto add = [&](content::WebContents* contents) {
++        const std::optional<SkColor> colour =
++            contents ? GetWebsiteColour(contents) : std::nullopt;
++        if (colour && std::ranges::find(colours_, *colour) == colours_.end()) {
++          colours_.push_back(*colour);
++        }
++      };
++      add(model->GetActiveWebContents());
++      for (int i = 0; i < model->count() && colours_.size() < 2; ++i) {
++        add(model->GetWebContentsAt(i));
++      }
++    }
++    SchedulePaint();
++  }
++
++  // views::View:
++  void Layout(PassKey) override {
++    const int pill = std::min(100, pill_->GetPreferredSize().width());
++    pill_->SetBounds(width() - 12 - pill, 12, pill, 22);
++    title_->SetBounds(kRowInset, 8,
++                      std::max(0, pill_->x() - 4 - kRowInset), 30);
++    const int bottom = height() - kFooterHeight;
++    scroll_->SetBounds(0, kHeaderHeight, width(),
++                       std::max(0, bottom - kHeaderHeight));
++    list_->SetSize(gfx::Size(
++        width(),
++        list_->GetPreferredSize(views::SizeBounds(width(), {})).height()));
++    handle_->SetBounds(10, bottom + 7, 28, 28);
++    more_->SetBounds(width() - 38, bottom + 7, 28, 28);
++  }
++  void OnPaint(gfx::Canvas* canvas) override {
++    const bool dark = color_utils::IsDark(
++        GetColorProvider()->GetColor(ui::kColorSysBase));
++    const gfx::RectF box(GetLocalBounds());
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (colours_.empty()) {
++      flags.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x12 : 0x50));
++    } else {
++      // Its websites' colours, top to bottom, with the glass showing through.
++      const SkColor top = TameWebsiteColour(colours_.front(), dark, 0.10);
++      const SkColor bottom = TameWebsiteColour(colours_.back(), dark, 0.03);
++      const SkPoint points[2] = {{0, 0}, {0, box.height()}};
++      const SkColor4f stops[2] = {
++          SkColor4f::FromColor(SkColorSetA(top, 0xB0)),
++          SkColor4f::FromColor(SkColorSetA(bottom, 0x90))};
++      flags.setShader(cc::PaintShader::MakeLinearGradient(
++          points, stops, nullptr, 2, SkTileMode::kClamp));
++    }
++    canvas->DrawRoundRect(box, kColumnRadius, flags);
++    // A thin bright edge, as on glass. The space you're in has a clearer one.
++    cc::PaintFlags edge;
++    edge.setAntiAlias(true);
++    edge.setStyle(cc::PaintFlags::kStroke_Style);
++    edge.setStrokeWidth(1);
++    edge.setColor(SkColorSetA(SK_ColorWHITE, current_ ? 0x58 : 0x20));
++    gfx::RectF inner = box;
++    inner.Inset(0.5f);
++    canvas->DrawRoundRect(inner, kColumnRadius - 0.5f, edge);
++  }
++
++ private:
++  // The space's emoji and name; a click goes there.
++  class Title : public QuietButton {
++   public:
++    Title(PressedCallback callback,
++          const std::u16string& name,
++          const std::u16string& icon)
++        : QuietButton(std::move(callback),
++                      base::StrCat({u"Go to ", name})),
++          name_(name),
++          icon_(icon) {}
++    void PaintButtonContents(gfx::Canvas* canvas) override {
++      PaintCard(canvas, 9);
++      DrawText(canvas, icon_, BodyFont(), Ink(this, 0xFF),
++               gfx::Rect(kIconX - 4, 0, kIconSize + 8, height()),
++               gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_ELLIPSIS);
++      DrawText(canvas, name_, BoldFont(), Ink(this, 0xD0),
++               gfx::Rect(kTextX, 0, std::max(0, width() - kTextX - 4),
++                         height()));
++    }
++
++   private:
++    const std::u16string name_;
++    const std::u16string icon_;
++  };
++
++  // Drag it to put the space somewhere else.
++  class Handle : public GlyphButton {
++   public:
++    explicit Handle(LibrarySpaceColumn* column)
++        : GlyphButton(PressedCallback(), u"Drag to reorder", Glyph::kMove),
++          column_(column) {}
++    bool OnMousePressed(const ui::MouseEvent& event) override {
++      if (event.IsOnlyLeftMouseButton()) {
++        column_->page()->StartMoving(column_, ScreenX(event));
++      }
++      return true;
++    }
++    bool OnMouseDragged(const ui::MouseEvent& event) override {
++      column_->page()->ContinueMoving(ScreenX(event));
++      return true;
++    }
++    void OnMouseReleased(const ui::MouseEvent& event) override {
++      column_->page()->StopMoving();
++    }
++    void OnMouseCaptureLost() override { column_->page()->StopMoving(); }
++
++   private:
++    int ScreenX(const ui::MouseEvent& event) {
++      return views::View::ConvertPointToScreen(this, event.location()).x();
++    }
++    const raw_ptr<LibrarySpaceColumn> column_;
++  };
++
++  void AddTab(views::View* parent,
++              const TabStripModel& model,
++              tabs::TabInterface* tab,
++              int depth) {
++    parent->AddChildView(std::make_unique<SpaceRow>(
++        base::BindRepeating(&LibrarySpaces::OpenTab, base::Unretained(page_),
++                            id_, tab->GetHandle()),
++        tab->GetHandle(), tab->GetContents()->GetTitle(), depth,
++        tab == model.GetActiveTab(), false));
++  }
++
++  void Fill() {
++    UpdateColours();
++    BrowserWindowInterface* const window =
++        SpacesController::Get()->GetWindowOf(id_);
++    TabStripModel* const model = window ? window->GetTabStripModel() : nullptr;
++    if (!model) {
++      // Its tabs live in its window, which isn't there yet.
++      list_->AddChildView(std::make_unique<SpaceRow>(
++          base::BindRepeating(&LibrarySpaces::OpenSpace,
++                              base::Unretained(page_), id_),
++          tabs::TabHandle(), u"Open this space", 0, false, false));
++      return;
++    }
++    const int pinned = model->IndexOfFirstNonPinnedTab();
++    if (pinned > 0) {
++      auto* const grid = list_->AddChildView(std::make_unique<PinGrid>());
++      for (int i = 0; i < pinned; ++i) {
++        tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++        grid->AddChildView(std::make_unique<SpacePin>(
++            base::BindRepeating(&LibrarySpaces::OpenTab,
++                                base::Unretained(page_), id_,
++                                tab->GetHandle()),
++            tab->GetHandle(), tab->GetContents()->GetTitle()));
++      }
++    }
++    const int session_start = pinned + GetSavedTabCount(*model);
++    // Empty in a space without folders.
++    const std::vector<FolderRow> rows =
++        AreFoldersAllowed(window) ? GetFolderRows(*model, window)
++                                  : std::vector<FolderRow>();
++    if (!rows.empty()) {
++      for (const FolderRow& row : rows) {
++        if (row.hidden) {
++          continue;
++        }
++        if (!row.is_folder()) {
++          AddTab(list_, *model, row.tab, row.depth);
++        } else if (const std::optional<Folder> folder =
++                       FindFolder(window, row.folder)) {
++          list_->AddChildView(std::make_unique<SpaceRow>(
++              base::BindRepeating(&LibrarySpaces::ToggleFolder,
++                                  base::Unretained(page_), id_, row.folder),
++              tabs::TabHandle(), folder->name, row.depth, false,
++              folder->open));
++        }
++      }
++    } else {
++      for (int i = pinned; i < session_start; ++i) {
++        AddTab(list_, *model, model->GetTabAtIndex(i), 0);
++      }
++    }
++    list_->AddChildView(std::make_unique<ClearLine>(
++        GetClearableTabs(*model).empty()
++            ? views::Button::PressedCallback()
++            : views::Button::PressedCallback(base::BindRepeating(
++                  &LibrarySpaces::ClearSpace, base::Unretained(page_), id_))));
++    for (int i = session_start; i < model->count(); ++i) {
++      AddTab(list_, *model, model->GetTabAtIndex(i), 0);
++    }
++  }
++
++  const raw_ptr<LibrarySpaces> page_;
++  const std::string id_;
++  const std::u16string name_;
++  const std::u16string icon_;
++  const bool current_;
++  std::vector<SkColor> colours_;
++  raw_ptr<views::View> title_ = nullptr;
++  raw_ptr<views::View> pill_ = nullptr;
++  raw_ptr<views::View> more_ = nullptr;
++  raw_ptr<views::View> handle_ = nullptr;
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
++  raw_ptr<views::BoxLayoutView> list_ = nullptr;
++};
++
++BEGIN_METADATA(LibrarySpaceColumn)
++END_METADATA
++
++void LibrarySpaces::SidewaysScroll::OnScrollEvent(ui::ScrollEvent* event) {
++  if (event->type() == ui::EventType::kScroll &&
++      std::abs(event->x_offset()) > std::abs(event->y_offset())) {
++    page_->ScrollBy(-base::ClampRound(event->x_offset()));
++    event->SetHandled();
++    event->StopPropagation();
++  }
++}
++
++void LibrarySpaces::SidewaysScroll::OnMouseEvent(ui::MouseEvent* event) {
++  if (event->type() != ui::EventType::kMousewheel) {
++    return;
++  }
++  const ui::MouseWheelEvent* const wheel = event->AsMouseWheelEvent();
++  if (std::abs(wheel->x_offset()) > std::abs(wheel->y_offset())) {
++    page_->ScrollBy(-wheel->x_offset());
++    event->SetHandled();
++    event->StopPropagation();
++  }
++}
++
++LibrarySpaces::LibrarySpaces(BrowserWindowInterface* browser,
++                             base::RepeatingClosure on_resized,
++                             base::RepeatingCallback<void(bool)> close)
++    : browser_(browser),
++      on_resized_(std::move(on_resized)),
++      close_(std::move(close)) {
++  // Columns that are scrolled out are cut off at the rail.
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  layer()->SetMasksToBounds(true);
++  AddPreTargetHandler(&scroll_);
++  animator_.SetAnimationDuration(base::Milliseconds(220));
++
++  subscriptions_.push_back(SpacesController::Get()->AddChangedCallback(
++      base::BindRepeating(&LibrarySpaces::RebuildSoon,
++                          base::Unretained(this))));
++  subscriptions_.push_back(AddFoldersChangedCallback(base::BindRepeating(
++      &LibrarySpaces::RebuildSoon, base::Unretained(this))));
++  subscriptions_.push_back(
++      AddWebsiteColourChangedCallback(base::BindRepeating(
++          [](LibrarySpaces* self, content::WebContents*) {
++            for (LibrarySpaceColumn* column : self->columns_) {
++              column->UpdateColours();
++            }
++          },
++          base::Unretained(this))));
++  Rebuild();
++}
++
++LibrarySpaces::~LibrarySpaces() {
++  TabStripModelObserver::StopObservingAll(this);
++  RemovePreTargetHandler(&scroll_);
++  animator_.Cancel();
++  moving_ = nullptr;
++  columns_.clear();
++  add_ = nullptr;
++  // The columns point at this page.
++  RemoveAllChildViews();
++}
++
++int LibrarySpaces::GetFullWidth() const {
++  return kColumnGap +
++         static_cast<int>(columns_.size()) * (kColumnWidth + kColumnGap) +
++         kAddSize + kColumnGap;
++}
++
++int LibrarySpaces::ColumnX(size_t index) const {
++  return kColumnGap + static_cast<int>(index) * (kColumnWidth + kColumnGap) -
++         offset_;
++}
++
++void LibrarySpaces::Layout(PassKey) {
++  offset_ = std::clamp(offset_, 0, std::max(0, GetFullWidth() - width()));
++  const int column_height =
++      std::max(0, height() - kColumnTop - kColumnBottom);
++  if (!animator_.IsAnimating()) {
++    for (size_t i = 0; i < columns_.size(); ++i) {
++      if (columns_[i] != moving_) {
++        columns_[i]->SetBounds(ColumnX(i), kColumnTop, kColumnWidth,
++                               column_height);
++      }
++    }
++  }
++  add_->SetBounds(ColumnX(columns_.size()), (height() - kAddSize) / 2,
++                  kAddSize, kAddSize);
++}
++
++void LibrarySpaces::ScrollBy(int distance) {
++  if (moving_) {
++    return;
++  }
++  const int offset =
++      std::clamp(offset_ + distance, 0, std::max(0, GetFullWidth() - width()));
++  if (offset != offset_) {
++    offset_ = offset;
++    InvalidateLayout();
++  }
++}
++
++void LibrarySpaces::RebuildSoon() {
++  // Changes come in bursts.
++  if (!rebuild_timer_.IsRunning()) {
++    rebuild_timer_.Start(
++        FROM_HERE, base::Milliseconds(60),
++        base::BindOnce(&LibrarySpaces::Rebuild, base::Unretained(this)));
++  }
++}
++
++void LibrarySpaces::Rebuild() {
++  if (moving_ || animator_.IsAnimating()) {
++    RebuildSoon();
++    return;
++  }
++  SpacesController* const spaces = SpacesController::Get();
++  std::map<std::string, float> scrolled;
++  for (LibrarySpaceColumn* column : columns_) {
++    scrolled[column->id()] = column->GetScroll();
++  }
++  const size_t before = columns_.size();
++  columns_.clear();
++  add_ = nullptr;
++  RemoveAllChildViews();
++  TabStripModelObserver::StopObservingAll(this);
++
++  const std::string current = spaces->GetSpaceOf(browser_);
++  for (const Space& space : spaces->GetSpaces()) {
++    columns_.push_back(AddChildView(std::make_unique<LibrarySpaceColumn>(
++        this, space, space.id == current)));
++    if (BrowserWindowInterface* const window = spaces->GetWindowOf(space.id)) {
++      window->GetTabStripModel()->AddObserver(this);
++    }
++  }
++  auto* const add = AddChildView(std::make_unique<GlyphButton>(
++      base::BindRepeating(&LibrarySpaces::OnNewSpace, base::Unretained(this)),
++      u"New Space", Glyph::kPlus, 0x20));
++  add_ = add;
++  InvalidateLayout();
++  if (before != columns_.size()) {
++    on_resized_.Run();
++  }
++  if (GetWidget() && !scrolled.empty()) {
++    DeprecatedLayoutImmediately();
++    for (LibrarySpaceColumn* column : columns_) {
++      if (auto it = scrolled.find(column->id()); it != scrolled.end()) {
++        column->SetScroll(it->second);
++      }
++    }
++  }
++}
++
++void LibrarySpaces::OpenTab(const std::string& space, tabs::TabHandle handle) {
++  BrowserWindowInterface* const window =
++      SpacesController::Get()->GetWindowOf(space);
++  tabs::TabInterface* const tab = handle.Get();
++  if (window && tab) {
++    TabStripModel* const model = window->GetTabStripModel();
++    if (const int index = model->GetIndexOfTab(tab);
++        index != TabStripModel::kNoTab) {
++      model->ActivateTabAt(index);
++    }
++  }
++  OpenSpace(space);
++}
++
++void LibrarySpaces::OpenSpace(const std::string& space) {
++  SpacesController* const spaces = SpacesController::Get();
++  if (spaces->GetSpaceOf(browser_) == space) {
++    close_.Run(/*animate=*/true);
++    return;
++  }
++  // The Library stays put while this window fades out, and is closed for when
++  // you come back.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<LibrarySpaces> self) {
++            if (self) {
++              self->close_.Run(/*animate=*/false);
++            }
++          },
++          weak_factory_.GetWeakPtr()),
++      base::Milliseconds(400));
++  spaces->SwitchTo(browser_, space);
++}
++
++void LibrarySpaces::ClearSpace(const std::string& space) {
++  ClearSessionTabs(SpacesController::Get()->GetWindowOf(space));
++}
++
++void LibrarySpaces::ToggleFolder(const std::string& space,
++                                 const std::string& folder) {
++  BrowserWindowInterface* const window =
++      SpacesController::Get()->GetWindowOf(space);
++  if (const std::optional<Folder> found =
++          window ? FindFolder(window, folder) : std::nullopt) {
++    SetFolderOpen(window, folder, !found->open);
++  }
++}
++
++void LibrarySpaces::StartMoving(LibrarySpaceColumn* column, int screen_x) {
++  if (moving_ || columns_.size() < 2) {
++    return;
++  }
++  animator_.Cancel();
++  DeprecatedLayoutImmediately();
++  moving_ = column;
++  grab_x_ = screen_x - column->x();
++  // On top of the others.
++  ReorderChildView(column, children().size());
++}
++
++void LibrarySpaces::ContinueMoving(int screen_x) {
++  if (!moving_) {
++    return;
++  }
++  gfx::Rect bounds = moving_->bounds();
++  bounds.set_x(std::clamp(screen_x - grab_x_, ColumnX(0) - 12,
++                          ColumnX(columns_.size() - 1) + 12));
++  moving_->SetBoundsRect(bounds);
++  const auto from = std::ranges::find(columns_, moving_);
++  const size_t index = from - columns_.begin();
++  const size_t slot = std::clamp<int>(
++      base::ClampRound((bounds.x() + offset_ - kColumnGap) /
++                       static_cast<double>(kColumnWidth + kColumnGap)),
++      0, static_cast<int>(columns_.size()) - 1);
++  if (slot == index) {
++    return;
++  }
++  columns_.erase(from);
++  columns_.insert(columns_.begin() + slot, moving_);
++  // The others make room.
++  for (size_t i = 0; i < columns_.size(); ++i) {
++    if (columns_[i] != moving_) {
++      gfx::Rect place = columns_[i]->bounds();
++      place.set_x(ColumnX(i));
++      animator_.AnimateViewTo(columns_[i], place);
++    }
++  }
++}
++
++void LibrarySpaces::StopMoving() {
++  if (!moving_) {
++    return;
++  }
++  LibrarySpaceColumn* const column = std::exchange(moving_, nullptr);
++  const size_t index =
++      std::ranges::find(columns_, column) - columns_.begin();
++  gfx::Rect place = column->bounds();
++  place.set_x(ColumnX(index));
++  animator_.AnimateViewTo(column, place);
++  SpacesController::Get()->MoveSpace(column->id(), index);
++}
++
++void LibrarySpaces::AddProfiles(ui::SimpleMenuModel* model,
++                                int first_command) {
++  menu_profiles_.clear();
++  if (ProfileManager* const manager = g_browser_process->profile_manager()) {
++    for (ProfileAttributesEntry* entry :
++         manager->GetProfileAttributesStorage()
++             .GetAllProfilesAttributesSortedForDisplay()) {
++      model->AddCheckItem(
++          first_command + static_cast<int>(menu_profiles_.size()),
++          entry->GetName());
++      menu_profiles_.push_back(entry->GetPath().BaseName());
++    }
++  }
++  model->AddSeparator(ui::NORMAL_SEPARATOR);
++  model->AddItem(kManageProfiles, u"Manage Profiles\u2026");
++}
++
++void LibrarySpaces::RunMenu(views::View* anchor) {
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++  const gfx::Rect at = anchor->GetBoundsInScreen();
++  menu_runner_->RunMenuAt(
++      GetWidget(), nullptr,
++      gfx::Rect(gfx::Point(at.x(), at.bottom() + 4), gfx::Size()),
++      views::MenuAnchorPosition::kTopLeft, ui::mojom::MenuSourceType::kMouse);
++}
++
++void LibrarySpaces::ShowProfileMenu(const std::string& space,
++                                    views::View* anchor) {
++  menu_space_ = space;
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  AddProfiles(menu_model_.get(), kProfileFirst);
++  RunMenu(anchor);
++}
++
++void LibrarySpaces::ShowSpaceMenu(const std::string& space,
++                                  views::View* anchor) {
++  menu_space_ = space;
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddItem(kRename, u"Rename\u2026");
++  menu_model_->AddItem(kIcon, u"Change Icon\u2026");
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_model_->AddItem(kMoveLeft, u"Move Left");
++  menu_model_->AddItem(kMoveRight, u"Move Right");
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_model_->AddItem(kDelete, u"Delete Space\u2026");
++  RunMenu(anchor);
++}
++
++void LibrarySpaces::OnNewSpace() {
++  menu_space_.clear();
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddTitle(u"New Space with Profile");
++  AddProfiles(menu_model_.get(), kNewSpaceFirst);
++  RunMenu(add_);
++}
++
++bool LibrarySpaces::IsCommandIdChecked(int command_id) const {
++  const int index = command_id - kProfileFirst;
++  if (index < 0 || static_cast<size_t>(index) >= menu_profiles_.size()) {
++    return false;
++  }
++  const std::optional<Space> space =
++      SpacesController::Get()->FindSpace(menu_space_);
++  return space && space->profile_dir == menu_profiles_[index];
++}
++
++bool LibrarySpaces::IsCommandIdEnabled(int command_id) const {
++  switch (command_id) {
++    case kMoveLeft:
++      return !columns_.empty() && columns_.front()->id() != menu_space_;
++    case kMoveRight:
++      return !columns_.empty() && columns_.back()->id() != menu_space_;
++    case kDelete:
++      return columns_.size() > 1;
++    default:
++      return true;
++  }
++}
++
++void LibrarySpaces::ExecuteCommand(int command_id, int event_flags) {
++  // Posted: it may close this window, menu and all.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&LibrarySpaces::Run,
++                                weak_factory_.GetWeakPtr(), command_id));
++}
++
++void LibrarySpaces::Run(int command_id) {
++  SpacesController* const spaces = SpacesController::Get();
++  // A copy: a prompt can outlive this page.
++  const std::string space = menu_space_;
++  switch (command_id) {
++    case kRename:
++      PromptSpaceName(space);
++      return;
++    case kIcon:
++      PromptSpaceIcon(space);
++      return;
++    case kDelete:
++      PromptDeleteSpace(browser_, space);
++      return;
++    case kManageProfiles:
++      ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
++          ProfilePicker::EntryPoint::kProfileMenuManageProfiles));
++      return;
++    case kMoveLeft:
++    case kMoveRight: {
++      const auto it =
++          std::ranges::find_if(columns_, [&](LibrarySpaceColumn* column) {
++            return column->id() == space;
++          });
++      const int to = static_cast<int>(it - columns_.begin()) +
++                     (command_id == kMoveLeft ? -1 : 1);
++      if (it != columns_.end() && to >= 0) {
++        spaces->MoveSpace(space, to);
++      }
++      return;
++    }
++    default:
++      break;
++  }
++  if (command_id >= kNewSpaceFirst) {
++    const size_t index = command_id - kNewSpaceFirst;
++    if (index < menu_profiles_.size()) {
++      const base::WeakPtr<LibrarySpaces> self = weak_factory_.GetWeakPtr();
++      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](base::WeakPtr<LibrarySpaces> self) {
++                if (self) {
++                  self->close_.Run(/*animate=*/false);
++                }
++              },
++              self),
++          base::Milliseconds(400));
++      spaces->AddSpaceWithProfile(browser_, menu_profiles_[index]);
++    }
++    return;
++  }
++  const size_t index = command_id - kProfileFirst;
++  if (command_id >= kProfileFirst && index < menu_profiles_.size()) {
++    UseProfile(space, menu_profiles_[index]);
++  }
++}
++
++void LibrarySpaces::UseProfile(const std::string& id,
++                               const base::FilePath& profile_dir) {
++  const std::optional<Space> space = SpacesController::Get()->FindSpace(id);
++  if (!space || space->profile_dir == profile_dir) {
++    return;
++  }
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = [NSString
++      stringWithFormat:@"Use the profile “%@” for “%@”?",
++                       base::SysUTF16ToNSString(ProfileName(profile_dir)),
++                       base::SysUTF8ToNSString(space->name)];
++  alert.informativeText =
++      @"The space keeps its tabs, but they load again with that profile's "
++      @"sign-ins, passwords and extensions. Anything you typed into a page "
++      @"and didn't send is lost.";
++  [alert addButtonWithTitle:@"Change Profile"];
++  [alert addButtonWithTitle:@"Cancel"];
++  const base::WeakPtr<LibrarySpaces> self = weak_factory_.GetWeakPtr();
++  if ([alert runModal] == NSAlertFirstButtonReturn && self) {
++    // May close this window; nothing here is used after it.
++    SpacesController::Get()->SetSpaceProfile(browser_, id, profile_dir);
++  }
++}
++
++void LibrarySpaces::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  RebuildSoon();
++}
++
++void LibrarySpaces::OnTabChangedAt(tabs::TabInterface* tab,
++                                   TabChangeType change_type) {
++  // The rows read titles and logos as they draw.
++  for (LibrarySpaceColumn* column : columns_) {
++    column->RepaintRows();
++  }
++}
++
++void LibrarySpaces::OnTabPinnedStateChanged(tabs::TabInterface* tab,
++                                            int index) {
++  RebuildSoon();
++}
++
++BEGIN_METADATA(LibrarySpaces)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -5,11 +5,14 @@
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ 
+ #include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/browser_tabrestore.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_pins.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+@@ -32,10 +35,15 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
++#include "components/sessions/content/content_serialized_navigation_builder.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/base/base_window.h"
+ 
+@@ -452,9 +460,99 @@ void SpacesController::FadeOver(BrowserW
+                              base::UnsafeDanglingUntriaged(from)));
+ }
+ 
++SpacesController::MovedTab::MovedTab() = default;
++SpacesController::MovedTab::MovedTab(MovedTab&&) = default;
++SpacesController::MovedTab& SpacesController::MovedTab::operator=(MovedTab&&) =
++    default;
++SpacesController::MovedTab::~MovedTab() = default;
++
++// static
++std::vector<SpacesController::MovedTab> SpacesController::PackTabs(
++    BrowserWindowInterface* browser,
++    bool with_pins) {
++  std::vector<MovedTab> packed;
++  TabStripModel* const model = browser->GetTabStripModel();
++  std::map<split_tabs::SplitTabId, int> splits;
++  for (int i = 0; model && i < model->count(); ++i) {
++    if (model->IsTabPinned(i) && !with_pins) {
++      continue;
++    }
++    tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++    content::WebContents* const contents = tab->GetContents();
++    content::NavigationController& controller = contents->GetController();
++    MovedTab moved;
++    for (int page = 0; page < controller.GetEntryCount(); ++page) {
++      content::NavigationEntry* const entry = controller.GetEntryAtIndex(page);
++      if (!entry || entry->IsInitialEntry()) {
++        continue;
++      }
++      if (page <= controller.GetCurrentEntryIndex()) {
++        moved.current_page = static_cast<int>(moved.pages.size());
++      }
++      moved.pages.push_back(
++          sessions::ContentSerializedNavigationBuilder::FromNavigationEntry(
++              static_cast<int>(moved.pages.size()), entry));
++    }
++    if (moved.pages.empty()) {
++      continue;
++    }
++    moved.marks = GetSavedTabExtraData(contents);
++    moved.marks.merge(GetFilmExtraData(contents));
++    moved.last_active = contents->GetLastActiveTime();
++    moved.active = i == model->active_index();
++    if (const std::optional<split_tabs::SplitTabId> split = tab->GetSplit()) {
++      moved.split =
++          splits.emplace(*split, static_cast<int>(splits.size()) + 1)
++              .first->second;
++      moved.split_look = *model->GetSplitData(*split)->visual_data();
++    }
++    packed.push_back(std::move(moved));
++  }
++  return packed;
++}
++
++// static
++void SpacesController::UnpackTabs(BrowserWindowInterface* browser,
++                                  std::vector<MovedTab> tabs) {
++  TabStripModel* const model = browser->GetTabStripModel();
++  std::map<int, std::vector<tabs::TabHandle>> splits;
++  std::map<int, split_tabs::SplitTabVisualData> looks;
++  for (const MovedTab& tab : tabs) {
++    content::WebContents* const contents = chrome::AddRestoredTab(
++        browser, tab.pages, model->count(), tab.current_page,
++        /*extension_app_id=*/std::string(), /*group=*/std::nullopt,
++        /*select=*/tab.active, /*pin=*/false, base::TimeTicks::Now(),
++        tab.last_active, /*storage_namespace=*/nullptr,
++        sessions::SerializedUserAgentOverride(), tab.marks,
++        // As at start-up: the window isn't brought forward by it.
++        /*from_session_restore=*/true, /*is_active_browser=*/std::nullopt,
++        chrome::RestoredTabLoadPolicy::kDeferUntilActivation);
++    if (contents && tab.split) {
++      splits[tab.split].push_back(
++          tabs::TabInterface::GetFromContents(contents)->GetHandle());
++      looks.insert_or_assign(tab.split, *tab.split_look);
++    }
++  }
++  // The page in front loads now, the others when you go to them.
++  if (content::WebContents* const front = model->GetActiveWebContents()) {
++    front->GetController().LoadIfNecessary();
++  }
++  for (const auto& [number, pair] : splits) {
++    tabs::TabInterface* const first = pair.front().Get();
++    tabs::TabInterface* const second = pair.back().Get();
++    if (pair.size() == 2 && first && second && !first->IsSplit() &&
++        !second->IsSplit()) {
++      model->AddToNewSplit(
++          {model->GetIndexOfTab(first), model->GetIndexOfTab(second)},
++          looks.at(number),
++          split_tabs::SplitTabCreatedSource::kTabContextMenu);
++    }
++  }
++}
++
+ void SpacesController::OpenWindow(const std::string& id,
+                                   const gfx::Rect& bounds,
+-                                  std::vector<GURL> urls,
++                                  std::vector<MovedTab> tabs,
+                                   bool show,
+                                   BrowserWindowInterface* hide_after) {
+   std::optional<Space> space = FindSpace(id);
+@@ -468,7 +566,7 @@ void SpacesController::OpenWindow(const
+       path, /*incognito=*/false,
+       base::BindOnce(
+           [](SpacesController* self, std::string id, gfx::Rect bounds,
+-             std::vector<GURL> urls, bool show,
++             std::vector<MovedTab> tabs, bool show,
+              BrowserWindowInterface* hide_after, Profile* profile) {
+             if (!profile) {
+               return;
+@@ -479,17 +577,16 @@ void SpacesController::OpenWindow(const
+             CreateBrowserWindow(
+                 std::move(params),
+                 base::BindOnce(
+-                    [](SpacesController* self, std::vector<GURL> urls,
++                    [](SpacesController* self, std::vector<MovedTab> tabs,
+                        bool show, BrowserWindowInterface* hide_after,
+                        BrowserWindowInterface* browser) {
+                       if (!browser) {
+                         return;
+                       }
+-                      if (urls.empty()) {
+-                        urls.push_back(GURL());
+-                      }
+-                      for (size_t i = 0; i < urls.size(); ++i) {
+-                        chrome::AddTabAt(browser, urls[i], -1, i == 0);
++                      if (tabs.empty()) {
++                        chrome::AddTabAt(browser, GURL(), -1, true);
++                      } else {
++                        UnpackTabs(browser, std::move(tabs));
+                       }
+                       if (show) {
+                         if (g_arrival_hook) {
+@@ -504,9 +601,9 @@ void SpacesController::OpenWindow(const
+                       }
+                       self->NotifyChanged();
+                     },
+-                    self, std::move(urls), show, hide_after));
++                    self, std::move(tabs), show, hide_after));
+           },
+-          base::Unretained(this), id, bounds, std::move(urls), show,
++          base::Unretained(this), id, bounds, std::move(tabs), show,
+           hide_after));
+ }
+ 
+@@ -568,6 +665,25 @@ void SpacesController::AddSpace(BrowserW
+   SwitchTo(from, NewSpace(ProfileDirOf(from)));
+ }
+ 
++void SpacesController::AddSpaceWithProfile(BrowserWindowInterface* from,
++                                           const base::FilePath& profile_dir) {
++  if (IsSpaceWindow(from) && !profile_dir.empty()) {
++    SwitchTo(from, NewSpace(profile_dir));
++  }
++}
++
++void SpacesController::MoveSpace(const std::string& id, size_t index) {
++  std::vector<Space> spaces = GetSpaces();
++  const auto it = std::ranges::find(spaces, id, &Space::id);
++  if (it == spaces.end()) {
++    return;
++  }
++  const Space space = *it;
++  spaces.erase(it);
++  spaces.insert(spaces.begin() + std::min(index, spaces.size()), space);
++  SaveSpaces(spaces);
++}
++
+ void SpacesController::RenameSpace(const std::string& id,
+                                    const std::string& name) {
+   std::vector<Space> spaces = GetSpaces();
+@@ -609,7 +725,8 @@ void SpacesController::SetSpaceProfile(B
+   SaveSpaces(spaces);
+ 
+   // The space's tabs move to one window of the new profile (they reload
+-  // there, signed in as that profile). Its old windows close.
++  // there, signed in as that profile), with their saved pages, folders and
++  // splits. Its old windows close.
+   std::vector<BrowserWindowInterface*> old_windows;
+   for (const auto& [browser, space_id] : windows_) {
+     if (space_id == id) {
+@@ -629,19 +746,14 @@ void SpacesController::SetSpaceProfile(B
+   if (move_pins) {
+     MoveSpacePinsOut(old_profile, id);
+   }
+-  std::vector<GURL> urls;
++  std::vector<MovedTab> moved;
+   bool visible = false;
+   gfx::Rect bounds = from->GetWindow()->GetBounds();
+   for (BrowserWindowInterface* browser : old_windows) {
+-    TabStripModel* tabs = browser->GetTabStripModel();
+-    for (int i = 0; tabs && i < tabs->count(); ++i) {
+-      if (move_pins && tabs->IsTabPinned(i)) {
+-        continue;
+-      }
+-      const GURL& url = tabs->GetWebContentsAt(i)->GetVisibleURL();
+-      if (url.is_valid() && !url.is_empty()) {
+-        urls.push_back(url);
+-      }
++    for (MovedTab& tab : PackTabs(browser, /*with_pins=*/!move_pins)) {
++      // One tab is in front.
++      tab.active = tab.active && browser == old_windows.front();
++      moved.push_back(std::move(tab));
+     }
+     if (browser->GetWindow()->IsVisible()) {
+       visible = true;
+@@ -652,7 +764,7 @@ void SpacesController::SetSpaceProfile(B
+     windows_.erase(browser);
+     browser->GetWindow()->Close();
+   }
+-  OpenWindow(id, bounds, std::move(urls), visible, nullptr);
++  OpenWindow(id, bounds, std::move(moved), visible, nullptr);
+ }
+ 
+ void SpacesController::DeleteSpace(BrowserWindowInterface* from,
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -17,6 +17,9 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
++#include "base/time/time.h"
++#include "components/sessions/core/serialized_navigation_entry.h"
++#include "components/split_tabs/split_tab_visual_data.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "url/gurl.h"
+ 
+@@ -75,6 +78,11 @@ class SpacesController {
+   BrowserWindowInterface* GetWindowOf(const std::string& id) const;
+   // A new space with `from`'s profile, switched to at once.
+   void AddSpace(BrowserWindowInterface* from);
++  // The same with the profile in that folder.
++  void AddSpaceWithProfile(BrowserWindowInterface* from,
++                           const base::FilePath& profile_dir);
++  // Puts the space at `index` in the order of the spaces.
++  void MoveSpace(const std::string& id, size_t index);
+   void RenameSpace(const std::string& id, const std::string& name);
+   void SetSpaceIcon(const std::string& id, const std::string& icon);
+   // Moves the space's open tabs to a window of the new profile.
+@@ -88,6 +96,29 @@ class SpacesController {
+       base::RepeatingClosure callback);
+ 
+  private:
++  // A tab on its way to a window of another profile.
++  struct MovedTab {
++    MovedTab();
++    MovedTab(MovedTab&&);
++    MovedTab& operator=(MovedTab&&);
++    ~MovedTab();
++
++    // Its Back and Forward pages.
++    std::vector<sessions::SerializedNavigationEntry> pages;
++    int current_page = 0;
++    // Saved, pinned, in which folder...: as in the session file.
++    std::map<std::string, std::string> marks;
++    base::Time last_active;
++    // Tabs with the same number (not 0) are a split.
++    int split = 0;
++    std::optional<split_tabs::SplitTabVisualData> split_look;
++    bool active = false;
++  };
++  static std::vector<MovedTab> PackTabs(BrowserWindowInterface* browser,
++                                        bool with_pins);
++  static void UnpackTabs(BrowserWindowInterface* browser,
++                         std::vector<MovedTab> tabs);
++
+   int pending_direction_ = 1;
+   friend class base::NoDestructor<SpacesController>;
+   SpacesController();
+@@ -100,11 +131,11 @@ class SpacesController {
+   // Most recently used window of the space, if any is open.
+   BrowserWindowInterface* FindWindow(const std::string& id,
+                                      BrowserWindowInterface* except) const;
+-  // Opens a window for `id` at `bounds` with `urls` (a new tab if empty),
++  // Opens a window for `id` at `bounds` with `tabs` (a new tab if empty),
+   // then hides `hide_after` (if still open) when `show` is true.
+   void OpenWindow(const std::string& id,
+                   const gfx::Rect& bounds,
+-                  std::vector<GURL> urls,
++                  std::vector<MovedTab> tabs,
+                   bool show,
+                   BrowserWindowInterface* hide_after);
+   void HideIfStillOpen(BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -26,6 +26,12 @@ class MenuRunner;
+ 
+ namespace brow {
+ 
++// Small macOS prompts for a space: its name, its emoji, deleting it.
++void PromptSpaceName(const std::string& space_id);
++void PromptSpaceIcon(const std::string& space_id);
++void PromptDeleteSpace(BrowserWindowInterface* browser,
++                       const std::string& space_id);
++
+ // brow: the spaces switcher, centred at the bottom of the sidebar. One
+ // round badge per space (its initial; the current one filled), then ＋ for
+ // a new space. Click to switch; right-click a badge to rename it, pick its
+@@ -54,9 +60,6 @@ class SpacesBar : public views::BoxLayou
+ 
+  private:
+   void Rebuild();
+-  void Rename();
+-  void ChooseIcon();
+-  void ConfirmDelete();
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   base::CallbackListSubscription changed_subscription_;
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -317,16 +317,16 @@ void SpacesBar::ExecuteCommand(int comma
+   SpacesController* spaces = SpacesController::Get();
+   switch (command_id) {
+     case kRename:
+-      Rename();
++      PromptSpaceName(menu_space_);
+       return;
+     case kIcon:
+-      ChooseIcon();
++      PromptSpaceIcon(menu_space_);
+       return;
+     case kNewSpace:
+       spaces->AddSpace(browser_);
+       return;
+     case kDelete:
+-      ConfirmDelete();
++      PromptDeleteSpace(browser_, menu_space_);
+       return;
+     case kManageProfiles:
+       ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
+@@ -339,8 +339,8 @@ void SpacesBar::ExecuteCommand(int comma
+   }
+ }
+ 
+-void SpacesBar::Rename() {
+-  std::optional<Space> space = SpacesController::Get()->FindSpace(menu_space_);
++void PromptSpaceName(const std::string& space_id) {
++  std::optional<Space> space = SpacesController::Get()->FindSpace(space_id);
+   if (!space) {
+     return;
+   }
+@@ -363,8 +363,8 @@ void SpacesBar::Rename() {
+   }
+ }
+ 
+-void SpacesBar::ChooseIcon() {
+-  std::optional<Space> space = SpacesController::Get()->FindSpace(menu_space_);
++void PromptSpaceIcon(const std::string& space_id) {
++  std::optional<Space> space = SpacesController::Get()->FindSpace(space_id);
+   if (!space) {
+     return;
+   }
+@@ -405,8 +405,9 @@ void SpacesBar::ChooseIcon() {
+       id, base::SysNSStringToUTF8([text substringWithRange:last]));
+ }
+ 
+-void SpacesBar::ConfirmDelete() {
+-  std::optional<Space> space = SpacesController::Get()->FindSpace(menu_space_);
++void PromptDeleteSpace(BrowserWindowInterface* browser,
++                       const std::string& space_id) {
++  std::optional<Space> space = SpacesController::Get()->FindSpace(space_id);
+   if (!space) {
+     return;
+   }
+@@ -418,7 +419,6 @@ void SpacesBar::ConfirmDelete() {
+   button.hasDestructiveAction = YES;
+   [alert addButtonWithTitle:@"Cancel"];
+   const std::string id = space->id;
+-  BrowserWindowInterface* browser = browser_;
+   if ([alert runModal] == NSAlertFirstButtonReturn) {
+     // This bar may be gone by now (its window can close), so use copies.
+     SpacesController::Get()->DeleteSpace(browser, id);
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -121,6 +121,13 @@ void PaintFolder(gfx::Canvas* canvas,
+ 
+ }  // namespace
+ 
++void PaintFolderIcon(gfx::Canvas* canvas,
++                     const gfx::PointF& origin,
++                     SkColor colour,
++                     bool open) {
++  PaintFolder(canvas, origin, colour, open ? 1.0f : 0.0f);
++}
++
+ FolderRowView::FolderRowView(BrowserWindowInterface* browser,
+                              Host* host,
+                              std::string id)
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -10,6 +10,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/menus/simple_menu_model.h"
+@@ -25,8 +26,19 @@ class MenuRunner;
+ class Textfield;
+ }  // namespace views
+ 
++namespace gfx {
++class PointF;
++}
++
+ namespace brow {
+ 
++// The folder icon of these rows, open or shut, 20 x 16 at `origin`.
++void PaintFolderIcon(gfx::Canvas* canvas,
++                     const gfx::PointF& origin,
++                     SkColor colour,
++                     bool open);
++
++
+ struct Folder;
+ 
+ // A folder in the sidebar's list: the same height and columns as a tab row.
