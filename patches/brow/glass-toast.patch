@@ -1,0 +1,240 @@
+--- a/chrome/browser/ui/toasts/toast_view.cc
++++ b/chrome/browser/ui/toasts/toast_view.cc
+@@ -9,6 +9,8 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -45,7 +47,28 @@
+ #include "ui/views/window/dialog_client_view.h"
+ #include "ui/views/window/dialog_delegate.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "base/mac/mac_util.h"
++#include "ui/views/bubble/bubble_glass_mac.h"
++#endif
++
+ namespace {
++
++// brow: messages are a Liquid Glass capsule on macOS 26 and later. The glass
++// itself comes with every popup (bubble_glass_mac.h); here Chromium's solid
++// fill, outline and stretch animation make way for it.
++// More than half its height: the glass rounds that to a capsule.
++constexpr int kGlassCornerRadius = 24;
++constexpr int kGlassWindowMargin = 10;
++
++bool IsGlassToast() {
++#if BUILDFLAG(IS_MAC)
++  return base::mac::MacOSMajorVersion() >= 26;
++#else
++  return false;
++#endif
++}
++
+ constexpr int kAnimationEntryDuration = 300;
+ constexpr int kAnimationExitDuration = 150;
+ constexpr float kAnimationHeightScale = 0.5;
+@@ -125,7 +148,7 @@ ToastView::ToastView(
+   SetBackgroundColor(ui::kColorSysOmniboxContainer);
+   SetShowCloseButton(false);
+   DialogDelegate::SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+-  set_corner_radius(kBubbleCornerRadius);
++  set_corner_radius(IsGlassToast() ? kGlassCornerRadius : kBubbleCornerRadius);
+   SetProperty(views::kElementIdentifierKey, kToastElementId);
+   set_close_on_deactivate(false);
+   SetProperty(views::kElementIdentifierKey, kToastViewId);
+@@ -148,7 +171,7 @@ ToastView::ToastView(
+   SetBackgroundColor(ui::kColorSysOmniboxContainer);
+   SetShowCloseButton(false);
+   DialogDelegate::SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+-  set_corner_radius(kBubbleCornerRadius);
++  set_corner_radius(IsGlassToast() ? kGlassCornerRadius : kBubbleCornerRadius);
+   SetProperty(views::kElementIdentifierKey, kToastElementId);
+   set_close_on_deactivate(false);
+   SetProperty(views::kElementIdentifierKey, kToastViewId);
+@@ -196,6 +219,12 @@ int ToastView::GetIconSize() {
+ views::ClientView* ToastView::CreateClientView(views::Widget* widget) {
+   views::ClientView* client_view =
+       BubbleDialogDelegateView::CreateClientView(widget);
++  if (IsGlassToast()) {
++    // The glass has its own bright edge.
++    client_view->SetBorder(
++        views::CreateEmptyBorder(gfx::Insets(kBubbleStrokeWidth)));
++    return client_view;
++  }
+   client_view->SetBorder(views::CreateRoundedRectBorder(
+       kBubbleStrokeWidth, GetCornerRadius(), kColorToolbarSeparator));
+   return client_view;
+@@ -265,7 +294,11 @@ void ToastView::Init() {
+                                 ToastCloseReason::kActionButton)),
+         action_button_text_));
+     action_button_->SetEnabledTextColors(kToastForegroundColorId);
+-    action_button_->SetBgColorOverride(ui::kColorSysOmniboxContainer);
++    if (IsGlassToast()) {
++      action_button_->SetBgColorOverride(SK_ColorTRANSPARENT);
++    } else {
++      action_button_->SetBgColorOverride(ui::kColorSysOmniboxContainer);
++    }
+     action_button_->SetStrokeColorOverride(kToastForegroundColorId);
+     action_button_->SetPreferredSize(gfx::Size(
+         action_button_->GetPreferredSize().width(),
+@@ -388,10 +421,15 @@ void ToastView::OnBeforeBubbleWidgetInit
+     views::Widget::InitParams* params,
+     views::Widget* widget) const {
+   BubbleDialogDelegateView::OnBeforeBubbleWidgetInit(params, widget);
+-  params->shadow_type = views::Widget::InitParams::ShadowType::kNone;
++  if (!IsGlassToast()) {
++    params->shadow_type = views::Widget::InitParams::ShadowType::kNone;
++  }
+ }
+ 
+ void ToastView::AnimateIn() {
++  if (IsGlassToast()) {
++    return;  // Fades in with its glass, like every other popup.
++  }
+   if (!gfx::Animation::ShouldRenderRichAnimation()) {
+     return;
+   }
+@@ -443,7 +481,7 @@ void ToastView::Close(ToastCloseReason r
+   if (GetWidget()->IsVisible()) {
+     AnimateOut(
+         base::BindOnce(&views::Widget::CloseWithReason,
+-                       base::Unretained(GetWidget()), widget_closed_reason),
++                       GetWidget()->GetWeakPtr(), widget_closed_reason),
+         reason != ToastCloseReason::kPreempted);
+   } else {
+     GetWidget()->CloseWithReason(widget_closed_reason);
+@@ -467,8 +505,10 @@ gfx::Rect ToastView::GetBubbleBounds() {
+   const gfx::Rect anchor_bounds = anchor_view->GetBoundsInScreen();
+   const gfx::Rect anchor_widget_bounds =
+       anchor_view->GetWidget()->GetWindowBoundsInScreen();
+-  const int window_margin = ChromeLayoutProvider::Get()->GetDistanceMetric(
+-      DISTANCE_TOAST_BUBBLE_BROWSER_WINDOW_MARGIN);
++  const int window_margin =
++      IsGlassToast() ? kGlassWindowMargin
++                     : ChromeLayoutProvider::Get()->GetDistanceMetric(
++                           DISTANCE_TOAST_BUBBLE_BROWSER_WINDOW_MARGIN);
+ 
+   // A wide toast in a narrow browser window needs to be compressed to fit.
+   const int width =
+@@ -494,6 +534,16 @@ void ToastView::AnimateOut(base::OnceClo
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (IsGlassToast()) {
++    views::FadeOutBubbleGlass(GetWidget(), kAnimationExitDuration);
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE, std::move(callback),
++        base::Milliseconds(kAnimationExitDuration));
++    return;
++  }
++#endif
++
+   views::View* const bubble_frame_view = GetBubbleFrameView();
+   if (!bubble_frame_view->layer()) {
+     bubble_frame_view->SetPaintToLayer();
+--- a/ui/views/bubble/bubble_glass_mac.h
++++ b/ui/views/bubble/bubble_glass_mac.h
+@@ -19,6 +19,10 @@ class Widget;
+ // before macOS 26 or for windows drawn in another process.
+ VIEWS_EXPORT bool InstallBubbleGlass(Widget* widget, float corner_radius);
+ 
++// Fades the whole popup out, glass and content together. The caller closes it
++// once `duration_ms` have passed.
++VIEWS_EXPORT void FadeOutBubbleGlass(Widget* widget, int duration_ms);
++
+ }  // namespace views
+ 
+ #endif  // UI_VIEWS_BUBBLE_BUBBLE_GLASS_MAC_H_
+--- a/ui/views/bubble/bubble_glass_mac.mm
++++ b/ui/views/bubble/bubble_glass_mac.mm
+@@ -7,6 +7,8 @@
+ #import <AppKit/AppKit.h>
+ #import <QuartzCore/QuartzCore.h>
+ 
++#include <algorithm>
++
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -18,9 +20,30 @@
+ 
+ API_AVAILABLE(macos(26.0))
+ @interface BrowBubbleGlassView : NSGlassEffectView
++// The corner radius asked for; a popup too small for it becomes a capsule.
++@property(nonatomic) CGFloat browCornerRadius;
++- (void)updateBrowCorners;
+ @end
+ 
+ @implementation BrowBubbleGlassView
++@synthesize browCornerRadius = _browCornerRadius;
++
++// Rounds the glass and, since the window itself is a rectangle, everything
++// else in the window with it, so macOS traces the shadow and the window's rim
++// around the rounded panel instead of leaving square bits at the corners.
++- (void)updateBrowCorners {
++  const CGFloat half =
++      std::min(NSWidth(self.frame), NSHeight(self.frame)) / 2.0;
++  const bool capsule = half > 0 && _browCornerRadius >= half;
++  const CGFloat radius = capsule ? half : _browCornerRadius;
++  self.cornerRadius = radius;
++  CALayer* const layer = self.superview.layer;
++  layer.cornerRadius = radius;
++  // Apple's continuous corners need room to ease into the straight edge; a
++  // capsule has none, so its ends are plain half circles.
++  layer.cornerCurve =
++      capsule ? kCACornerCurveCircular : kCACornerCurveContinuous;
++}
+ // Clicks go to the popup's content, never to the glass.
+ - (NSView*)hitTest:(NSPoint)point {
+   return nil;
+@@ -30,6 +53,7 @@ API_AVAILABLE(macos(26.0))
+ // square shadow corners.
+ - (void)setFrameSize:(NSSize)size {
+   [super setFrameSize:size];
++  [self updateBrowCorners];
+   // Again once Chromium has painted the new size (the shadow is traced from
+   // what is drawn, and that lags the resize by a frame or two).
+   __weak NSWindow* window = self.window;
+@@ -114,21 +138,30 @@ bool InstallBubbleGlass(Widget* widget,
+         [[BrowBubbleGlassView alloc] initWithFrame:content_view.bounds];
+     glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+     glass.style = NSGlassEffectViewStyleRegular;
+-    glass.cornerRadius = corner_radius;
+-    // The window itself is a rectangle: clip everything in it to the glass's
+-    // rounded shape, so macOS traces the shadow and the window's rim around
+-    // the rounded panel instead of leaving square bits at the corners.
++    glass.browCornerRadius = corner_radius;
+     content_view.wantsLayer = YES;
+-    content_view.layer.cornerRadius = corner_radius;
+-    content_view.layer.cornerCurve = kCACornerCurveContinuous;
+     content_view.layer.masksToBounds = YES;
+     [native_window.GetNativeNSWindow() invalidateShadow];
+     // Below the view Chromium draws into, so the popup's content sits on top.
+     [content_view addSubview:glass positioned:NSWindowBelow relativeTo:nil];
++    [glass updateBrowCorners];
+     new BubbleAppearFade(widget);
+     return true;
+   }
+   return false;
+ }
+ 
++void FadeOutBubbleGlass(Widget* widget, int duration_ms) {
++  NSWindow* window = widget->GetNativeWindow().GetNativeNSWindow();
++  if (!window) {
++    return;
++  }
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = duration_ms / 1000.0;
++    context.timingFunction = [CAMediaTimingFunction
++        functionWithName:kCAMediaTimingFunctionEaseIn];
++    window.animator.alphaValue = 0.0;
++  }];
++}
++
+ }  // namespace views
