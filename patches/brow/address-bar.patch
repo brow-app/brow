@@ -1,0 +1,1235 @@
+--- a/chrome/browser/ui/brow_new_tab_hook.h
++++ b/chrome/browser/ui/brow_new_tab_hook.h
+@@ -9,11 +9,11 @@ class BrowserWindowInterface;
+ 
+ namespace brow {
+ 
+-// brow: there is no empty New Tab page. ⌘T, File > New Tab and every New
++// brow: in the sidebar view there is no empty New Tab page. ⌘T, File > New Tab and every New
+ // Tab button open the search pop-up instead (like Arc's); a tab only opens
+ // once something is typed and chosen there. Set by the browser window; it
+-// returns false when the pop-up can't show in that window, and Chromium's
+-// New Tab runs instead.
++// returns false when the pop-up can't show in that window (tabs on top, for
++// one), and Chromium's New Tab runs instead.
+ using NewTabHook = bool (*)(BrowserWindowInterface* browser);
+ // Defined in browser_command_controller.cc.
+ extern NewTabHook g_new_tab_hook;
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -134,6 +134,9 @@ void RegisterBrowserUserPrefs(user_prefs
+   // brow: the film strip's first-time note was turned off.
+   registry->RegisterBooleanPref("brow.film.notice_hidden", false);
+   registry->RegisterBooleanPref("brow.film.layout_notice_shown", false);
++  // brow: the address bar in the sidebar: brow's own look (false) or
++  // Chromium's (true).
++  registry->RegisterBooleanPref("brow.address_bar.original", false);
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   registry->RegisterIntegerPref("brow.command_bar.offset_y", 0);
+ #endif
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -10,6 +10,9 @@
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/task/cancelable_task_tracker.h"
+ #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
+ #include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
+@@ -26,6 +29,8 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "components/omnibox/browser/location_bar_model.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/omnibox/browser/autocomplete_classifier.h"
+ #include "components/omnibox/browser/autocomplete_controller.h"
+@@ -219,10 +224,13 @@ class CommandBar : public views::BubbleD
+   METADATA_HEADER(CommandBar, views::BubbleDialogDelegateView)
+ 
+  public:
+-  CommandBar(BrowserWindowInterface* browser, views::View* anchor)
++  CommandBar(BrowserWindowInterface* browser,
++             views::View* anchor,
++             bool edit_address)
+       : views::BubbleDialogDelegateView(anchor,
+                                         views::BubbleBorder::FLOAT),
+-        browser_(browser) {
++        browser_(browser),
++        edit_address_(edit_address) {
+     // Opens where it was last dragged to.
+     PrefService* const prefs = browser_->GetProfile()->GetPrefs();
+     drag_offset_ = gfx::Vector2d(prefs->GetInteger(kOffsetXPref),
+@@ -281,6 +289,13 @@ class CommandBar : public views::BubbleD
+ 
+   // The empty field already offers recent sites, like Arc.
+   void Start() {
++    if (edit_address_) {
++      const std::u16string address = CurrentAddress();
++      if (!address.empty()) {
++        field_->SetText(address);
++        field_->SelectAll(/*reversed=*/true);
++      }
++    }
+     Query(std::u16string());
+     // Arrives with a soft settle: the contents drift down a few points and
+     // fade in while the glass appears (none with Reduce Motion).
+@@ -393,6 +408,21 @@ class CommandBar : public views::BubbleD
+   }
+ 
+  private:
++  // The page's full address, as Chromium shows it for editing. Nothing for
++  // an empty page.
++  std::u16string CurrentAddress() const {
++    content::WebContents* active =
++        browser_->GetTabStripModel()->GetActiveWebContents();
++    BrowserView* view = BrowserView::GetBrowserViewForBrowser(browser_);
++    if (!active || IsEmptyPage(active->GetVisibleURL()) || !view ||
++        !view->GetLocationBarView()) {
++      return std::u16string();
++    }
++    return view->GetLocationBarView()
++        ->GetLocationBarModel()
++        ->GetFormattedFullURL();
++  }
++
+   void Query(const std::u16string& text) {
+     AutocompleteInput input(
+         text, kPageType, ChromeAutocompleteSchemeClassifier(
+@@ -503,6 +533,8 @@ class CommandBar : public views::BubbleD
+     // Already open: go there (Chromium opens a new tab if it isn't found).
+     params.disposition = IsOpenTab(match)
+                              ? WindowOpenDisposition::kSwitchToTab
++                         : edit_address_
++                             ? WindowOpenDisposition::kCurrentTab
+                              : WindowOpenDisposition::kNewForegroundTab;
+     // An empty New Tab page in front (a new window from ⌘N, or one you kept)
+     // takes the page itself rather than gaining a neighbour.
+@@ -518,6 +550,8 @@ class CommandBar : public views::BubbleD
+   }
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
++  // Changing this tab's address, rather than opening a new tab.
++  const bool edit_address_;
+   raw_ptr<views::ImageView> search_icon_ = nullptr;
+   raw_ptr<views::Textfield> field_ = nullptr;
+   raw_ptr<views::View> rows_ = nullptr;
+@@ -539,11 +573,13 @@ END_METADATA
+ namespace {
+ 
+ // The open pop-up, if any (one at a time: ⌘T again just focuses it).
+-views::Widget* g_open_bar = nullptr;
+-
+-}  // namespace
++base::WeakPtr<views::Widget>& OpenBar() {
++  static base::NoDestructor<base::WeakPtr<views::Widget>> bar;
++  return *bar;
++}
++bool g_open_bar_edits_address = false;
+ 
+-bool ShowCommandBar(BrowserWindowInterface* browser) {
++bool ShowBar(BrowserWindowInterface* browser, bool edit_address) {
+   // Only in normal browser windows (not apps or pop-up windows).
+   if (browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+     return false;
+@@ -555,30 +591,41 @@ bool ShowCommandBar(BrowserWindowInterfa
+       !browser_view->multi_contents_view()->IsDrawn()) {
+     return false;
+   }
+-  if (g_open_bar) {
+-    if (g_open_bar->parent() == browser_view->GetWidget()) {
+-      g_open_bar->Activate();
++  // With tabs on top, New Tab is Chromium's own page and the address bar is
++  // up there to type in: the pop-up belongs to the sidebar view.
++  if (!edit_address && !IsFilmAllowed(browser)) {
++    return false;
++  }
++  if (views::Widget* const open = OpenBar().get(); open && !open->IsClosed()) {
++    if (open->parent() == browser_view->GetWidget() &&
++        g_open_bar_edits_address == edit_address) {
++      open->Activate();
+       return true;
+     }
+-    g_open_bar->CloseNow();
++    open->Close();
+   }
+   auto bar = std::make_unique<CommandBar>(
+-      browser, browser_view->multi_contents_view());
++      browser, browser_view->multi_contents_view(), edit_address);
+   CommandBar* bar_ptr = bar.get();
+   views::Widget* widget =
+       views::BubbleDialogDelegateView::CreateBubble(std::move(bar));
+-  g_open_bar = widget;
+-  widget->MakeCloseSynchronous(base::BindOnce(
+-      [](views::Widget* widget, views::Widget::ClosedReason) {
+-        if (g_open_bar == widget) {
+-          g_open_bar = nullptr;
+-        }
+-        widget->CloseNow();
+-      },
+-      widget));
++  // Closing must not destroy the pop-up on the spot: it closes itself while
++  // Chromium is still telling it that it lost focus, which crashed.
++  OpenBar() = widget->GetWeakPtr();
++  g_open_bar_edits_address = edit_address;
+   widget->Show();
+   bar_ptr->Start();
+   return true;
+ }
+ 
++}  // namespace
++
++bool ShowCommandBar(BrowserWindowInterface* browser) {
++  return ShowBar(browser, /*edit_address=*/false);
++}
++
++bool ShowAddressEditor(BrowserWindowInterface* browser) {
++  return ShowBar(browser, /*edit_address=*/true);
++}
++
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/command_bar.h
++++ b/chrome/browser/ui/views/brow/command_bar.h
+@@ -15,6 +15,11 @@ namespace brow {
+ // Returns false if it can't show in that window.
+ bool ShowCommandBar(BrowserWindowInterface* browser);
+ 
++// The same pop-up for changing the current tab's address (a click on the
++// address bar, or Cmd+L): starts with the full address, selected, and opens
++// the pick in this tab instead of a new one.
++bool ShowAddressEditor(BrowserWindowInterface* browser);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ 
+ #include "chrome/browser/ui/views/brow/website_colour.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ 
+@@ -73,6 +74,25 @@ class SplitPaneBar::AddressField : publi
+     layout->SetFlexForView(text_, 1);
+   }
+ 
++  // brow's look (sunk in, quieter text) or the original one.
++  void SetLook(bool brow_look) {
++    if (brow_look_ == brow_look) {
++      return;
++    }
++    brow_look_ = brow_look;
++    text_->SetFontList(brow_look
++                           ? views::Label::GetDefaultFontList().DeriveWithWeight(
++                                 gfx::Font::Weight::MEDIUM)
++                           : views::Label::GetDefaultFontList());
++    UpdateTextColour();
++    SchedulePaint();
++  }
++
++  void OnThemeChanged() override {
++    views::Button::OnThemeChanged();
++    UpdateTextColour();
++  }
++
+   void Set(const std::u16string& address, const ui::ImageModel& icon) {
+     text_->SetText(address);
+     icon_->SetImage(icon);
+@@ -91,11 +111,27 @@ class SplitPaneBar::AddressField : publi
+     const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    flags.setColor(SkColorSetA(ink, hot ? 0x1F : 0x14));
++    if (brow_look_) {
++      // The same fill as the real address bar (ToolbarView).
++      flags.setColor(SkColorSetA(
++          SK_ColorBLACK, color_utils::IsDark(ink) ? (hot ? 0x1C : 0x12)
++                                                  : (hot ? 0x42 : 0x2E)));
++    } else {
++      flags.setColor(SkColorSetA(ink, hot ? 0x1F : 0x14));
++    }
+     canvas->DrawRoundRect(GetLocalBounds(), kFieldRadius, flags);
+   }
+ 
+  private:
++  void UpdateTextColour() {
++    if (GetColorProvider()) {
++      text_->SetEnabledColor(
++          SkColorSetA(GetColorProvider()->GetColor(kColorToolbarButtonIcon),
++                      brow_look_ ? 0xB8 : 0xFF));
++    }
++  }
++
++  bool brow_look_ = false;
+   raw_ptr<views::ImageView> icon_;
+   raw_ptr<views::Label> text_;
+ };
+@@ -144,6 +180,11 @@ SplitPaneBar::SplitPaneBar(BrowserWindow
+ 
+ SplitPaneBar::~SplitPaneBar() = default;
+ 
++bool SplitPaneBar::IsBrowLook() const {
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser_);
++  return view && view->IsBrowAddressBarLook();
++}
++
+ void SplitPaneBar::HostToolbar(std::unique_ptr<views::View> toolbar) {
+   field_->SetVisible(false);
+   toolbar_ = AddChildView(std::move(toolbar));
+@@ -163,6 +204,8 @@ std::unique_ptr<views::View> SplitPaneBa
+ 
+ void SplitPaneBar::ShowAddressOf(content::WebContents* contents) {
+   Observe(contents);
++  field_->SetLook(IsBrowLook());
++  InvalidateLayout();
+   if (!website_colour_subscription_) {
+     website_colour_subscription_ = AddWebsiteColourChangedCallback(
+         base::BindRepeating(
+@@ -204,8 +247,18 @@ void SplitPaneBar::Layout(PassKey) {
+     toolbar_->SetBounds(left - 4, (height() - bar_height) / 2,
+                         std::max(0, right - (left - 4)), bar_height);
+   }
+-  field_->SetBounds(left, (height() - kFieldHeight) / 2,
+-                    std::max(0, right - left), kFieldHeight);
++  int field_height = kFieldHeight;
++  if (IsBrowLook()) {
++    field_height = BrowserView::GetBrowserViewForBrowser(browser_)
++                       ->GetBrowAddressFieldHeight();
++    if (toolbar_) {
++      // The toolbar is the field here: same place as the other pane's.
++      toolbar_->SetBounds(left, (height() - field_height) / 2,
++                          std::max(0, right - left), field_height);
++    }
++  }
++  field_->SetBounds(left, (height() - field_height) / 2,
++                    std::max(0, right - left), field_height);
+ }
+ 
+ gfx::Size SplitPaneBar::CalculatePreferredSize(
+@@ -309,8 +362,7 @@ void SplitPaneBar::Refresh() {
+       url,
+       url_formatter::kFormatUrlOmitDefaults |
+           url_formatter::kFormatUrlOmitHTTPS |
+-          url_formatter::kFormatUrlOmitTrivialSubdomains |
+-          url_formatter::kFormatUrlTrimAfterHost,
++          url_formatter::kFormatUrlOmitTrivialSubdomains,
+       base::UnescapeRule::NORMAL, nullptr, nullptr, nullptr);
+   if (address.empty()) {
+     address = contents->GetTitle();
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -69,6 +69,8 @@ class SplitPaneBar : public views::View,
+  private:
+   class AddressField;
+ 
++  // brow's own address bar look, or "Original".
++  bool IsBrowLook() const;
+   void Refresh();
+   void UpdateNavButtons();
+   void GoBack();
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -49,6 +49,7 @@
+ #include "chrome/common/chrome_switches.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
++#import "components/remote_cocoa/app_shim/browser_native_widget_window_mac.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+ #include "ui/base/hit_test.h"
+ #include "ui/base/theme_provider.h"
+@@ -391,6 +392,10 @@ void BrowserFrameViewMac::SetCaptionButt
+   if (!window) {
+     return;
+   }
++  if (auto* brow_window =
++          base::apple::ObjCCast<BrowserNativeWidgetWindow>(window)) {
++    brow_window.browLightsInSidebar = hide_when_transparent;
++  }
+   for (NSWindowButton button :
+        {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton}) {
+     NSButton* button_view = [window standardWindowButton:button];
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -240,6 +240,11 @@ void BrowserNativeWidgetMac::GetWindowFr
+     if (!browser_view_->ShouldDrawTabStrip()) {
+       *titlebar_height += kWebAppMenuMargin * 2;
+     }
++    // brow: a taller title bar centres the traffic lights on the sidebar's
++    // top row (kNavRowTop in vertical_tab_strip_region_view.cc).
++    if (browser_view_->IsBrowToolbarInSidebar()) {
++      *titlebar_height += 8;
++    }
+   } else {
+     *override_titlebar_height = false;
+     *titlebar_height = 0;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2081,6 +2081,24 @@ bool BrowserView::IsBrowToolbarInSidebar
+          vertical_tab_strip_region_view_->HasAttachedToolbar();
+ }
+ 
++bool BrowserView::IsBrowAddressBarLook() const {
++#if BUILDFLAG(IS_MAC)
++  return IsBrowToolbarInSidebar() &&
++         !browser_->GetProfile()->GetPrefs()->GetBoolean(
++             "brow.address_bar.original");
++#else
++  return false;
++#endif
++}
++
++int BrowserView::GetBrowAddressFieldHeight() const {
++  constexpr int kPaneFieldHeight = 32;
++  return vertical_tab_strip_region_view_ &&
++                 vertical_tab_strip_region_view_->IsBrowToolbarLent()
++             ? kPaneFieldHeight
++             : GetLayoutConstant(LayoutConstant::kVerticalTabHeight);
++}
++
+ float BrowserView::GetBrowSidebarVisibility() const {
+   if (!zen_mode_.IsEnabled() || zen_mode_.IsSideChromePinned()) {
+     return 1.0f;
+@@ -2288,6 +2306,8 @@ void BrowserView::UpdateBrowToolbarPlace
+         vertical_tab_strip_region_view_->DetachToolbar(&nav_buttons);
+     top_container_->AddChildViewAt(std::move(owned), 0);
+     toolbar_->RestoreBrowNavButtons(std::move(nav_buttons));
++    // The traffic lights go back to their usual place.
++    UpdateBrowTrafficLights();
+   }
+   toolbar_->UpdateToolbarLayout();
+   InvalidateLayout();
+@@ -3155,6 +3175,13 @@ void BrowserView::SetFocusToLocationBar(
+     return;
+   }
+ #endif
++#if BUILDFLAG(IS_MAC)
++  // brow: the address is edited in the search pop-up, not in the sidebar.
++  if (is_user_initiated && IsBrowAddressBarLook() &&
++      brow::ShowAddressEditor(browser())) {
++    return;
++  }
++#endif
+   if (!IsLocationBarVisible()) {
+     return;
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -965,6 +965,13 @@ class BrowserView : public BrowserWindow
+  public:
+   // brow: true when the toolbar lives at the top of the sidebar.
+   bool IsBrowToolbarInSidebar() const;
++  // brow: true when the address bar has brow's own look (sidebar only, and
++  // not switched to "Original"): one field as tall as a tab row, just the
++  // site's name, icons on hover, and a click opens the search pop-up.
++  bool IsBrowAddressBarLook() const;
++  void OnBrowAddressBarPrefChanged() { UpdateBrowSplitBars(); }
++  // brow: that field's height: a tab row's, or a little less in a pane bar.
++  int GetBrowAddressFieldHeight() const;
+   // brow: how much of the sidebar is showing, from 0 (hidden) to 1 (pinned
+   // open or fully floated in). The traffic-light buttons follow this.
+   float GetBrowSidebarVisibility() const;
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -439,9 +439,11 @@ void VerticalTabStripRegionView::AttachT
+   // Like Arc: the top row holds the traffic lights, then a sidebar toggle,
+   // then back / forward / reload at the far end. The address bar sits below.
+   // Sizes are in points and line the buttons up with the traffic lights.
+-  constexpr int kNavRowTop = 3;
+-  constexpr int kTrafficLightsWidth = 80;
++  constexpr int kNavRowTop = 7;
++  constexpr int kTrafficLightsWidth = 87;
+   constexpr int kNavButtonSpacing = 2;
++  // Reload ends where the tabs' close buttons do.
++  constexpr int kNavRowRightInset = 5;
+   constexpr int kToolbarTopGap = 2;
+   constexpr int kToolbarBottomGap = 6;
+   const int horizontal_padding =
+@@ -487,7 +489,7 @@ void VerticalTabStripRegionView::AttachT
+                    views::LayoutAlignment::kStretch);
+   row->SetProperty(views::kMarginsKey,
+                    gfx::Insets::TLBR(kNavRowTop, kTrafficLightsWidth, 0,
+-                                     horizontal_padding));
++                                     horizontal_padding + kNavRowRightInset));
+   brow_nav_row_ = content_area_view_->AddChildViewAt(std::move(row), 0);
+ 
+   toolbar->SetProperty(
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -16,6 +16,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/metrics/field_trial_params.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
+@@ -122,6 +123,7 @@
+ #include "components/security_state/core/security_state.h"
+ #include "components/startup_metric_utils/common/startup_metric_utils.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/render_widget_host_view.h"
+@@ -132,6 +134,8 @@
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/actions/actions.h"
++#include "ui/base/clipboard/clipboard_buffer.h"
++#include "ui/base/clipboard/scoped_clipboard_writer.h"
+ #include "ui/base/dragdrop/drag_drop_types.h"
+ #include "ui/base/ime/input_method.h"
+ #include "ui/base/ime/virtual_keyboard_controller.h"
+@@ -147,6 +151,7 @@
+ #include "ui/events/event.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/paint_vector_icon.h"
+@@ -594,6 +599,19 @@ void LocationBarView::Init() {
+             *profile_, this, omnibox_chip_font_list));
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: Copy Link, inside the field.
++  auto copy_button = views::CreateVectorImageButton(base::BindRepeating(
++      &LocationBarView::CopyBrowLink, base::Unretained(this)));
++  copy_button->SetTooltipText(u"Copy Link");
++  copy_button->GetViewAccessibility().SetName(u"Copy Link");
++  copy_button->SetVisible(false);
++  copy_button->SetPaintToLayer();
++  copy_button->layer()->SetFillsBoundsOpaquely(false);
++  views::InstallCircleHighlightPathGenerator(copy_button.get());
++  brow_copy_button_ = AddChildView(std::move(copy_button));
++#endif
++
+   loading_progress_view_ = AddChildView(
+       std::make_unique<LocationBarProgressView>(profile_->GetPrefs()));
+   loading_progress_view_->SetLocationBarFocused(IsFocusWithin());
+@@ -612,6 +630,9 @@ bool LocationBarView::IsInitialized() co
+ }
+ 
+ int LocationBarView::GetBorderRadius() const {
++  if (IsBrowLook()) {
++    return GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius);
++  }
+   return ComputeBorderRadius(size());
+ }
+ 
+@@ -820,7 +841,10 @@ bool LocationBarView::HasFocus() const {
+ }
+ 
+ gfx::Size LocationBarView::GetMinimumSize() const {
+-  const int height = GetLayoutConstant(LayoutConstant::kLocationBarHeight);
++  const int height =
++      IsBrowLook() ? BrowserView::GetBrowserViewForBrowser(browser_)
++                         ->GetBrowAddressFieldHeight()
++                   : GetLayoutConstant(LayoutConstant::kLocationBarHeight);
+   if (!IsInitialized()) {
+     return gfx::Size(0, height);
+   }
+@@ -847,7 +871,10 @@ gfx::Size LocationBarView::GetMinimumSiz
+ 
+ gfx::Size LocationBarView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+-  const int height = GetLayoutConstant(LayoutConstant::kLocationBarHeight);
++  const int height =
++      IsBrowLook() ? BrowserView::GetBrowserViewForBrowser(browser_)
++                         ->GetBrowAddressFieldHeight()
++                   : GetLayoutConstant(LayoutConstant::kLocationBarHeight);
+   if (!IsInitialized()) {
+     return gfx::Size(0, height);
+   }
+@@ -916,6 +943,20 @@ void LocationBarView::Layout(PassKey) {
+         GetLayoutConstant(LayoutConstant::kLocationBarKeywordInputTextIndent);
+   }
+ 
++  const bool brow_look = IsBrowLook();
++  // Where a tab row has its favicon and its title (tab_view_vertical_layout).
++  constexpr int kBrowIconX = 11;
++  constexpr int kBrowTitleX = 37;
++  if (brow_look && !location_icon_view_->ShouldShowLabel()) {
++    const int icon_padding =
++        (location_icon_view_->GetPreferredSize().width() -
++         GetLayoutConstant(LayoutConstant::kLocationBarIconSize)) /
++        2;
++    icon_left = kBrowIconX - icon_padding;
++    text_left = kBrowTitleX - icon_left -
++                location_icon_view_->GetPreferredSize().width();
++  }
++
+   LocationBarLayout leading_decorations(LocationBarLayout::Position::kLeftEdge,
+                                         text_left);
+   LocationBarLayout trailing_decorations(
+@@ -928,8 +969,15 @@ void LocationBarView::Layout(PassKey) {
+   // to position our child views in this case, because other things may be
+   // positioned relative to them (e.g. the "bookmark added" bubble if the user
+   // hits ctrl-d).
+-  const int vertical_padding = GetLayoutConstant(
++  int vertical_padding = GetLayoutConstant(
+       LayoutConstant::kLocationBarPageInfoIconVerticalPadding);
++  if (brow_look) {
++    // The field is taller than Chromium's; its icons stay the same size.
++    vertical_padding +=
++        std::max(0, height() - GetLayoutConstant(
++                                   LayoutConstant::kLocationBarHeight)) /
++        2;
++  }
+   const int trailing_decorations_edge_padding = GetLayoutConstant(
+       LayoutConstant::kLocationBarTrailingDecorationEdgePadding);
+ 
+@@ -987,6 +1035,12 @@ void LocationBarView::Layout(PassKey) {
+     }
+   };
+ 
++  if (brow_copy_button_ && brow_copy_button_->GetVisible()) {
++    brow_copy_button_->SetPreferredSize(
++        gfx::Size(location_height, location_height));
++    add_trailing_decoration(brow_copy_button_, /*intra_item_padding=*/0,
++                            trailing_decorations_edge_padding);
++  }
+   if (features::IsPageActionsElevatedToolbarEnabled()) {
+     if (page_action_container_ && page_action_container_->GetVisible()) {
+       const bool is_capsule_active = page_action_container_->IsCapsuleActive();
+@@ -1059,6 +1113,19 @@ void LocationBarView::Layout(PassKey) {
+   leading_decorations.LayoutPass3(&location_bounds, &available_width);
+   trailing_decorations.LayoutPass3(&location_bounds, &available_width);
+ 
++  // brow: at rest the icons are invisible, so the name may use their room
++  // (unless a camera, microphone or blocked-content icon is up, which always
++  // shows).
++  if (brow_look && !brow_hovered_ && brow_hover_amount_ == 0.0 &&
++      std::ranges::none_of(content_setting_views_,
++                           [](const views::View* view) {
++                             return view->GetVisible();
++                           })) {
++    constexpr int kEdge = 10;
++    location_bounds.set_width(
++        std::max(0, width() - kEdge - location_bounds.x()));
++  }
++
+   // |omnibox_view_| has an opaque background, so ensure it doesn't paint atop
+   // the rounded ends.
+   location_bounds.Intersect(GetLocalBoundsWithoutEndcaps());
+@@ -1614,8 +1681,13 @@ void LocationBarView::RefreshBackground(
+   // shows through. While typing it keeps Chromium's solid field.
+   if (!is_popup_mode_ && !high_contrast && !is_caret_visible &&
+       !input_in_progress) {
+-    if (auto* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
+-        browser_view && browser_view->IsBrowToolbarInSidebar()) {
++    if (IsBrowLook()) {
++      // brow: ToolbarView draws the fill, under the extensions too.
++      background_color_ = SK_ColorTRANSPARENT;
++    } else if (auto* browser_view =
++                   browser_ ? BrowserView::GetBrowserViewForBrowser(browser_)
++                            : nullptr;
++               browser_view && browser_view->IsBrowToolbarInSidebar()) {
+       const SkColor text = color_provider->GetColor(kColorOmniboxText);
+       background_color_ = gfx::Tween::ColorValueBetween(
+           opacity, SkColorSetA(text, 0x14), SkColorSetA(text, 0x1F));
+@@ -1639,6 +1711,9 @@ void LocationBarView::RefreshBackground(
+ 
+   if (is_popup_mode_) {
+     SetBackground(views::CreateSolidBackground(background_color_));
++  } else if (IsBrowLook() && !high_contrast) {
++    SetBackground(views::CreateRoundedRectBackground(background_color_,
++                                                     GetBorderRadius()));
+   } else {
+     SetBackground(CreateRoundRectBackground(
+         background_color_, border_color, size(),
+@@ -2437,6 +2512,113 @@ bool LocationBarView::IsFullWebUiOmnibox
+          omnibox_popup_view_->IsPopupHandlerReady();
+ }
+ 
++bool LocationBarView::IsBrowLook() const {
++#if BUILDFLAG(IS_MAC)
++  if (!browser_ || is_popup_mode_) {
++    return false;
++  }
++  auto* view = BrowserView::GetBrowserViewForBrowser(browser_);
++  return view && view->IsBrowAddressBarLook();
++#else
++  return false;
++#endif
++}
++
++void LocationBarView::UpdateBrowLook() {
++  if (!IsInitialized()) {
++    return;
++  }
++  InvalidateLayout();
++  const bool look = IsBrowLook();
++  if (look == brow_look_) {
++    return;
++  }
++  brow_look_ = look;
++  // The tab titles' size and a touch bolder; Chromium's own is a point
++  // larger.
++  if (!brow_original_font_) {
++    brow_original_font_ = omnibox_view_->GetFontList();
++  }
++  omnibox_view_->SetFontList(
++      look ? brow_original_font_->Derive(-1, gfx::Font::NORMAL,
++                                         gfx::Font::Weight::MEDIUM)
++           : *brow_original_font_);
++  if (page_action_container_ && !page_action_container_->layer()) {
++    page_action_container_->SetPaintToLayer();
++    page_action_container_->layer()->SetFillsBoundsOpaquely(false);
++  }
++  SetBrowHover(brow_hovered_, brow_hover_amount_);
++  if (GetWebContents()) {
++    Update(nullptr);
++  }
++}
++
++void LocationBarView::SetBrowHover(bool hovered, double amount) {
++  if (!IsInitialized()) {
++    return;
++  }
++  const bool look = IsBrowLook();
++  const bool swap_icon = hovered != brow_hovered_;
++  const bool was_resting = !brow_hovered_ && brow_hover_amount_ == 0.0;
++  brow_hovered_ = hovered;
++  brow_hover_amount_ = amount;
++  const bool resting = !hovered && amount == 0.0;
++  if (page_action_container_ && page_action_container_->layer()) {
++    page_action_container_->layer()->SetOpacity(look ? amount : 1.0f);
++  }
++  if (brow_copy_button_) {
++    const GURL url =
++        GetWebContents() ? GetWebContents()->GetVisibleURL() : GURL();
++    const bool has_link = url.is_valid() && !url.IsAboutBlank();
++    brow_copy_button_->SetVisible(look && !resting && has_link &&
++                                  !IsEditingOrEmpty());
++    brow_copy_button_->layer()->SetOpacity(amount);
++    if (hovered && swap_icon) {
++      brow_copied_timer_.Stop();
++      SetBrowCopyIcon(false);
++    }
++  }
++  if (look && swap_icon) {
++    location_icon_view_->Update(/*suppress_animations=*/true,
++                                ShouldUsePopupOpenAppearance());
++  }
++  if (was_resting != resting) {
++    InvalidateLayout();
++  }
++}
++
++void LocationBarView::SetBrowCopyIcon(bool copied) {
++  constexpr int kCopyIconSize = 16;
++  views::SetImageFromVectorIconWithColor(
++      brow_copy_button_,
++      copied ? kCheckIcon : vector_icons::kLinkIcon,
++      kCopyIconSize,
++      {kColorToolbarButtonIcon, kColorToolbarButtonIconInactive});
++  brow_copy_button_->SetTooltipText(copied ? u"Copied" : u"Copy Link");
++}
++
++void LocationBarView::CopyBrowLink() {
++  WebContents* contents = GetWebContents();
++  if (!contents) {
++    return;
++  }
++  {
++    ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
++    writer.WriteText(base::UTF8ToUTF16(contents->GetVisibleURL().spec()));
++  }
++  // A checkmark for a moment, so you know it worked.
++  SetBrowCopyIcon(true);
++  brow_copied_timer_.Start(FROM_HERE, base::Milliseconds(1200),
++                           base::BindOnce(&LocationBarView::SetBrowCopyIcon,
++                                          base::Unretained(this), false));
++}
++
++void LocationBarView::OpenBrowAddressEditor() {
++  if (auto* view = BrowserView::GetBrowserViewForBrowser(browser_)) {
++    view->SetFocusToLocationBar(/*is_user_initiated=*/true);
++  }
++}
++
+ void LocationBarView::OnOmniboxHovered(bool is_hovering) {
+   if (is_hovering) {
+     // Only show the hover animation when omnibox is in unfocused steady state.
+@@ -2660,6 +2842,22 @@ ui::ImageModel LocationBarView::GetLocat
+   }
+   const int dip_size = GetLayoutConstant(LayoutConstant::kLocationBarIconSize);
+ 
++  // brow: at rest just a small grey globe; under the pointer it turns into
++  // the site's icon. Security warnings keep their own icon at all times.
++  if (IsBrowLook() && !brow_hovered_ && !IsEditingOrEmpty() &&
++      location_icon_view_ && !location_icon_view_->GetShowText()) {
++    const security_state::SecurityLevel level =
++        GetLocationBarModel()->GetSecurityLevel();
++    if (level == security_state::SECURE || level == security_state::NONE) {
++      return ui::ImageModel::FromVectorIcon(
++          vector_icons::kGlobeIcon,
++          SkColorSetA(View::GetColorProvider()->GetColor(kColorOmniboxText),
++                      0x99),
++          // Drawn at about 3/4 of this: close to the favicons' size.
++          dip_size + 2);
++    }
++  }
++
+   if (ShouldShowAddContextButton()) {
+     return GetOmniboxController()->edit_model()->GetAddContextIcon(dip_size);
+   }
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -8,6 +8,7 @@
+ #include <stddef.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <string_view>
+ #include <vector>
+@@ -17,6 +18,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/timer/timer.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/location_bar/location_bar.h"
+ #include "chrome/browser/ui/omnibox/omnibox_popup_state_manager.h"
+@@ -38,6 +40,7 @@
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/color_palette.h"
+ #include "ui/gfx/font.h"
++#include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/views/animation/animation_delegate_views.h"
+@@ -294,6 +297,17 @@ class LocationBarView
+   // |is_hovering| should be true when mouse is in omnibox; false when exited.
+   void OnOmniboxHovered(bool is_hovering);
+ 
++  // brow: brow's own look (see BrowserView::IsBrowAddressBarLook). ToolbarView
++  // draws the field's fill, since the extensions sit in the same field.
++  bool IsBrowLook() const;
++  // brow: the look was switched on or off, or the field changed place.
++  void UpdateBrowLook();
++  // brow: the pointer is over the field (`hovered`), and how far the icons
++  // have faded in (0 to 1).
++  void SetBrowHover(bool hovered, double amount);
++  // brow: opens the search pop-up with this page's address.
++  void OpenBrowAddressEditor();
++
+   // LocationBar:
+   void SetPermissionPromptShowing(bool showing) override;
+   void UpdateFocusBehavior(bool toolbar_visible) override;
+@@ -643,6 +657,16 @@ class LocationBarView
+   // user to clear all text.
+   raw_ptr<views::ImageButton> clear_all_button_ = nullptr;
+ 
++  // brow: "Copy Link", shown while the pointer is over the field.
++  void CopyBrowLink();
++  void SetBrowCopyIcon(bool copied);
++  raw_ptr<views::ImageButton> brow_copy_button_ = nullptr;
++  base::OneShotTimer brow_copied_timer_;
++  bool brow_look_ = false;
++  bool brow_hovered_ = false;
++  double brow_hover_amount_ = 0.0;
++  std::optional<gfx::FontList> brow_original_font_;
++
+   // A label to show the AI Mode hint text.
+   raw_ptr<views::Label> ai_mode_hint_label_ = nullptr;
+ 
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -111,6 +111,7 @@
+ #include "ui/base/clipboard/clipboard.h"
+ #include "ui/base/clipboard/clipboard_buffer.h"
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
++#include "ui/base/cursor/cursor.h"
+ #include "ui/base/dragdrop/drag_drop_types.h"
+ #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
+ #include "ui/base/dragdrop/os_exchange_data.h"
+@@ -1441,8 +1442,14 @@ int OmniboxViewViews::GetOmniboxTextLeng
+ }
+ 
+ void OmniboxViewViews::SetEmphasis(bool emphasize, const gfx::Range& range) {
+-  const SkColor color = GetColorProvider()->GetColor(
++  SkColor color = GetColorProvider()->GetColor(
+       emphasize ? kColorOmniboxText : kColorOmniboxTextDimmed);
++  // brow: at rest the link is quieter than the tab titles, and the part after
++  // the site's name quieter still.
++  if (IsBrowClickToEdit()) {
++    color = SkColorSetA(GetColorProvider()->GetColor(kColorOmniboxText),
++                        emphasize ? 0xC8 : 0x8C);
++  }
+   if (range.IsValid()) {
+     ApplyColor(color, range);
+   } else {
+@@ -1472,7 +1479,19 @@ bool OmniboxViewViews::SupportsDrag() co
+   return !IsFullWebUIOmniboxReady();
+ }
+ 
++bool OmniboxViewViews::IsBrowClickToEdit() const {
++  return location_bar_view_ && location_bar_view_->IsBrowLook() && !HasFocus();
++}
++
++ui::Cursor OmniboxViewViews::GetCursor(const ui::MouseEvent& event) {
++  return IsBrowClickToEdit() ? ui::Cursor() : Textfield::GetCursor(event);
++}
++
+ bool OmniboxViewViews::OnMousePressed(const ui::MouseEvent& event) {
++  brow_press_ = event.IsOnlyLeftMouseButton() && IsBrowClickToEdit();
++  if (brow_press_) {
++    return true;
++  }
+   PermitExternalProtocolHandler();
+ 
+   // Clear focus of buttons, but do not clear keyword mode.
+@@ -1629,6 +1648,9 @@ bool OmniboxViewViews::OnMousePressed(co
+ }
+ 
+ bool OmniboxViewViews::OnMouseDragged(const ui::MouseEvent& event) {
++  if (brow_press_) {
++    return true;
++  }
+   if (filter_drag_events_for_unelision_ &&
+       !ExceededDragThreshold(event.root_location() -
+                              GetLastClickRootLocation())) {
+@@ -1652,6 +1674,10 @@ bool OmniboxViewViews::OnMouseDragged(co
+ }
+ 
+ void OmniboxViewViews::OnMouseReleased(const ui::MouseEvent& event) {
++  if (std::exchange(brow_press_, false)) {
++    location_bar_view_->OpenBrowAddressEditor();
++    return;
++  }
+   PermitExternalProtocolHandler();
+ 
+   views::Textfield::OnMouseReleased(event);
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.h
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.h
+@@ -189,6 +189,10 @@ class OmniboxViewViews
+   // views::Textfield:
+   gfx::Size GetMinimumSize() const override;
+   bool SupportsDrag() const override;
++  ui::Cursor GetCursor(const ui::MouseEvent& event) override;
++  // brow: true while a click should open the search pop-up instead of
++  // editing here (brow's address bar, not being typed in).
++  bool IsBrowClickToEdit() const;
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   bool OnMouseDragged(const ui::MouseEvent& event) override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
+@@ -476,6 +480,9 @@ class OmniboxViewViews
+   // True if any mouse button is currently depressed.
+   bool is_mouse_pressed_ = false;
+ 
++  // brow: this press opens the search pop-up when released.
++  bool brow_press_ = false;
++
+   // Applies a minimum threshold to drag events after unelision. Because the
+   // text shifts after unelision, we don't want unintentional mouse drags to
+   // change the selection.
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -406,8 +406,15 @@ views::View* UnpinnedTabContainerView::B
+               if (!browser) {
+                 return;
+               }
+-              weak->brow_new_tab_ = weak->AddChildView(
+-                  std::make_unique<VerticalNewTabButton>(browser));
++              auto new_tab = std::make_unique<VerticalNewTabButton>(browser);
++              // Same columns as the tab rows: icon under the favicons, text
++              // under the titles.
++              const int side =
++                  GetLayoutConstant(LayoutConstant::kTabHorizontalPadding);
++              const auto insets = gfx::Insets::TLBR(4, side + 4, 4, side);
++              new_tab->SetLabelInsets(insets, insets);
++              new_tab->SetImageLabelSpacing(10);
++              weak->brow_new_tab_ = weak->AddChildView(std::move(new_tab));
+               weak->InvalidateLayout();
+             },
+             brow_weak_factory_.GetWeakPtr()));
+@@ -626,10 +633,20 @@ void UnpinnedTabContainerView::OnPaint(g
+   const gfx::FontList font = views::Label::GetDefaultFontList().Derive(
+       0, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
+   // Lined up with the tab titles' favicons.
+-  canvas->DrawStringRectWithFlags(
+-      brow_title_, font, SkColorSetA(fg, 0xC0),
+-      gfx::Rect(pad + 12, 4, std::max(0, width() - 2 * pad - 16), 26),
+-      gfx::Canvas::NO_SUBPIXEL_RENDERING);
++  const auto draw = [&](const std::u16string& text, int x) {
++    canvas->DrawStringRectWithFlags(
++        text, font, SkColorSetA(fg, 0xC0),
++        gfx::Rect(x, 4, std::max(0, width() - pad - 4 - x), 26),
++        gfx::Canvas::NO_SUBPIXEL_RENDERING);
++  };
++  // "emoji  name": the emoji under the favicons, the name under the titles.
++  const size_t gap = brow_title_.find(u"  ");
++  if (gap == std::u16string::npos) {
++    draw(brow_title_, pad + 12);
++  } else {
++    draw(brow_title_.substr(0, gap), pad + 12);
++    draw(brow_title_.substr(gap + 2), pad + 37);
++  }
+   if (brow_divider_y_ >= 0) {
+     // While a drag would save the tab, the line lights up in the accent
+     // colour so it's clear which side the tab will land on.
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -155,7 +155,9 @@
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/image/canvas_image_source.h"
+ #include "ui/gfx/paint_vector_icon.h"
+@@ -884,6 +886,15 @@ void ToolbarView::Init() {
+     OnShowMediaButtonChanged();
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  brow_address_original_.Init(
++      "brow.address_bar.original", prefs,
++      base::BindRepeating(&ToolbarView::OnBrowAddressPrefChanged,
++                          base::Unretained(this)));
++  brow_hover_.SetSlideDuration(base::Milliseconds(160));
++  SetNotifyEnterExitOnChild(true);
++#endif
++
+   location_bar_is_centered_.Init(
+       prefs::kHeliumCenteredLocationBar, prefs,
+       base::BindRepeating(&ToolbarView::OnLocationBarCenteredChanged,
+@@ -1423,6 +1434,10 @@ void ToolbarView::SetLockedExpansionMode
+ }
+ 
+ void ToolbarView::AnimationEnded(const gfx::Animation* animation) {
++  if (animation == &brow_hover_) {
++    ApplyBrowHover();
++    return;
++  }
+   if (animation->GetCurrentValue() == 0) {
+     SetToolbarVisibility(false);
+   }
+@@ -1431,6 +1446,10 @@ void ToolbarView::AnimationEnded(const g
+ }
+ 
+ void ToolbarView::AnimationProgressed(const gfx::Animation* animation) {
++  if (animation == &brow_hover_) {
++    ApplyBrowHover();
++    return;
++  }
+   BrowserWindow::FromBrowser(browser())->ToolbarSizeChanged(
+       /*is_animating=*/true);
+ }
+@@ -1820,6 +1839,99 @@ void ToolbarView::Layout(PassKey) {
+   // Call super implementation to ensure layout manager and child layouts
+   // happen.
+   LayoutSuperclass<AccessiblePaneView>(this);
++
++  // brow: at rest the icons are invisible and the site's name gets the whole
++  // field.
++  if (brow_address_look_ && location_bar_view_ && !brow_hovered_ &&
++      brow_hover_.GetCurrentValue() == 0.0) {
++    location_bar_view_->SetBoundsRect(GetLocalBounds());
++  }
++}
++
++void ToolbarView::OnPaintBackground(gfx::Canvas* canvas) {
++  views::AccessiblePaneView::OnPaintBackground(canvas);
++  if (!brow_address_look_ || !GetColorProvider()) {
++    return;
++  }
++  // Sunk into the sidebar: a little darker than it, in light and dark, and
++  // a little more so under the pointer.
++  const bool dark = !color_utils::IsDark(
++      GetColorProvider()->GetColor(kColorToolbarButtonIcon));
++  const double hover = brow_hover_.GetCurrentValue();
++  const int alpha = dark ? gfx::Tween::IntValueBetween(hover, 0x2E, 0x42)
++                         : gfx::Tween::IntValueBetween(hover, 0x12, 0x1C);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(SkColorSetA(SK_ColorBLACK, alpha));
++  canvas->DrawRoundRect(
++      GetLocalBounds(),
++      GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius), flags);
++}
++
++void ToolbarView::OnMouseEntered(const ui::MouseEvent& event) {
++  views::AccessiblePaneView::OnMouseEntered(event);
++  if (brow_hovered_) {
++    return;
++  }
++  brow_hovered_ = true;
++  brow_hover_.Show();
++  ApplyBrowHover();
++}
++
++void ToolbarView::OnMouseExited(const ui::MouseEvent& event) {
++  views::AccessiblePaneView::OnMouseExited(event);
++  brow_hovered_ = false;
++  brow_hover_.Hide();
++  ApplyBrowHover();
++}
++
++void ToolbarView::ApplyBrowHover() {
++  if (!initialized_ || display_mode_ != DisplayMode::kNormal) {
++    return;
++  }
++  const double amount = brow_hover_.GetCurrentValue();
++  for (views::View* view : std::array<views::View*, 2>{
++           extensions_container_, overflow_button_}) {
++    if (view && view->layer()) {
++      view->layer()->SetOpacity(brow_address_look_ ? amount : 1.0f);
++    }
++  }
++  if (location_bar_view_) {
++    location_bar_view_->SetBrowHover(brow_hovered_, amount);
++  }
++  if (brow_address_look_) {
++    // The name gives way to the icons as they start to show, and takes the
++    // room back once they are gone.
++    if (brow_hovered_ || amount == 0.0) {
++      InvalidateLayout();
++    }
++    SchedulePaint();
++  }
++}
++
++void ToolbarView::UpdateBrowAddressLook() {
++  if (!initialized_ || display_mode_ != DisplayMode::kNormal) {
++    return;
++  }
++  const bool look = browser_view_->IsBrowAddressBarLook();
++  if (look && overflow_button_ && !overflow_button_->layer()) {
++    overflow_button_->SetPaintToLayer();
++    overflow_button_->layer()->SetFillsBoundsOpaquely(false);
++  }
++  const bool changed = look != brow_address_look_;
++  brow_address_look_ = look;
++  if (location_bar_view_) {
++    location_bar_view_->UpdateBrowLook();
++  }
++  if (changed) {
++    ApplyBrowHover();
++    SchedulePaint();
++  }
++}
++
++void ToolbarView::OnBrowAddressPrefChanged() {
++  // Also lays this toolbar out again (UpdateToolbarLayout).
++  browser_view_->OnBrowAddressBarPrefChanged();
+ }
+ 
+ void ToolbarView::OnThemeChanged() {
+@@ -2073,6 +2185,10 @@ void ToolbarView::LayoutCommon() {
+       interior_margin.set_right(0);
+     }
+   }
++  if (brow_address_look_) {
++    // The row is the field: only the icons keep off its right edge.
++    interior_margin = gfx::Insets::TLBR(0, 0, 0, 4);
++  }
+   layout_manager_->SetInteriorMargin(interior_margin);
+ 
+   // Extend buttons to the window edge if we're either in a maximized or
+@@ -2280,9 +2396,11 @@ void ToolbarView::UpdateToolbarLayout()
+   }
+ 
+   UpdateBrowExtensionsFlex();
++  UpdateBrowAddressLook();
+ 
+   const int location_bar_margin =
+-      GetLayoutConstant(LayoutConstant::kLocationBarMargin);
++      brow_address_look_ ? 0
++                         : GetLayoutConstant(LayoutConstant::kLocationBarMargin);
+   const bool is_compact_layout = IsCompactLayout();
+   if (location_bar_view_) {
+     if (is_compact_layout) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -286,6 +286,9 @@ class ToolbarView : public views::Access
+   gfx::Size GetMinimumSize() const override;
+   void Layout(PassKey) override;
+   void OnThemeChanged() override;
++  void OnPaintBackground(gfx::Canvas* canvas) override;
++  void OnMouseEntered(const ui::MouseEvent& event) override;
++  void OnMouseExited(const ui::MouseEvent& event) override;
+   bool AcceleratorPressed(const ui::Accelerator& acc) override;
+   void ChildPreferredSizeChanged(views::View* child) override;
+   void ChildVisibilityChanged(View* child) override;
+@@ -342,6 +345,12 @@ class ToolbarView : public views::Access
+   // Logic that must be done on initialization and then on layout.
+   void LayoutCommon();
+ 
++  // brow: brow's address bar: this whole row is one field, and the
++  // extensions fade in inside it while the pointer is over it.
++  void UpdateBrowAddressLook();
++  void ApplyBrowHover();
++  void OnBrowAddressPrefChanged();
++
+   // Returns whether the Helium layout is Compact.
+   bool IsCompactLayout() const;
+   bool IsDynamicLayout() const;
+@@ -458,6 +467,10 @@ class ToolbarView : public views::Access
+                               glic::GlicButtonInterface* button);
+ 
+   gfx::SlideAnimation size_animation_{this};
++  gfx::SlideAnimation brow_hover_{this};
++  bool brow_hovered_ = false;
++  bool brow_address_look_ = false;
++  BooleanPrefMember brow_address_original_;
+ 
+   // Controls. Most of these can be null, e.g. in popup windows. Only
+   // |location_bar_| is guaranteed to exist. These pointers are owned by the
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
+@@ -28,6 +28,10 @@ REMOTE_COCOA_APP_SHIM_EXPORT
+ // (see https://crbug.com/373722654)
+ @property(nonatomic)
+     NSTitlebarAccessoryViewController* thinTitlebarViewController;
++
++// brow: the traffic lights sit in the sidebar, above the address bar, lined
++// up with its icon and the tabs' favicons.
++@property(nonatomic) BOOL browLightsInSidebar;
+ @end
+ 
+ #endif  // COMPONENTS_REMOTE_COCOA_APP_SHIM_BROWSER_NATIVE_WIDGET_WINDOW_MAC_H_
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
+@@ -81,6 +81,12 @@ WEAK_IMPORT_ATTRIBUTE
+   // Both macOS 15- and macOS 26+ use the same inset here, but
+   // 1px is invisible on macOS 15- for some reason. Ideally it should be 11px here,
+   // but since it appears visually to be 11, we just use 10 here for both styles.
++  // brow: in the sidebar they share the favicons' left edge.
++  if (auto* window =
++          base::apple::ObjCCast<BrowserNativeWidgetWindow>(self.window);
++      window && window.browLightsInSidebar) {
++    return 17.5;
++  }
+   return 10.0;
+ }
+ 
+@@ -168,6 +174,15 @@ WEAK_IMPORT_ATTRIBUTE
+ }
+ 
+ @synthesize thinTitlebarViewController = _thinTitlebarViewController;
++@synthesize browLightsInSidebar = _browLightsInSidebar;
++
++- (void)setBrowLightsInSidebar:(BOOL)inSidebar {
++  if (_browLightsInSidebar == inSidebar) {
++    return;
++  }
++  _browLightsInSidebar = inSidebar;
++  self.contentView.superview.needsLayout = YES;
++}
+ 
+ // NSWindow (PrivateAPI) overrides.
+ 
