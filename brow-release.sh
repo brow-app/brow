@@ -41,13 +41,16 @@ brow_package() {
     "$_src_dir/base/version_info/version_info_values.h.version")"
   dmg="$_root_dir/build/brow-${version}.dmg"
   rm -f "$dmg"
-  chrome/installer/mac/pkg-dmg \
-    --sourcefile --source "$_app" \
-    --target "$dmg" \
-    --volname brow --format ULMO \
-    --icon "$_app/Contents/Resources/app.icns" \
-    --symlink /Applications:/Applications \
-    --verbosity 1
+  # APFS, not HFS (Chromium's pkg-dmg): on HFS macOS's protected
+  # com.apple.provenance tag turns into FinderInfo, which breaks the signature
+  # ("brow is damaged and can't be opened").
+  local stage
+  stage="$(mktemp -d)"
+  ditto "$_app" "$stage/brow.app"
+  ln -s /Applications "$stage/Applications"
+  hdiutil create -quiet -volname brow -srcfolder "$stage" -fs APFS \
+    -format ULMO "$dmg"
+  rm -rf "$stage"
   echo "brow: $dmg"
 }
 

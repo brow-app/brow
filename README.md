@@ -81,8 +81,11 @@ never phones home.
 
 1. Go to [Releases](../../releases) and download the latest `brow-<version>.dmg`.
 2. Open it and drag **brow** into Applications.
-3. The first time, **right-click brow › Open** (brow isn't signed with an Apple
-   developer ID, so macOS asks once).
+3. Open brow. macOS will say it can't verify brow, because brow isn't signed
+   with a paid Apple developer ID. Click **Done** (not Move to Bin).
+4. Open **System Settings › Privacy & Security**, scroll down to
+   "brow was blocked…" and click **Open Anyway**, then confirm.
+   You only need to do this once.
 
 Needs a Mac with Apple silicon and macOS 26 or later.
 
