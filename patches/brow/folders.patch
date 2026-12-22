@@ -1,0 +1,2766 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -121,6 +121,7 @@
+ #define IDC_CTRL_S_SHORTCUT             34090
+ #define IDC_TOGGLE_ZEN_MODE_TOP_CHROME_PIN 34091
+ #define IDC_TOGGLE_ZEN_MODE             34092
++#define IDC_BROW_NEW_FOLDER             34096
+ 
+ // Tab group Commands
+ #define IDC_ADD_NEW_TAB_TO_GROUP      34100
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/browser_command_controller.h"
+ 
++#include "chrome/browser/ui/tabs/brow_folders.h"
++
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ 
+@@ -1581,6 +1583,9 @@ void BrowserCommandController::HandleCom
+           std::nullopt, time_stamp);
+       break;
+     }
++    case IDC_BROW_NEW_FOLDER:
++      brow::AddFolder(browser_, std::string(), {});
++      break;
+     case IDC_CTRL_S_SHORTCUT: {
+       // In zen mode with VTS, Ctrl+S toggles the side chrome visibility
+       // instead of collapsing the tab strip.
+@@ -1963,6 +1968,7 @@ void BrowserCommandController::InitComma
+   // Window management commands
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_WINDOW, true);
+   command_updater_->UpdateCommandEnabled(IDC_NEW_TAB, true);
++  command_updater_->UpdateCommandEnabled(IDC_BROW_NEW_FOLDER, true);
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_TAB, true);
+   command_updater_->UpdateCommandEnabled(
+       IDC_DUPLICATE_TAB,
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -46,6 +46,7 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterListPref("brow.spaces.list");
+   registry->RegisterStringPref("brow.spaces.current", std::string());
+   registry->RegisterDictionaryPref("brow.pins.incoming");
++  registry->RegisterDictionaryPref("brow.folders");
+   registry->RegisterBooleanPref(prefs::kAllowFileSelectionDialogs, true);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -168,6 +168,8 @@ if (!is_android) {
+ 
+   source_set("tab_menu_impl") {
+     sources = [
++      "brow_folders_menu.cc",
++      "brow_folders_menu.h",
+       "contextual_tasks_tab_sub_menu_model.cc",
+       "glic_tab_sub_menu_model.cc",
+       "tab_menu_model.cc",
+@@ -436,6 +438,7 @@ if (!is_android) {
+   source_set("tabs") {
+     sources = [
+       "brow_film.h",
++      "brow_folders.h",
+       "brow_pins.h",
+       "brow_saved_tabs.h",
+       "features.h",
+@@ -517,6 +520,7 @@ if (!is_android) {
+ 
+     sources = [
+       "brow_film.cc",
++      "brow_folders.cc",
+       "brow_pins.cc",
+       "brow_pins_service.cc",
+       "brow_saved_tabs.cc",
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -0,0 +1,786 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/brow_folders.h"
++
++#include <algorithm>
++#include <iterator>
++#include <map>
++#include <set>
++#include <utility>
++
++#include "base/memory/raw_ref.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/session_service.h"
++#include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_pins.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/tab_group_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/sessions/content/session_tab_helper.h"
++#include "components/tab_groups/tab_group_visual_data.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "components/tabs/public/tab_group.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++
++namespace brow {
++
++Folder::Folder() = default;
++Folder::Folder(const Folder&) = default;
++Folder& Folder::operator=(const Folder&) = default;
++Folder::~Folder() = default;
++
++namespace {
++
++// Folders deeper than this are drawn at this depth; guards against loops too.
++constexpr int kMaxDepth = 32;
++
++class FolderTabData : public content::WebContentsUserData<FolderTabData> {
++ public:
++  ~FolderTabData() override = default;
++  std::string id;
++
++ private:
++  explicit FolderTabData(content::WebContents* contents)
++      : content::WebContentsUserData<FolderTabData>(*contents) {}
++  friend class content::WebContentsUserData<FolderTabData>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(FolderTabData);
++
++using FolderList = std::vector<Folder>;
++
++std::map<std::string, FolderList>& AllFolders() {
++  static base::NoDestructor<std::map<std::string, FolderList>> folders;
++  return *folders;
++}
++
++base::RepeatingClosureList& Callbacks() {
++  static base::NoDestructor<base::RepeatingClosureList> callbacks;
++  return *callbacks;
++}
++
++std::string& FolderToRename() {
++  static base::NoDestructor<std::string> id;
++  return *id;
++}
++
++PrefService* LocalState() {
++  return g_browser_process ? g_browser_process->local_state() : nullptr;
++}
++
++std::string SpaceOf(BrowserWindowInterface* browser) {
++  return browser && g_window_space_hook ? g_window_space_hook(browser)
++                                        : std::string();
++}
++
++Folder* Find(FolderList& list, const std::string& id) {
++  const auto it = std::ranges::find(list, id, &Folder::id);
++  return it == list.end() ? nullptr : &*it;
++}
++
++// Whether `id` is `ancestor` or somewhere inside it.
++bool IsWithin(FolderList& list, std::string id, const std::string& ancestor) {
++  for (int i = 0; i < kMaxDepth && !id.empty(); ++i) {
++    if (id == ancestor) {
++      return true;
++    }
++    const Folder* const folder = Find(list, id);
++    id = folder ? folder->parent : std::string();
++  }
++  return false;
++}
++
++// The folders of a space, read from disk the first time. Null: no space.
++FolderList* GetList(const std::string& space) {
++  if (space.empty()) {
++    return nullptr;
++  }
++  auto [it, added] = AllFolders().try_emplace(space);
++  FolderList& list = it->second;
++  if (!added || !LocalState()) {
++    return &list;
++  }
++  if (const base::ListValue* stored =
++          LocalState()->GetDict(kFoldersPref).FindList(space)) {
++    for (const base::Value& value : *stored) {
++      const base::DictValue* const dict = value.GetIfDict();
++      const std::string* const id = dict ? dict->FindString("id") : nullptr;
++      if (!id || id->empty() || Find(list, *id)) {
++        continue;
++      }
++      Folder folder;
++      folder.id = *id;
++      if (const std::string* name = dict->FindString("name")) {
++        folder.name = base::UTF8ToUTF16(*name);
++      }
++      if (const std::string* parent = dict->FindString("parent")) {
++        folder.parent = *parent;
++      }
++      folder.open = dict->FindBool("open").value_or(true);
++      folder.spot = dict->FindInt("spot").value_or(0);
++      list.push_back(std::move(folder));
++    }
++  }
++  for (Folder& folder : list) {
++    // A parent that's missing, or that is in this folder itself.
++    if (!folder.parent.empty() &&
++        (!Find(list, folder.parent) ||
++         IsWithin(list, folder.parent, folder.id))) {
++      folder.parent.clear();
++    }
++  }
++  return &list;
++}
++
++FolderList* GetList(BrowserWindowInterface* browser) {
++  return GetList(SpaceOf(browser));
++}
++
++void Save(const std::string& space) {
++  FolderList* const list = GetList(space);
++  if (!list || !LocalState()) {
++    return;
++  }
++  base::ListValue stored;
++  for (const Folder& folder : *list) {
++    stored.Append(base::DictValue()
++                      .Set("id", folder.id)
++                      .Set("name", base::UTF16ToUTF8(folder.name))
++                      .Set("parent", folder.parent)
++                      .Set("open", folder.open)
++                      .Set("spot", folder.spot));
++  }
++  ScopedDictPrefUpdate update(LocalState(), kFoldersPref);
++  const base::ListValue* const old = update->FindList(space);
++  if (!old || *old != stored) {
++    update->Set(space, std::move(stored));
++  }
++}
++
++void Persist(content::WebContents* contents) {
++  SessionService* const session_service = SessionServiceFactory::GetForProfile(
++      Profile::FromBrowserContext(contents->GetBrowserContext()));
++  const SessionID window_id =
++      sessions::SessionTabHelper::IdForWindowContainingTab(contents);
++  const SessionID tab_id = sessions::SessionTabHelper::IdForTab(contents);
++  if (session_service && window_id.is_valid() && tab_id.is_valid()) {
++    session_service->AddTabExtraData(window_id, tab_id, kFolderKey,
++                                     GetFolderOf(contents));
++  }
++}
++
++// Notes where every folder is, after `rows`. When only `tidying`, an empty
++// folder whose place is below tabs that aren't there (yet: the window is still
++// being restored) keeps that place.
++void NoteOrder(FolderList& list,
++               const std::vector<FolderRow>& rows,
++               bool tidying = false) {
++  std::vector<std::string> order;
++  const int total = static_cast<int>(
++      std::ranges::count_if(rows, [](const FolderRow& row) {
++        return !row.is_folder();
++      }));
++  int tabs = 0;
++  for (size_t i = 0; i < rows.size(); ++i) {
++    if (!rows[i].is_folder()) {
++      ++tabs;
++      continue;
++    }
++    if (Folder* const folder = Find(list, rows[i].folder)) {
++      order.push_back(folder->id);
++      if (tidying && !folder->next.Get() && folder->spot > total) {
++        continue;
++      }
++      folder->spot = tabs;
++      folder->next = tabs::TabHandle();
++      for (size_t j = i + 1; j < rows.size(); ++j) {
++        if (!rows[j].is_folder()) {
++          folder->next = rows[j].tab->GetHandle();
++          break;
++        }
++      }
++    }
++  }
++  std::ranges::stable_sort(list, {}, [&](const Folder& folder) {
++    return std::ranges::find(order, folder.id) - order.begin();
++  });
++}
++
++struct RowBuilder {
++  const raw_ref<const TabStripModel> model;
++  const raw_ref<FolderList> list;
++  std::vector<tabs::TabInterface*> tabs;
++  std::vector<std::string> tab_folders;
++  std::vector<bool> on_screen;
++  std::vector<FolderRow> rows;
++
++  int SpotOf(const Folder& folder) const {
++    if (const int first = FirstTabIn(folder.id); first >= 0) {
++      return first;
++    }
++    if (tabs::TabInterface* const next = folder.next.Get()) {
++      if (const auto it = std::ranges::find(tabs, next); it != tabs.end()) {
++        return static_cast<int>(it - tabs.begin());
++      }
++    }
++    return std::clamp(folder.spot, 0, static_cast<int>(tabs.size()));
++  }
++
++  int FirstTabIn(const std::string& id) const {
++    for (size_t i = 0; i < tabs.size(); ++i) {
++      if (!tab_folders[i].empty() && IsWithin(*list, tab_folders[i], id)) {
++        return static_cast<int>(i);
++      }
++    }
++    return -1;
++  }
++
++  // `shown_depth`: how far rows are indented here; less than the real depth
++  // for the current tab inside a closed folder.
++  void Add(const std::string& parent, int depth, int shown_depth, bool hidden) {
++    if (depth > kMaxDepth) {
++      return;
++    }
++    struct Item {
++      int spot;
++      bool is_tab;
++      size_t index;
++    };
++    std::vector<Item> items;
++    for (size_t i = 0; i < list->size(); ++i) {
++      if ((*list)[i].parent == parent) {
++        items.push_back({SpotOf((*list)[i]), false, i});
++      }
++    }
++    for (size_t i = 0; i < tabs.size(); ++i) {
++      if (tab_folders[i] == parent) {
++        // Tabs pinned in their row come first in their folder.
++        const bool stuck = IsStuckTab(tabs[i]);
++        items.push_back({stuck ? -1 : static_cast<int>(i), true, i});
++      }
++    }
++    std::ranges::stable_sort(items, [](const Item& a, const Item& b) {
++      return a.spot != b.spot ? a.spot < b.spot : a.is_tab < b.is_tab;
++    });
++    for (const Item& item : items) {
++      FolderRow row;
++      row.parent = parent;
++      row.depth = shown_depth;
++      if (item.is_tab) {
++        row.tab = tabs[item.index];
++        row.hidden = hidden && !on_screen[item.index];
++        rows.push_back(std::move(row));
++        continue;
++      }
++      const Folder& folder = (*list)[item.index];
++      row.folder = folder.id;
++      row.hidden = hidden;
++      const std::string id = folder.id;
++      const bool open = folder.open;
++      rows.push_back(std::move(row));
++      Add(id, depth + 1, hidden ? shown_depth : shown_depth + 1,
++          hidden || !open);
++    }
++  }
++};
++
++std::vector<FolderRow> BuildRows(const TabStripModel& model,
++                                 FolderList& list) {
++  RowBuilder builder{ToRawRef(model), ToRawRef(list), {}, {}, {}, {}};
++  tabs::TabInterface* const active = model.GetActiveTab();
++  const std::vector<tabs::TabInterface*> shown =
++      active ? GetSplitUnit(model, active)
++             : std::vector<tabs::TabInterface*>();
++  for (int i = model.IndexOfFirstNonPinnedTab(); i < model.count(); ++i) {
++    tabs::TabInterface* const tab = model.GetTabAtIndex(i);
++    std::string folder = GetFolderOf(tab);
++    if (!Find(list, folder)) {
++      folder.clear();
++    }
++    if (!IsSavedTab(tab) && folder.empty()) {
++      continue;
++    }
++    builder.tabs.push_back(tab);
++    builder.tab_folders.push_back(std::move(folder));
++    builder.on_screen.push_back(std::ranges::contains(shown, tab));
++  }
++  builder.Add(std::string(), 0, 0, false);
++  return std::move(builder.rows);
++}
++
++// Brings the tab strip in the order of `rows`.
++void ApplyRows(TabStripModel* model, const std::vector<FolderRow>& rows) {
++  int at = model->IndexOfFirstNonPinnedTab();
++  std::set<tabs::TabInterface*> done;
++  for (const FolderRow& row : rows) {
++    if (row.is_folder() || done.contains(row.tab)) {
++      continue;
++    }
++    if (row.tab->GetGroup()) {
++      return;  // Groups keep their own order.
++    }
++    const std::vector<tabs::TabInterface*> unit =
++        GetSplitUnit(*model, row.tab);
++    done.insert(unit.begin(), unit.end());
++    MoveSplitUnit(model, unit, at);
++    at += static_cast<int>(unit.size());
++  }
++}
++
++// Writes down a new order: `rows` with their parents.
++void Commit(BrowserWindowInterface* browser,
++            const std::vector<FolderRow>& rows) {
++  const std::string space = SpaceOf(browser);
++  FolderList* const list = GetList(space);
++  if (!list) {
++    return;
++  }
++  for (const FolderRow& row : rows) {
++    if (row.is_folder()) {
++      if (Folder* const folder = Find(*list, row.folder)) {
++        folder->parent = row.parent;
++      }
++    } else {
++      SetFolderMark(row.tab->GetContents(), row.parent);
++    }
++  }
++  NoteOrder(*list, rows);
++  ApplyRows(browser->GetTabStripModel(), rows);
++  Save(space);
++  Callbacks().Notify();
++}
++
++}  // namespace
++
++bool AreFoldersAllowed(BrowserWindowInterface* browser) {
++  return browser && browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         IsFilmAllowed(browser) && !SpaceOf(browser).empty();
++}
++
++std::vector<FolderRow> GetFolderRows(const TabStripModel& model,
++                                     BrowserWindowInterface* browser) {
++  FolderList* const list = GetList(browser);
++  return list && !list->empty() ? BuildRows(model, *list)
++                                : std::vector<FolderRow>();
++}
++
++std::vector<std::pair<Folder, int>> GetFolders(
++    BrowserWindowInterface* browser) {
++  std::vector<std::pair<Folder, int>> folders;
++  FolderList* const list = GetList(browser);
++  if (!list) {
++    return folders;
++  }
++  for (const FolderRow& row : BuildRows(*browser->GetTabStripModel(), *list)) {
++    if (const Folder* const folder =
++            row.is_folder() ? Find(*list, row.folder) : nullptr) {
++      int depth = 0;
++      std::string parent = folder->parent;
++      while (depth < kMaxDepth && !parent.empty()) {
++        const Folder* const up = Find(*list, parent);
++        parent = up ? up->parent : std::string();
++        ++depth;
++      }
++      folders.emplace_back(*folder, depth);
++    }
++  }
++  return folders;
++}
++
++std::optional<Folder> FindFolder(BrowserWindowInterface* browser,
++                                 const std::string& id) {
++  FolderList* const list = GetList(browser);
++  const Folder* const folder = list ? Find(*list, id) : nullptr;
++  return folder ? std::make_optional(*folder) : std::nullopt;
++}
++
++std::string GetFolderOf(content::WebContents* contents) {
++  const FolderTabData* const data =
++      contents ? FolderTabData::FromWebContents(contents) : nullptr;
++  return data ? data->id : std::string();
++}
++
++std::string GetFolderOf(const tabs::TabInterface* tab) {
++  return tab ? GetFolderOf(const_cast<tabs::TabInterface*>(tab)->GetContents())
++             : std::string();
++}
++
++void RestoreFolderMark(content::WebContents* contents, const std::string& id) {
++  if (id.empty()) {
++    contents->RemoveUserData(FolderTabData::UserDataKey());
++    return;
++  }
++  FolderTabData::CreateForWebContents(contents);
++  FolderTabData::FromWebContents(contents)->id = id;
++}
++
++void SetFolderMark(content::WebContents* contents, const std::string& id) {
++  if (contents && GetFolderOf(contents) != id) {
++    RestoreFolderMark(contents, id);
++    Persist(contents);
++  }
++}
++
++void AddFolder(BrowserWindowInterface* browser,
++               const std::string& parent,
++               std::vector<tabs::TabHandle> handles) {
++  FolderList* const list =
++      AreFoldersAllowed(browser) ? GetList(browser) : nullptr;
++  if (!list) {
++    return;
++  }
++  TabStripModel* const model = browser->GetTabStripModel();
++  // Whole splits only, in the order of the list.
++  std::set<tabs::TabInterface*> chosen;
++  for (tabs::TabHandle handle : handles) {
++    tabs::TabInterface* const tab = handle.Get();
++    if (!tab || tab->IsPinned() ||
++        model->GetIndexOfTab(tab) == TabStripModel::kNoTab) {
++      continue;
++    }
++    SetSavedTab(tab, true);
++    for (tabs::TabInterface* t : GetSplitUnit(*model, tab)) {
++      SetStuckFlagOnly(t->GetContents(), false);
++      chosen.insert(t);
++    }
++  }
++  Folder folder;
++  folder.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  folder.name = u"New Folder";
++  std::vector<FolderRow> rows = BuildRows(*model, *list);
++  std::vector<FolderRow> inside;
++  std::string where = Find(*list, parent) ? parent : std::string();
++  size_t at = rows.size();
++  if (!chosen.empty()) {
++    // In the place of the first of them.
++    for (size_t i = 0; i < rows.size(); ++i) {
++      if (chosen.contains(rows[i].tab)) {
++        at = i;
++        where = rows[i].parent;
++        break;
++      }
++    }
++    for (FolderRow& row : rows) {
++      if (chosen.contains(row.tab)) {
++        inside.push_back(row);
++        inside.back().parent = folder.id;
++      }
++    }
++    std::erase_if(rows, [&](const FolderRow& row) {
++      return !row.is_folder() && chosen.contains(row.tab);
++    });
++  } else if (!where.empty()) {
++    at = std::ranges::find_if(rows,
++                              [&](const FolderRow& row) {
++                                return row.is_folder() && row.folder == where;
++                              }) -
++         rows.begin() + 1;
++    Find(*list, where)->open = true;
++  } else {
++    // At the top, below the tabs pinned there.
++    at = 0;
++    while (at < rows.size() && !rows[at].is_folder() &&
++           IsStuckTab(rows[at].tab)) {
++      ++at;
++    }
++  }
++  at = std::min(at, rows.size());
++  FolderRow header;
++  header.folder = folder.id;
++  header.parent = where;
++  rows.insert(rows.begin() + at, header);
++  rows.insert(rows.begin() + at + 1, inside.begin(), inside.end());
++  FolderToRename() = folder.id;
++  list->push_back(std::move(folder));
++  Commit(browser, rows);
++}
++
++void RenameFolder(BrowserWindowInterface* browser,
++                  const std::string& id,
++                  const std::u16string& name) {
++  FolderList* const list = GetList(browser);
++  Folder* const folder = list ? Find(*list, id) : nullptr;
++  if (folder && !name.empty() && folder->name != name) {
++    folder->name = name;
++    Save(SpaceOf(browser));
++    Callbacks().Notify();
++  }
++}
++
++void SetFolderOpen(BrowserWindowInterface* browser,
++                   const std::string& id,
++                   bool open) {
++  FolderList* const list = GetList(browser);
++  Folder* const folder = list ? Find(*list, id) : nullptr;
++  if (folder && folder->open != open) {
++    folder->open = open;
++    Save(SpaceOf(browser));
++    Callbacks().Notify();
++  }
++}
++
++void DeleteFolder(BrowserWindowInterface* browser, const std::string& id) {
++  FolderList* const list = GetList(browser);
++  const Folder* const folder = list ? Find(*list, id) : nullptr;
++  if (!folder) {
++    return;
++  }
++  const std::string parent = folder->parent;
++  std::vector<FolderRow> rows =
++      BuildRows(*browser->GetTabStripModel(), *list);
++  std::erase_if(rows, [&](const FolderRow& row) {
++    return row.is_folder() && row.folder == id;
++  });
++  for (FolderRow& row : rows) {
++    if (row.parent == id) {
++      row.parent = parent;
++    }
++  }
++  std::erase_if(*list, [&](const Folder& f) { return f.id == id; });
++  Commit(browser, rows);
++}
++
++void MoveTabToFolder(tabs::TabInterface* tab, const std::string& id) {
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  FolderList* const list = browser ? GetList(browser) : nullptr;
++  if (!list || tab->IsPinned() || (!id.empty() && !Find(*list, id)) ||
++      (IsSavedTab(tab) && GetFolderOf(tab) == id)) {
++    return;
++  }
++  TabStripModel* const model = browser->GetTabStripModel();
++  SetSavedTab(tab, true);
++  const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
++  if (!id.empty()) {
++    for (tabs::TabInterface* t : unit) {
++      SetStuckFlagOnly(t->GetContents(), false);
++    }
++  }
++  std::vector<FolderRow> rows = BuildRows(*model, *list);
++  const std::string old_folder = GetFolderOf(tab);
++  std::erase_if(rows, [&](const FolderRow& row) {
++    return !row.is_folder() &&
++           std::ranges::contains(unit, static_cast<tabs::TabInterface*>(
++                                           row.tab.get()));
++  });
++  // After the last row in it; taken out: right after the folder it was in.
++  const std::string after = id.empty() ? old_folder : id;
++  size_t at = rows.size();
++  if (!after.empty()) {
++    for (size_t i = 0; i < rows.size(); ++i) {
++      if ((rows[i].is_folder() &&
++           IsWithin(*list, rows[i].folder,
++                    after)) ||
++          (!rows[i].parent.empty() &&
++           IsWithin(*list, rows[i].parent, after))) {
++        at = i + 1;
++      }
++    }
++  }
++  std::string parent = id;
++  if (id.empty() && !old_folder.empty()) {
++    if (const Folder* const old = Find(*list, old_folder)) {
++      parent = old->parent;
++    }
++  }
++  std::vector<FolderRow> moved;
++  for (tabs::TabInterface* t : unit) {
++    FolderRow row;
++    row.tab = t;
++    row.parent = parent;
++    moved.push_back(std::move(row));
++  }
++  rows.insert(rows.begin() + at, moved.begin(), moved.end());
++  Commit(browser, rows);
++}
++
++bool MoveFolder(BrowserWindowInterface* browser,
++                const std::string& id,
++                const std::string& parent,
++                std::optional<FolderRow> before) {
++  FolderList* const list = GetList(browser);
++  if (!list || !Find(*list, id) ||
++      (!parent.empty() && !Find(*list, parent)) ||
++      IsWithin(*list, parent, id)) {
++    return false;
++  }
++  std::vector<FolderRow> rows =
++      BuildRows(*browser->GetTabStripModel(), *list);
++  const auto in_it = [&](const FolderRow& row) {
++    return (row.is_folder() && row.folder == id) ||
++           IsWithin(*list, row.parent, id);
++  };
++  std::vector<FolderRow> block;
++  std::ranges::copy_if(rows, std::back_inserter(block), in_it);
++  std::erase_if(rows, in_it);
++  if (block.empty()) {
++    return false;
++  }
++  block.front().parent = parent;
++  size_t at = rows.size();
++  if (before) {
++    for (size_t i = 0; i < rows.size(); ++i) {
++      if (before->is_folder()
++              ? rows[i].is_folder() && rows[i].folder == before->folder
++              : rows[i].tab == before->tab) {
++        at = i;
++        break;
++      }
++    }
++  } else if (!parent.empty()) {
++    // At the end of that folder.
++    for (size_t i = 0; i < rows.size(); ++i) {
++      if ((rows[i].is_folder() && rows[i].folder == parent) ||
++          IsWithin(*list, rows[i].parent, parent)) {
++        at = i + 1;
++      }
++    }
++  }
++  rows.insert(rows.begin() + at, block.begin(), block.end());
++  Commit(browser, rows);
++  return true;
++}
++
++std::string TakeFolderToRename(BrowserWindowInterface* browser) {
++  return FindFolder(browser, FolderToRename())
++             ? std::exchange(FolderToRename(), std::string())
++             : std::string();
++}
++
++void SetFolderDuringDrag(BrowserWindowInterface* browser,
++                         const std::vector<tabs::TabInterface*>& tabs,
++                         const std::string& parent,
++                         const std::vector<FolderRow>* rows) {
++  for (tabs::TabInterface* tab : tabs) {
++    if (GetFolderOf(tab) != parent) {
++      RestoreFolderMark(tab->GetContents(), parent);
++    }
++  }
++  if (FolderList* const list = rows ? GetList(browser) : nullptr) {
++    NoteOrder(*list, *rows);
++  }
++}
++
++void ArrangeFolders(TabStripModel* model) {
++  BrowserWindowInterface* browser = nullptr;
++  for (int i = 0; i < model->count() && !browser; ++i) {
++    browser = model->GetTabAtIndex(i)->GetBrowserWindowInterface();
++  }
++  const std::string space = SpaceOf(browser);
++  FolderList* const list = GetList(space);
++  if (!list) {
++    return;
++  }
++  for (int i = 0; i < model->count();) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++    const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
++    // A split is in one folder; only saved tabs are in folders.
++    std::string folder;
++    if (!tab->IsPinned() && IsSavedTab(tab) && !tab->GetGroup()) {
++      for (tabs::TabInterface* t : unit) {
++        if (folder.empty() && Find(*list, GetFolderOf(t))) {
++          folder = GetFolderOf(t);
++        }
++      }
++    }
++    for (tabs::TabInterface* t : unit) {
++      SetFolderMark(t->GetContents(), folder);
++    }
++    i += std::max<int>(1, unit.size());
++  }
++  if (list->empty()) {
++    return;
++  }
++  const std::vector<FolderRow> rows = BuildRows(*model, *list);
++  ApplyRows(model, rows);
++  NoteOrder(*list, rows, /*tidying=*/true);
++  Save(space);
++  Callbacks().Notify();
++}
++
++std::pair<int, int> GetFolderRange(const TabStripModel& model,
++                                   tabs::TabInterface* tab) {
++  const std::string id = GetFolderOf(tab);
++  FolderList* const list =
++      id.empty() ? nullptr : GetList(tab->GetBrowserWindowInterface());
++  int begin = -1;
++  int end = -1;
++  for (int i = 0; list && i < model.count(); ++i) {
++    if (IsWithin(*list, GetFolderOf(model.GetTabAtIndex(i)), id)) {
++      begin = begin < 0 ? i : begin;
++      end = i + 1;
++    }
++  }
++  return {begin, end};
++}
++
++bool TurnGroupsIntoFolders(TabStripModel* model) {
++  if (!model->SupportsTabGroups() || model->empty()) {
++    return false;
++  }
++  BrowserWindowInterface* const browser =
++      model->GetTabAtIndex(0)->GetBrowserWindowInterface();
++  FolderList* const list =
++      AreFoldersAllowed(browser) ? GetList(browser) : nullptr;
++  if (!list) {
++    return false;
++  }
++  bool changed = false;
++  for (const tab_groups::TabGroupId& id :
++       model->group_model()->ListTabGroups()) {
++    const TabGroup* const group = model->group_model()->GetTabGroup(id);
++    const gfx::Range range = group->ListTabs();
++    Folder folder;
++    folder.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++    folder.name = group->visual_data()->title();
++    if (folder.name.empty()) {
++      folder.name = u"Folder";
++    }
++    folder.open = !group->visual_data()->is_collapsed();
++    std::vector<int> indices;
++    for (size_t i = range.start(); i < range.end(); ++i) {
++      indices.push_back(static_cast<int>(i));
++      SetFolderMark(model->GetTabAtIndex(i)->GetContents(), folder.id);
++    }
++    list->push_back(std::move(folder));
++    model->RemoveFromGroup(indices);
++    changed = true;
++  }
++  return changed;
++}
++
++void OnActiveTabChanged(BrowserWindowInterface* browser) {
++  FolderList* const list =
++      AreFoldersAllowed(browser) ? GetList(browser) : nullptr;
++  if (list && std::ranges::any_of(
++                  *list, [](const Folder& folder) { return !folder.open; })) {
++    Callbacks().Notify();
++  }
++}
++
++void ForgetFolders(const std::string& space) {
++  AllFolders().erase(space);
++  if (LocalState()) {
++    ScopedDictPrefUpdate(LocalState(), kFoldersPref)->Remove(space);
++  }
++}
++
++base::CallbackListSubscription AddFoldersChangedCallback(
++    base::RepeatingClosure callback) {
++  return Callbacks().Add(std::move(callback));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_folders.h
+@@ -0,0 +1,137 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_BROW_FOLDERS_H_
++#define CHROME_BROWSER_UI_TABS_BROW_FOLDERS_H_
++
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++#include "base/memory/raw_ptr.h"
++#include "components/tabs/public/tab_interface.h"
++
++class BrowserWindowInterface;
++class TabStripModel;
++
++namespace content {
++class WebContents;
++}
++
++// brow: folders among the saved tabs, like Arc's; folders can hold folders.
++// Chromium's tab groups are one level deep and vanish when they are empty, so
++// these are brow's own: every space has a list of folders (Local State), and
++// a saved tab remembers which folder it is in (session data). The tabs of a
++// folder are next to each other in the tab strip.
++namespace brow {
++
++// Local State: space id -> list of folders.
++inline constexpr char kFoldersPref[] = "brow.folders";
++// Session data of a tab: the id of its folder.
++inline constexpr char kFolderKey[] = "brow.folder";
++
++struct Folder {
++  Folder();
++  Folder(const Folder&);
++  Folder& operator=(const Folder&);
++  ~Folder();
++
++  std::string id;
++  std::u16string name;
++  // The folder it is in, or "".
++  std::string parent;
++  bool open = true;
++  // Where an empty folder is: above this tab, or (not known yet, or that tab
++  // is gone) below this many saved tabs. A folder with tabs is where they are.
++  tabs::TabHandle next;
++  int spot = 0;
++};
++
++// The saved section from top to bottom: folders and tabs.
++struct FolderRow {
++  bool is_folder() const { return !tab; }
++
++  // One of these two.
++  raw_ptr<tabs::TabInterface, DanglingUntriaged> tab = nullptr;
++  std::string folder;
++  // The folder the row is in, or "".
++  std::string parent;
++  // How far it is indented (0: not in a folder).
++  int depth = 0;
++  // In a closed folder. (The tab you're on always shows.)
++  bool hidden = false;
++};
++
++// Folders exist in normal windows of a space, with the sidebar.
++bool AreFoldersAllowed(BrowserWindowInterface* browser);
++
++std::vector<FolderRow> GetFolderRows(const TabStripModel& model,
++                                     BrowserWindowInterface* browser);
++// The folders of the window's space, from top to bottom, with their depth.
++std::vector<std::pair<Folder, int>> GetFolders(BrowserWindowInterface* browser);
++std::optional<Folder> FindFolder(BrowserWindowInterface* browser,
++                                 const std::string& id);
++// The folder `tab` is in, or "".
++std::string GetFolderOf(const tabs::TabInterface* tab);
++std::string GetFolderOf(content::WebContents* contents);
++
++// A new folder in `parent` ("" = none): at the top, or if there are `tabs`,
++// around them (they are saved if they weren't). Its name is ready to be typed.
++void AddFolder(BrowserWindowInterface* browser,
++               const std::string& parent,
++               std::vector<tabs::TabHandle> tabs);
++void RenameFolder(BrowserWindowInterface* browser,
++                  const std::string& id,
++                  const std::u16string& name);
++void SetFolderOpen(BrowserWindowInterface* browser,
++                   const std::string& id,
++                   bool open);
++// What's in it moves up into its parent.
++void DeleteFolder(BrowserWindowInterface* browser, const std::string& id);
++// Puts `tab` (with its split) at the end of a folder, or out of any ("").
++void MoveTabToFolder(tabs::TabInterface* tab, const std::string& id);
++// Moves a folder with everything in it to `parent`, in front of `before` (a
++// row of GetFolderRows(); nullopt: at the end). False if that's inside itself.
++bool MoveFolder(BrowserWindowInterface* browser,
++                const std::string& id,
++                const std::string& parent,
++                std::optional<FolderRow> before);
++
++// The folder whose name is to be typed in now; asking clears it.
++std::string TakeFolderToRename(BrowserWindowInterface* browser);
++
++// While `tabs` are dragged: they are in `parent` for now, and `rows` is the
++// order of the section with them in it. Nothing is written down yet.
++void SetFolderDuringDrag(BrowserWindowInterface* browser,
++                         const std::vector<tabs::TabInterface*>& tabs,
++                         const std::string& parent,
++                         const std::vector<FolderRow>* rows);
++
++// Sets the mark only (the tab isn't moved).
++void SetFolderMark(content::WebContents* contents, const std::string& id);
++void RestoreFolderMark(content::WebContents* contents, const std::string& id);
++
++// Part of keeping saved tabs in order: brings the tabs of each folder
++// together and notes where the folders are.
++void ArrangeFolders(TabStripModel* model);
++// Where the tabs of `tab`'s folder (and of folders in it) are in the tab
++// strip, end not included. {-1, -1}: it isn't in a folder.
++std::pair<int, int> GetFolderRange(const TabStripModel& model,
++                                   tabs::TabInterface* tab);
++// Chromium's tab groups become folders of the same name. False: none did.
++bool TurnGroupsIntoFolders(TabStripModel* model);
++// The tab you're on shows even in a closed folder: another one is it now.
++void OnActiveTabChanged(BrowserWindowInterface* browser);
++// The space is gone.
++void ForgetFolders(const std::string& space);
++
++base::CallbackListSubscription AddFoldersChangedCallback(
++    base::RepeatingClosure callback);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_TABS_BROW_FOLDERS_H_
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_folders_menu.cc
+@@ -0,0 +1,79 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/brow_folders_menu.h"
++
++#include <algorithm>
++#include <string>
++#include <utility>
++
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "ui/menus/simple_menu_model.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kNewFolder = 2201;
++constexpr int kNoFolder = 2202;
++constexpr int kFirstFolder = 2203;
++
++class FoldersMenu : public ui::SimpleMenuModel,
++                    public ui::SimpleMenuModel::Delegate {
++ public:
++  FoldersMenu(BrowserWindowInterface* browser,
++              std::vector<tabs::TabHandle> tabs)
++      : ui::SimpleMenuModel(this), browser_(browser), tabs_(std::move(tabs)) {
++    AddItem(kNewFolder, u"New Folder");
++    const auto folders = GetFolders(browser_);
++    if (!folders.empty()) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++    }
++    for (const auto& [folder, depth] : folders) {
++      AddItem(kFirstFolder + static_cast<int>(ids_.size()),
++              std::u16string(4 * depth, u' ') + folder.name);
++      ids_.push_back(folder.id);
++    }
++    if (std::ranges::any_of(tabs_, [](tabs::TabHandle tab) {
++          return !GetFolderOf(tab.Get()).empty();
++        })) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++      AddItem(kNoFolder, u"Take Out of Folder");
++    }
++  }
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override {
++    if (command_id == kNewFolder) {
++      AddFolder(browser_, std::string(), tabs_);
++      return;
++    }
++    const size_t index = static_cast<size_t>(command_id - kFirstFolder);
++    const std::string id =
++        command_id >= kFirstFolder && index < ids_.size() ? ids_[index]
++                                                          : std::string();
++    for (tabs::TabHandle tab : tabs_) {
++      if (tab.Get() && (!id.empty() || !GetFolderOf(tab.Get()).empty())) {
++        MoveTabToFolder(tab.Get(), id);
++      }
++    }
++  }
++
++ private:
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const std::vector<tabs::TabHandle> tabs_;
++  std::vector<std::string> ids_;
++};
++
++}  // namespace
++
++std::unique_ptr<ui::SimpleMenuModel> CreateFoldersMenu(
++    BrowserWindowInterface* browser,
++    std::vector<tabs::TabHandle> tabs) {
++  return std::make_unique<FoldersMenu>(browser, std::move(tabs));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_folders_menu.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_BROW_FOLDERS_MENU_H_
++#define CHROME_BROWSER_UI_TABS_BROW_FOLDERS_MENU_H_
++
++#include <memory>
++#include <vector>
++
++#include "components/tabs/public/tab_interface.h"
++
++class BrowserWindowInterface;
++
++namespace ui {
++class SimpleMenuModel;
++}
++
++namespace brow {
++
++// The "Move to Folder" submenu of a tab's menu: a new folder, the folders of
++// the space (nested ones indented), and out of the folder the tab is in.
++std::unique_ptr<ui::SimpleMenuModel> CreateFoldersMenu(
++    BrowserWindowInterface* browser,
++    std::vector<tabs::TabHandle> tabs);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_TABS_BROW_FOLDERS_MENU_H_
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <set>
++#include <tuple>
+ #include <utility>
+ 
+ #include "base/containers/adapters.h"
+@@ -27,6 +28,7 @@
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_utils.h"
+@@ -168,6 +170,10 @@ void PersistMarks(base::WeakPtr<content:
+   for (const auto& [key, value] : GetSavedTabExtraData(contents)) {
+     session_service->AddTabExtraData(window_id, tab_id, key.c_str(), value);
+   }
++  if (GetFolderOf(contents).empty()) {
++    session_service->AddTabExtraData(window_id, tab_id, kFolderKey,
++                                     std::string());
++  }
+ }
+ 
+ // The page the tab is on, or empty while it shows nothing worth returning to.
+@@ -446,14 +452,27 @@ void Arrange(TabStripModel* model) {
+         return unit.front()->GetGroup() || IsSavedTab(unit.front());
+       });
+   const auto stuck = [](const std::vector<tabs::TabInterface*>& unit) {
+-    return !unit.front()->GetGroup() && IsStuckTab(unit.front());
++    // (In a folder: at the top of that folder, see ArrangeFolders().)
++    return !unit.front()->GetGroup() && IsStuckTab(unit.front()) &&
++           GetFolderOf(unit.front()).empty();
+   };
+   MoveToFront(model, first_unpinned, saved_end, stuck);
+   MoveToFront(model, saved_end, model->count(), stuck);
++  ArrangeFolders(model);
+ }
+ 
+ }  // namespace
+ 
++void MoveSplitUnit(TabStripModel* model,
++                   const std::vector<tabs::TabInterface*>& unit,
++                   int to) {
++  MoveUnit(model, unit, to);
++}
++
++void SetStuckFlagOnly(content::WebContents* contents, bool stuck) {
++  SetStuckFlag(contents, stuck);
++}
++
+ std::vector<tabs::TabInterface*> GetSplitUnit(const TabStripModel& model,
+                                               tabs::TabInterface* tab) {
+   if (tab->IsSplit()) {
+@@ -575,6 +594,7 @@ void KeepAsNewSavedTab(tabs::TabInterfac
+   if (IsStuck(contents) && unit.size() == 1) {
+     StuckTabData::CreateForWebContents(original);
+   }
++  RestoreFolderMark(original, GetFolderOf(contents));
+   tabs::TabInterface* const original_tab =
+       tabs::TabInterface::GetFromContents(original);
+   if (tab->GetGroup() && original_tab->GetGroup() != tab->GetGroup()) {
+@@ -668,15 +688,26 @@ void SetSavedTabAfterDrop(tabs::TabInter
+   const bool saved = zone == DropZone::kSaved;
+   bool stuck = zone == DropZone::kPinned;
+   if (saved && IsSavedTab(tab) && IsStuckTab(tab)) {
+-    // Still pinned unless it was dropped below a saved tab that isn't.
+-    const int above = model->GetIndexOfTab(unit.front()) - 1;
+-    stuck = above < model->IndexOfFirstNonPinnedTab() ||
+-            IsStuckTab(model->GetTabAtIndex(above));
++    // Still pinned unless it was dropped below a saved tab that isn't (in its
++    // folder, if it's in one).
++    const std::string folder = GetFolderOf(tab);
++    const int begin = folder.empty() ? model->IndexOfFirstNonPinnedTab()
++                                     : GetFolderRange(*model, tab).first;
++    stuck = true;
++    for (int i = std::max(0, begin); i < model->GetIndexOfTab(unit.front());
++         ++i) {
++      tabs::TabInterface* const above = model->GetTabAtIndex(i);
++      stuck = stuck && IsStuckTab(above) && GetFolderOf(above) == folder;
++    }
+   }
+   if (saved != IsSavedTab(tab) || stuck != IsStuckTab(tab)) {
+     MarkUnit(model, unit, saved, stuck);
+   }
+   Arrange(model);
++  // (The folder was only noted loosely during the drag.)
++  for (tabs::TabInterface* t : unit) {
++    PersistMarks(t->GetContents()->GetWeakPtr());
++  }
+ }
+ 
+ void MatchSavedState(tabs::TabInterface* tab, tabs::TabInterface* other) {
+@@ -690,6 +721,7 @@ void MatchSavedState(tabs::TabInterface*
+     model->RemoveFromGroup({model->GetIndexOfTab(tab)});
+   }
+   MarkUnit(model, {tab}, IsSavedTab(other), IsStuckTab(other));
++  SetFolderMark(tab->GetContents(), GetFolderOf(other));
+ }
+ 
+ std::map<std::string, std::string> GetSavedTabExtraData(
+@@ -703,6 +735,9 @@ std::map<std::string, std::string> GetSa
+       data[kSavedTitleKey] = base::UTF16ToUTF8(saved->page.title);
+     }
+   }
++  if (std::string folder = GetFolderOf(contents); !folder.empty()) {
++    data[kFolderKey] = std::move(folder);
++  }
+   if (IsStuck(contents)) {
+     data[kStuckTabKey] = "1";
+     const StuckTabData* const stuck = StuckTabData::FromWebContents(contents);
+@@ -746,8 +781,12 @@ void SetStuckTab(tabs::TabInterface* tab
+   // Its section: the saved tabs or the session tabs.
+   const int first_unpinned = model->IndexOfFirstNonPinnedTab();
+   const int saved_end = first_unpinned + GetSavedTabCount(*model);
+-  const int begin = saved ? first_unpinned : saved_end;
+-  const int end = saved ? saved_end : model->count();
++  int begin = saved ? first_unpinned : saved_end;
++  int end = saved ? saved_end : model->count();
++  // In a folder: that folder is its section.
++  if (const auto range = GetFolderRange(*model, tab); range.first >= 0) {
++    std::tie(begin, end) = range;
++  }
+   const int from = model->GetIndexOfTab(lead);
+   if (stuck) {
+     if (saved) {
+@@ -769,6 +808,7 @@ void SetStuckTab(tabs::TabInterface* tab
+     }
+     // Newest pin on top.
+     MoveUnit(model, unit, begin);
++    Arrange(model);
+     return;
+   }
+   if (saved && (remembered_next || remembered_spot >= 0)) {
+@@ -810,6 +850,7 @@ void SetStuckTab(tabs::TabInterface* tab
+       target = at > from ? at - size : at;
+     }
+     MoveUnit(model, unit, target);
++    Arrange(model);
+     return;
+   }
+   // Unpinned: just below the section's other pinned tabs.
+@@ -832,6 +873,10 @@ void StashRestoredSavedState(
+       data->page.title = base::UTF8ToUTF16(it->second);
+     }
+   }
++  it = extra_data.find(kFolderKey);
++  if (it != extra_data.end() && !it->second.empty()) {
++    RestoreFolderMark(contents, it->second);
++  }
+   it = extra_data.find(kStuckTabKey);
+   if (it != extra_data.end() && it->second == "1") {
+     StuckTabData::CreateForWebContents(contents);
+@@ -1025,6 +1070,9 @@ void SavedTabsController::OnTabStripMode
+     }
+     PostNormalize();
+   }
++  if (selection.active_tab_changed()) {
++    OnActiveTabChanged(browser_);
++  }
+   // Offloading swaps in a new WebContents: the tab stays saved.
+   if (change.type() == TabStripModelChange::kReplaced) {
+     const TabStripModelChange::Replace* replace = change.GetReplace();
+@@ -1037,6 +1085,7 @@ void SavedTabsController::OnTabStripMode
+     if (IsStuck(replace->old_contents)) {
+       SetStuckFlag(replace->new_contents, true);
+     }
++    SetFolderMark(replace->new_contents, GetFolderOf(replace->old_contents));
+   }
+ }
+ 
+@@ -1119,6 +1168,9 @@ void SavedTabsController::Normalize() {
+   }
+   normalizing_ = true;
+   Arrange(model);
++  if (TurnGroupsIntoFolders(model)) {
++    Arrange(model);
++  }
+   for (int index = model->IndexOfFirstNonPinnedTab();
+        index < model->count() && IsSavedTab(model->GetTabAtIndex(index));
+        ++index) {
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -84,6 +84,12 @@ bool IsOffloadedTab(content::WebContents
+ std::vector<tabs::TabInterface*> GetSplitUnit(const TabStripModel& model,
+                                               tabs::TabInterface* tab);
+ 
++// Moves `unit` (from GetSplitUnit()) so that it starts at `to`, counted as if
++// it had already left its old place.
++void MoveSplitUnit(TabStripModel* model,
++                   const std::vector<tabs::TabInterface*>& unit,
++                   int to);
++
+ // Where tabs are let go in the sidebar list: above the line, between the line
+ // and New Tab, or below New Tab.
+ enum class DropZone { kSaved, kPinned, kSession };
+@@ -104,6 +110,8 @@ inline constexpr char kStuckTabKey[] = "
+ inline constexpr char kStuckSpotKey[] = "brow.top.at";
+ bool IsStuckTab(const tabs::TabInterface* tab);
+ void SetStuckTab(tabs::TabInterface* tab, bool stuck);
++// The mark alone, without moving the tab.
++void SetStuckFlagOnly(content::WebContents* contents, bool stuck);
+ 
+ // Marks the tab saved or not, keeps the saved block together (the tab moves
+ // to the end of the block, or just below it) and records it in the session.
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -38,6 +38,8 @@
+ #include "chrome/browser/ui/tabs/features.h"
+ #include "chrome/browser/ui/tabs/glic_tab_sub_menu_model.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_folders_menu.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/split_tab_menu_model.h"
+@@ -440,8 +442,11 @@ void TabMenuModel::Build(tabs::TabHandle
+   }
+ 
+   // brow: tab groups are for saved tabs only (save a tab first).
++  // In the sidebar there are folders instead.
+   const bool brow_can_group =
+ #if BUILDFLAG(IS_MAC)
++      !brow::AreFoldersAllowed(
++          context_tab.Get()->GetBrowserWindowInterface()) &&
+       std::ranges::all_of(tabs, [](tabs::TabHandle handle) {
+         return handle.Get() && brow::IsSavedTab(handle.Get()) &&
+                !handle.Get()->IsSplit() &&
+@@ -604,6 +609,13 @@ void TabMenuModel::Build(tabs::TabHandle
+             brow::IsSavedTab(context_tab_ptr) ? u"Move to Session Tabs"
+             : in_split                        ? u"Save Split"
+                                               : u"Save Tab");
++    if (brow::AreFoldersAllowed(
++            context_tab_ptr->GetBrowserWindowInterface())) {
++      brow_folders_submenu_ = brow::CreateFoldersMenu(
++          context_tab_ptr->GetBrowserWindowInterface(), tabs);
++      AddSubMenu(TabStripModel::CommandBrowFolder, u"Move to Folder",
++                 brow_folders_submenu_.get());
++    }
+     if (brow::IsAwayFromSavedPage(context_tab_ptr->GetContents())) {
+       AddItem(TabStripModel::CommandBrowReturnToSaved, u"Back to Saved Page");
+       AddItem(TabStripModel::CommandBrowUseAsSaved,
+--- a/chrome/browser/ui/tabs/tab_menu_model.h
++++ b/chrome/browser/ui/tabs/tab_menu_model.h
+@@ -103,6 +103,7 @@ class TabMenuModel : public ui::SimpleMe
+ #endif
+ 
+   std::unique_ptr<ui::SimpleMenuModel> add_to_existing_group_submenu_;
++  std::unique_ptr<ui::SimpleMenuModel> brow_folders_submenu_;
+   std::unique_ptr<ui::SimpleMenuModel> add_to_existing_window_submenu_;
+   std::unique_ptr<ui::SimpleMenuModel>
+       add_to_existing_comparison_table_submenu_;
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -252,6 +252,7 @@ bool ShouldActivateWindowForContextMenuC
+     case TabStripModel::CommandBrowUseAsSaved:
+     case TabStripModel::CommandBrowFilm:
+     case TabStripModel::CommandBrowFilmSleep:
++    case TabStripModel::CommandBrowFolder:
+       return true;
+   }
+ }
+@@ -3189,6 +3190,7 @@ bool TabStripModel::IsContextMenuCommand
+       return true;
+ 
+     case CommandBrowToggleSaved:
++    case CommandBrowFolder:
+       return !context_tab_ptr->IsPinned();
+ 
+     case CommandBrowReturnToSaved:
+@@ -3463,6 +3465,10 @@ void TabStripModel::ExecuteContextMenuCo
+       // Its submenu's items open the tabs.
+       break;
+ 
++    case CommandBrowFolder:
++      // Its submenu's items do the work.
++      break;
++
+     case CommandBrowFilm: {
+       if (!brow::GetFilmTabs(*this, context_tab_ptr).empty()) {
+         brow::RemoveTabFromFilm(this, context_tab_ptr);
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ 
+ #include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_pins.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+@@ -616,6 +617,7 @@ void SpacesController::DeleteSpace(Brows
+                 }, id));
+   }
+   std::erase_if(spaces, [&](const Space& s) { return s.id == id; });
++  ForgetFolders(id);
+   if (from && GetSpaceOf(from) == id) {
+     // Move to another space first, so a window stays on screen.
+     SwitchTo(from, spaces.front().id);
+--- a/chrome/browser/ui/views/frame/system_menu_model_builder.cc
++++ b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/frame/system_menu_model_builder.h"
+ 
++#include "chrome/browser/ui/tabs/brow_folders.h"
++
+ #include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -162,6 +164,9 @@ void SystemMenuModelBuilder::BuildSystem
+   model->SetElementIdentifierAt(model->GetIndexOfCommandId(IDC_NEW_TAB).value(),
+                                 kSystemMenuNewTabElementId);
+ #if BUILDFLAG(IS_MAC)
++  if (brow::AreFoldersAllowed(browser())) {
++    model->AddItem(IDC_BROW_NEW_FOLDER, u"New Folder");
++  }
+   model->AddItemWithStringId(IDC_RESTORE_TAB, IDS_REOPEN_CLOSED_TABS_MAC);
+ #else
+   model->AddItemWithStringId(IDC_RESTORE_TAB, IDS_RESTORE_TAB);
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -47,6 +47,8 @@ source_set("common") {
+ 
+ source_set("impl") {
+   sources = [
++    "brow_folder_row.cc",
++    "brow_folder_row.h",
+     "brow_pin_hint_view.cc",
+     "brow_pin_hint_view.h",
+     "brow_pin_tile.h",
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -0,0 +1,399 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
++
++#include <algorithm>
++#include <array>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "third_party/skia/include/core/SkBlendMode.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "third_party/skia/include/core/SkPoint.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/events/event.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++// The columns of a tab row (tab_view_vertical_layout.cc).
++constexpr int kLeadingInset = 4;
++constexpr int kIconSize = 16;
++constexpr int kIconGap = 10;
++constexpr int kTrailingInset = 8;
++
++constexpr int kRename = 1;
++constexpr int kNewInside = 2;
++constexpr int kDelete = 3;
++
++int IconX() {
++  return GetLayoutConstant(LayoutConstant::kTabHorizontalPadding) +
++         kLeadingInset;
++}
++
++SkPath RoundedShape(base::span<const SkPoint> points, float radius) {
++  SkPathBuilder path;
++  const SkPoint& last = points.back();
++  const SkPoint& first = points.front();
++  path.moveTo((last.x() + first.x()) / 2, (last.y() + first.y()) / 2);
++  for (size_t i = 0; i < points.size(); ++i) {
++    path.arcTo(points[i], points[(i + 1) % points.size()], radius);
++  }
++  path.close();
++  return path.detach();
++}
++
++// A back panel and a front flap that tips open: `open` goes from 0 to 1.
++// Drawn in a box of 20 x 16 units.
++void PaintFolder(gfx::Canvas* canvas,
++                 const gfx::PointF& origin,
++                 SkColor color,
++                 float open) {
++  const auto at = [open](float shut, float wide) {
++    return shut + (wide - shut) * open;
++  };
++  const std::array<SkPoint, 6> back_points = {
++      {{1.5f, 1.5f},
++       {7.1f, 1.5f},
++       {9.0f, 3.6f},
++       {17.5f, 3.6f},
++       {17.5f, 14.5f},
++       {1.5f, 14.5f}}};
++  const float top = at(5.9f, 7.4f);
++  const std::array<SkPoint, 4> flap_points = {{{at(1.5f, 4.5f), top},
++                                               {at(17.5f, 19.6f), top},
++                                               {at(17.5f, 16.6f), 14.5f},
++                                               {1.5f, 14.5f}}};
++  const SkPath back = RoundedShape(back_points, 1.7f);
++  const SkPath flap = RoundedShape(flap_points, 1.7f);
++
++  canvas->Save();
++  gfx::Transform place;
++  place.Translate(origin.x(), origin.y());
++  canvas->Transform(place);
++  cc::PaintFlags fill;
++  fill.setAntiAlias(true);
++  // The back, with a thin gap left free around the flap.
++  canvas->SaveLayerAlpha(0xFF);
++  fill.setColor(SkColorSetA(color, SkColorGetA(color) * 0.74f));
++  canvas->DrawPath(back, fill);
++  cc::PaintFlags cut;
++  cut.setAntiAlias(true);
++  cut.setBlendMode(SkBlendMode::kClear);
++  canvas->DrawPath(flap, cut);
++  cut.setStyle(cc::PaintFlags::kStroke_Style);
++  cut.setStrokeWidth(1.5f);
++  canvas->DrawPath(flap, cut);
++  canvas->Restore();
++  fill.setColor(color);
++  canvas->DrawPath(flap, fill);
++  canvas->Restore();
++}
++
++}  // namespace
++
++FolderRowView::FolderRowView(BrowserWindowInterface* browser,
++                             Host* host,
++                             std::string id)
++    : views::Button(base::BindRepeating(&FolderRowView::Toggle,
++                                        base::Unretained(this))),
++      browser_(browser),
++      host_(host),
++      id_(std::move(id)),
++      flap_(this) {
++  SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++  SetAnimationDuration(base::Milliseconds(100));
++  SetAnimateOnStateChange(true);
++  set_context_menu_controller(this);
++  GetViewAccessibility().SetName(u"Folder");
++  flap_.SetSlideDuration(
++      gfx::Animation::RichAnimationDuration(base::Milliseconds(260)));
++  flap_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
++  label_ = AddChildView(std::make_unique<views::Label>());
++  label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  label_->SetElideBehavior(gfx::ELIDE_TAIL);
++  label_->SetAutoColorReadabilityEnabled(false);
++  label_->SetCanProcessEventsWithinSubtree(false);
++}
++
++FolderRowView::~FolderRowView() {
++  if (field_) {
++    field_->RemoveObserver(this);
++    field_->SetController(nullptr);
++  }
++}
++
++void FolderRowView::Update(const Folder& folder) {
++  label_->SetText(folder.name);
++  GetViewAccessibility().SetName(folder.name.empty() ? u"Folder"
++                                                     : folder.name);
++  if (!known_) {
++    known_ = true;
++    open_ = folder.open;
++    flap_.Reset(open_ ? 1 : 0);
++    SchedulePaint();
++  } else if (open_ != folder.open) {
++    open_ = folder.open;
++    if (open_) {
++      flap_.Show();
++    } else {
++      flap_.Hide();
++    }
++  }
++}
++
++void FolderRowView::Toggle() {
++  if (!field_) {
++    SetFolderOpen(browser_, id_, !open_);
++  }
++}
++
++void FolderRowView::StartRename() {
++  if (field_) {
++    return;
++  }
++  auto field = std::make_unique<views::Textfield>();
++  field->SetText(std::u16string(label_->GetText()));
++  field->SetFontList(label_->font_list());
++  field->SetBorder(views::CreateEmptyBorder(gfx::Insets()));
++  field->SetBackgroundEnabled(false);
++  field->SetController(this);
++  field->GetViewAccessibility().SetName(u"Folder name");
++  field->AddObserver(this);
++  field_ = AddChildView(std::move(field));
++  label_->SetVisible(false);
++  DeprecatedLayoutImmediately();
++  ScrollViewToVisible();
++  field_->SelectAll(false);
++  field_->RequestFocus();
++}
++
++void FolderRowView::FinishRename(bool keep) {
++  if (!field_) {
++    return;
++  }
++  views::Textfield* const field = std::exchange(field_, nullptr);
++  const std::u16string name(
++      base::TrimWhitespace(field->GetText(), base::TRIM_ALL));
++  field->RemoveObserver(this);
++  field->SetController(nullptr);
++  field->SetVisible(false);
++  label_->SetVisible(true);
++  // It may be in the middle of handling the key.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<FolderRowView> self, views::View* field) {
++            // (Gone along with the row otherwise.)
++            if (self && self->Contains(field)) {
++              self->RemoveChildViewT(field);
++            }
++          },
++          weak_factory_.GetWeakPtr(), base::UnsafeDanglingUntriaged(field)));
++  if (keep) {
++    RenameFolder(browser_, id_, name);
++  }
++}
++
++bool FolderRowView::HandleKeyEvent(views::Textfield* sender,
++                                   const ui::KeyEvent& key_event) {
++  if (key_event.type() != ui::EventType::kKeyPressed) {
++    return false;
++  }
++  if (key_event.key_code() == ui::VKEY_RETURN ||
++      key_event.key_code() == ui::VKEY_ESCAPE) {
++    FinishRename(key_event.key_code() == ui::VKEY_RETURN);
++    return true;
++  }
++  return false;
++}
++
++void FolderRowView::OnViewBlurred(views::View* observed_view) {
++  if (field_ && observed_view == field_) {
++    FinishRename(/*keep=*/true);
++  }
++}
++
++void FolderRowView::Layout(PassKey) {
++  LayoutSuperclass<views::Button>(this);
++  const int x = IconX() + kIconSize + kIconGap;
++  const int height_of_text = label_->GetPreferredSize().height();
++  const gfx::Rect text(x, (height() - height_of_text) / 2,
++                       std::max(0, width() - x - kTrailingInset),
++                       height_of_text);
++  label_->SetBoundsRect(text);
++  if (field_) {
++    field_->SetBoundsRect(text);
++  }
++}
++
++void FolderRowView::OnThemeChanged() {
++  views::Button::OnThemeChanged();
++  label_->SetEnabledColor(
++      GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive));
++  SchedulePaint();
++}
++
++bool FolderRowView::OnMousePressed(const ui::MouseEvent& event) {
++  press_point_ = event.location();
++  return views::Button::OnMousePressed(event);
++}
++
++bool FolderRowView::OnMouseDragged(const ui::MouseEvent& event) {
++  if (!dragging_ && !field_ && event.IsLeftMouseButton() &&
++      (event.location() - press_point_).Length() > 6) {
++    dragging_ = true;
++    SetState(STATE_NORMAL);
++    // A see-through copy goes along; nothing moves until it is let go.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    layer()->SetOpacity(0.75f);
++  }
++  if (!dragging_) {
++    return views::Button::OnMouseDragged(event);
++  }
++  // (The event is in the row's own, moved coordinates.)
++  gfx::Point in_list = event.location();
++  views::View::ConvertPointToTarget(this, parent(), &in_list);
++  gfx::Transform follow;
++  follow.Translate(0, in_list.y() - press_point_.y() - y());
++  SetTransform(follow);
++  gfx::Point in_screen = in_list;
++  views::View::ConvertPointToScreen(parent(), &in_screen);
++  host_->OnFolderDragged(id_, in_screen);
++  return true;
++}
++
++void FolderRowView::OnMouseReleased(const ui::MouseEvent& event) {
++  if (dragging_) {
++    EndDragging(/*cancelled=*/false);
++    return;
++  }
++  views::Button::OnMouseReleased(event);
++}
++
++void FolderRowView::OnMouseCaptureLost() {
++  if (dragging_) {
++    EndDragging(/*cancelled=*/true);
++    return;
++  }
++  views::Button::OnMouseCaptureLost();
++}
++
++void FolderRowView::EndDragging(bool cancelled) {
++  dragging_ = false;
++  SetTransform(gfx::Transform());
++  DestroyLayer();
++  SetState(STATE_NORMAL);
++  host_->OnFolderDropped(id_, cancelled);
++}
++
++void FolderRowView::PaintButtonContents(gfx::Canvas* canvas) {
++  const SkColor fg =
++      GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive);
++  // The highlight of a tab row under the pointer, same shape and strength.
++  const double hover = GetState() == STATE_PRESSED ? 1.5
++                       : dragging_ || field_
++                           ? 1.0
++                           : hover_animation().GetCurrentValue();
++  if (hover > 0) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(fg, static_cast<U8CPU>(0x0D * hover)));
++    canvas->DrawRoundRect(
++        gfx::RectF(GetLocalBounds()),
++        GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius), flags);
++  }
++  // The folder's left edge and middle are those of the favicons.
++  PaintFolder(canvas, gfx::PointF(IconX() - 1.5f, height() / 2.0f - 8), fg,
++              static_cast<float>(flap_.GetCurrentValue()));
++}
++
++void FolderRowView::AnimationProgressed(const gfx::Animation* animation) {
++  if (animation == &flap_) {
++    SchedulePaint();
++    return;
++  }
++  views::Button::AnimationProgressed(animation);
++}
++
++void FolderRowView::AnimationEnded(const gfx::Animation* animation) {
++  if (animation == &flap_) {
++    SchedulePaint();
++    return;
++  }
++  views::Button::AnimationEnded(animation);
++}
++
++void FolderRowView::ShowContextMenuForViewImpl(
++    views::View* source,
++    const gfx::Point& point,
++    ui::mojom::MenuSourceType source_type) {
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddItem(kNewInside, u"New Folder Inside");
++  menu_model_->AddItem(kRename, u"Rename");
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_model_->AddItem(kDelete, u"Delete Folder and Keep Tabs");
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++  menu_runner_->RunMenuAt(GetWidget(), nullptr,
++                          gfx::Rect(point, gfx::Size()),
++                          views::MenuAnchorPosition::kTopLeft, source_type);
++}
++
++void FolderRowView::ExecuteCommand(int command_id, int event_flags) {
++  // After the menu is gone (deleting removes this row).
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<FolderRowView> self, int command) {
++                       if (!self) {
++                         return;
++                       }
++                       switch (command) {
++                         case kRename:
++                           self->StartRename();
++                           break;
++                         case kNewInside:
++                           AddFolder(self->browser_, self->id_, {});
++                           break;
++                         case kDelete:
++                           DeleteFolder(self->browser_, self->id_);
++                           break;
++                       }
++                     },
++                     weak_factory_.GetWeakPtr(), command_id));
++}
++
++BEGIN_METADATA(FolderRowView)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -0,0 +1,112 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_FOLDER_ROW_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_FOLDER_ROW_H_
++
++#include <memory>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/context_menu_controller.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class Label;
++class MenuRunner;
++class Textfield;
++}  // namespace views
++
++namespace brow {
++
++struct Folder;
++
++// A folder in the sidebar's list: the same height and columns as a tab row.
++// Click: the flap of the icon tips open (or shut) and its tabs unfold.
++// Right-click: its menu. Drag: moves it with everything in it.
++class FolderRowView : public views::Button,
++                      public views::ContextMenuController,
++                      public views::TextfieldController,
++                      public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(FolderRowView, views::Button)
++
++ public:
++  // The list the row is in.
++  class Host {
++   public:
++    virtual ~Host() = default;
++    virtual void OnFolderDragged(const std::string& id,
++                                 const gfx::Point& point_in_screen) = 0;
++    virtual void OnFolderDropped(const std::string& id, bool cancelled) = 0;
++  };
++
++  FolderRowView(BrowserWindowInterface* browser, Host* host, std::string id);
++  ~FolderRowView() override;
++
++  const std::string& id() const { return id_; }
++  bool is_dragging() const { return dragging_; }
++
++  void Update(const Folder& folder);
++  // The name turns into a text field: Return keeps it, Escape doesn't.
++  void StartRename();
++
++  // views::Button:
++  void Layout(PassKey) override;
++  void OnThemeChanged() override;
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  bool OnMouseDragged(const ui::MouseEvent& event) override;
++  void OnMouseReleased(const ui::MouseEvent& event) override;
++  void OnMouseCaptureLost() override;
++  void PaintButtonContents(gfx::Canvas* canvas) override;
++
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++  // views::ContextMenuController:
++  void ShowContextMenuForViewImpl(
++      views::View* source,
++      const gfx::Point& point,
++      ui::mojom::MenuSourceType source_type) override;
++
++  // views::TextfieldController:
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& key_event) override;
++
++  // views::ViewObserver (of the text field):
++  void OnViewBlurred(views::View* observed_view) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++ private:
++  void Toggle();
++  void FinishRename(bool keep);
++  void EndDragging(bool cancelled);
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const raw_ptr<Host> host_;
++  const std::string id_;
++  bool open_ = true;
++  bool known_ = false;
++  raw_ptr<views::Label> label_ = nullptr;
++  raw_ptr<views::Textfield> field_ = nullptr;
++  // 0: the flap is shut, 1: open.
++  gfx::SlideAnimation flap_;
++  gfx::Point press_point_;
++  bool dragging_ = false;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++  base::WeakPtrFactory<FolderRowView> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_FOLDER_ROW_H_
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -966,11 +966,28 @@ void DraggedTabsContainer::HandleTabDrag
+     if (!merge) {
+       drag_handler.SetBrowMergeTarget(nullptr);
+     }
++    // Folders: over the middle of one, the tabs would go into it; elsewhere
++    // they go between the rows, in a folder or out of it.
++    std::optional<UnpinnedTabContainerView::BrowFolderPlace> place;
+     if (list) {
+-      list->BrowSetMergeBounds(merge ? std::optional<gfx::Rect>(merge_bounds)
+-                                     : std::nullopt);
++      list->BrowForgetFolderTarget();
++      if (!merge && !in_own_block) {
++        place = list->BrowPlaceInFolders(dragged_tab_bounds, probe_y,
++                                         pointer_x);
++      }
+     }
+-    if (merge) {
++    if (place && !place->into) {
++      before = place->before ? GetCollectionNodeFromView(*place->before)
++                             : nullptr;
++    }
++    if (list) {
++      list->BrowSetMergeBounds(
++          merge ? std::optional<gfx::Rect>(merge_bounds)
++          : place && place->into
++              ? std::optional<gfx::Rect>(place->into_bounds)
++              : std::nullopt);
++    }
++    if (merge || (place && place->into)) {
+       return;
+     }
+     if (drag_handler.HandleDraggedTabsIntoPosition(*collection_node_,
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -125,6 +125,11 @@ bool TabCollectionAnimatingLayoutManager
+   return false;
+ }
+ 
++bool TabCollectionAnimatingLayoutManager::Delegate::ShouldFoldAway(
++    const views::View& child_view) const {
++  return false;
++}
++
+ bool TabCollectionAnimatingLayoutManager::Delegate::ShouldJumpToTarget(
+     const views::View& child_view) const {
+   return false;
+@@ -878,7 +883,11 @@ views::ProposedLayout TabCollectionAnima
+                 : start_it->second.bounds,
+             target_it->second.bounds);
+         // Snap visibility to target.
+-        interpolated_child.visible = target_it->second.visible;
++        interpolated_child.visible =
++            target_it->second.visible ||
++            (value < 1.0 && start_it->second.visible &&
++             !interpolated_child.bounds.IsEmpty() &&
++             delegate_->ShouldFoldAway(*child_view));
+         // In the case layouts are updated mid-animation, ensure any previously
+         // added views that are now treated as moved views are snapped to being
+         // opaque.
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
+@@ -107,6 +107,9 @@ class TabCollectionAnimatingLayoutManage
+     virtual bool ShouldSnapToTarget(const views::View& child_view) const;
+     // brow: a child that is in its new place at once while the others slide.
+     virtual bool ShouldJumpToTarget(const views::View& child_view) const;
++    // brow: whether a child that gets hidden stays visible until it has
++    // shrunk away (the rows in a folder that closes).
++    virtual bool ShouldFoldAway(const views::View& child_view) const;
+     virtual bool ShouldAnimateOpacityForAddAndRemove(
+         const views::View& child_view) const;
+     virtual void OnAnimationEnded();
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ 
+ #include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ #include "ui/display/screen.h"
+@@ -1169,6 +1170,7 @@ void TabDragHandler::StoppedDragging() {
+           point.y() < container->brow_divider_y() ? brow::DropZone::kSaved
+                                                   : brow::DropZone::kSession);
+       const bool box_drag = IsDraggingBrowBox();
++      const std::string folder = container->TakeBrowFolderTarget();
+       std::vector<base::WeakPtr<content::WebContents>> dropped;
+       for (const auto& data : drag_controller_->GetSessionData().tab_drag_data_) {
+         // A strip's tab moved inside its own box changes nothing.
+@@ -1182,7 +1184,7 @@ void TabDragHandler::StoppedDragging() {
+           base::BindOnce(
+               [](base::WeakPtr<TabDragHandler> self,
+                  std::vector<base::WeakPtr<content::WebContents>> dropped,
+-                 brow::DropZone zone, bool box_drag) {
++                 brow::DropZone zone, bool box_drag, std::string folder) {
+                 for (const auto& contents : dropped) {
+                   if (!contents) {
+                     continue;
+@@ -1190,6 +1192,12 @@ void TabDragHandler::StoppedDragging() {
+                   brow::SetSavedTabAfterDrop(
+                       tabs::TabInterface::MaybeGetFromContents(contents.get()),
+                       zone);
++                  if (!folder.empty()) {
++                    brow::MoveTabToFolder(
++                        tabs::TabInterface::MaybeGetFromContents(
++                            contents.get()),
++                        folder);
++                  }
+                 }
+                 // A strip was selected as a whole for the drag.
+                 if (self && box_drag) {
+@@ -1201,7 +1209,8 @@ void TabDragHandler::StoppedDragging() {
+                   }
+                 }
+               },
+-              weak_factory_.GetWeakPtr(), std::move(dropped), zone, box_drag));
++              weak_factory_.GetWeakPtr(), std::move(dropped), zone, box_drag,
++              folder));
+     }
+   }
+   brow_merge_target_ = nullptr;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -21,7 +21,9 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/gfx/vector_icon_types.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "ui/color/color_id.h"
+@@ -576,6 +578,9 @@ UnpinnedTabContainerView::~UnpinnedTabCo
+   for (auto& [key, pin] : std::exchange(brow_pins_, {})) {
+     RemoveChildViewT(std::exchange(pin, nullptr).get());
+   }
++  for (auto& [id, row] : std::exchange(brow_folder_rows_, {})) {
++    RemoveChildViewT(std::exchange(row, nullptr).get());
++  }
+ }
+ 
+ base::CallbackListSubscription
+@@ -725,6 +730,13 @@ int UnpinnedTabContainerView::BrowUpdate
+             },
+             brow_weak_factory_.GetWeakPtr()));
+   }
++  if (!brow_folders_subscription_ && GetWidget()) {
++    brow_folders_subscription_ =
++        brow::AddFoldersChangedCallback(base::BindRepeating(
++            &UnpinnedTabContainerView::BrowPostSyncFolders,
++            brow_weak_factory_.GetWeakPtr()));
++    BrowPostSyncFolders();
++  }
+   std::u16string title = brow::g_space_title_hook(browser);
+   if (title != brow_title_) {
+     brow_title_ = std::move(title);
+@@ -749,6 +761,12 @@ std::string UnpinnedTabContainerView::Br
+ }
+ 
+ // static
++const tabs::TabInterface* UnpinnedTabContainerView::BrowTabOf(
++    const views::View* child) {
++  return GetTabOfChild(child);
++}
++
++// static
+ std::string UnpinnedTabContainerView::BrowBoxKeyOf(const views::View* child) {
+   if (views::IsViewClass<SplitTabView>(child)) {
+     const tabs::TabInterface* const tab = GetTabOfChild(child);
+@@ -985,6 +1003,318 @@ ui::Cursor UnpinnedTabContainerView::Get
+   return views::View::GetCursor(event);
+ }
+ 
++BrowserWindowInterface* UnpinnedTabContainerView::BrowWindow() const {
++  return collection_node_ && collection_node_->GetController()
++             ? collection_node_->GetController()->GetBrowserWindowInterface()
++             : nullptr;
++}
++
++std::vector<brow::FolderRow> UnpinnedTabContainerView::BrowFolderRows() const {
++  BrowserWindowInterface* const browser = BrowWindow();
++  return browser && browser->GetTabStripModel() && IsBrowListMode()
++             ? brow::GetFolderRows(*browser->GetTabStripModel(), browser)
++             : std::vector<brow::FolderRow>();
++}
++
++void UnpinnedTabContainerView::BrowPostSyncFolders() {
++  // (No widget yet: maybe in the middle of the constructor.)
++  if (GetWidget() && !brow_folders_posted_) {
++    brow_folders_posted_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&UnpinnedTabContainerView::BrowSyncFolders,
++                                  brow_weak_factory_.GetWeakPtr()));
++  }
++}
++
++void UnpinnedTabContainerView::BrowSyncFolders() {
++  brow_folders_posted_ = false;
++  BrowserWindowInterface* const browser = BrowWindow();
++  if (!browser || !GetWidget()) {
++    return;
++  }
++  // The rows unfold (or fold away) and the ones below make room, together
++  // with the folder's flap. (Without this they'd be in place at once.)
++  auto animate = collection_node_->GetController()->ScopedAnimateLayout();
++  std::map<std::string, brow::Folder> folders;
++  for (auto& [folder, depth] : brow::GetFolders(browser)) {
++    folders.emplace(folder.id, folder);
++  }
++  for (auto it = brow_folder_rows_.begin(); it != brow_folder_rows_.end();) {
++    if (folders.contains(it->first) || it->second->is_dragging()) {
++      ++it;
++      continue;
++    }
++    brow::FolderRowView* const row = it->second;
++    it = brow_folder_rows_.erase(it);
++    RemoveChildViewT(row);
++  }
++  for (const auto& [id, folder] : folders) {
++    raw_ptr<brow::FolderRowView>& row = brow_folder_rows_[id];
++    if (!row) {
++      row = AddChildView(
++          std::make_unique<brow::FolderRowView>(browser, this, id));
++    }
++    row->Update(folder);
++  }
++  InvalidateLayout();
++  const std::string rename = brow::TakeFolderToRename(browser);
++  if (const auto it = brow_folder_rows_.find(rename);
++      it != brow_folder_rows_.end()) {
++    GetWidget()->LayoutRootViewIfNecessary();
++    it->second->StartRename();
++  }
++}
++
++std::optional<UnpinnedTabContainerView::BrowFolderPlace>
++UnpinnedTabContainerView::BrowPlaceInFolders(const gfx::Rect& dragged,
++                                             int probe_y,
++                                             int pointer_x) {
++  brow_folder_into_.clear();
++  std::vector<brow::FolderRow> rows = BrowFolderRows();
++  BrowserWindowInterface* const browser = BrowWindow();
++  if (rows.empty() || !browser) {
++    return std::nullopt;
++  }
++  TabStripModel* const model = browser->GetTabStripModel();
++  // Every row's view, and which tabs are being dragged.
++  std::map<const tabs::TabInterface*, const views::ChildLayout*> tab_rows;
++  std::vector<tabs::TabInterface*> dragged_tabs;
++  for (const views::ChildLayout& layout :
++       layout_manager_->target_layout().child_layouts) {
++    const tabs::TabInterface* const tab = GetTabOfChild(layout.child_view);
++    if (!tab) {
++      continue;
++    }
++    if (IsViewDragging(*layout.child_view)) {
++      for (tabs::TabInterface* t : brow::GetSplitUnit(
++               *model, const_cast<tabs::TabInterface*>(tab))) {
++        // (A strip tab pulled out of its box goes alone.)
++        if (!std::ranges::contains(dragged_tabs, t) &&
++            (t == tab || views::IsViewClass<SplitTabView>(
++                             layout.child_view.get()))) {
++          dragged_tabs.push_back(t);
++        }
++      }
++    } else {
++      tab_rows[tab] = &layout;
++    }
++  }
++  if (dragged_tabs.empty()) {
++    return std::nullopt;
++  }
++  if (brow_drop_zone_ != brow::DropZone::kSaved) {
++    const bool was_in_folder = std::ranges::any_of(
++        dragged_tabs, [](tabs::TabInterface* tab) {
++          return !brow::GetFolderOf(tab).empty();
++        });
++    brow::SetFolderDuringDrag(browser, dragged_tabs, std::string(), nullptr);
++    if (was_in_folder) {
++      InvalidateLayout();
++    }
++    return std::nullopt;
++  }
++  std::erase_if(rows, [&](const brow::FolderRow& row) {
++    return !row.is_folder() &&
++           std::ranges::contains(dragged_tabs, row.tab.get());
++  });
++
++  // What can be seen of them, from top to bottom.
++  struct Seen {
++    size_t row;
++    gfx::Rect bounds;
++  };
++  std::vector<Seen> seen;
++  for (size_t i = 0; i < rows.size(); ++i) {
++    const views::ChildLayout* layout = nullptr;
++    if (rows[i].is_folder()) {
++      const auto it = brow_folder_rows_.find(rows[i].folder);
++      layout = it == brow_folder_rows_.end()
++                   ? nullptr
++                   : layout_manager_->target_layout().GetLayoutFor(it->second);
++    } else if (const auto it = tab_rows.find(rows[i].tab.get());
++               it != tab_rows.end()) {
++      layout = it->second;
++    }
++    if (rows[i].hidden || !layout || !layout->visible) {
++      continue;
++    }
++    // A split counts as its whole box, once.
++    const gfx::Rect bounds = BrowFilmBlockAt(layout->bounds.CenterPoint())
++                                 .value_or(layout->bounds);
++    if (seen.empty() || seen.back().bounds != bounds) {
++      seen.push_back({i, bounds});
++    }
++  }
++
++  const auto parent_of = [&](const std::string& id) {
++    const auto it = std::ranges::find_if(rows, [&](const brow::FolderRow& row) {
++      return row.is_folder() && row.folder == id;
++    });
++    return it == rows.end() ? std::string() : it->parent;
++  };
++  const int middle = dragged.CenterPoint().y();
++  size_t next = seen.size();
++  for (size_t i = 0; i < seen.size(); ++i) {
++    const brow::FolderRow& row = rows[seen[i].row];
++    const gfx::Rect& b = seen[i].bounds;
++    if (row.is_folder() && middle >= b.y() + b.height() / 4 &&
++        middle <= b.bottom() - b.height() / 4 && pointer_x >= b.x() &&
++        pointer_x <= b.right()) {
++      brow_folder_into_ = row.folder;
++      return BrowFolderPlace{true, b, nullptr};
++    }
++    if (next == seen.size() && b.CenterPoint().y() > probe_y) {
++      next = i;
++    }
++  }
++  const Seen* const above = next > 0 ? &seen[next - 1] : nullptr;
++  const Seen* const below = next < seen.size() ? &seen[next] : nullptr;
++
++  // Between the last row of a folder and the first one after it, the tabs can
++  // be in the folder still (upper half) or out of it (lower half).
++  std::string inner;
++  if (above) {
++    const brow::FolderRow& row = rows[above->row];
++    const std::optional<brow::Folder> folder =
++        row.is_folder() ? brow::FindFolder(browser, row.folder) : std::nullopt;
++    inner = folder && folder->open ? folder->id : row.parent;
++  }
++  const std::string outer = below ? rows[below->row].parent : std::string();
++  std::vector<std::string> choices = {inner};
++  while (choices.back() != outer && !choices.back().empty()) {
++    choices.push_back(parent_of(choices.back()));
++  }
++  size_t choice = 0;
++  if (choices.size() > 1 && above) {
++    constexpr int kGap = 4;
++    const double rest = above->bounds.bottom() + kGap + dragged.height() / 2.0;
++    const double share =
++        0.5 + (middle - rest) /
++                  (dragged.height() +
++                   GetLayoutConstant(LayoutConstant::kVerticalTabHeight));
++    choice = static_cast<size_t>(
++        std::clamp(share, 0.0, 0.999) * static_cast<double>(choices.size()));
++  }
++  const std::string parent = choices[choice];
++
++  const size_t at = below ? below->row : rows.size();
++  std::vector<brow::FolderRow> order = rows;
++  std::vector<brow::FolderRow> block;
++  for (tabs::TabInterface* tab : dragged_tabs) {
++    brow::FolderRow row;
++    row.tab = tab;
++    row.parent = parent;
++    block.push_back(std::move(row));
++  }
++  order.insert(order.begin() + at, block.begin(), block.end());
++  brow::SetFolderDuringDrag(browser, dragged_tabs, parent, &order);
++  InvalidateLayout();
++
++  BrowFolderPlace place;
++  for (size_t i = at; i < rows.size() && !place.before; ++i) {
++    if (const auto it = tab_rows.find(rows[i].tab.get());
++        !rows[i].is_folder() && it != tab_rows.end()) {
++      place.before = it->second->child_view;
++    }
++  }
++  if (!place.before) {
++    // The first tab after the saved ones.
++    for (const views::View* child : collection_node_->GetDirectChildren()) {
++      if (!IsViewDragging(*child) && !IsBrowSavedChild(child)) {
++        place.before = child;
++        break;
++      }
++    }
++  }
++  return place;
++}
++
++void UnpinnedTabContainerView::OnFolderDragged(
++    const std::string& id,
++    const gfx::Point& point_in_screen) {
++  brow_folder_move_ = false;
++  brow_folder_line_.reset();
++  SchedulePaint();
++  const std::vector<brow::FolderRow> rows = BrowFolderRows();
++  const gfx::Point point =
++      views::View::ConvertPointFromScreen(this, point_in_screen);
++  // Not into itself or a folder in it.
++  std::set<std::string> own = {id};
++  const views::ChildLayout* last = nullptr;
++  for (const brow::FolderRow& row : rows) {
++    if (row.is_folder() && own.contains(row.parent)) {
++      own.insert(row.folder);
++    }
++    if (row.hidden || own.contains(row.parent) || own.contains(row.folder)) {
++      continue;
++    }
++    const views::ChildLayout* layout = nullptr;
++    if (row.is_folder()) {
++      if (const auto it = brow_folder_rows_.find(row.folder);
++          it != brow_folder_rows_.end()) {
++        layout = layout_manager_->target_layout().GetLayoutFor(it->second);
++      }
++    } else {
++      for (const views::ChildLayout& child :
++           layout_manager_->target_layout().child_layouts) {
++        if (GetTabOfChild(child.child_view) == row.tab) {
++          layout = &child;
++          break;
++        }
++      }
++    }
++    if (!layout || !layout->visible) {
++      continue;
++    }
++    const gfx::Rect b = BrowFilmBlockAt(layout->bounds.CenterPoint())
++                            .value_or(layout->bounds);
++    if (row.is_folder() && point.y() >= b.y() + b.height() / 4 &&
++        point.y() <= b.bottom() - b.height() / 4) {
++      brow_folder_move_ = true;
++      brow_folder_move_parent_ = row.folder;
++      brow_folder_move_before_.reset();
++      brow_folder_line_ = b;
++      brow_folder_line_is_ring_ = true;
++      return;
++    }
++    if (point.y() < b.CenterPoint().y()) {
++      brow_folder_move_ = true;
++      brow_folder_move_parent_ = row.parent;
++      brow_folder_move_before_ = row;
++      brow_folder_line_ = gfx::Rect(b.x(), b.y() - 3, b.width(), 2);
++      brow_folder_line_is_ring_ = false;
++      return;
++    }
++    last = layout;
++  }
++  // Below everything: last, in no folder.
++  if (last) {
++    const int side =
++        GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
++    const gfx::Rect b = BrowFilmBlockAt(last->bounds.CenterPoint())
++                            .value_or(last->bounds);
++    brow_folder_line_ =
++        gfx::Rect(side, b.bottom() + 1, std::max(0, width() - 2 * side), 2);
++    brow_folder_line_is_ring_ = false;
++    brow_folder_move_ = true;
++    brow_folder_move_parent_.clear();
++    brow_folder_move_before_.reset();
++  }
++}
++
++void UnpinnedTabContainerView::OnFolderDropped(const std::string& id,
++                                               bool cancelled) {
++  brow_folder_line_.reset();
++  SchedulePaint();
++  if (std::exchange(brow_folder_move_, false) && !cancelled) {
++    if (BrowserWindowInterface* const browser = BrowWindow()) {
++      brow::MoveFolder(browser, id, brow_folder_move_parent_,
++                       brow_folder_move_before_);
++    }
++  }
++  BrowPostSyncFolders();
++}
++
+ void UnpinnedTabContainerView::BrowSetMergeBounds(
+     std::optional<gfx::Rect> bounds) {
+   if (!IsHandlingDrag()) {
+@@ -1083,6 +1413,26 @@ void UnpinnedTabContainerView::Layout(Pa
+ void UnpinnedTabContainerView::PaintChildren(
+     const views::PaintInfo& paint_info) {
+   TabCollectionZOrderManager::PaintChildren(paint_info);
++  // Where a dragged folder would land.
++  if (brow_folder_line_ && GetColorProvider()) {
++    ui::PaintRecorder recorder(paint_info.context(),
++                               paint_info.paint_recording_size(),
++                               paint_info.paint_recording_scale_x(),
++                               paint_info.paint_recording_scale_y(), nullptr);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
++    if (brow_folder_line_is_ring_) {
++      flags.setStyle(cc::PaintFlags::kStroke_Style);
++      flags.setStrokeWidth(2);
++      gfx::RectF ring(*brow_folder_line_);
++      ring.Inset(1);
++      recorder.canvas()->DrawRoundRect(ring, 8, flags);
++    } else {
++      recorder.canvas()->DrawRoundRect(gfx::RectF(*brow_folder_line_), 1,
++                                       flags);
++    }
++  }
+   // A dragged split goes over the other rows (its own tabs are above it).
+   if (brow_floating_box_ && GetColorProvider()) {
+     if (const gfx::Rect bounds = BrowFloatingBounds(); !bounds.IsEmpty()) {
+@@ -1428,9 +1778,16 @@ bool UnpinnedTabContainerView::ShouldAni
+ bool UnpinnedTabContainerView::ShouldSnapToTarget(
+     const views::View& child_view) const {
+   return views::IsViewClass<SplitTabView>(&child_view) ||
++         views::IsViewClass<brow::FolderRowView>(&child_view) ||
+          views::IsViewClass<BrowSplitPin>(&child_view);
+ }
+ 
++bool UnpinnedTabContainerView::ShouldFoldAway(
++    const views::View& child_view) const {
++  return views::IsViewClass<brow::FolderRowView>(&child_view) ||
++         !brow::GetFolderOf(GetTabOfChild(&child_view)).empty();
++}
++
+ bool UnpinnedTabContainerView::ShouldJumpToTarget(
+     const views::View& child_view) const {
+   return brow_jumping_.contains(&child_view);
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -9,12 +9,15 @@
+ #include <optional>
+ #include <set>
+ #include <string>
++#include <string>
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
+ #include "ui/base/cursor/cursor.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/views/frame/browser_root_view.h"
+@@ -44,7 +47,8 @@ inline constexpr int kBrowBoxDragSlack =
+ class UnpinnedTabContainerView
+     : public TabCollectionZOrderManager,
+       public DraggedTabsContainer,
+-      public TabCollectionAnimatingLayoutManager::Delegate {
++      public TabCollectionAnimatingLayoutManager::Delegate,
++                                 public brow::FolderRowView::Host {
+   METADATA_HEADER(UnpinnedTabContainerView, TabCollectionZOrderManager)
+ 
+  public:
+@@ -87,6 +91,7 @@ class UnpinnedTabContainerView
+   bool IsViewDragging(const views::View& child_view) const override;
+   bool ShouldSnapToTarget(const views::View& child_view) const override;
+   bool ShouldJumpToTarget(const views::View& child_view) const override;
++  bool ShouldFoldAway(const views::View& child_view) const override;
+   bool ShouldAnimateOpacityForAddAndRemove(
+       const views::View& child_view) const override;
+   bool ShouldAnimateLayout() override;
+@@ -134,6 +139,30 @@ class UnpinnedTabContainerView
+     return std::nullopt;
+   }
+   std::optional<brow::DropZone> TakeBrowDropZone();
++  // brow: where the dragged tabs would go among the folders.
++  struct BrowFolderPlace {
++    // Over the middle of a folder: dropping puts them in it, and the list
++    // holds still.
++    bool into = false;
++    gfx::Rect into_bounds;
++    // The row they'd be in front of; null: after the saved tabs.
++    raw_ptr<const views::View> before = nullptr;
++  };
++  // nullopt: no folders here (or not over the saved tabs). `probe_y` is the
++  // part of the dragged tabs that has to pass a row's middle.
++  std::optional<BrowFolderPlace> BrowPlaceInFolders(const gfx::Rect& dragged,
++                                                    int probe_y,
++                                                    int pointer_x);
++  void BrowForgetFolderTarget() { brow_folder_into_.clear(); }
++  // The folder a drop would put the tabs in, or "".
++  std::string TakeBrowFolderTarget() {
++    return std::exchange(brow_folder_into_, std::string());
++  }
++
++  // brow::FolderRowView::Host:
++  void OnFolderDragged(const std::string& id,
++                       const gfx::Point& point_in_screen) override;
++  void OnFolderDropped(const std::string& id, bool cancelled) override;
+   // brow: pins `tab` (with its split) to the top of its section, or unpins
+   // it. It fades in at its new place while the other rows make room; flying
+   // across them, the texts ran through each other.
+@@ -217,6 +246,18 @@ class UnpinnedTabContainerView
+   class BrowSplitPin;
+   std::map<std::string, raw_ptr<BrowSplitPin>> brow_pins_;
+   bool brow_pins_posted_ = false;
++  // Folder id -> its row.
++  std::map<std::string, raw_ptr<brow::FolderRowView>> brow_folder_rows_;
++  bool brow_folders_posted_ = false;
++  base::CallbackListSubscription brow_folders_subscription_;
++  std::string brow_folder_into_;
++  // While a folder is dragged: the line where it would land (or the ring
++  // around the folder it would go into), and what that means.
++  std::optional<gfx::Rect> brow_folder_line_;
++  bool brow_folder_line_is_ring_ = false;
++  bool brow_folder_move_ = false;
++  std::string brow_folder_move_parent_;
++  std::optional<brow::FolderRow> brow_folder_move_before_;
+   // Rows (and boxes) that are fading in at a new place.
+   std::set<raw_ptr<const views::View, DisableDanglingPtrDetection>> brow_jumping_;
+   std::set<std::string> brow_jumping_boxes_;
+@@ -262,6 +303,8 @@ class UnpinnedTabContainerView
+   // Whether a split is being dragged by its box in this list.
+   bool BrowIsDraggingBox() const;
+   static std::string BrowBoxKeyOf(const views::View* child);
++  // The tab of a row, or the first tab of a two-tab split.
++  static const tabs::TabInterface* BrowTabOf(const views::View* child);
+   // Presses on a split's edge (or pin) that turn into a drag.
+   void BrowStartBoxDrag(const gfx::Point& point);
+   // The mark on the right of every box, which is its pin button too.
+@@ -281,6 +324,12 @@ class UnpinnedTabContainerView
+   gfx::Rect BrowFloatingBounds() const;
+   void BrowSetDividerX(int x);
+   void BrowJumpProgressed(double value);
++  BrowserWindowInterface* BrowWindow() const;
++  // The folders and saved tabs from top to bottom; empty without folders.
++  std::vector<brow::FolderRow> BrowFolderRows() const;
++  // Makes, updates and removes the folders' rows. Not during a layout.
++  void BrowPostSyncFolders();
++  void BrowSyncFolders();
+   base::WeakPtrFactory<UnpinnedTabContainerView> brow_weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -7,13 +7,16 @@
+ #include "build/build_config.h"
+ 
+ #include <algorithm>
++#include <set>
+ #include <optional>
+ #include <string>
+ #include <vector>
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+@@ -120,6 +123,60 @@ UnpinnedTabContainerViewVerticalLayout::
+   constexpr int kBrowBoxUnderLine = 4;
+   // ... and one right above it as well.
+   bool brow_after_box = false;
++  // Folders: their rows stand between the tabs, with the same height and gap
++  // as a tab's row; what is in a folder starts further to the right.
++  const std::vector<brow::FolderRow> folder_rows =
++      brow_list ? host.BrowFolderRows() : std::vector<brow::FolderRow>();
++  constexpr int kFolderIndent = 16;
++  // However deep it is, a row keeps room for its title, and a split's box for
++  // two tabs.
++  constexpr int kMinRowWidth = 130;
++  constexpr int kMinBoxWidth = 200;
++  const auto indent_of = [&](int depth, int min_width) {
++    const int room =
++        size_bounds.width().is_bounded()
++            ? size_bounds.width().value() - 2 * horizontal_padding - min_width
++            : 0;
++    return std::clamp(depth * kFolderIndent, 0, std::max(0, room));
++  };
++  size_t next_folder_row = 0;
++  std::set<std::string> placed_folders;
++  // Places the folders that come before row `end`.
++  const auto place_folders = [&](size_t end) {
++    for (; next_folder_row < end; ++next_folder_row) {
++      const brow::FolderRow& row = folder_rows[next_folder_row];
++      if (!row.is_folder()) {
++        continue;
++      }
++      const int row_x =
++          horizontal_padding + indent_of(row.depth, kMinRowWidth);
++      const int row_height =
++          GetLayoutConstant(LayoutConstant::kVerticalTabHeight);
++      const int row_width =
++          size_bounds.width().is_bounded()
++              ? std::max(0, size_bounds.width().value() - row_x -
++                                horizontal_padding)
++              : 0;
++      if (const auto it = host.brow_folder_rows_.find(row.folder);
++          it != host.brow_folder_rows_.end()) {
++        // (Folded away: no height, at the place it unfolds from.)
++        layouts.child_layouts.emplace_back(
++            it->second.get(), !row.hidden,
++            gfx::Rect(row_x, height, row_width, row.hidden ? 0 : row_height));
++        placed_folders.insert(row.folder);
++      } else {
++        host.BrowPostSyncFolders();
++      }
++      if (row.hidden) {
++        continue;
++      }
++      height += row_height + kTabVerticalPadding;
++      brow_after_box = false;
++      // (A list of another width isn't animated, so folders count too: maybe
++      // every tab is folded away.)
++      width = std::max(width, row_x + row_width);
++    }
++  };
+   for (size_t child_index = 0; child_index < children.size(); ++child_index) {
+     auto* child = children[child_index];
+     int x =
+@@ -127,6 +184,30 @@ UnpinnedTabContainerViewVerticalLayout::
+                 collapse_state != tabs::VerticalTabStripCollapseState::kExpanded
+             ? 0
+             : horizontal_padding;
++    // brow: the folders above this row, and how deep it is in them.
++    bool brow_folded = false;
++    if (!folder_rows.empty()) {
++      const tabs::TabInterface* const tab =
++          UnpinnedTabContainerView::BrowTabOf(child);
++      const auto row = std::ranges::find_if(
++          folder_rows,
++          [&](const brow::FolderRow& r) { return tab && r.tab == tab; });
++      if (row != folder_rows.end()) {
++        place_folders(static_cast<size_t>(row - folder_rows.begin()));
++        brow_folded = row->hidden && !host.IsViewDragging(*child);
++        if (row->depth > 0) {
++          // The icons in a split's box line up with those of the tabs around
++          // it, so the box itself reaches a little further to the left.
++          x += UnpinnedTabContainerView::BrowBoxKeyOf(child).empty()
++                   ? indent_of(row->depth, kMinRowWidth)
++                   : std::max(0, indent_of(row->depth, kMinBoxWidth) -
++                                     kBrowBoxInset);
++        }
++      } else if (!UnpinnedTabContainerView::IsBrowSavedChild(child) &&
++                 !host.IsViewDragging(*child)) {
++        place_folders(folder_rows.size());
++      }
++    }
+     views::SizeBound child_height_bound = size_bounds.height();
+     // In focused mode, pass the scroll viewport height constraint to the child
+     // focused group if the incoming size bounds height is unbounded, so that
+@@ -153,7 +234,8 @@ UnpinnedTabContainerViewVerticalLayout::
+ 
+     auto drag_data =
+         UnpinnedTabContainerView().GetVisualDataForDraggedView(*child);
+-    bool should_show_child = IsChildVisibleInContainer(focused_group_id, child);
++    bool should_show_child =
++        !brow_folded && IsChildVisibleInContainer(focused_group_id, child);
+ 
+     if (!should_show_child) {
+       layouts.child_layouts.emplace_back(
+@@ -298,6 +380,7 @@ UnpinnedTabContainerViewVerticalLayout::
+     width = std::max(width, bounds.width() + bounds.x());
+   }
+ 
++  place_folders(folder_rows.size());
+   if (!brow_divider_done) {
+     if (brow_after_box) {
+       height += kBrowBoxUnderLine;
+@@ -340,6 +423,12 @@ UnpinnedTabContainerViewVerticalLayout::
+       host.BrowSetDividerEnd(show_clear ? clear_bounds.x() - 4 : 0);
+     }
+   }
++  for (const auto& [id, row] : host.brow_folder_rows_) {
++    if (!placed_folders.contains(id)) {
++      layouts.child_layouts.emplace_back(
++          row.get(), false, gfx::Rect(horizontal_padding, 0, 0, 0));
++    }
++  }
+   // Every box has its pin button at its right end.
+   for (const auto& [key, pin] : host.brow_pins_) {
+     const auto box = std::ranges::find(brow_boxes, key,
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -53,6 +53,7 @@ enum TabContextMenuCommand {
+   CommandBrowUseAsSaved,
+   CommandBrowFilm,
+   CommandBrowFilmSleep,
++  CommandBrowFolder,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 

@@ -1,0 +1,257 @@
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -434,7 +434,7 @@ class SpaceSwipeMonitorImpl : public Spa
+         FROM_HERE,
+         base::BindOnce(&SpaceSwipeMonitorImpl::CleanUpIfIdle,
+                        weak_factory_.GetWeakPtr()),
+-        open ? base::Milliseconds(250) : base::Milliseconds(1500));
++        open ? base::Milliseconds(480) : base::Milliseconds(1500));
+     SpacesController::Get()->SwitchTo(browser_, id, /*list_in_place=*/true);
+   }
+ 
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -401,6 +401,18 @@ void SpacesController::HideIfStillOpen(B
+   }
+ }
+ 
++void SpacesController::FadeOver(BrowserWindowInterface* from,
++                                BrowserWindowInterface* to) {
++  if (!from || !IsOpen(from)) {
++    return;
++  }
++  fade_.Begin(from->GetWindow()->GetNativeWindow(),
++              to->GetWindow()->GetNativeWindow(),
++              base::BindOnce(&SpacesController::HideIfStillOpen,
++                             base::Unretained(this),
++                             base::UnsafeDanglingUntriaged(from)));
++}
++
+ void SpacesController::OpenWindow(const std::string& id,
+                                   const gfx::Rect& bounds,
+                                   std::vector<GURL> urls,
+@@ -445,10 +457,8 @@ void SpacesController::OpenWindow(const
+                           g_arrival_hook(browser,
+                                                self->pending_direction_);
+                         }
++                        self->FadeOver(hide_after, browser);
+                         browser->GetWindow()->Show();
+-                        if (hide_after) {
+-                          self->HideIfStillOpen(hide_after);
+-                        }
+                         self->SetCurrent(self->GetSpaceOf(browser));
+                       } else {
+                         browser->GetWindow()->Hide();
+@@ -472,6 +482,8 @@ void SpacesController::SwitchTo(BrowserW
+   if (!from || id == GetSpaceOf(from) || !FindSpace(id)) {
+     return;
+   }
++  // Still fading from the last switch: that one is done now.
++  fade_.Finish();
+   const gfx::Rect bounds = from->GetWindow()->GetBounds();
+   // Which way the new space slides in: later spaces from the right.
+   int direction = 1;
+@@ -500,9 +512,9 @@ void SpacesController::SwitchTo(BrowserW
+     if (g_arrival_hook) {
+       g_arrival_hook(target, direction);
+     }
++    FadeOver(from, target);
+     target->GetWindow()->Show();
+     target->GetWindow()->Activate();
+-    from->GetWindow()->Hide();
+     SetCurrent(id);
+     NotifyChanged();
+     return;
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "base/callback_list.h"
++#include "chrome/browser/ui/views/brow/window_cross_fade_mac.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+@@ -106,6 +107,8 @@ class SpacesController {
+                   bool show,
+                   BrowserWindowInterface* hide_after);
+   void HideIfStillOpen(BrowserWindowInterface* browser);
++  // `to` is about to show in the place of `from`, which then hides.
++  void FadeOver(BrowserWindowInterface* from, BrowserWindowInterface* to);
+   void HideRestoredWindow(BrowserWindowInterface* browser);
+   // After a restart: a space with several windows gets them merged into one
+   // (stacked windows of one space hid each other's tabs).
+@@ -114,6 +117,7 @@ class SpacesController {
+ 
+   std::map<BrowserWindowInterface*, std::string> windows_;
+   bool merge_posted_ = false;
++  WindowCrossFade fade_;
+   base::RepeatingClosureList callbacks_;
+ };
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/window_cross_fade_mac.h
+@@ -0,0 +1,44 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_WINDOW_CROSS_FADE_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_WINDOW_CROSS_FADE_MAC_H_
++
++#include <memory>
++
++#include "base/functional/callback.h"
++#include "base/timer/timer.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace brow {
++
++// Every space is a window of its own. To look like one window that changes
++// its tabs, the new one fades in right on top of the old one, without macOS's
++// pop, and only then does the old one go.
++class WindowCrossFade {
++ public:
++  WindowCrossFade();
++  ~WindowCrossFade();
++
++  // Call right before `to` is shown (at the bounds of `from`). `hide_from`
++  // hides the old window; it runs when the fade is over.
++  void Begin(gfx::NativeWindow from,
++             gfx::NativeWindow to,
++             base::OnceClosure hide_from);
++  // Ends a fade that is still going on, at once.
++  void Finish();
++
++ private:
++  void FadeIn();
++  void FadeOldOut();
++
++  struct Windows;
++  std::unique_ptr<Windows> windows_;
++  base::OnceClosure hide_from_;
++  base::OneShotTimer timer_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_WINDOW_CROSS_FADE_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/window_cross_fade_mac.mm
+@@ -0,0 +1,93 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/window_cross_fade_mac.h"
++
++#import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <utility>
++
++#include "base/time/time.h"
++
++namespace brow {
++
++namespace {
++
++// Time for the new window to draw its page before it can be seen.
++constexpr base::TimeDelta kDrawTime = base::Milliseconds(80);
++constexpr base::TimeDelta kFadeIn = base::Milliseconds(200);
++constexpr base::TimeDelta kFadeOut = base::Milliseconds(110);
++
++void FadeTo(NSWindow* window, double alpha, base::TimeDelta duration) {
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = duration.InSecondsF();
++    context.timingFunction = [CAMediaTimingFunction
++        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++    window.animator.alphaValue = alpha;
++  }];
++}
++
++}  // namespace
++
++struct WindowCrossFade::Windows {
++  NSWindow* __weak from;
++  NSWindow* __weak to;
++  NSWindowAnimationBehavior from_behavior;
++  NSWindowAnimationBehavior to_behavior;
++};
++
++WindowCrossFade::WindowCrossFade() = default;
++WindowCrossFade::~WindowCrossFade() = default;
++
++void WindowCrossFade::Begin(gfx::NativeWindow from,
++                            gfx::NativeWindow to,
++                            base::OnceClosure hide_from) {
++  Finish();
++  NSWindow* const old_window = from.GetNativeNSWindow();
++  NSWindow* const new_window = to.GetNativeNSWindow();
++  windows_ = std::make_unique<Windows>(
++      Windows{old_window, new_window, old_window.animationBehavior,
++              new_window.animationBehavior});
++  hide_from_ = std::move(hide_from);
++  old_window.animationBehavior = NSWindowAnimationBehaviorNone;
++  new_window.animationBehavior = NSWindowAnimationBehaviorNone;
++  if ((old_window.styleMask & NSWindowStyleMaskFullScreen) ||
++      (new_window.styleMask & NSWindowStyleMaskFullScreen)) {
++    // macOS slides between full screens by itself.
++    timer_.Start(FROM_HERE, base::TimeDelta(), this, &WindowCrossFade::Finish);
++    return;
++  }
++  // (Not quite 0, or macOS takes it for hidden and its page doesn't draw.)
++  new_window.alphaValue = 0.01;
++  timer_.Start(FROM_HERE, kDrawTime, this, &WindowCrossFade::FadeIn);
++}
++
++void WindowCrossFade::FadeIn() {
++  FadeTo(windows_->to, 1.0, kFadeIn);
++  timer_.Start(FROM_HERE, kFadeIn, this, &WindowCrossFade::FadeOldOut);
++}
++
++void WindowCrossFade::FadeOldOut() {
++  // It still shows through the glass and doubles the shadow.
++  FadeTo(windows_->from, 0.0, kFadeOut);
++  timer_.Start(FROM_HERE, kFadeOut, this, &WindowCrossFade::Finish);
++}
++
++void WindowCrossFade::Finish() {
++  timer_.Stop();
++  if (!windows_) {
++    return;
++  }
++  const std::unique_ptr<Windows> windows = std::move(windows_);
++  FadeTo(windows->to, 1.0, base::TimeDelta());
++  if (hide_from_) {
++    std::move(hide_from_).Run();
++  }
++  FadeTo(windows->from, 1.0, base::TimeDelta());
++  windows->from.animationBehavior = windows->from_behavior;
++  windows->to.animationBehavior = windows->to_behavior;
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -590,6 +590,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/sidebar_now_playing_view.mm",
+       "../brow/space_swipe_mac.h",
+       "../brow/space_swipe_mac.mm",
++      "../brow/window_cross_fade_mac.h",
++      "../brow/window_cross_fade_mac.mm",
+       "../brow/spaces.cc",
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1928,8 +1928,7 @@ void BrowserView::PlayBrowSpaceArrival(i
+     slide_in(vertical_tab_strip_region_view_->GetTabStripView(),
+              direction * 70.0f, 0.0f, base::Milliseconds(380));
+   }
+-  slide_in(multi_contents_view_, direction * 28.0f, 0.25f,
+-           base::Milliseconds(300));
++  // (The page fades over with the window: brow::WindowCrossFade.)
+ #endif
+ }
+ 

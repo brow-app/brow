@@ -1,0 +1,727 @@
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.h
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.h
+@@ -16,7 +16,8 @@ class View;
+ namespace brow {
+ 
+ // A two-finger sideways swipe over `area` (the sidebar) goes to the next or
+-// previous space, like Arc. Watches the trackpad at the AppKit level, so it
++// previous space, like Arc: the tab list follows the fingers, and the space
++// only changes when they let go far enough (else it springs back). Watches the trackpad at the AppKit level, so it
+ // works whichever view inside the sidebar is under the fingers.
+ class SpaceSwipeMonitor {
+  public:
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -6,24 +6,138 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#include <algorithm>
++#include <array>
+ #include <cmath>
++#include <optional>
++#include <string>
++#include <utility>
+ 
++#include "base/functional/bind.h"
++#include "base/location.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/browser_window.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/canvas_painter.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_animator.h"
+ #include "ui/display/screen.h"
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/paint_info.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace brow {
+ 
+ namespace {
+ 
+-constexpr CGFloat kThreshold = 60;
++// Let go after this much of the sidebar's width: the space changes. A quick
++// flick needs less.
++constexpr double kCommitShare = 0.28;
++constexpr double kFlickShare = 0.10;
++constexpr double kFlickSpeed = 350;  // Points per second.
++
++// Draws `view` and everything in it. Views on their own layer (the scrolling
++// list, animating rows) are left out when their parent is painted, so each of
++// those is painted by itself and put in its place. Works for a hidden window,
++// which doesn't draw anything on its own.
++void DrawViewTree(views::View* view, gfx::Canvas* canvas, float scale);
++
++void DrawLayeredChildren(views::View* view, gfx::Canvas* canvas, float scale) {
++  for (views::View* child : view->GetChildrenInZOrder()) {
++    if (!child->GetVisible() || child->size().IsEmpty()) {
++      continue;
++    }
++    canvas->Save();
++    canvas->Translate(child->GetMirroredPosition().OffsetFromOrigin());
++    if (ui::Layer* const layer = child->layer()) {
++      const float opacity = std::clamp(layer->opacity(), 0.0f, 1.0f);
++      if (opacity > 0) {
++        canvas->Transform(child->GetTransform());
++        if (layer->GetMasksToBounds()) {
++          canvas->ClipRect(child->GetLocalBounds());
++        }
++        if (opacity < 1) {
++          canvas->SaveLayerAlpha(static_cast<uint8_t>(opacity * 255));
++        }
++        DrawViewTree(child, canvas, scale);
++        if (opacity < 1) {
++          canvas->Restore();
++        }
++      }
++    } else {
++      DrawLayeredChildren(child, canvas, scale);
++    }
++    canvas->Restore();
++  }
++}
++
++void DrawViewTree(views::View* view, gfx::Canvas* canvas, float scale) {
++  SkBitmap bitmap;
++  // The painter fills the bitmap when it goes out of scope.
++  view->Paint(views::PaintInfo::CreateRootPaintInfo(
++      ui::CanvasPainter(&bitmap, view->size(), scale, SK_ColorTRANSPARENT,
++                        /*is_pixel_canvas=*/true)
++          .context(),
++      view->size()));
++  canvas->DrawImageInt(gfx::ImageSkia::CreateFromBitmap(bitmap, scale), 0, 0);
++  DrawLayeredChildren(view, canvas, scale);
++}
++
++// The neighbouring space's tab list, as a picture that slides along.
++class SpacePicture : public views::View {
++  METADATA_HEADER(SpacePicture, views::View)
++
++ public:
++  explicit SpacePicture(gfx::ImageSkia image) : image_(std::move(image)) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetCanProcessEventsWithinSubtree(false);
++    SetProperty(views::kViewIgnoredByLayoutKey, true);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->DrawImageInt(image_, 0, 0);
++  }
+ 
+-class SpaceSwipeMonitorImpl : public SpaceSwipeMonitor {
++ private:
++  const gfx::ImageSkia image_;
++};
++
++BEGIN_METADATA(SpacePicture)
++END_METADATA
++
++class SpaceSwipeMonitorImpl : public SpaceSwipeMonitor,
++                              public views::AnimationDelegateViews {
+  public:
+   SpaceSwipeMonitorImpl(views::View* area, BrowserWindowInterface* browser)
+-      : area_(area), browser_(browser) {
++      : views::AnimationDelegateViews(area),
++        area_(area),
++        browser_(browser),
++        settle_(this) {
+     SpaceSwipeMonitorImpl* self = this;
+     monitor_ = [NSEvent
+         addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
+@@ -37,6 +151,23 @@ class SpaceSwipeMonitorImpl : public Spa
+     if (monitor_) {
+       [NSEvent removeMonitor:monitor_];
+     }
++    // The sidebar is going away, and the picture with it.
++    settle_.Stop();
++  }
++
++  // views::AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    const double value = gfx::Tween::CalculateValue(
++        gfx::Tween::EASE_OUT_3, animation->GetCurrentValue());
++    SetOffset(settle_from_ + (settle_to_ - settle_from_) * value);
++  }
++  void AnimationEnded(const gfx::Animation* animation) override {
++    if (settling_) {
++      FinishSettling();
++    }
++  }
++  void AnimationCanceled(const gfx::Animation* animation) override {
++    AnimationEnded(animation);
+   }
+ 
+  private:
+@@ -48,41 +179,62 @@ class SpaceSwipeMonitorImpl : public Spa
+       return false;
+     }
+     if (event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) {
++      if (settling_) {
++        FinishSettling();  // Straight to where it was going.
++      }
+       dx_ = 0;
+       dy_ = 0;
+-      done_ = false;
+-      tracking_ = IsOverArea(event);
++      swiping_ = false;
++      swallow_momentum_ = false;
++      tracking_ = !NSEvent.pressedMouseButtons && IsOverArea(event);
++    }
++    // What the trackpad adds after the fingers lift.
++    if (event.momentumPhase != NSEventPhaseNone) {
++      return swallow_momentum_;
+     }
+     if (!tracking_) {
+       return false;
+     }
+-    // The momentum after the fingers lift: swallowed if we switched.
+-    if (event.momentumPhase != NSEventPhaseNone) {
+-      return done_;
+-    }
+     if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
+-      const bool swallow = done_;
+       tracking_ = false;
+-      return swallow;
+-    }
+-    if (done_) {
++      if (!swiping_) {
++        return false;
++      }
++      swiping_ = false;
++      swallow_momentum_ = true;
++      LetGo(event.timestamp, (event.phase & NSEventPhaseCancelled) != 0);
+       return true;
+     }
+     // Finger movement, whatever "natural scrolling" says.
+-    const CGFloat sign = event.directionInvertedFromDevice ? 1 : -1;
+-    dx_ += sign * event.scrollingDeltaX;
++    const double sign = event.directionInvertedFromDevice ? 1 : -1;
++    const double dx = sign * event.scrollingDeltaX;
++    dx_ += dx;
+     dy_ += sign * event.scrollingDeltaY;
+-    if (std::abs(dy_) > 12 && std::abs(dy_) * 2 > std::abs(dx_)) {
+-      // A vertical scroll: leave it to the tab list for this gesture.
+-      tracking_ = false;
+-      return false;
++    if (!swiping_) {
++      if (std::abs(dy_) > 8 && std::abs(dy_) >= std::abs(dx_)) {
++        // A vertical scroll: leave it to the tab list for this gesture.
++        tracking_ = false;
++        return false;
++      }
++      if (std::abs(dx_) < 6 || std::abs(dx_) < std::abs(dy_) * 1.5) {
++        return false;
++      }
++      if (!StartSwipe()) {
++        tracking_ = false;
++        return false;
++      }
++      swiping_ = true;
++      // From here on the list is under the fingers, without a jump.
++      dx_ = 0;
++      speed_ = 0;
++      last_time_ = event.timestamp;
++      return true;
+     }
+-    if (std::abs(dx_) < kThreshold) {
+-      return std::abs(dx_) > 8;  // Sideways: keep the tab list still.
++    if (const double elapsed = event.timestamp - last_time_; elapsed > 0.001) {
++      speed_ = 0.6 * (dx / elapsed) + 0.4 * speed_;
++      last_time_ = event.timestamp;
+     }
+-    done_ = true;
+-    // Fingers moving left = the next space (it comes in from the right).
+-    SwitchSpaceBy(browser_, dx_ < 0 ? 1 : -1);
++    SetOffset(FollowFingers(dx_));
+     return true;
+   }
+ 
+@@ -97,13 +249,242 @@ class SpaceSwipeMonitorImpl : public Spa
+     return area_->GetBoundsInScreen().Contains(cursor);
+   }
+ 
++  static views::View* ListOf(BrowserView* window) {
++    auto* const sidebar =
++        window ? views::AsViewClass<VerticalTabStripRegionView>(
++                     window->tab_strip_view())
++               : nullptr;
++    return sidebar ? sidebar->GetTabStripView() : nullptr;
++  }
++
++  views::View* List() const {
++    return ListOf(BrowserView::GetBrowserViewForBrowser(browser_));
++  }
++
++  bool StartSwipe() {
++    CleanUp();
++    views::View* const list = List();
++    if (!list || !list->parent() || list->width() <= 0 ||
++        SpacesController::Get()->GetSpaceOf(browser_).empty()) {
++      return false;
++    }
++    if (!list->layer()) {
++      list->SetPaintToLayer();
++      list->layer()->SetFillsBoundsOpaquely(false);
++    }
++    // Still arriving from the last switch: stand still in place.
++    list->layer()->GetAnimator()->StopAnimating();
++    list->layer()->SetOpacity(1.0f);
++    for (Side& side : sides_) {
++      side.id = GetNeighbourSpace(browser_, side.step);
++    }
++    width_ = list->width();
++    return true;
++  }
++
++  // The space on either side: [0] the one before, [1] the one after.
++  struct Side {
++    int step;
++    std::string id;
++    raw_ptr<views::View> picture = nullptr;
++  };
++
++  const Side& SideOf(double offset) const {
++    return offset < 0 ? sides_.back() : sides_.front();
++  }
++
++  // Fingers moving left (negative) bring in the next space, from the right.
++  double FollowFingers(double moved) const {
++    const Side& side = SideOf(moved);
++    if (side.id.empty()) {
++      // Nothing there: it gives a little, like the end of any list.
++      const double give = width_ * 0.16;
++      return std::copysign(
++          give * (1 - std::exp(-std::abs(moved) / (width_ * 0.5))), moved);
++    }
++    return std::clamp(moved, -width_, width_);
++  }
++
++  void SetOffset(double offset) {
++    views::View* const list = List();
++    if (!list || !list->layer() || !list->parent()) {
++      return;
++    }
++    offset_ = offset;
++    Place(list, offset);
++    for (Side& side : sides_) {
++      const bool shown = side.step > 0 ? offset < 0 : offset > 0;
++      if (shown && !side.picture && !side.id.empty()) {
++        side.picture = list->parent()->AddChildView(
++            std::make_unique<SpacePicture>(TakePicture(side.id, list)));
++      }
++      if (side.picture) {
++        side.picture->SetVisible(shown);
++        side.picture->SetBoundsRect(list->bounds());
++        Place(side.picture, offset + side.step * width_);
++      }
++      if (shown && !side.id.empty()) {
++        if (BrowserView* const mine =
++                BrowserView::GetBrowserViewForBrowser(browser_)) {
++          BrowserWindowInterface* const other =
++              SpacesController::Get()->GetWindowOf(side.id);
++          mine->BlendBrowTint(
++              other ? BrowserView::GetBrowserViewForBrowser(other) : nullptr,
++              std::abs(offset) / width_);
++        }
++      }
++    }
++  }
++
++  // Moves the view, showing only what's inside the list's own place (never
++  // over the page).
++  void Place(views::View* view, double offset) {
++    const double x = std::round(offset * Scale()) / Scale();
++    gfx::Transform transform;
++    transform.Translate(x, 0);
++    view->layer()->SetTransform(transform);
++    view->layer()->SetClipRect(gfx::Rect(static_cast<int>(std::floor(-x)), 0,
++                                         static_cast<int>(width_),
++                                         view->height()));
++  }
++
++  float Scale() const {
++    const ui::Layer* const layer = area_->layer();
++    return layer ? std::max(1.0f, layer->device_scale_factor()) : 2.0f;
++  }
++
++  gfx::ImageSkia TakePicture(const std::string& id, views::View* list) {
++    const float scale = Scale();
++    gfx::Canvas canvas(list->size(), scale, /*is_opaque=*/false);
++    BrowserWindowInterface* const other =
++        SpacesController::Get()->GetWindowOf(id);
++    BrowserView* const window =
++        other ? BrowserView::GetBrowserViewForBrowser(other) : nullptr;
++    views::View* const other_list = ListOf(window);
++    if (other_list && window->GetWidget()) {
++      // The hidden window as it will be shown: same size, laid out.
++      const gfx::Rect bounds = browser_->GetWindow()->GetBounds();
++      if (other->GetWindow()->GetBounds() != bounds) {
++        other->GetWindow()->SetBounds(bounds);
++      }
++      window->GetWidget()->LayoutRootViewIfNecessary();
++      if (!other_list->size().IsEmpty()) {
++        DrawViewTree(other_list, &canvas, scale);
++        return gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), scale);
++      }
++    }
++    // Not open yet (it opens with a new tab): just its name.
++    const std::optional<Space> space = SpacesController::Get()->FindSpace(id);
++    const ui::ColorProvider* const colors = list->GetColorProvider();
++    if (space && colors) {
++      const gfx::FontList font = views::Label::GetDefaultFontList().Derive(
++          0, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
++      const int x = GetLayoutConstant(
++                        LayoutConstant::kVerticalTabStripHorizontalPadding) +
++                    12;
++      canvas.DrawStringRectWithFlags(
++          base::UTF8ToUTF16(space->icon + "  " + space->name), font,
++          SkColorSetA(colors->GetColor(kColorTabForegroundInactiveFrameActive),
++                      0xC0),
++          gfx::Rect(x, 4, std::max(0, list->width() - x - 8), 26),
++          gfx::Canvas::NO_SUBPIXEL_RENDERING);
++    }
++    return gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), scale);
++  }
++
++  void LetGo(double time, bool cancelled) {
++    if (time - last_time_ > 0.1) {
++      speed_ = 0;  // The fingers rested before lifting.
++    }
++    const Side& side = SideOf(offset_);
++    const double share = std::abs(offset_) / width_;
++    // Along the way it's going, or back against it.
++    const double speed = offset_ < 0 ? -speed_ : speed_;
++    const bool commit =
++        !cancelled && offset_ != 0 && !side.id.empty() &&
++        speed > -kFlickSpeed &&
++        (share >= kCommitShare ||
++         (share >= kFlickShare && speed > kFlickSpeed));
++    commit_to_ = commit ? side.id : std::string();
++    settle_from_ = offset_;
++    settle_to_ = commit ? (offset_ < 0 ? -width_ : width_) : 0;
++    const double distance = std::abs(settle_to_ - settle_from_) / width_;
++    settling_ = true;
++    if (distance < 0.005) {
++      FinishSettling();
++      return;
++    }
++    settle_.SetDuration(gfx::Animation::RichAnimationDuration(
++        base::Milliseconds(170 + 170 * std::min(1.0, distance))));
++    settle_.Start();
++  }
++
++  void FinishSettling() {
++    settling_ = false;
++    settle_.Stop();
++    SetOffset(settle_to_);
++    const std::string id = std::exchange(commit_to_, std::string());
++    if (id.empty()) {
++      CleanUp();
++      return;
++    }
++    const bool open = SpacesController::Get()->GetWindowOf(id) != nullptr;
++    // The picture stays up until the space's own window has taken over.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpaceSwipeMonitorImpl::CleanUpIfIdle,
++                       weak_factory_.GetWeakPtr()),
++        open ? base::Milliseconds(250) : base::Milliseconds(1500));
++    SpacesController::Get()->SwitchTo(browser_, id, /*list_in_place=*/true);
++  }
++
++  void CleanUpIfIdle() {
++    if (!swiping_ && !settling_) {
++      CleanUp();
++    }
++  }
++
++  // Everything back in its place.
++  void CleanUp() {
++    for (Side& side : sides_) {
++      if (views::View* const picture = std::exchange(side.picture, nullptr)) {
++        picture->parent()->RemoveChildViewT(picture);
++      }
++      side.id.clear();
++    }
++    if (views::View* const list = List(); list && list->layer()) {
++      list->layer()->SetTransform(gfx::Transform());
++      list->layer()->SetClipRect(gfx::Rect());
++    }
++    if (BrowserView* const mine =
++            BrowserView::GetBrowserViewForBrowser(browser_);
++        mine && offset_ != 0) {
++      mine->BlendBrowTint(mine, 0);
++      mine->UpdateBrowPageTint();
++    }
++    offset_ = 0;
++  }
++
+   raw_ptr<views::View> area_;
+   raw_ptr<BrowserWindowInterface> browser_;
+   id __strong monitor_ = nil;
+-  CGFloat dx_ = 0;
+-  CGFloat dy_ = 0;
++  std::array<Side, 2> sides_ = {Side{-1}, Side{1}};
++  gfx::LinearAnimation settle_;
++  double width_ = 1;
++  // Where the list is now, and how fast the fingers go (points, points/s).
++  double offset_ = 0;
++  double speed_ = 0;
++  double last_time_ = 0;
++  double dx_ = 0;
++  double dy_ = 0;
++  double settle_from_ = 0;
++  double settle_to_ = 0;
++  std::string commit_to_;
+   bool tracking_ = false;
+-  bool done_ = false;
++  bool swiping_ = false;
++  bool settling_ = false;
++  bool swallow_momentum_ = false;
++  base::WeakPtrFactory<SpaceSwipeMonitorImpl> weak_factory_{this};
+ };
+ 
+ }  // namespace
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -460,8 +460,14 @@ void SpacesController::OpenWindow(const
+           hide_after));
+ }
+ 
++BrowserWindowInterface* SpacesController::GetWindowOf(
++    const std::string& id) const {
++  return FindWindow(id, nullptr);
++}
++
+ void SpacesController::SwitchTo(BrowserWindowInterface* from,
+-                                const std::string& id) {
++                                const std::string& id,
++                                bool list_in_place) {
+   if (!from || id == GetSpaceOf(from) || !FindSpace(id)) {
+     return;
+   }
+@@ -483,6 +489,9 @@ void SpacesController::SwitchTo(BrowserW
+     }
+     direction = to_index >= from_index ? 1 : -1;
+   }
++  if (list_in_place) {
++    direction = 0;
++  }
+   pending_direction_ = direction;
+   if (BrowserWindowInterface* target = FindWindow(id, from)) {
+     // Same spot, same size: it feels like one window changing its tabs.
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -38,7 +38,8 @@ struct Space {
+ };
+ 
+ // Set by the browser window code: plays the arrival of a space in `browser`
+-// (+1: it comes in from the right, -1: from the left).
++// (+1: it comes in from the right, -1: from the left, 0: the tab list is in
++// place already).
+ using SpaceArrivalHook = void (*)(BrowserWindowInterface* browser,
+                                   int direction);
+ void SetSpaceArrivalHook(SpaceArrivalHook hook);
+@@ -63,7 +64,13 @@ class SpacesController {
+   void OnWindowDestroyed(BrowserWindowInterface* browser);
+   void OnWindowActivated(BrowserWindowInterface* browser);
+ 
+-  void SwitchTo(BrowserWindowInterface* from, const std::string& id);
++  // `list_in_place`: the swipe already slid the tab list into place, so it
++  // doesn't slide in again.
++  void SwitchTo(BrowserWindowInterface* from,
++                const std::string& id,
++                bool list_in_place = false);
++  // The space's open window (it may be hidden), if any.
++  BrowserWindowInterface* GetWindowOf(const std::string& id) const;
+   // A new space with `from`'s profile, switched to at once.
+   void AddSpace(BrowserWindowInterface* from);
+   void RenameSpace(const std::string& id, const std::string& name);
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -74,8 +74,8 @@ std::unique_ptr<views::View> CreateNewSp
+     BrowserWindowInterface* browser,
+     const gfx::Size& size);
+ 
+-// Moves to the next (+1) or previous (-1) space, if there is one.
+-void SwitchSpaceBy(BrowserWindowInterface* browser, int step);
++// The space `step` places after (+) or before (-) `browser`'s, or "".
++std::string GetNeighbourSpace(BrowserWindowInterface* browser, int step);
+ 
+ }  // namespace brow
+ 
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -236,23 +236,20 @@ std::unique_ptr<views::View> CreateNewSp
+   return add;
+ }
+ 
+-void SwitchSpaceBy(BrowserWindowInterface* browser, int step) {
++std::string GetNeighbourSpace(BrowserWindowInterface* browser, int step) {
+   SpacesController* spaces = SpacesController::Get();
+   const std::string current = spaces->GetSpaceOf(browser);
+-  if (current.empty()) {
+-    return;
+-  }
+   const std::vector<Space> list = spaces->GetSpaces();
+-  for (size_t i = 0; i < list.size(); ++i) {
++  for (size_t i = 0; i < list.size() && !current.empty(); ++i) {
+     if (list[i].id != current) {
+       continue;
+     }
+     const int target = static_cast<int>(i) + step;
+-    if (target >= 0 && target < static_cast<int>(list.size())) {
+-      spaces->SwitchTo(browser, list[target].id);
+-    }
+-    return;
++    return target >= 0 && target < static_cast<int>(list.size())
++               ? list[target].id
++               : std::string();
+   }
++  return std::string();
+ }
+ 
+ void SpacesBar::ShowContextMenuForViewImpl(
+--- a/chrome/browser/ui/views/frame/browser_native_widget.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget.h
+@@ -85,7 +85,9 @@ class BrowserNativeWidget {
+     SkColor bottom;
+     bool operator==(const BrowPageTint&) const = default;
+   };
+-  virtual void SetBrowPageTint(std::optional<BrowPageTint> tint) {}
++  // `animate`: cross-fades instead of changing at once.
++  virtual void SetBrowPageTint(std::optional<BrowPageTint> tint,
++                               bool animate) {}
+ 
+ #if BUILDFLAG(IS_MAC)
+   // Causes the screen reader to announce |text| against the remote window. If
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+@@ -104,7 +104,8 @@ class BrowserNativeWidgetMac : public vi
+   void UpdateGlassEligibility(bool is_glass_eligible);
+   void UpdateBackgroundColor();
+   void OnNativeFrameMaterialsPrefChanged();
+-  void SetBrowPageTint(std::optional<BrowPageTint> tint) override;
++  void SetBrowPageTint(std::optional<BrowPageTint> tint,
++                       bool animate) override;
+   void ApplyBrowPageTint(bool animate);
+   // Called when the window's first frame is on screen. Posts
+   // EndInputContextDeferral().
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -908,12 +908,13 @@ void BrowserNativeWidgetMac::UpdateGlass
+ }
+ 
+ void BrowserNativeWidgetMac::SetBrowPageTint(
+-    std::optional<BrowPageTint> tint) {
++    std::optional<BrowPageTint> tint,
++    bool animate) {
+   if (brow_page_tint_ == tint) {
+     return;
+   }
+   brow_page_tint_ = tint;
+-  ApplyBrowPageTint(/*animate=*/true);
++  ApplyBrowPageTint(animate);
+ }
+ 
+ void BrowserNativeWidgetMac::ApplyBrowPageTint(bool animate) {
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1924,7 +1924,7 @@ void BrowserView::PlayBrowSpaceArrival(i
+     layer->SetTransform(gfx::Transform());
+     layer->SetOpacity(1.0f);
+   };
+-  if (vertical_tab_strip_region_view_) {
++  if (vertical_tab_strip_region_view_ && direction != 0) {
+     slide_in(vertical_tab_strip_region_view_->GetTabStripView(),
+              direction * 70.0f, 0.0f, base::Milliseconds(380));
+   }
+@@ -2252,7 +2252,9 @@ void BrowserView::UpdateBrowPageTint() {
+       tint = BrowserNativeWidget::BrowPageTint{neutral, neutral};
+     }
+   }
+-  browser_widget()->browser_native_widget()->SetBrowPageTint(tint);
++  browser_widget()->browser_native_widget()->SetBrowPageTint(
++      tint, /*animate=*/true);
++  brow_tint_ = tint;
+   brow_bar_colour_ =
+       tint ? std::optional<SkColor>(
+                  color_utils::AlphaBlend(tint->top, tint->bottom, 0.5f))
+@@ -2264,6 +2266,23 @@ void BrowserView::UpdateBrowPageTint() {
+ #endif
+ }
+ 
++void BrowserView::BlendBrowTint(const BrowserView* other, double amount) {
++#if BUILDFLAG(IS_MAC)
++  if (!brow_tint_ || !other || !other->brow_tint_ || !browser_widget() ||
++      !browser_widget()->browser_native_widget()) {
++    return;
++  }
++  const float alpha = static_cast<float>(std::clamp(amount, 0.0, 1.0));
++  browser_widget()->browser_native_widget()->SetBrowPageTint(
++      BrowserNativeWidget::BrowPageTint{
++          color_utils::AlphaBlend(other->brow_tint_->top, brow_tint_->top,
++                                  alpha),
++          color_utils::AlphaBlend(other->brow_tint_->bottom,
++                                  brow_tint_->bottom, alpha)},
++      /*animate=*/false);
++#endif
++}
++
+ void BrowserView::UpdateBrowTrafficLights() {
+   if (auto* frame_view = GetFrameView()) {
+     // The value is recomputed from the sidebar's state on macOS.
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/translate/partial_translate_bubble_model.h"
+ #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
++#include "chrome/browser/ui/views/frame/browser_native_widget.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/frame/contents_container_view.h"
+ #include "chrome/browser/ui/views/frame/layout/browser_view_layout_params.h"
+@@ -989,6 +990,9 @@ class BrowserView : public BrowserWindow
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
++  // brow: while a swipe goes to another space, the window's colour goes along
++  // (`amount` 0 = this window's own, 1 = `other`'s).
++  void BlendBrowTint(const BrowserView* other, double amount);
+   // brow: another strip page now fills most of the window.
+   void OnBrowFilmTintPaneChanged() { UpdateBrowPageTint(); }
+ #if BUILDFLAG(IS_MAC)
+@@ -1529,6 +1533,7 @@ class BrowserView : public BrowserWindow
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
+   std::optional<SkColor> brow_bar_colour_;
++  std::optional<BrowserNativeWidget::BrowPageTint> brow_tint_;
+   // brow: saved tabs (above the line) of this window's space.
+   std::unique_ptr<brow::SavedTabsController> brow_saved_tabs_;
+   std::unique_ptr<brow::FilmController> brow_film_controller_;
