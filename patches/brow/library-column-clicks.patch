@@ -1,0 +1,225 @@
+--- a/chrome/browser/ui/views/brow/library_spaces.h
++++ b/chrome/browser/ui/views/brow/library_spaces.h
+@@ -66,6 +66,10 @@ class LibrarySpaces : public views::View
+   void ToggleFolder(const std::string& space, const std::string& folder);
+   void ShowProfileMenu(const std::string& space, views::View* anchor);
+   void ShowSpaceMenu(const std::string& space, views::View* anchor);
++  // Clicks on the column itself, its emoji and its name.
++  void GoTo(const std::string& space);
++  void Rename(const std::string& space);
++  void ChangeIcon(const std::string& space);
+   void StartMoving(LibrarySpaceColumn* column, int screen_x);
+   void ContinueMoving(int screen_x);
+   void StopMoving();
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -81,6 +81,7 @@ enum Command {
+   kMoveLeft,
+   kMoveRight,
+   kDelete,
++  kGoTo,
+   kManageProfiles,
+   kProfileFirst = 100,
+   kNewSpaceFirst = 1000,
+@@ -162,6 +163,10 @@ void PaintLogo(gfx::Canvas* canvas,
+   if (logo.isNull()) {
+     if (TabUIHelper* const helper = TabUIHelper::From(tab)) {
+       logo = helper->GetFavicon().Rasterize(view->GetColorProvider());
++      // brow's own pages have a plain dark one.
++      if (!logo.isNull() && helper->ShouldThemifyFavicon()) {
++        logo = gfx::ImageSkiaOperations::CreateColorMask(logo, Ink(view, 0xD0));
++      }
+     }
+   }
+   if (!logo.isNull()) {
+@@ -427,7 +432,6 @@ class LibrarySpaceColumn : public views:
+       : page_(page),
+         id_(space.id),
+         name_(base::UTF8ToUTF16(space.name)),
+-        icon_(base::UTF8ToUTF16(space.icon)),
+         current_(current) {
+     // Over the other columns while it's moved.
+     SetPaintToLayer();
+@@ -435,10 +439,18 @@ class LibrarySpaceColumn : public views:
+     GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
+     GetViewAccessibility().SetName(name_);
+ 
++    // A click anywhere that isn't a button goes to the space.
++    SetNotifyEnterExitOnChild(true);
++
++    icon_button_ =
++        AddChildView(std::unique_ptr<QuietButton>(std::make_unique<Icon>(
++            base::BindRepeating(&LibrarySpaces::ChangeIcon,
++                                base::Unretained(page), id_),
++            base::UTF8ToUTF16(space.icon))));
+     title_ = AddChildView(std::unique_ptr<QuietButton>(std::make_unique<Title>(
+-        base::BindRepeating(&LibrarySpaces::OpenSpace, base::Unretained(page),
++        base::BindRepeating(&LibrarySpaces::Rename, base::Unretained(page),
+                             id_),
+-        name_, icon_)));
++        name_)));
+     pill_ = AddChildView(std::make_unique<ProfilePill>(
+         views::Button::PressedCallback(), GetProfileName(space.profile_dir)));
+     static_cast<views::Button*>(pill_)->SetCallback(
+@@ -509,8 +521,12 @@ class LibrarySpaceColumn : public views:
+   void Layout(PassKey) override {
+     const int pill = std::min(100, pill_->GetPreferredSize().width());
+     pill_->SetBounds(width() - 12 - pill, 12, pill, 22);
+-    title_->SetBounds(kRowInset, 8,
+-                      std::max(0, pill_->x() - 4 - kRowInset), 30);
++    icon_button_->SetBounds(13, 8, 26, 30);
++    // Only as wide as the name: next to it, a click goes to the space.
++    title_->SetBounds(39, 8,
++                      std::clamp(title_->GetPreferredSize().width(), 0,
++                                 std::max(0, pill_->x() - 4 - 39)),
++                      30);
+     const int bottom = height() - kFooterHeight;
+     scroll_->SetBounds(0, kHeaderHeight, width(),
+                        std::max(0, bottom - kHeaderHeight));
+@@ -520,6 +536,16 @@ class LibrarySpaceColumn : public views:
+     handle_->SetBounds(10, bottom + 7, 28, 28);
+     more_->SetBounds(width() - 38, bottom + 7, 28, 28);
+   }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    return event.IsOnlyLeftMouseButton();
++  }
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (event.IsOnlyLeftMouseButton() && HitTestPoint(event.location())) {
++      page_->GoTo(id_);
++    }
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override { SetHot(true); }
++  void OnMouseExited(const ui::MouseEvent& event) override { SetHot(false); }
+   void OnPaint(gfx::Canvas* canvas) override {
+     const bool dark = color_utils::IsDark(
+         GetColorProvider()->GetColor(ui::kColorSysBase));
+@@ -545,36 +571,61 @@ class LibrarySpaceColumn : public views:
+     edge.setAntiAlias(true);
+     edge.setStyle(cc::PaintFlags::kStroke_Style);
+     edge.setStrokeWidth(1);
+-    edge.setColor(SkColorSetA(SK_ColorWHITE, current_ ? 0x58 : 0x20));
++    edge.setColor(SkColorSetA(SK_ColorWHITE, current_ ? 0x58
++                                                     : hot_   ? 0x3C
++                                                              : 0x20));
+     gfx::RectF inner = box;
+     inner.Inset(0.5f);
+     canvas->DrawRoundRect(inner, kColumnRadius - 0.5f, edge);
+   }
+ 
+  private:
+-  // The space's emoji and name; a click goes there.
++  void SetHot(bool hot) {
++    if (hot_ != hot) {
++      hot_ = hot;
++      SchedulePaint();
++    }
++  }
++
++  // The space's emoji; a click changes it.
++  class Icon : public QuietButton {
++   public:
++    Icon(PressedCallback callback, const std::u16string& icon)
++        : QuietButton(std::move(callback), u"Change Icon"), icon_(icon) {
++      SetTooltipText(u"Change Icon");
++    }
++    void PaintButtonContents(gfx::Canvas* canvas) override {
++      PaintCard(canvas, 8);
++      DrawText(canvas, icon_, BodyFont(), Ink(this, 0xFF), GetLocalBounds(),
++               gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_ELLIPSIS);
++    }
++
++   private:
++    const std::u16string icon_;
++  };
++
++  // The space's name; a click renames it.
+   class Title : public QuietButton {
+    public:
+-    Title(PressedCallback callback,
+-          const std::u16string& name,
+-          const std::u16string& icon)
++    Title(PressedCallback callback, const std::u16string& name)
+         : QuietButton(std::move(callback),
+-                      base::StrCat({u"Go to ", name})),
+-          name_(name),
+-          icon_(icon) {}
++                      base::StrCat({u"Rename ", name})),
++          name_(name) {
++      SetTooltipText(u"Rename");
++      SetPreferredSize(gfx::Size(
++          kBefore + gfx::GetStringWidth(name, BoldFont()) + 1 + kAfter, 30));
++    }
+     void PaintButtonContents(gfx::Canvas* canvas) override {
+-      PaintCard(canvas, 9);
+-      DrawText(canvas, icon_, BodyFont(), Ink(this, 0xFF),
+-               gfx::Rect(kIconX - 4, 0, kIconSize + 8, height()),
+-               gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_ELLIPSIS);
++      PaintCard(canvas, 8);
+       DrawText(canvas, name_, BoldFont(), Ink(this, 0xD0),
+-               gfx::Rect(kTextX, 0, std::max(0, width() - kTextX - 4),
++               gfx::Rect(kBefore, 0, std::max(0, width() - kBefore - 4),
+                          height()));
+     }
+ 
+    private:
++    static constexpr int kBefore = 5;
++    static constexpr int kAfter = 7;
+     const std::u16string name_;
+-    const std::u16string icon_;
+   };
+ 
+   // Drag it to put the space somewhere else.
+@@ -680,9 +731,10 @@ class LibrarySpaceColumn : public views:
+   const raw_ptr<LibrarySpaces> page_;
+   const std::string id_;
+   const std::u16string name_;
+-  const std::u16string icon_;
+   const bool current_;
++  bool hot_ = false;
+   std::vector<SkColor> colours_;
++  raw_ptr<views::View> icon_button_ = nullptr;
+   raw_ptr<views::View> title_ = nullptr;
+   raw_ptr<views::View> pill_ = nullptr;
+   raw_ptr<views::View> more_ = nullptr;
+@@ -987,6 +1039,8 @@ void LibrarySpaces::ShowSpaceMenu(const
+                                   views::View* anchor) {
+   menu_space_ = space;
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_model_->AddItem(kGoTo, u"Go to Space");
++  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kRename, u"Rename\u2026");
+   menu_model_->AddItem(kIcon, u"Change Icon\u2026");
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+@@ -997,6 +1051,22 @@ void LibrarySpaces::ShowSpaceMenu(const
+   RunMenu(anchor);
+ }
+ 
++// All of these run after the click, like the menu's commands.
++void LibrarySpaces::GoTo(const std::string& space) {
++  menu_space_ = space;
++  ExecuteCommand(kGoTo, 0);
++}
++
++void LibrarySpaces::Rename(const std::string& space) {
++  menu_space_ = space;
++  ExecuteCommand(kRename, 0);
++}
++
++void LibrarySpaces::ChangeIcon(const std::string& space) {
++  menu_space_ = space;
++  ExecuteCommand(kIcon, 0);
++}
++
+ void LibrarySpaces::OnNewSpace() {
+   menu_space_.clear();
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+@@ -1040,6 +1110,9 @@ void LibrarySpaces::Run(int command_id)
+   // A copy: a prompt can outlive this page.
+   const std::string space = menu_space_;
+   switch (command_id) {
++    case kGoTo:
++      OpenSpace(space);
++      return;
+     case kRename:
+       PromptSpaceName(space);
+       return;
