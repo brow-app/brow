@@ -1,3 +1,158 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SWIPE_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SWIPE_MAC_H_
++
++#include <memory>
++
++class BrowserWindowInterface;
++
++namespace views {
++class View;
++}
++
++namespace brow {
++
++// A two-finger sideways swipe over `area` (the sidebar) goes to the next or
++// previous space, like Arc. Watches the trackpad at the AppKit level, so it
++// works whichever view inside the sidebar is under the fingers.
++class SpaceSwipeMonitor {
++ public:
++  virtual ~SpaceSwipeMonitor() = default;
++};
++
++std::unique_ptr<SpaceSwipeMonitor> CreateSpaceSwipeMonitor(
++    views::View* area,
++    BrowserWindowInterface* browser);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SWIPE_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -0,0 +1,117 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/space_swipe_mac.h"
++
++#import <AppKit/AppKit.h>
++
++#include <cmath>
++
++#include "base/memory/raw_ptr.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "ui/display/screen.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr CGFloat kThreshold = 60;
++
++class SpaceSwipeMonitorImpl : public SpaceSwipeMonitor {
++ public:
++  SpaceSwipeMonitorImpl(views::View* area, BrowserWindowInterface* browser)
++      : area_(area), browser_(browser) {
++    SpaceSwipeMonitorImpl* self = this;
++    monitor_ = [NSEvent
++        addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel
++                                     handler:^NSEvent*(NSEvent* event) {
++                                       return self->Handle(event) ? nil
++                                                                  : event;
++                                     }];
++  }
++
++  ~SpaceSwipeMonitorImpl() override {
++    if (monitor_) {
++      [NSEvent removeMonitor:monitor_];
++    }
++  }
++
++ private:
++  // True = swallow the event.
++  bool Handle(NSEvent* event) {
++    // Only trackpad gestures (they have phases), only over our sidebar.
++    if (event.phase == NSEventPhaseNone &&
++        event.momentumPhase == NSEventPhaseNone) {
++      return false;
++    }
++    if (event.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin)) {
++      dx_ = 0;
++      dy_ = 0;
++      done_ = false;
++      tracking_ = IsOverArea(event);
++    }
++    if (!tracking_) {
++      return false;
++    }
++    // The momentum after the fingers lift: swallowed if we switched.
++    if (event.momentumPhase != NSEventPhaseNone) {
++      return done_;
++    }
++    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
++      const bool swallow = done_;
++      tracking_ = false;
++      return swallow;
++    }
++    if (done_) {
++      return true;
++    }
++    // Finger movement, whatever "natural scrolling" says.
++    const CGFloat sign = event.directionInvertedFromDevice ? 1 : -1;
++    dx_ += sign * event.scrollingDeltaX;
++    dy_ += sign * event.scrollingDeltaY;
++    if (std::abs(dy_) > 12 && std::abs(dy_) * 2 > std::abs(dx_)) {
++      // A vertical scroll: leave it to the tab list for this gesture.
++      tracking_ = false;
++      return false;
++    }
++    if (std::abs(dx_) < kThreshold) {
++      return std::abs(dx_) > 8;  // Sideways: keep the tab list still.
++    }
++    done_ = true;
++    // Fingers moving left = the next space (it comes in from the right).
++    SwitchSpaceBy(browser_, dx_ < 0 ? 1 : -1);
++    return true;
++  }
++
++  bool IsOverArea(NSEvent* event) {
++    views::Widget* widget = area_->GetWidget();
++    if (!widget || !area_->IsDrawn() ||
++        event.window != widget->GetNativeWindow().GetNativeNSWindow()) {
++      return false;
++    }
++    const gfx::Point cursor =
++        display::Screen::Get()->GetCursorScreenPoint();
++    return area_->GetBoundsInScreen().Contains(cursor);
++  }
++
++  raw_ptr<views::View> area_;
++  raw_ptr<BrowserWindowInterface> browser_;
++  id __strong monitor_ = nil;
++  CGFloat dx_ = 0;
++  CGFloat dy_ = 0;
++  bool tracking_ = false;
++  bool done_ = false;
++};
++
++}  // namespace
++
++std::unique_ptr<SpaceSwipeMonitor> CreateSpaceSwipeMonitor(
++    views::View* area,
++    BrowserWindowInterface* browser) {
++  return std::make_unique<SpaceSwipeMonitorImpl>(area, browser);
++}
++
++}  // namespace brow
 --- a/chrome/browser/ui/views/brow/spaces_bar.h
 +++ b/chrome/browser/ui/views/brow/spaces_bar.h
 @@ -15,6 +15,7 @@
