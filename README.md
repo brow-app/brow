@@ -113,12 +113,11 @@ The moving pictures are drawings of how each part works, not recordings.
 - It shows a little preview of your latest download and a progress ring while
   a file comes in.
 
-### Passwords and passkeys
+### Passwords
 - brow offers to save your passwords, fills them in and suggests strong ones.
   They stay on your Mac, locked with a key in your keychain, and aren't synced.
 - **Bring yours along** from another browser or Apple's Passwords app with the
-  file they export.
-- **Passkeys** with Touch ID, kept on this Mac only.
+  file they export, and take them out again the same way.
 - The key in the address bar opens all of them in a small pop-up.
 - Happy with another password manager? Turn brow's off in Settings.
 
@@ -150,8 +149,8 @@ Needs a Mac with Apple silicon and macOS 26 or later.
 **Good to know**
 - brow does not update itself. Download new versions from Releases.
 - Some streaming sites (Netflix and other DRM video) may not play.
-- Passkeys can't be moved over from another browser: macOS only allows that
-  for apps signed with a paid Apple developer ID.
+- brow has no passkeys of its own and can't use the ones in iCloud Keychain:
+  Apple only allows that for browsers it has approved. Use your password there.
 
 ## Building it yourself
 
