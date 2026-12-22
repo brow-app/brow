@@ -1,0 +1,1089 @@
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -13,26 +13,47 @@
+ #include "base/location.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/cancelable_task_tracker.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/ui/browser_tabrestore.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_utils.h"
++#include "chrome/common/webui_url_constants.h"
++#include "components/favicon/core/favicon_service.h"
++#include "components/favicon_base/favicon_types.h"
++#include "components/keyed_service/core/service_access_type.h"
+ #include "components/performance_manager/public/performance_manager.h"
+ #include "components/sessions/content/session_tab_helper.h"
+ #include "components/sessions/core/tab_restore_service.h"
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_group.h"
++#include "content/public/browser/favicon_status.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_user_data.h"
++#include "content/public/common/referrer.h"
++#include "content/public/common/url_constants.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/base/page_transition_types.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
+ 
+ namespace brow {
+ 
+@@ -47,6 +68,16 @@ class SavedTabData : public content::Web
+  public:
+   ~SavedTabData() override = default;
+ 
++  // The page it was saved on. Empty until the tab shows a page.
++  struct Page {
++    GURL url;
++    std::u16string title;
++    gfx::Image logo;
++  };
++  Page page;
++  bool logo_requested = false;
++  base::CancelableTaskTracker tasks;
++
+  private:
+   explicit SavedTabData(content::WebContents* contents)
+       : content::WebContentsUserData<SavedTabData>(*contents) {}
+@@ -154,6 +185,127 @@ void PersistMarks(base::WeakPtr<content:
+   }
+ }
+ 
++// The page the tab is on, or empty while it shows nothing worth returning to.
++GURL GetCurrentPage(content::WebContents* contents) {
++  content::NavigationEntry* const entry =
++      contents->GetController().GetLastCommittedEntry();
++  if (!entry || entry->IsInitialEntry()) {
++    return GURL();
++  }
++  const GURL& url = entry->GetURL();
++  if (!url.is_valid() || url.SchemeIs(url::kAboutScheme) ||
++      (url.SchemeIs(content::kChromeUIScheme) &&
++       (url.host() == chrome::kChromeUINewTabHost ||
++        url.host() == chrome::kChromeUINewTabPageHost))) {
++    return GURL();
++  }
++  return url;
++}
++
++gfx::Image GetCurrentLogo(content::WebContents* contents) {
++  content::NavigationEntry* const entry =
++      contents->GetController().GetLastCommittedEntry();
++  return entry && entry->GetFavicon().valid ? entry->GetFavicon().image
++                                            : gfx::Image();
++}
++
++SavedTabData::Page GetCurrentPageData(content::WebContents* contents) {
++  return {GetCurrentPage(contents), contents->GetTitle(),
++          GetCurrentLogo(contents)};
++}
++
++bool SameLogo(const gfx::Image& a, const gfx::Image& b) {
++  if (a.IsEmpty() || b.IsEmpty()) {
++    return true;
++  }
++  const SkBitmap first = a.AsBitmap();
++  const SkBitmap second = b.AsBitmap();
++  if (first.width() != second.width() || first.height() != second.height()) {
++    return false;
++  }
++  for (int y = 0; y < first.height(); ++y) {
++    for (int x = 0; x < first.width(); ++x) {
++      if (first.getColor(x, y) != second.getColor(x, y)) {
++        return false;
++      }
++    }
++  }
++  return true;
++}
++
++using SavedPageCallbacks =
++    base::RepeatingCallbackList<void(content::WebContents*)>;
++
++SavedPageCallbacks& GetSavedPageCallbacks() {
++  static base::NoDestructor<SavedPageCallbacks> callbacks;
++  return *callbacks;
++}
++
++void RedrawTab(content::WebContents* contents) {
++  GetSavedPageCallbacks().Notify(contents);
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::MaybeGetFromContents(contents);
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  if (browser && browser->GetTabStripModel()->GetIndexOfTab(tab) !=
++                     TabStripModel::kNoTab) {
++    browser->GetTabStripModel()->NotifyTabChanged(tab, TabChangeType::kAll);
++  }
++}
++
++// Fills in a saved tab's page if it isn't known yet, and keeps its title and
++// logo fresh while the tab is on it.
++void NoteSavedPage(content::WebContents* contents) {
++  SavedTabData* const data =
++      contents ? SavedTabData::FromWebContents(contents) : nullptr;
++  if (!data) {
++    return;
++  }
++  if (!data->page.url.is_valid()) {
++    data->page = GetCurrentPageData(contents);
++    if (data->page.url.is_valid()) {
++      PersistMarks(contents->GetWeakPtr());
++    }
++    return;
++  }
++  if (!IsAwayFromSavedPage(contents)) {
++    if (gfx::Image logo = GetCurrentLogo(contents); !logo.IsEmpty()) {
++      data->page.logo = logo;
++    }
++    if (GetCurrentPage(contents).is_valid() &&
++        !contents->GetTitle().empty() &&
++        contents->GetTitle() != data->page.title) {
++      data->page.title = contents->GetTitle();
++      PersistMarks(contents->GetWeakPtr());
++    }
++    return;
++  }
++  // Away since before the last restart: the logo comes from the disk.
++  if (data->page.logo.IsEmpty() && !data->logo_requested) {
++    data->logo_requested = true;
++    favicon::FaviconService* const favicons =
++        FaviconServiceFactory::GetForProfile(
++            Profile::FromBrowserContext(contents->GetBrowserContext()),
++            ServiceAccessType::EXPLICIT_ACCESS);
++    if (favicons) {
++      favicons->GetFaviconImageForPageURL(
++          data->page.url,
++          base::BindOnce(
++              [](base::WeakPtr<content::WebContents> weak, GURL url,
++                 const favicon_base::FaviconImageResult& result) {
++                SavedTabData* const data =
++                    weak ? SavedTabData::FromWebContents(weak.get()) : nullptr;
++                if (data && data->page.url == url && !result.image.IsEmpty()) {
++                  data->page.logo = result.image;
++                  RedrawTab(weak.get());
++                }
++              },
++              contents->GetWeakPtr(), data->page.url),
++          &data->tasks);
++    }
++  }
++}
++
+ // Sets the flag without moving the tab.
+ void SetFlag(content::WebContents* contents, bool saved) {
+   if (saved == IsSavedTab(contents)) {
+@@ -161,10 +313,12 @@ void SetFlag(content::WebContents* conte
+   }
+   if (saved) {
+     SavedTabData::CreateForWebContents(contents);
++    NoteSavedPage(contents);
+   } else {
+     contents->RemoveUserData(SavedTabData::UserDataKey());
+   }
+   PersistSaved(contents, saved);
++  GetSavedPageCallbacks().Notify(contents);
+ }
+ 
+ tabs::TabInterface* FindReplacement(TabStripModel* model,
+@@ -216,6 +370,145 @@ bool IsSavedTab(const tabs::TabInterface
+   return tab && IsSavedTab(const_cast<tabs::TabInterface*>(tab)->GetContents());
+ }
+ 
++bool IsAwayFromSavedPage(content::WebContents* contents) {
++  const SavedTabData* const data =
++      contents ? SavedTabData::FromWebContents(contents) : nullptr;
++  if (!data || !data->page.url.is_valid()) {
++    return false;
++  }
++  const GURL url = GetCurrentPage(contents);
++  return url.is_valid() && !url.EqualsIgnoringRef(data->page.url);
++}
++
++base::CallbackListSubscription AddSavedPageChangedCallback(
++    base::RepeatingCallback<void(content::WebContents*)> callback) {
++  return GetSavedPageCallbacks().Add(std::move(callback));
++}
++
++bool IsOnOtherWebsite(content::WebContents* contents) {
++  if (!IsAwayFromSavedPage(contents)) {
++    return false;
++  }
++  const SavedTabData* const data = SavedTabData::FromWebContents(contents);
++  const GURL url = GetCurrentPage(contents);
++  if (url.host() == data->page.url.host()) {
++    return false;
++  }
++  // Parts of one website (mail. and docs.) can have logos of their own.
++  return !net::registry_controlled_domains::SameDomainOrHost(
++             url, data->page.url,
++             net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES) ||
++         !SameLogo(GetCurrentLogo(contents), data->page.logo);
++}
++
++gfx::Image GetSavedPageLogo(content::WebContents* contents) {
++  const SavedTabData* const data =
++      contents ? SavedTabData::FromWebContents(contents) : nullptr;
++  return data ? data->page.logo : gfx::Image();
++}
++
++void ReturnToSavedPage(tabs::TabInterface* tab) {
++  content::WebContents* const contents = tab ? tab->GetContents() : nullptr;
++  if (IsAwayFromSavedPage(contents)) {
++    contents->GetController().LoadURL(
++        SavedTabData::FromWebContents(contents)->page.url, content::Referrer(),
++        ui::PAGE_TRANSITION_AUTO_BOOKMARK, std::string());
++  }
++}
++
++void UseAsSavedPage(tabs::TabInterface* tab) {
++  content::WebContents* const contents = tab ? tab->GetContents() : nullptr;
++  if (IsAwayFromSavedPage(contents)) {
++    SavedTabData::FromWebContents(contents)->page =
++        GetCurrentPageData(contents);
++    PersistMarks(contents->GetWeakPtr());
++    RedrawTab(contents);
++  }
++}
++
++namespace {
++
++// The last KeepAsNewSavedTab(), for undo.
++struct LastKeep {
++  tabs::TabHandle kept;
++  tabs::TabHandle original;
++  SavedTabData::Page page;
++};
++
++LastKeep& GetLastKeep() {
++  static base::NoDestructor<LastKeep> last;
++  return *last;
++}
++
++}  // namespace
++
++void KeepAsNewSavedTab(tabs::TabInterface* tab) {
++  content::WebContents* const contents = tab ? tab->GetContents() : nullptr;
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  if (!browser || !IsAwayFromSavedPage(contents)) {
++    return;
++  }
++  TabStripModel* const model = browser->GetTabStripModel();
++  SavedTabData* const data = SavedTabData::FromWebContents(contents);
++  const SavedTabData::Page page = data->page;
++
++  // The live page stays where it is and becomes the new saved tab; the
++  // original comes back right below it. Nothing has to reload.
++  const content::StoragePartitionConfig partition =
++      contents->GetPrimaryMainFrame()->GetStoragePartition()->GetConfig();
++  content::WebContents* const original = chrome::AddDeferredTab(
++      browser, page.url, page.title, model->GetIndexOfTab(tab) + 1,
++      /*pin=*/false, partition.is_default() ? nullptr : &partition);
++  if (!original) {
++    return;
++  }
++  SavedTabData::CreateForWebContents(original);
++  SavedTabData::FromWebContents(original)->page = page;
++  if (IsStuck(contents)) {
++    StuckTabData::CreateForWebContents(original);
++  }
++  tabs::TabInterface* const original_tab =
++      tabs::TabInterface::GetFromContents(original);
++  if (tab->GetGroup() && original_tab->GetGroup() != tab->GetGroup()) {
++    model->AddToExistingGroup({model->GetIndexOfTab(original_tab)},
++                              *tab->GetGroup());
++  }
++  PersistMarks(original->GetWeakPtr());
++  RedrawTab(original);
++
++  data->page = GetCurrentPageData(contents);
++  data->logo_requested = false;
++  PersistMarks(contents->GetWeakPtr());
++  RedrawTab(contents);
++
++  GetLastKeep() = {tab->GetHandle(), original_tab->GetHandle(), page};
++}
++
++void UndoKeepAsNewSavedTab() {
++  const LastKeep last = std::exchange(GetLastKeep(), LastKeep());
++  tabs::TabInterface* const kept = last.kept.Get();
++  tabs::TabInterface* const original = last.original.Get();
++  SavedTabData* const data =
++      kept ? SavedTabData::FromWebContents(kept->GetContents()) : nullptr;
++  BrowserWindowInterface* const browser =
++      kept ? kept->GetBrowserWindowInterface() : nullptr;
++  if (!data || !original || !browser ||
++      original->GetBrowserWindowInterface() != browser) {
++    return;
++  }
++  data->page = last.page;
++  PersistMarks(kept->GetContents()->GetWeakPtr());
++  TabStripModel* const model = browser->GetTabStripModel();
++  if (model->GetActiveTab() == original) {
++    model->ActivateTabAt(model->GetIndexOfTab(kept));
++  }
++  // Detached rather than closed, so that it isn't archived.
++  std::unique_ptr<content::WebContents> gone =
++      model->DetachWebContentsAtForInsertion(model->GetIndexOfTab(original));
++  RedrawTab(kept->GetContents());
++}
++
+ bool IsOffloadedTab(content::WebContents* contents) {
+   return contents &&
+          (contents->WasDiscarded() || IsRestoredTabPendingLoad(contents));
+@@ -291,6 +584,11 @@ std::map<std::string, std::string> GetSa
+   std::map<std::string, std::string> data;
+   if (IsSavedTab(contents)) {
+     data[kSavedTabKey] = "1";
++    const SavedTabData* const saved = SavedTabData::FromWebContents(contents);
++    if (saved->page.url.is_valid()) {
++      data[kSavedUrlKey] = saved->page.url.spec();
++      data[kSavedTitleKey] = base::UTF16ToUTF8(saved->page.title);
++    }
+   }
+   if (IsStuck(contents)) {
+     data[kStuckTabKey] = "1";
+@@ -420,6 +718,15 @@ void StashRestoredSavedState(
+   auto it = extra_data.find(kSavedTabKey);
+   if (it != extra_data.end() && it->second == "1") {
+     SavedTabData::CreateForWebContents(contents);
++    SavedTabData* const data = SavedTabData::FromWebContents(contents);
++    it = extra_data.find(kSavedUrlKey);
++    if (it != extra_data.end()) {
++      data->page.url = GURL(it->second);
++    }
++    it = extra_data.find(kSavedTitleKey);
++    if (it != extra_data.end()) {
++      data->page.title = base::UTF8ToUTF16(it->second);
++    }
+   }
+   it = extra_data.find(kStuckTabKey);
+   if (it != extra_data.end() && it->second == "1") {
+@@ -604,6 +911,9 @@ void SavedTabsController::OnTabStripMode
+     const TabStripModelChange::Replace* replace = change.GetReplace();
+     if (IsSavedTab(replace->old_contents)) {
+       SetFlag(replace->new_contents, true);
++      SavedTabData::FromWebContents(replace->new_contents)->page =
++          SavedTabData::FromWebContents(replace->old_contents)->page;
++      PersistMarks(replace->new_contents->GetWeakPtr());
+     }
+     if (IsStuck(replace->old_contents)) {
+       SetStuckFlag(replace->new_contents, true);
+@@ -611,6 +921,13 @@ void SavedTabsController::OnTabStripMode
+   }
+ }
+ 
++void SavedTabsController::OnTabChangedAt(tabs::TabInterface* tab,
++                                         TabChangeType change_type) {
++  if (tab) {
++    NoteSavedPage(tab->GetContents());
++  }
++}
++
+ void SavedTabsController::OnTabPinnedStateChanged(tabs::TabInterface* tab,
+                                                   int index) {
+   if (tab->IsPinned() && IsSavedTab(tab)) {
+@@ -702,6 +1019,10 @@ void SavedTabsController::Normalize() {
+     }
+     ++index;
+   }
++  for (int index = model->IndexOfFirstNonPinnedTab(); index < insert_at;
++       ++index) {
++    NoteSavedPage(model->GetTabAtIndex(index)->GetContents());
++  }
+   // Row-pinned tabs first in each section.
+   StickToTop(model, model->IndexOfFirstNonPinnedTab(), insert_at);
+   StickToTop(model, insert_at, model->count());
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "components/sessions/core/session_id.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "ui/gfx/image/image.h"
+ 
+ class BrowserWindowInterface;
+ class TabStripModel;
+@@ -44,10 +45,37 @@ extern SpaceChangedHook g_space_changed_
+ 
+ 
+ inline constexpr char kSavedTabKey[] = "brow.saved";
++// The page a saved tab was saved on, and its title.
++inline constexpr char kSavedUrlKey[] = "brow.saved.url";
++inline constexpr char kSavedTitleKey[] = "brow.saved.title";
+ 
+ bool IsSavedTab(const tabs::TabInterface* tab);
+ bool IsSavedTab(content::WebContents* contents);
+ 
++// Saved tabs remember the page they were saved on. Whether the tab has moved
++// away from it (the part after # doesn't count).
++bool IsAwayFromSavedPage(content::WebContents* contents);
++// Whether it is away on a website with another logo.
++bool IsOnOtherWebsite(content::WebContents* contents);
++// The saved page's logo; empty if it isn't known (yet).
++gfx::Image GetSavedPageLogo(content::WebContents* contents);
++
++// Runs `callback` whenever a tab is saved or unsaved, or its saved page or
++// that page's logo changes: the tab's own data stays the same then, so its row
++// isn't told otherwise.
++base::CallbackListSubscription AddSavedPageChangedCallback(
++    base::RepeatingCallback<void(content::WebContents*)> callback);
++
++// Back to the saved page, in the same tab (Back still works).
++void ReturnToSavedPage(tabs::TabInterface* tab);
++// The page the tab is on becomes a saved tab of its own; right below it the
++// original is back on its saved page, unloaded until it's clicked.
++void KeepAsNewSavedTab(tabs::TabInterface* tab);
++// Takes back the last KeepAsNewSavedTab(), if both tabs are still there.
++void UndoKeepAsNewSavedTab();
++// The page the tab is on becomes its saved page.
++void UseAsSavedPage(tabs::TabInterface* tab);
++
+ // Whether the tab's page is unloaded (offloaded or not loaded since restore).
+ bool IsOffloadedTab(content::WebContents* contents);
+ 
+@@ -116,6 +144,8 @@ class SavedTabsController : public TabSt
+   void OnTabStripModelChanged(TabStripModel* tab_strip_model,
+                               const TabStripModelChange& change,
+                               const TabStripSelectionChange& selection) override;
++  void OnTabChangedAt(tabs::TabInterface* tab,
++                      TabChangeType change_type) override;
+   void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override;
+   void OnSplitTabChanged(const SplitTabChange& change) override;
+   void TabGroupedStateChanged(TabStripModel* tab_strip_model,
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -599,6 +599,11 @@ void TabMenuModel::Build(tabs::TabHandle
+     AddItem(TabStripModel::CommandBrowToggleSaved,
+             brow::IsSavedTab(context_tab_ptr) ? u"Move to Session Tabs"
+                                               : u"Save Tab");
++    if (brow::IsAwayFromSavedPage(context_tab_ptr->GetContents())) {
++      AddItem(TabStripModel::CommandBrowReturnToSaved, u"Back to Saved Page");
++      AddItem(TabStripModel::CommandBrowUseAsSaved,
++              u"Use This Page as Saved Page");
++    }
+   }
+ 
+   AddSeparator(ui::NORMAL_SEPARATOR);
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -248,6 +248,8 @@ bool ShouldActivateWindowForContextMenuC
+     case TabStripModel::CommandUseCurrentUrlAsPinnedUrl:
+     case TabStripModel::CommandOpenInContainer:
+     case TabStripModel::CommandBrowToggleSaved:
++    case TabStripModel::CommandBrowReturnToSaved:
++    case TabStripModel::CommandBrowUseAsSaved:
+     case TabStripModel::CommandBrowFilm:
+     case TabStripModel::CommandBrowFilmSleep:
+       return true;
+@@ -3189,6 +3191,10 @@ bool TabStripModel::IsContextMenuCommand
+     case CommandBrowToggleSaved:
+       return !context_tab_ptr->IsPinned() && !context_tab_ptr->IsSplit();
+ 
++    case CommandBrowReturnToSaved:
++    case CommandBrowUseAsSaved:
++      return brow::IsAwayFromSavedPage(context_tab_ptr->GetContents());
++
+     case CommandBrowFilm:
+       return brow::CanAddTabToActiveSplit(*this, context_tab_ptr) ||
+              !brow::GetFilmTabs(*this, context_tab_ptr).empty();
+@@ -3476,6 +3482,16 @@ void TabStripModel::ExecuteContextMenuCo
+       break;
+     }
+ 
++    case CommandBrowReturnToSaved: {
++      brow::ReturnToSavedPage(context_tab_ptr);
++      break;
++    }
++
++    case CommandBrowUseAsSaved: {
++      brow::UseAsSavedPage(context_tab_ptr);
++      break;
++    }
++
+     case CommandBrowToggleSaved: {
+       const bool save = !brow::IsSavedTab(context_tab_ptr);
+       for (tabs::TabHandle tab : GetTabsForCommand(context_tab)) {
+--- a/chrome/browser/ui/toasts/api/toast_id.cc
++++ b/chrome/browser/ui/toasts/api/toast_id.cc
+@@ -73,6 +73,8 @@ std::string_view GetToastName(ToastId to
+       return "MultistepFilterSuggestionRecent";
+     case ToastId::kSkillSavedWithoutInvokeButton:
+       return "SkillSavedWithoutInvokeButton";
++    case ToastId::kBrowKeptAsSavedTab:
++      return "BrowKeptAsSavedTab";
+     case ToastId::kZenModeNewTabCreated:
+       return "ZenModeNewTabCreated";
+     case ToastId::kSendTabToSelfTabOpened:
+--- a/chrome/browser/ui/toasts/api/toast_id.h
++++ b/chrome/browser/ui/toasts/api/toast_id.h
+@@ -89,7 +89,8 @@ enum class ToastId {
+   kGlic = 66,
+   kIndigoWebAndAppActivityOff = 73,
+   kZenModeNewTabCreated = 301,
+-  kMaxValue = kZenModeNewTabCreated,
++  kBrowKeptAsSavedTab = 302,
++  kMaxValue = kBrowKeptAsSavedTab,
+ };
+ // LINT.ThenChange(/tools/metrics/histograms/metadata/toasts/enums.xml:ToastId)
+ 
+--- a/chrome/browser/ui/toasts/toast_service.cc
++++ b/chrome/browser/ui/toasts/toast_service.cc
+@@ -31,6 +31,7 @@
+ #include "chrome/browser/ui/side_panel/side_panel_entry_id.h"
+ #include "chrome/browser/ui/side_panel/side_panel_enums.h"
+ #include "chrome/browser/ui/side_panel/side_panel_ui.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/public/tab_features.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/collaboration_messaging_observer.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/collaboration_messaging_observer_factory.h"
+@@ -105,6 +106,19 @@ void ToastService::RegisterToasts() {
+                                   IDS_ZEN_MODE_NEW_TAB_CREATED_TOAST_BODY)
+           .Build());
+ 
++  // brow: a saved tab's page became a saved tab of its own. The text comes
++  // with the toast.
++  toast_registry_->RegisterToast(
++      ToastId::kBrowKeptAsSavedTab,
++      ToastSpecification::Builder(kKeepIcon)
++          .AddActionButton(IDS_AUTOFILL_AI_ENTITY_SUPPRESSION_UNDO_TOAST_ACTION_BUTTON,
++                           base::BindRepeating([](BrowserWindowInterface*) {
++                             brow::UndoKeepAsNewSavedTab();
++                           }))
++          .AddCloseButton()
++          .AddGlobalScoped()
++          .Build());
++
+   toast_registry_->RegisterToast(
+       ToastId::kImageCopied,
+       ToastSpecification::Builder(features::IsRoundedIconsEnabled()
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -6,7 +6,15 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
+ 
++#include "base/functional/bind.h"
++#include "base/location.h"
+ #include "base/no_destructor.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_flags.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/image/image_skia_operations.h"
+ 
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+@@ -16,6 +24,7 @@
+ #include <algorithm>
+ #include <optional>
+ #include <string>
++#include <utility>
+ 
+ #include "build/build_config.h"
+ #include "base/functional/callback_helpers.h"
+@@ -41,6 +50,8 @@
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
++#include "chrome/browser/ui/toasts/api/toast_id.h"
++#include "chrome/browser/ui/toasts/toast_controller.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+@@ -148,6 +159,77 @@ TabStripUserGestureDetails GetGestureDet
+   return gesture_detail;
+ }
+ 
++// brow: whether a logo is plain white (or black) and the text is the opposite,
++// like GitHub's white cat on a light sidebar.
++bool IsHardToSee(const SkBitmap& logo, SkColor text) {
++  double sum = 0;
++  int count = 0;
++  for (int y = 0; y < logo.height(); ++y) {
++    for (int x = 0; x < logo.width(); ++x) {
++      const SkColor color = logo.getColor(x, y);
++      if (SkColorGetA(color) < 0x80) {
++        continue;
++      }
++      const int max = std::max({SkColorGetR(color), SkColorGetG(color),
++                                SkColorGetB(color)});
++      const int min = std::min({SkColorGetR(color), SkColorGetG(color),
++                                SkColorGetB(color)});
++      const double value = max / 255.0;
++      // Coloured, or black and white: visible either way.
++      if (max - min > 24 || (value > 0.25 && value < 0.75)) {
++        return false;
++      }
++      sum += value;
++      ++count;
++    }
++  }
++  if (count == 0 || count > logo.width() * logo.height() * 9 / 10) {
++    return false;  // A filled square shows its own edges.
++  }
++  const double logo_value = sum / count;
++  const bool light_logo = logo_value > 0.9;
++  const bool dark_logo = logo_value < 0.15;
++  const bool light_text = color_utils::GetRelativeLuminance(text) > 0.5f;
++  return (light_logo && !light_text) || (dark_logo && light_text);
++}
++
++// brow: the "/" between a saved tab's logo and the page it has moved to.
++class BrowSlashView : public views::View {
++  METADATA_HEADER(BrowSlashView, views::View)
++
++ public:
++  BrowSlashView() {
++    SetCanProcessEventsWithinSubtree(false);
++    SetPreferredSize(gfx::Size(6, 14));
++    SetVisible(false);
++  }
++
++  void SetColor(SkColor color) {
++    if (color != color_) {
++      color_ = color;
++      SchedulePaint();
++    }
++  }
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    flags.setStrokeWidth(1.5f);
++    flags.setColor(color_);
++    canvas->DrawLine(gfx::PointF(1.0f, height() - 1.0f),
++                     gfx::PointF(width() - 1.0f, 1.0f), flags);
++  }
++
++ private:
++  SkColor color_ = SK_ColorGRAY;
++};
++
++BEGIN_METADATA(BrowSlashView)
++END_METADATA
++
+ std::unique_ptr<TabView::LayoutManager> CreateTabViewLayout(
+     TabStripOrientation orientation) {
+   if (orientation == TabStripOrientation::kVertical) {
+@@ -350,6 +432,8 @@ TabView::TabView(TabCollectionNode* coll
+       brow_pin_button_(AddChildView(std::make_unique<views::ImageButton>(
+           base::BindRepeating(&TabView::BrowPinPressed,
+                               base::Unretained(this))))),
++      brow_saved_logo_(AddChildView(std::make_unique<views::ImageView>())),
++      brow_slash_(AddChildView(std::make_unique<BrowSlashView>())),
+       hover_controller_(gfx::Animation::ShouldRenderRichAnimation()
+                             ? std::make_unique<GlowHoverController>(
+                                   this,
+@@ -387,6 +471,11 @@ TabView::TabView(TabCollectionNode* coll
+     }
+   }
+ 
++  brow_saved_logo_->SetVisible(false);
++  brow_saved_logo_->SetCanProcessEventsWithinSubtree(false);
++  brow_saved_logo_->SetPreferredSize(gfx::Size(16, 16));
++  brow_saved_logo_->SetImageSize(gfx::Size(16, 16));
++
+   title_->SetProperty(views::kElementIdentifierKey, kVerticalTabTitleElementId);
+   SetProperty(views::kElementIdentifierKey, kTabElementId);
+   // Layout manager must be set after child views are created because the
+@@ -439,6 +528,9 @@ TabView::TabView(TabCollectionNode* coll
+             &TabView::OnCollapseStateChanged, base::Unretained(this)));
+   }
+   close_button_observation_.Observe(close_button_);
++  brow_saved_page_subscription_ =
++      brow::AddSavedPageChangedCallback(base::BindRepeating(
++          &TabView::OnBrowSavedPageChanged, base::Unretained(this)));
+ }
+ 
+ TabView::~TabView() = default;
+@@ -717,6 +809,14 @@ bool TabView::OnMousePressed(const ui::M
+   CHECK(collection_node_);
+ 
+   auto* controller = collection_node_->GetController();
++  // brow: only a click on the tab that is already selected counts, and never
++  // the second half of a double click.
++  const bool brow_plain_click =
++      event.IsOnlyLeftMouseButton() && !event.IsShiftDown() &&
++      !IsSelectionModifierDown(event) && event.GetClickCount() == 1;
++  brow_press_side_ =
++      brow_plain_click ? GetBrowSideAt(event.location()) : BrowSide::kNone;
++  brow_press_point_ = event.location();
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
+   RecordMousePressedInTab();
+   UpdateHoverCard(nullptr, HoverCardUpdateType::kEvent);
+@@ -786,6 +886,35 @@ void TabView::OnMouseReleased(const ui::
+     return;
+   }
+   shift_pressed_on_mouse_down_ = false;
++
++  const BrowSide side = std::exchange(brow_press_side_, BrowSide::kNone);
++  if (side == BrowSide::kNone || !event.IsOnlyLeftMouseButton() ||
++      GetBrowSideAt(event.location()) != side ||
++      (event.location() - brow_press_point_).Length() > 5) {
++    return;
++  }
++  // Once the click is over: the list changes under this view.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](tabs::TabHandle handle, bool back) {
++            tabs::TabInterface* const tab = handle.Get();
++            if (!tab) {
++              return;
++            }
++            if (back) {
++              brow::ReturnToSavedPage(tab);
++              return;
++            }
++            brow::KeepAsNewSavedTab(tab);
++            if (ToastController* const toasts =
++                    ToastController::MaybeGetForTabInterface(tab)) {
++              ToastParams params(ToastId::kBrowKeptAsSavedTab);
++              params.body_string_override = u"Saved as a new tab";
++              toasts->MaybeShowToast(std::move(params));
++            }
++          },
++          GetTabInterface()->GetHandle(), side == BrowSide::kSavedPage));
+ }
+ 
+ void TabView::OnMouseMoved(const ui::MouseEvent& event) {
+@@ -801,6 +930,123 @@ void TabView::OnMouseMoved(const ui::Mou
+   // Linux enter/leave events are sometimes flaky, so we don't want to "miss"
+   // an enter event and fail to hover the tab.
+   UpdateHovered(true);
++  SetBrowHoverSide(GetBrowSideAt(event.location()));
++}
++
++std::u16string TabView::GetRenderedTooltipText(const gfx::Point& p) const {
++  switch (GetBrowSideAt(p)) {
++    case BrowSide::kSavedPage:
++      return u"Back to saved page";
++    case BrowSide::kThisPage:
++      return u"Save this page as a new tab";
++    case BrowSide::kNone:
++      return views::View::GetRenderedTooltipText(p);
++  }
++}
++
++void TabView::UpdateBrowAway() {
++  const tabs::TabInterface* const tab =
++      collection_node_ ? GetTabInterface() : nullptr;
++  content::WebContents* const contents =
++      tab ? const_cast<tabs::TabInterface*>(tab)->GetContents() : nullptr;
++  const bool away = orientation_ == TabStripOrientation::kVertical && tab &&
++                    !tab->IsPinned() && !tab->IsSplit() &&
++                    brow::IsAwayFromSavedPage(contents);
++  const bool other_website = away && brow::IsOnOtherWebsite(contents);
++  if (other_website) {
++    UpdateBrowSavedLogo();
++  }
++  if (away != brow_away_ || other_website != brow_other_website_) {
++    brow_away_ = away;
++    brow_other_website_ = other_website;
++    brow_press_side_ = BrowSide::kNone;
++    SetBrowHoverSide(BrowSide::kNone);
++    InvalidateLayout();
++    SchedulePaint();
++  }
++}
++
++void TabView::UpdateBrowSavedLogo() {
++  const tabs::TabInterface* const tab =
++      collection_node_ ? GetTabInterface() : nullptr;
++  if (!tab) {
++    return;
++  }
++  const gfx::Image logo = brow::GetSavedPageLogo(
++      const_cast<tabs::TabInterface*>(tab)->GetContents());
++  if (logo.IsEmpty()) {
++    brow_saved_logo_->SetImage(ui::ImageModel::FromVectorIcon(
++        kGlobeIcon, SkColorSetA(brow_pin_color_, 0xB0), 16));
++    return;
++  }
++  brow_saved_logo_->SetImage(ui::ImageModel::FromImageSkia(
++      IsHardToSee(logo.AsBitmap(), brow_pin_color_)
++          ? gfx::ImageSkiaOperations::CreateColorMask(logo.AsImageSkia(),
++                                                      brow_pin_color_)
++          : logo.AsImageSkia()));
++}
++
++void TabView::OnBrowSavedPageChanged(content::WebContents* contents) {
++  tabs::TabInterface* const tab =
++      const_cast<tabs::TabInterface*>(GetTabInterface());
++  if (!tab || tab->GetContents() != contents) {
++    return;
++  }
++  UpdateBrowAway();
++  close_button_->SetBrowMinus(!tab->IsPinned() && brow::IsSavedTab(tab) &&
++                              !brow::IsOffloadedTab(contents));
++}
++
++void TabView::SetBrowHoverSide(BrowSide side) {
++  if (side == brow_hover_side_) {
++    return;
++  }
++  brow_hover_side_ = side;
++  if (side != BrowSide::kNone) {
++    // The tooltip says what a click does; the big card would cover it.
++    UpdateHoverCard(nullptr, HoverCardUpdateType::kHover);
++  }
++  SchedulePaint();
++}
++
++gfx::Rect TabView::GetBrowSideBounds(BrowSide side) const {
++  constexpr int kSideInset = 4;
++  const views::View* const saved =
++      brow_other_website_ ? static_cast<const views::View*>(brow_saved_logo_)
++                          : static_cast<const views::View*>(icon_);
++  const views::View* const page =
++      brow_other_website_ ? static_cast<const views::View*>(icon_)
++                          : static_cast<const views::View*>(title_);
++  gfx::Rect bounds;
++  if (side == BrowSide::kSavedPage && saved->GetVisible()) {
++    bounds = gfx::Rect(saved->bounds().CenterPoint(), gfx::Size());
++    bounds.Outset(8 + kSideInset);
++  } else if (side == BrowSide::kThisPage && title_->GetVisible()) {
++    const int left = (page == icon_ ? icon_->bounds().CenterPoint().x() - 8
++                                    : title_->x()) -
++                     kSideInset;
++    // As wide as the text, so there is room left to just grab the tab.
++    const int right =
++        std::min(title_->bounds().right(),
++                 title_->x() + title_->GetPreferredSize().width()) +
++        kSideInset;
++    bounds = gfx::Rect(left, height() / 2 - 8 - kSideInset, right - left,
++                       2 * (8 + kSideInset));
++  }
++  return bounds;
++}
++
++TabView::BrowSide TabView::GetBrowSideAt(const gfx::Point& point) const {
++  if (!brow_away_ || !active_ || collapsed_ || !collection_node_ ||
++      IsDragging()) {
++    return BrowSide::kNone;
++  }
++  for (BrowSide side : {BrowSide::kSavedPage, BrowSide::kThisPage}) {
++    if (GetBrowSideBounds(side).Contains(point)) {
++      return side;
++    }
++  }
++  return BrowSide::kNone;
+ }
+ 
+ void TabView::OnMouseEntered(const ui::MouseEvent& event) {
+@@ -828,6 +1074,7 @@ void TabView::OnMouseExited(const ui::Mo
+     return;
+   }
+ 
++  SetBrowHoverSide(BrowSide::kNone);
+   UpdateHovered(false);
+ }
+ 
+@@ -948,6 +1195,15 @@ void TabView::OnPaint(gfx::Canvas* canva
+   tab_styling()->PaintTab(canvas);
+   container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ 
++  // brow: the side of the slash that a click would act on.
++  if (brow_hover_side_ != BrowSide::kNone && brow_away_ && active_) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(brow_pin_color_, 0x1C));
++    canvas->DrawRoundRect(gfx::RectF(GetBrowSideBounds(brow_hover_side_)), 6,
++                          flags);
++  }
++
+   views::View::OnPaint(canvas);
+ }
+ 
+@@ -1193,6 +1449,7 @@ void TabView::ResetCollectionNode() {
+   // Clear all observers and subscriptions immediately to prevent any callback
+   // execution during the rest of this cleanup.
+   tab_data_changed_subscription_ = base::CallbackListSubscription();
++  brow_saved_page_subscription_ = base::CallbackListSubscription();
+   tab_state_changed_subscription_ = base::CallbackListSubscription();
+   collapsed_state_changed_subscription_ = base::CallbackListSubscription();
+   node_destroyed_subscription_ = base::CallbackListSubscription();
+@@ -1372,6 +1629,7 @@ void TabView::UpdateTabData(const tabs::
+   SetHoverCardDataFrom(tab_data_, container_accent_->container_name());
+ 
+   UpdateBrowPinButton();
++  UpdateBrowAway();
+   // brow: a loaded saved tab offloads on close (−); offloaded ones close (×).
+   close_button_->SetBrowMinus(!tab->IsPinned() && brow::IsSavedTab(tab) &&
+                               !brow::IsOffloadedTab(tab->GetContents()));
+@@ -1434,6 +1692,11 @@ void TabView::UpdateColors() {
+   title_->SetEnabledColor(colors.foreground_color);
+   close_button_->SetColors(colors);
+   brow_pin_color_ = colors.foreground_color;
++  static_cast<BrowSlashView*>(brow_slash_.get())
++      ->SetColor(SkColorSetA(colors.foreground_color, 0x80));
++  if (brow_other_website_) {
++    UpdateBrowSavedLogo();
++  }
+   UpdateBrowPinButton();
+   alert_indicator_->OnParentTabButtonColorChanged();
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -31,6 +31,7 @@
+ #include "ui/views/masked_targeter_delegate.h"
+ #include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/image_view.h"
+ #include "ui/views/view.h"
+ #include "ui/views/view_observer.h"
+ 
+@@ -142,6 +143,7 @@ class TabView : public views::View,
+   bool OnKeyPressed(const ui::KeyEvent& event) override;
+   bool OnKeyReleased(const ui::KeyEvent& event) override;
+   bool OnMousePressed(const ui::MouseEvent& event) override;
++  std::u16string GetRenderedTooltipText(const gfx::Point& p) const override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
+   void OnMouseMoved(const ui::MouseEvent& event) override;
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+@@ -241,6 +243,26 @@ class TabView : public views::View,
+   SkColor brow_pin_color_ = SK_ColorBLACK;
+   void BrowPinPressed();
+   void UpdateBrowPinButton();
++  // brow: a saved tab that has left its saved page shows "logo / title". The
++  // logo leads back to the saved page; the other side makes the page it is on
++  // a saved tab of its own. Both only once the tab is selected.
++  enum class BrowSide { kNone, kSavedPage, kThisPage };
++  // Only shown on another website: then icon_ is that website's logo.
++  const raw_ptr<views::ImageView> brow_saved_logo_;
++  const raw_ptr<views::View> brow_slash_;
++  bool brow_away_ = false;
++  bool brow_other_website_ = false;
++  BrowSide brow_hover_side_ = BrowSide::kNone;
++  BrowSide brow_press_side_ = BrowSide::kNone;
++  gfx::Point brow_press_point_;
++  void UpdateBrowAway();
++  void UpdateBrowSavedLogo();
++  void OnBrowSavedPageChanged(content::WebContents* contents);
++  base::CallbackListSubscription brow_saved_page_subscription_;
++  void SetBrowHoverSide(BrowSide side);
++  gfx::Rect GetBrowSideBounds(BrowSide side) const;
++  // The clickable side at `point`: none unless the tab is the selected one.
++  BrowSide GetBrowSideAt(const gfx::Point& point) const;
+   raw_ptr<glic::TabUnderlineView> glic_tab_underline_view_ = nullptr;
+ 
+   base::CallbackListSubscription node_destroyed_subscription_;
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -62,6 +62,41 @@ void TabViewVerticalLayout::OnInstalled(
+                      /*expand=*/true)};
+ }
+ 
++std::vector<TabViewVerticalLayout::TabChildConfig>
++TabViewVerticalLayout::GetBrowChildrenConfigs() const {
++  // Spaces around the slash.
++  constexpr int kSlashGap = 7;
++  constexpr int kSlashWidth = 6;
++  const bool away =
++      TabView().brow_away_ && !TabView().pinned_ && !TabView().collapsed_;
++  const bool two_logos = away && TabView().brow_other_website_;
++  std::vector<TabChildConfig> configs;
++  for (const TabChildConfig& config : tab_children_configs_) {
++    if (config.view != TabView().icon_) {
++      configs.push_back(config);
++      continue;
++    }
++    const TabChildConfig slash(TabView().brow_slash_, kSlashWidth, kSlashGap,
++                               /*align_leading=*/true, /*expand=*/false);
++    const TabChildConfig saved(TabView().brow_saved_logo_, kIconDesignWidth,
++                               kSlashGap, /*align_leading=*/true,
++                               /*expand=*/false);
++    if (two_logos) {
++      configs.push_back(saved);
++      configs.push_back(slash);
++      configs.push_back(config);
++    } else {
++      configs.push_back(config);
++      if (away) {
++        configs.back().padding = kSlashGap;
++      }
++      configs.push_back(slash);
++      configs.push_back(saved);
++    }
++  }
++  return configs;
++}
++
+ views::ProposedLayout TabViewVerticalLayout::CalculateProposedLayout(
+     const views::SizeBounds& size_bounds) const {
+   const int width =
+@@ -87,7 +122,7 @@ views::ProposedLayout TabViewVerticalLay
+                            !TabView().IsInExpandOnHover(width);
+ 
+   int placed_children = 0;
+-  for (const auto& child : tab_children_configs_) {
++  for (const auto& child : GetBrowChildrenConfigs()) {
+     const bool can_render_child =
+         is_centered
+             ? (placed_children == 0)
+@@ -192,6 +227,15 @@ bool TabViewVerticalLayout::IsChildVisib
+            !IsChildVisible(TabView().alert_indicator_, width);
+   }
+ 
++  if (child_view == TabView().brow_slash_) {
++    return TabView().brow_away_ && !TabView().pinned_ && !TabView().collapsed_;
++  }
++
++  if (child_view == TabView().brow_saved_logo_) {
++    return TabView().brow_other_website_ && !TabView().pinned_ &&
++           !TabView().collapsed_;
++  }
++
+   if (child_view == TabView().brow_pin_button_) {
+ #if BUILDFLAG(IS_MAC)
+     // brow: only while the pointer is over the tab.
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h
+@@ -46,6 +46,10 @@ class TabViewVerticalLayout : public Tab
+   // Calculates the visibility of child view based on various states.
+   bool IsChildVisible(const views::View* child, const int width) const;
+ 
++  // brow: the same, with "/" next to the logo while a saved tab is away from
++  // its saved page.
++  std::vector<TabChildConfig> GetBrowChildrenConfigs() const;
++
+   // Ordered vector of children to be rendered in the tab.
+   std::vector<TabChildConfig> tab_children_configs_;
+ };
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -49,6 +49,8 @@ enum TabContextMenuCommand {
+   CommandUseCurrentUrlAsPinnedUrl,
+   CommandOpenInContainer,
+   CommandBrowToggleSaved,
++  CommandBrowReturnToSaved,
++  CommandBrowUseAsSaved,
+   CommandBrowFilm,
+   CommandBrowFilmSleep,
+ };
