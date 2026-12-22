@@ -1,0 +1,2794 @@
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -333,13 +333,8 @@ void AddTabToActiveSplit(TabStripModel*
+   if (members.empty()) {
+     return;
+   }
+-  // Film tabs are session tabs, not pinned in their row.
+-  if (IsStuckTab(tab)) {
+-    SetStuckTab(tab, false);
+-  }
+-  if (IsSavedTab(tab)) {
+-    SetSavedTab(tab, false);
+-  }
++  // Saved and pinned (or not) like the split it joins.
++  MatchSavedState(tab, members.front());
+   const int last = model->GetIndexOfTab(members.back());
+   const int from = model->GetIndexOfTab(tab);
+   const int to = from < last ? last : last + 1;
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -134,21 +134,6 @@ void SetStuckFlag(content::WebContents*
+   }
+ }
+ 
+-// Moves the stuck plain tabs in [begin, end) to the top of that range.
+-void StickToTop(TabStripModel* model, int begin, int end) {
+-  int insert_at = begin;
+-  for (int index = begin; index < end; ++index) {
+-    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
+-    if (IsStuck(tab->GetContents()) && !tab->GetGroup() && !tab->IsSplit()) {
+-      if (index != insert_at) {
+-        model->MoveWebContentsAt(index, insert_at,
+-                                 /*select_after_move=*/false);
+-      }
+-      ++insert_at;
+-    }
+-  }
+-}
+-
+ void PersistSaved(content::WebContents* contents, bool saved) {
+   SessionService* const session_service = SessionServiceFactory::GetForProfile(
+       Profile::FromBrowserContext(contents->GetBrowserContext()));
+@@ -360,8 +345,129 @@ void DiscardNow(tabs::TabHandle handle)
+   }
+ }
+ 
++// Moves `unit` (see GetSplitUnit) so that it starts at `to`, counted as if it
++// had already left its old place. `to` must not be inside another block.
++void MoveUnit(TabStripModel* model,
++              const std::vector<tabs::TabInterface*>& unit,
++              int to) {
++  const int from = model->GetIndexOfTab(unit.front());
++  if (from == to) {
++    return;
++  }
++  if (unit.front()->IsSplit()) {
++    model->MoveSplitTo(*unit.front()->GetSplit(), to, /*pinned=*/false,
++                       /*group_id=*/std::nullopt);
++    return;
++  }
++  const int size = static_cast<int>(unit.size());
++  for (int i = 0; i < size; ++i) {
++    model->MoveWebContentsAt(from < to ? from : from + i,
++                             from < to ? to + size - 1 : to + i,
++                             /*select_after_move=*/false);
++  }
++}
++
++void MarkUnit(TabStripModel* model,
++              const std::vector<tabs::TabInterface*>& unit,
++              bool saved,
++              bool stuck) {
++  for (tabs::TabInterface* tab : unit) {
++    SetFlag(tab->GetContents(), saved);
++    SetStuckFlag(tab->GetContents(), stuck);
++  }
++  for (tabs::TabInterface* tab : unit) {
++    model->NotifyTabChanged(tab, TabChangeType::kAll);
++  }
++}
++
++// Moves the blocks (single tabs, splits, groups) in [begin, end) that `first`
++// picks to the front of that range; everything keeps its order. Returns where
++// the picked ones end.
++template <typename Predicate>
++int MoveToFront(TabStripModel* model, int begin, int end, Predicate first) {
++  int insert_at = begin;
++  for (int index = begin; index < end;) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
++    if (const std::optional<tab_groups::TabGroupId> group = tab->GetGroup()) {
++      const int size = static_cast<int>(
++          model->group_model()->GetTabGroup(*group)->ListTabs().length());
++      if (first(std::vector<tabs::TabInterface*>{tab})) {
++        if (index != insert_at) {
++          model->MoveGroupTo(*group, insert_at);
++        }
++        insert_at += size;
++      }
++      index += size;
++      continue;
++    }
++    const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
++    const int size = static_cast<int>(unit.size());
++    if (first(unit)) {
++      MoveUnit(model, unit, insert_at);
++      insert_at += size;
++    }
++    index += size;
++  }
++  return insert_at;
++}
++
++// Puts every tab in its section: saved tabs on top, and in each section the
++// tabs pinned in their row first. The tabs of a split end up alike.
++void Arrange(TabStripModel* model) {
++  const int first_unpinned = model->IndexOfFirstNonPinnedTab();
++  for (int index = first_unpinned; index < model->count();) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
++    if (tab->GetGroup()) {
++      // Every tab of a group is saved.
++      SetFlag(tab->GetContents(), true);
++      ++index;
++      continue;
++    }
++    const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
++    const auto saved = [](tabs::TabInterface* t) { return IsSavedTab(t); };
++    const auto stuck = [](tabs::TabInterface* t) { return IsStuckTab(t); };
++    if (std::ranges::any_of(unit, saved) &&
++        !std::ranges::all_of(unit, saved)) {
++      for (tabs::TabInterface* t : unit) {
++        SetFlag(t->GetContents(), true);
++      }
++    }
++    if (std::ranges::any_of(unit, stuck) &&
++        !std::ranges::all_of(unit, stuck)) {
++      for (tabs::TabInterface* t : unit) {
++        SetStuckFlag(t->GetContents(), true);
++      }
++    }
++    index += static_cast<int>(unit.size());
++  }
++  const int saved_end = MoveToFront(
++      model, first_unpinned, model->count(),
++      [](const std::vector<tabs::TabInterface*>& unit) {
++        return unit.front()->GetGroup() || IsSavedTab(unit.front());
++      });
++  const auto stuck = [](const std::vector<tabs::TabInterface*>& unit) {
++    return !unit.front()->GetGroup() && IsStuckTab(unit.front());
++  };
++  MoveToFront(model, first_unpinned, saved_end, stuck);
++  MoveToFront(model, saved_end, model->count(), stuck);
++}
++
+ }  // namespace
+ 
++std::vector<tabs::TabInterface*> GetSplitUnit(const TabStripModel& model,
++                                              tabs::TabInterface* tab) {
++  if (tab->IsSplit()) {
++    if (split_tabs::SplitTabData* data = model.GetSplitData(*tab->GetSplit())) {
++      return data->ListTabs();
++    }
++  }
++  std::vector<tabs::TabInterface*> film = GetFilmTabs(model, tab);
++  if (!film.empty()) {
++    return film;
++  }
++  return {tab};
++}
++
+ bool IsSavedTab(content::WebContents* contents) {
+   return contents && SavedTabData::FromWebContents(contents);
+ }
+@@ -457,15 +563,16 @@ void KeepAsNewSavedTab(tabs::TabInterfac
+   // original comes back right below it. Nothing has to reload.
+   const content::StoragePartitionConfig partition =
+       contents->GetPrimaryMainFrame()->GetStoragePartition()->GetConfig();
++  const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
+   content::WebContents* const original = chrome::AddDeferredTab(
+-      browser, page.url, page.title, model->GetIndexOfTab(tab) + 1,
++      browser, page.url, page.title, model->GetIndexOfTab(unit.back()) + 1,
+       /*pin=*/false, partition.is_default() ? nullptr : &partition);
+   if (!original) {
+     return;
+   }
+   SavedTabData::CreateForWebContents(original);
+   SavedTabData::FromWebContents(original)->page = page;
+-  if (IsStuck(contents)) {
++  if (IsStuck(contents) && unit.size() == 1) {
+     StuckTabData::CreateForWebContents(original);
+   }
+   tabs::TabInterface* const original_tab =
+@@ -526,7 +633,7 @@ int GetSavedTabCount(const TabStripModel
+ }
+ 
+ void SetSavedTab(tabs::TabInterface* tab, bool saved) {
+-  if (!tab || (saved && (tab->IsPinned() || tab->IsSplit()))) {
++  if (!tab || (saved && tab->IsPinned())) {
+     return;
+   }
+   BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
+@@ -534,29 +641,22 @@ void SetSavedTab(tabs::TabInterface* tab
+   if (!model || saved == IsSavedTab(tab)) {
+     return;
+   }
++  const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
+   // Out of the block: leaves its group (groups are for saved tabs only).
+-  const int index = model->GetIndexOfTab(tab);
+   if (!saved && tab->GetGroup()) {
+-    model->RemoveFromGroup({index});
+-  }
+-  SetFlag(tab->GetContents(), saved);
+-  SetStuckFlag(tab->GetContents(), false);
+-  // Redraw its close button (− for saved tabs).
+-  model->NotifyTabChanged(tab, TabChangeType::kAll);
+-  // The tab goes to the end of the saved block (saved) or right below it.
+-  const int first_unpinned = model->IndexOfFirstNonPinnedTab();
+-  int target = first_unpinned + GetSavedTabCount(*model);
+-  if (saved) {
+-    target -= 1;
+-  }
+-  const int from = model->GetIndexOfTab(tab);
+-  if (from != target && !tab->GetGroup()) {
+-    model->MoveWebContentsAt(from, target, /*select_after_move=*/false);
++    std::vector<int> indices;
++    for (tabs::TabInterface* t : unit) {
++      indices.push_back(model->GetIndexOfTab(t));
++    }
++    model->RemoveFromGroup(indices);
+   }
++  // (Also redraws the close button: − for saved tabs.)
++  MarkUnit(model, unit, saved, /*stuck=*/false);
++  Arrange(model);
+ }
+ 
+-void SetSavedTabAfterDrop(tabs::TabInterface* tab, bool saved) {
+-  if (!tab || tab->IsPinned() || tab->IsSplit() || tab->GetGroup()) {
++void SetSavedTabAfterDrop(tabs::TabInterface* tab, DropZone zone) {
++  if (!tab || tab->IsPinned() || tab->GetGroup()) {
+     return;
+   }
+   BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
+@@ -564,19 +664,32 @@ void SetSavedTabAfterDrop(tabs::TabInter
+   if (!model) {
+     return;
+   }
+-  if (saved != IsSavedTab(tab)) {
+-    SetFlag(tab->GetContents(), saved);
+-    SetStuckFlag(tab->GetContents(), false);
+-    model->NotifyTabChanged(tab, TabChangeType::kAll);
++  const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
++  const bool saved = zone == DropZone::kSaved;
++  bool stuck = zone == DropZone::kPinned;
++  if (saved && IsSavedTab(tab) && IsStuckTab(tab)) {
++    // Still pinned unless it was dropped below a saved tab that isn't.
++    const int above = model->GetIndexOfTab(unit.front()) - 1;
++    stuck = above < model->IndexOfFirstNonPinnedTab() ||
++            IsStuckTab(model->GetTabAtIndex(above));
+   }
+-  const int first_unpinned = model->IndexOfFirstNonPinnedTab();
+-  const int block_end = first_unpinned + GetSavedTabCount(*model);
+-  const int from = model->GetIndexOfTab(tab);
+-  if (saved && from >= block_end) {
+-    model->MoveWebContentsAt(from, block_end - 1, /*select_after_move=*/false);
+-  } else if (!saved && from < block_end) {
+-    model->MoveWebContentsAt(from, block_end, /*select_after_move=*/false);
++  if (saved != IsSavedTab(tab) || stuck != IsStuckTab(tab)) {
++    MarkUnit(model, unit, saved, stuck);
++  }
++  Arrange(model);
++}
++
++void MatchSavedState(tabs::TabInterface* tab, tabs::TabInterface* other) {
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  if (!browser || !other || tab->IsPinned()) {
++    return;
++  }
++  TabStripModel* const model = browser->GetTabStripModel();
++  if (tab->GetGroup() && tab->GetGroup() != other->GetGroup()) {
++    model->RemoveFromGroup({model->GetIndexOfTab(tab)});
+   }
++  MarkUnit(model, {tab}, IsSavedTab(other), IsStuckTab(other));
+ }
+ 
+ std::map<std::string, std::string> GetSavedTabExtraData(
+@@ -605,7 +718,7 @@ bool IsStuckTab(const tabs::TabInterface
+ }
+ 
+ void SetStuckTab(tabs::TabInterface* tab, bool stuck) {
+-  if (!tab || tab->IsPinned() || tab->IsSplit() || tab->GetGroup()) {
++  if (!tab || tab->IsPinned() || tab->GetGroup()) {
+     return;
+   }
+   BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
+@@ -613,32 +726,35 @@ void SetStuckTab(tabs::TabInterface* tab
+   if (!model || stuck == IsStuckTab(tab)) {
+     return;
+   }
++  // A split is pinned and unpinned as a whole; its first tab remembers.
++  const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, tab);
++  tabs::TabInterface* const lead = unit.front();
++  const int size = static_cast<int>(unit.size());
+   // Saved tabs: unpinning puts the tab back where it was (read before the
+   // flag, which holds the memory, goes away).
+   base::WeakPtr<tabs::TabInterface> remembered_next;
+   int remembered_spot = -1;
+   if (!stuck) {
+     if (const StuckTabData* data =
+-            StuckTabData::FromWebContents(tab->GetContents())) {
++            StuckTabData::FromWebContents(lead->GetContents())) {
+       remembered_next = data->next;
+       remembered_spot = data->spot;
+     }
+   }
+-  SetStuckFlag(tab->GetContents(), stuck);
+-  model->NotifyTabChanged(tab, TabChangeType::kAll);
++  const bool saved = IsSavedTab(tab);
++  MarkUnit(model, unit, saved, stuck);
+   // Its section: the saved tabs or the session tabs.
+   const int first_unpinned = model->IndexOfFirstNonPinnedTab();
+   const int saved_end = first_unpinned + GetSavedTabCount(*model);
+-  const bool saved = IsSavedTab(tab);
+   const int begin = saved ? first_unpinned : saved_end;
+   const int end = saved ? saved_end : model->count();
+-  const int from = model->GetIndexOfTab(tab);
++  const int from = model->GetIndexOfTab(lead);
+   if (stuck) {
+     if (saved) {
+       // Remember the place: the tab below it, and its place among the
+       // unpinned saved tabs.
+       StuckTabData* const data =
+-          StuckTabData::FromWebContents(tab->GetContents());
++          StuckTabData::FromWebContents(lead->GetContents());
+       int spot = 0;
+       for (int index = begin; index < from; ++index) {
+         if (!IsStuckTab(model->GetTabAtIndex(index))) {
+@@ -646,15 +762,13 @@ void SetStuckTab(tabs::TabInterface* tab
+         }
+       }
+       data->spot = spot;
+-      if (from + 1 < end) {
+-        data->next = model->GetTabAtIndex(from + 1)->GetWeakPtr();
++      if (from + size < end) {
++        data->next = model->GetTabAtIndex(from + size)->GetWeakPtr();
+       }
+-      PersistMarks(tab->GetContents()->GetWeakPtr());
++      PersistMarks(lead->GetContents()->GetWeakPtr());
+     }
+     // Newest pin on top.
+-    if (from != begin) {
+-      model->MoveWebContentsAt(from, begin, /*select_after_move=*/false);
+-    }
++    MoveUnit(model, unit, begin);
+     return;
+   }
+   if (saved && (remembered_next || remembered_spot >= 0)) {
+@@ -663,7 +777,7 @@ void SetStuckTab(tabs::TabInterface* tab
+     std::vector<tabs::TabInterface*> others;
+     for (int index = begin; index < end; ++index) {
+       tabs::TabInterface* other = model->GetTabAtIndex(index);
+-      if (other != tab && !IsStuckTab(other)) {
++      if (!std::ranges::contains(unit, other) && !IsStuckTab(other)) {
+         others.push_back(other);
+       }
+     }
+@@ -679,37 +793,27 @@ void SetStuckTab(tabs::TabInterface* tab
+     }
+     // Never between the tabs of a group or a split: go past them.
+     auto inside_block = [&](tabs::TabInterface* t) {
++      if (GetSplitUnit(*model, t).front() != t) {
++        return true;
++      }
+       const int i = model->GetIndexOfTab(t);
+       tabs::TabInterface* prev = i > 0 ? model->GetTabAtIndex(i - 1) : nullptr;
+-      return prev && prev != tab &&
+-             ((t->GetGroup() && prev->GetGroup() == t->GetGroup()) ||
+-              (t->GetSplit() && prev->GetSplit() == t->GetSplit()));
++      return prev && t->GetGroup() && prev->GetGroup() == t->GetGroup();
+     };
+     while (anchor && inside_block(anchor)) {
+       auto it = std::ranges::find(others, anchor);
+       anchor = (it + 1 != others.end()) ? *(it + 1) : nullptr;
+     }
+-    int target = end - 1;  // No tab after it: back at the bottom.
++    int target = end - size;  // No tab after it: back at the bottom.
+     if (anchor) {
+       const int at = model->GetIndexOfTab(anchor);
+-      target = at > from ? at - 1 : at;
+-    }
+-    if (from != target) {
+-      model->MoveWebContentsAt(from, target, /*select_after_move=*/false);
++      target = at > from ? at - size : at;
+     }
++    MoveUnit(model, unit, target);
+     return;
+   }
+   // Unpinned: just below the section's other pinned tabs.
+-  int target = begin;
+-  for (int index = begin; index < end; ++index) {
+-    tabs::TabInterface* other = model->GetTabAtIndex(index);
+-    if (other != tab && IsStuckTab(other)) {
+-      ++target;
+-    }
+-  }
+-  if (from != target) {
+-    model->MoveWebContentsAt(from, target, /*select_after_move=*/false);
+-  }
++  Arrange(model);
+ }
+ 
+ void StashRestoredSavedState(
+@@ -778,9 +882,21 @@ std::vector<tabs::TabHandle> HandleUserC
+   if (to_offload.empty()) {
+     return tab_handles;
+   }
+-  // If the active tab is offloaded, show one that stays loaded (not one of
+-  // those closing).
+   TabStripModel* const model = browser->GetTabStripModel();
++  // In the strip you're looking at, the page goes to sleep in its place.
++  if (tabs::TabInterface* const active = model->GetActiveTab()) {
++    const std::vector<tabs::TabInterface*> film = GetFilmTabs(*model, active);
++    std::erase_if(to_offload, [&](tabs::TabInterface* tab) {
++      if (!std::ranges::contains(film, tab)) {
++        return false;
++      }
++      HibernateFilmTab(model, tab);
++      return IsFilmTabAsleep(tab->GetContents());
++    });
++  }
++  // If the active tab is offloaded, show one that stays loaded (not one of
++  // those closing). Same for a page next to it in its split: a page that is
++  // on screen can't be unloaded.
+   std::set<tabs::TabInterface*> leaving(to_offload.begin(), to_offload.end());
+   for (tabs::TabHandle handle : tab_handles) {
+     if (handle.Get()) {
+@@ -788,7 +904,10 @@ std::vector<tabs::TabHandle> HandleUserC
+     }
+   }
+   if (tabs::TabInterface* active = model->GetActiveTab();
+-      active && leaving.contains(active)) {
++      active && std::ranges::any_of(leaving, [&](tabs::TabInterface* tab) {
++        return tab == active ||
++               (active->IsSplit() && tab->GetSplit() == active->GetSplit());
++      })) {
+     if (tabs::TabInterface* replacement = FindReplacement(model, leaving)) {
+       model->ActivateTab(replacement);
+     } else {
+@@ -944,8 +1063,18 @@ void SavedTabsController::OnSplitTabChan
+   }
+   TabStripModel* const model = browser_->GetTabStripModel();
+   if (split_tabs::SplitTabData* data = model->GetSplitData(change.split_id)) {
+-    for (tabs::TabInterface* tab : data->ListTabs()) {
+-      SetFlag(tab->GetContents(), false);
++    // One saved (or pinned) tab in it: the whole split is.
++    const std::vector<tabs::TabInterface*> tabs = data->ListTabs();
++    if (tabs.empty() || tabs.front()->IsPinned()) {
++      return;
++    }
++    const bool saved = std::ranges::any_of(
++        tabs, [](tabs::TabInterface* tab) { return IsSavedTab(tab); });
++    const bool stuck = std::ranges::any_of(
++        tabs, [](tabs::TabInterface* tab) { return IsStuckTab(tab); });
++    for (tabs::TabInterface* tab : tabs) {
++      SetFlag(tab->GetContents(), saved);
++      SetStuckFlag(tab->GetContents(), stuck);
+     }
+   }
+   PostNormalize();
+@@ -958,7 +1087,7 @@ void SavedTabsController::TabGroupedStat
+     tabs::TabInterface* tab,
+     int index) {
+   // Tab groups only live among saved tabs.
+-  if (new_group && !tab->IsPinned() && !tab->IsSplit()) {
++  if (new_group && !tab->IsPinned()) {
+     SetFlag(tab->GetContents(), true);
+     PostNormalize();
+   }
+@@ -989,43 +1118,12 @@ void SavedTabsController::Normalize() {
+     return;
+   }
+   normalizing_ = true;
+-  // Saved tabs (and whole groups that hold one) move up, in order, to the
+-  // top of the unpinned tabs; nothing else moves.
+-  int insert_at = model->IndexOfFirstNonPinnedTab();
+-  for (int index = insert_at; index < model->count();) {
+-    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
+-    if (const std::optional<tab_groups::TabGroupId> group = tab->GetGroup()) {
+-      const gfx::Range range =
+-          model->group_model()->GetTabGroup(*group)->ListTabs();
+-      // Every tab of a group is saved.
+-      for (size_t i = range.start(); i < range.end(); ++i) {
+-        SetFlag(model->GetTabAtIndex(i)->GetContents(), true);
+-      }
+-      if (static_cast<int>(range.start()) != insert_at) {
+-        model->MoveGroupTo(*group, insert_at);
+-      }
+-      insert_at += range.length();
+-      index = insert_at;
+-      continue;
+-    }
+-    if (IsSavedTab(tab) && !tab->IsSplit()) {
+-      if (index != insert_at) {
+-        model->MoveWebContentsAt(index, insert_at,
+-                                 /*select_after_move=*/false);
+-      }
+-      ++insert_at;
+-    } else if (IsSavedTab(tab)) {
+-      SetFlag(tab->GetContents(), false);
+-    }
+-    ++index;
+-  }
+-  for (int index = model->IndexOfFirstNonPinnedTab(); index < insert_at;
++  Arrange(model);
++  for (int index = model->IndexOfFirstNonPinnedTab();
++       index < model->count() && IsSavedTab(model->GetTabAtIndex(index));
+        ++index) {
+     NoteSavedPage(model->GetTabAtIndex(index)->GetContents());
+   }
+-  // Row-pinned tabs first in each section.
+-  StickToTop(model, model->IndexOfFirstNonPinnedTab(), insert_at);
+-  StickToTop(model, insert_at, model->count());
+   normalizing_ = false;
+ }
+ 
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -79,9 +79,22 @@ void UseAsSavedPage(tabs::TabInterface*
+ // Whether the tab's page is unloaded (offloaded or not loaded since restore).
+ bool IsOffloadedTab(content::WebContents* contents);
+ 
+-// After a drag: marks the tab saved or not and only moves it if it ended up
+-// on the wrong side of the line.
+-void SetSavedTabAfterDrop(tabs::TabInterface* tab, bool saved);
++// The tabs that are saved, pinned and moved together with `tab`: all tabs of
++// its split (two side by side, or a longer strip), in order, or just itself.
++std::vector<tabs::TabInterface*> GetSplitUnit(const TabStripModel& model,
++                                              tabs::TabInterface* tab);
++
++// Where tabs are let go in the sidebar list: above the line, between the line
++// and New Tab, or below New Tab.
++enum class DropZone { kSaved, kPinned, kSession };
++
++// After a drag: marks the tab (with its whole split) saved, pinned or neither,
++// and only moves it if it ended up in the wrong section.
++void SetSavedTabAfterDrop(tabs::TabInterface* tab, DropZone zone);
++
++// Before `tab` joins `other` in a split: it becomes saved and pinned (or not)
++// like `other`.
++void MatchSavedState(tabs::TabInterface* tab, tabs::TabInterface* other);
+ 
+ // Tabs pinned in their row (the pin left of ×): kept at the top of their
+ // own section, saved or session. Not Chromium's pinned tabs (the top grid).
+@@ -94,7 +107,7 @@ void SetStuckTab(tabs::TabInterface* tab
+ 
+ // Marks the tab saved or not, keeps the saved block together (the tab moves
+ // to the end of the block, or just below it) and records it in the session.
+-// Pinned and split tabs are never saved.
++// A split is saved or not as a whole. Pinned tabs are never saved.
+ void SetSavedTab(tabs::TabInterface* tab, bool saved);
+ 
+ // Number of saved tabs, which are the first unpinned tabs.
+@@ -128,8 +141,8 @@ void ClearSessionTabs(BrowserWindowInter
+ bool IsFromLastClear(SessionID restore_entry_id);
+ 
+ // Keeps saved tabs in order in one window: takes restored flags, keeps the
+-// block together, unsaves tabs that join a split or get pinned, and saves
+-// tabs that join a group.
++// block together, keeps the tabs of a split alike, unsaves tabs that get
++// pinned, and saves tabs that join a group.
+ class SavedTabsController : public TabStripModelObserver {
+  public:
+   explicit SavedTabsController(BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -443,7 +443,9 @@ void TabMenuModel::Build(tabs::TabHandle
+   const bool brow_can_group =
+ #if BUILDFLAG(IS_MAC)
+       std::ranges::all_of(tabs, [](tabs::TabHandle handle) {
+-        return handle.Get() && brow::IsSavedTab(handle.Get());
++        return handle.Get() && brow::IsSavedTab(handle.Get()) &&
++               !handle.Get()->IsSplit() &&
++               brow::GetFilmId(handle.Get()->GetContents()).empty();
+       });
+ #else
+       true;
+@@ -594,10 +596,13 @@ void TabMenuModel::Build(tabs::TabHandle
+                 ? u"Wake Tab"
+                 : u"Hibernate Tab");
+   }
+-  if (!context_tab_ptr->IsPinned() && !context_tab_ptr->IsSplit() &&
+-      brow::GetFilmId(context_tab_ptr->GetContents()).empty()) {
++  if (!context_tab_ptr->IsPinned()) {
++    const bool in_split =
++        context_tab_ptr->IsSplit() ||
++        !brow::GetFilmTabs(*tab_strip_, context_tab_ptr).empty();
+     AddItem(TabStripModel::CommandBrowToggleSaved,
+             brow::IsSavedTab(context_tab_ptr) ? u"Move to Session Tabs"
++            : in_split                        ? u"Save Split"
+                                               : u"Save Tab");
+     if (brow::IsAwayFromSavedPage(context_tab_ptr->GetContents())) {
+       AddItem(TabStripModel::CommandBrowReturnToSaved, u"Back to Saved Page");
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -3189,7 +3189,7 @@ bool TabStripModel::IsContextMenuCommand
+       return true;
+ 
+     case CommandBrowToggleSaved:
+-      return !context_tab_ptr->IsPinned() && !context_tab_ptr->IsSplit();
++      return !context_tab_ptr->IsPinned();
+ 
+     case CommandBrowReturnToSaved:
+     case CommandBrowUseAsSaved:
+--- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
+@@ -513,11 +513,13 @@ TabDragTarget* BaseTabStripRegionView::G
+   const views::ScrollView* const pinned_tabs_scroll_view =
+       tab_strip_view_->pinned_tabs_scroll_view();
+   // brow: without pins, the "drag tabs here" box is the place to pin tabs.
+-  if (!drag_handler_->IsDraggingGroups() &&
++  // A whole split isn't pinned to the grid.
++  const bool brow_box = drag_handler_->IsDraggingBrowBox();
++  if (!drag_handler_->IsDraggingGroups() && !brow_box &&
+       tab_strip_view_->BrowUpdatePinHintDrag(point_in_screen)) {
+     return &GetPinnedTabsContainer()->GetTabDragTarget(point_in_screen);
+   }
+-  if (!drag_handler_->IsDraggingGroups() &&
++  if (!drag_handler_->IsDraggingGroups() && !brow_box &&
+       pinned_tabs_scroll_view->GetVisible() &&
+       pinned_tabs_scroll_view->GetBoundsInScreen().Contains(point_in_screen)) {
+     return &GetPinnedTabsContainer()->GetTabDragTarget(point_in_screen);
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -27,6 +27,9 @@
+ #include "chrome/browser/ui/views/tabs/dragging/drag_session_data.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_target.h"
+ #include "content/public/browser/navigation_controller.h"
++#include <algorithm>
++#include <utility>
++#include <vector>
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/geometry/point.h"
+ #include "ui/gfx/geometry/vector2d.h"
+@@ -364,6 +367,43 @@ void DraggedTabsContainer::BuildDragLayo
+   const std::vector<views::View*> attached_views =
+       session_data.attached_views();
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: a split dragged by its box keeps its shape: every tab at its own
++  // place in the box.
++  if (drag_layout_ == DragLayout::kVertical &&
++      GetDragHandler().IsDraggingBrowBox()) {
++    std::vector<std::pair<views::View*, gfx::Rect>> cells;
++    gfx::Rect whole;
++    for (views::View* attached_view : attached_views) {
++      views::View* const view =
++          GetDragHandler().GetDraggedViewForAttachedView(attached_view);
++      const auto* const layout = view && view->parent() ==
++                                             base::to_address(host_view_)
++                                     ? target_layout.GetLayoutFor(view)
++                                     : nullptr;
++      if (!layout || std::ranges::contains(
++                         cells, view, &std::pair<views::View*, gfx::Rect>::first)) {
++        continue;
++      }
++      cells.emplace_back(view, layout->bounds);
++      whole.Union(layout->bounds);
++    }
++    for (const auto& [view, bounds] : cells) {
++      const gfx::Vector2d offset(0, bounds.y() - whole.y());
++      dragging_views_.insert({view, {.offset = offset}});
++      dragged_view_observations_.AddObservation(view);
++      if (view == source_dragged_view) {
++        dragging_views_bounds_ -= offset;
++      }
++    }
++    if (!cells.empty()) {
++      dragging_views_bounds_.set_height(whole.height());
++      extremal_view_bounds_ = {dragging_views_bounds_, dragging_views_bounds_};
++      return;
++    }
++  }
++#endif
++
+   auto add_view_to_layout = [&](views::View* attached_view) {
+     auto* dragging_view =
+         GetDragHandler().GetDraggedViewForAttachedView(attached_view);
+@@ -540,6 +580,12 @@ void DraggedTabsContainer::UpdateDraggin
+     UpdateDraggingViewTransform(dragged_view, visual_data,
+                                 bounding_box_for_point);
+   }
++#if BUILDFLAG(IS_MAC)
++  if (drag_axes_ == DragAxes::kVerticalOnly &&
++      GetDragHandler().IsDraggingBrowBox()) {
++    host_view_->SchedulePaint();  // brow: the box follows its tabs.
++  }
++#endif
+ }
+ 
+ void DraggedTabsContainer::UpdateDraggingViewTransform(
+@@ -793,6 +839,10 @@ void DraggedTabsContainer::HandleTabDrag
+     const gfx::Point pointer = point_in_container;
+     auto* const list = views::AsViewClass<UnpinnedTabContainerView>(
+         base::to_address(host_view_));
++    if (list) {
++      list->BrowUpdateDropZone(dragged_tab_bounds);
++    }
++    const bool box_drag = drag_handler.IsDraggingBrowBox();
+     // A strip tab being dragged: inside its own card it reorders among the
+     // strip's tabs; dropped outside the card it leaves the strip.
+     std::string dragged_film;
+@@ -811,8 +861,9 @@ void DraggedTabsContainer::HandleTabDrag
+             UnpinnedTabContainerView::BrowFilmIdOf(child_layout.child_view);
+       }
+     }
+-    if (dragged_count != 1) {
++    if (dragged_count != 1 || box_drag) {
+       dragged_tab = nullptr;
++      dragged_film.clear();
+     }
+     const bool dragged_is_member = !dragged_film.empty();
+     if (list && dragged_tab && dragged_is_member) {
+@@ -847,7 +898,14 @@ void DraggedTabsContainer::HandleTabDrag
+         host_view_->InvalidateLayout();
+       }
+     }
++    // A whole split is tall: its neighbours make room as soon as its leading
++    // edge passes their middle (its own middle would take far too long).
++    int probe_y = box_drag ? dragged_tab_bounds.y() + kBrowBoxDragSlack
++                           : center_y;
+     for (const auto& child_layout : drag_layout.child_layouts) {
++      if (box_drag && drag_handler.IsViewDragging(*child_layout.child_view)) {
++        probe_y = dragged_tab_bounds.bottom() - kBrowBoxDragSlack;
++      }
+       if (!child_layout.visible ||
+           drag_handler.IsViewDragging(*child_layout.child_view)) {
+         continue;
+@@ -879,12 +937,13 @@ void DraggedTabsContainer::HandleTabDrag
+               list ? list->BrowFilmBlockAt(b.CenterPoint()) : std::nullopt) {
+         // (Its own strip's card is handled above: rejoin, not merge.)
+         if (!merge && center_y >= block->y() && center_y <= block->bottom() &&
+-            UnpinnedTabContainerView::BrowFilmIdOf(child_layout.child_view) !=
+-                dragged_film) {
++            (dragged_film.empty() ||
++             UnpinnedTabContainerView::BrowFilmIdOf(child_layout.child_view) !=
++                 dragged_film)) {
+           merge = node;
+           merge_bounds = *block;
+         }
+-        if (!before && block->CenterPoint().y() > center_y) {
++        if (!before && block->CenterPoint().y() > probe_y) {
+           before = node;
+         }
+         continue;
+@@ -897,7 +956,7 @@ void DraggedTabsContainer::HandleTabDrag
+         merge = node;
+         merge_bounds = b;
+       }
+-      if (!before && b.CenterPoint().y() > center_y) {
++      if (!before && b.CenterPoint().y() > probe_y) {
+         before = node;
+       }
+     }
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -190,6 +190,7 @@ void TabDragHandler::InitializeDrag(
+         std::get<tabs::ConstDanglingUntriagedTabInterface>(node.GetNodeData());
+     if (tab && tab->IsSplit()) {
+       brow_drag_split_ = tab->GetSplit();
++      brow_drag_tab_ = tab->GetHandle();
+       brow_drag_start_ = event.root_location();
+     }
+   }
+@@ -220,6 +221,9 @@ void TabDragHandler::InitializeDrag(
+                                          located_event);
+   }
+   const gfx::Point offset_from_source = located_event->location();
++#if BUILDFLAG(IS_MAC)
++  brow_drag_offset_ = offset_from_source;
++#endif
+ 
+   if (drag_controller_->Init(this, drag_init_data.source_dragged_view,
+                              drag_init_data.dragged_views, offset_from_source,
+@@ -230,6 +234,107 @@ void TabDragHandler::InitializeDrag(
+   }
+ }
+ 
++void TabDragHandler::InitializeBrowBoxDrag(
++    views::View& event_view,
++    const std::vector<tabs::TabInterface*>& unit,
++    const ui::ListSelectionModel& original_selection_model,
++    const ui::LocatedEvent& event) {
++  ResetDragState();
++#if BUILDFLAG(IS_MAC)
++  brow_drag_split_.reset();
++#endif
++  std::vector<views::View*> dragged_views;
++  views::View* source_view = nullptr;
++  for (tabs::TabInterface* tab : unit) {
++    TabCollectionNode* const node =
++        root_node_->GetNodeForHandle(tab->GetHandle());
++    if (!node || !node->view()) {
++      return;
++    }
++    dragged_views.push_back(node->view());
++    // The tab you're on stays the active one.
++    if (!source_view || tab == tab_strip_model_->GetActiveTab()) {
++      source_view = node->view();
++    }
++  }
++  if (dragged_views.size() < 2) {
++    return;
++  }
++  gfx::Point offset_from_source = event.location();
++  views::View::ConvertPointToTarget(&event_view, source_view,
++                                    &offset_from_source);
++  drag_controller_ = std::make_unique<TabDragController>();
++  if (drag_controller_->Init(this, source_view, dragged_views,
++                             offset_from_source, original_selection_model,
++                             EventSourceFromEvent(event)) ==
++      TabDragController::Liveness::kDeleted) {
++    ResetDragState();
++  }
++}
++
++void TabDragHandler::BrowTearOut(split_tabs::SplitTabId split_id) {
++#if BUILDFLAG(IS_MAC)
++  if (tab_strip_model_->ContainsSplit(split_id)) {
++    tab_strip_model_->RemoveSplit(split_id);
++  }
++  tabs::TabInterface* const tab = brow_drag_tab_.Get();
++  const int index = tab ? tab_strip_model_->GetIndexOfTab(tab)
++                        : TabStripModel::kNoTab;
++  const bool still_held = std::exchange(brow_tearing_, false);
++  if (index == TabStripModel::kNoTab) {
++    return;
++  }
++  tab_strip_model_->ActivateTabAt(index);
++  if (!still_held || drag_controller_ || !GetWidget()) {
++    return;
++  }
++  GetWidget()->LayoutRootViewIfNecessary();
++  TabCollectionNode* const node = root_node_->GetNodeForHandle(tab->GetHandle());
++  if (!node || !node->view()) {
++    return;
++  }
++  drag_controller_ = std::make_unique<TabDragController>();
++  if (drag_controller_->Init(
++          this, node->view(), {node->view()}, brow_drag_offset_,
++          root_node_->GetController()->GetSelectionModel(),
++          ui::mojom::DragEventSource::kMouse) ==
++      TabDragController::Liveness::kDeleted) {
++    ResetDragState();
++  }
++#endif
++}
++
++bool TabDragHandler::IsDraggingBrowBox() const {
++  // (Also while the drop is being handled, when IsDragging() is false.)
++  if (!drag_controller_) {
++    return false;
++  }
++  const DragSessionData& session = drag_controller_->GetSessionData();
++  if (session.tab_drag_data_.size() < 2 ||
++      session.group_header_drag_data_.has_value()) {
++    return false;
++  }
++  std::optional<split_tabs::SplitTabId> split;
++  std::string film;
++  for (const TabDragData& data : session.tab_drag_data_) {
++    const tabs::TabInterface* const tab =
++        data.contents ? tabs::TabInterface::MaybeGetFromContents(data.contents)
++                      : nullptr;
++    if (!tab) {
++      return false;
++    }
++    const std::string id = brow::GetFilmId(data.contents);
++    if (&data == &session.tab_drag_data_.front()) {
++      split = tab->GetSplit();
++      film = id;
++    }
++    if ((!split && film.empty()) || tab->GetSplit() != split || id != film) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ TabDragHandler::DragInitData::DragInitData() = default;
+ TabDragHandler::DragInitData::~DragInitData() = default;
+ TabDragHandler::DragInitData::DragInitData(
+@@ -343,36 +448,39 @@ TabDragHandler::GetFullySelectedGroups(
+ 
+ bool TabDragHandler::ContinueDrag(views::View& event_source_view,
+                                   const ui::LocatedEvent& event) {
++#if BUILDFLAG(IS_MAC)
++  if (brow_tearing_) {
++    return true;
++  }
++#endif
+   if (!drag_controller_) {
+     return false;
+   }
+   gfx::Point screen_location(event.location());
+   ConvertPointToScreen(&event_source_view, &screen_location);
+ #if BUILDFLAG(IS_MAC)
+-  if (brow_drag_split_) {
+-    const gfx::Vector2d moved = event.root_location() - brow_drag_start_;
+-    if (std::abs(moved.y()) >= 14 && std::abs(moved.y()) > std::abs(moved.x())) {
+-      // Dragged up or down out of its pair: separate the split, end the drag.
+-      const split_tabs::SplitTabId split_id = *brow_drag_split_;
+-      brow_drag_split_.reset();
+-      auto ref = weak_factory_.GetWeakPtr();
+-      drag_controller_->EndDrag(EndDragReason::kCancel);
+-      if (!ref) {
+-        return false;
+-      }
+-      ResetDragState();
+-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-          FROM_HERE,
+-          base::BindOnce(
+-              [](base::WeakPtr<TabDragHandler> self,
+-                 split_tabs::SplitTabId split_id) {
+-                if (self && self->tab_strip_model_->ContainsSplit(split_id)) {
+-                  self->tab_strip_model_->RemoveSplit(split_id);
+-                }
+-              },
+-              weak_factory_.GetWeakPtr(), split_id));
++  if (brow_drag_split_ &&
++      (event.root_location() - brow_drag_start_).Length() >= 6) {
++    // Pulled out of its split: the split comes apart and the same drag goes
++    // on with this tab. The mouse is handed over to this view first, as the
++    // tab's own view is about to move.
++    const split_tabs::SplitTabId split_id = *brow_drag_split_;
++    brow_drag_split_.reset();
++    auto self = weak_factory_.GetWeakPtr();
++    drag_controller_->EndDrag(EndDragReason::kCancel);
++    if (!self) {
+       return false;
+     }
++    ResetDragState();
++    GetWidget()->SetCapture(this);
++    if (!self) {
++      return false;
++    }
++    brow_tearing_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&TabDragHandler::BrowTearOut,
++                                  weak_factory_.GetWeakPtr(), split_id));
++    return true;
+   }
+ #endif
+ 
+@@ -665,6 +773,9 @@ bool TabDragHandler::OnMouseDragged(cons
+ }
+ 
+ void TabDragHandler::OnMouseReleased(const ui::MouseEvent& event) {
++#if BUILDFLAG(IS_MAC)
++  brow_tearing_ = false;
++#endif
+   EndDrag(EndDragReason::kComplete);
+ }
+ 
+@@ -708,6 +819,9 @@ void TabDragHandler::OnDragExited() {
+ }
+ 
+ void TabDragHandler::OnMouseCaptureLost() {
++#if BUILDFLAG(IS_MAC)
++  brow_tearing_ = false;
++#endif
+   EndDrag(EndDragReason::kCaptureLost);
+ }
+ 
+@@ -880,28 +994,6 @@ void TabDragHandler::StartedDragging(con
+ #if BUILDFLAG(IS_MAC)
+   brow_merge_target_ = nullptr;
+   brow::SetFilmTabDragging(true);
+-  if (brow_drag_split_) {
+-    // A split tab dragged in the sidebar comes out of its split.
+-    const split_tabs::SplitTabId split_id = *brow_drag_split_;
+-    brow_drag_split_.reset();
+-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-        FROM_HERE, base::BindOnce(
+-                       [](base::WeakPtr<TabDragHandler> self,
+-                          split_tabs::SplitTabId split_id) {
+-                         if (!self) {
+-                           return;
+-                         }
+-                         if (self->drag_controller_) {
+-                           self->drag_controller_->EndDrag(
+-                               EndDragReason::kCancel);
+-                         }
+-                         if (self &&
+-                             self->tab_strip_model_->ContainsSplit(split_id)) {
+-                           self->tab_strip_model_->RemoveSplit(split_id);
+-                         }
+-                       },
+-                       weak_factory_.GetWeakPtr(), split_id));
+-  }
+ #endif
+   const auto& drag_data = drag_controller_->GetSessionData();
+   if (base::FeatureList::IsEnabled(features::kCollapseTabGroupDuringDrag) &&
+@@ -1034,18 +1126,22 @@ void TabDragHandler::StoppedDragging() {
+                   model.GetSplitForTab(dragged_index)) {
+                 return;
+               }
+-              model.ActivateTabAt(target_index);
+-              // Onto a split or a film strip: the tab joins it (a split
+-              // becomes a film strip).
+               tabs::TabInterface* const target_tab =
+                   model.GetTabAtIndex(target_index);
++              tabs::TabInterface* const dragged_tab =
++                  model.GetTabAtIndex(dragged_index);
++              // Saved and pinned like the tab it was dropped on.
++              brow::MatchSavedState(dragged_tab, target_tab);
++              model.ActivateTabAt(model.GetIndexOfTab(target_tab));
++              // Onto a split or a film strip: the tab joins it (a split
++              // becomes a film strip).
+               if (target_tab->IsSplit() ||
+                   !brow::GetFilmId(target_tab->GetContents()).empty()) {
+-                brow::AddTabToActiveSplit(&model,
+-                                          model.GetTabAtIndex(dragged_index));
++                brow::AddTabToActiveSplit(&model, dragged_tab);
+                 return;
+               }
+-              model.AddToNewSplit({target_index, dragged_index},
++              model.AddToNewSplit({model.GetIndexOfTab(target_tab),
++                                   model.GetIndexOfTab(dragged_tab)},
+                                   split_tabs::SplitTabVisualData(),
+                                   split_tabs::SplitTabCreatedSource::
+                                       kDragAndDropTab);
+@@ -1053,7 +1149,8 @@ void TabDragHandler::StoppedDragging() {
+             weak_factory_.GetWeakPtr(), target->GetWeakPtr(),
+             dragged->GetWeakPtr()));
+   }
+-  // Dropped above the line: saved tab; below it: session tab.
++  // Dropped above the line: saved tab; between the line and New Tab: pinned;
++  // below New Tab: session tab.
+   else if (drag_controller_ &&
+            !drag_controller_->GetSessionData()
+                 .group_header_drag_data_.has_value()) {
+@@ -1068,29 +1165,43 @@ void TabDragHandler::StoppedDragging() {
+       gfx::Point point =
+           display::Screen::Get()->GetCursorScreenPoint();
+       views::View::ConvertPointFromScreen(container, &point);
+-      const bool saved = container->TakeBrowDropSaved().value_or(
+-          point.y() < container->brow_divider_y());
++      const brow::DropZone zone = container->TakeBrowDropZone().value_or(
++          point.y() < container->brow_divider_y() ? brow::DropZone::kSaved
++                                                  : brow::DropZone::kSession);
++      const bool box_drag = IsDraggingBrowBox();
+       std::vector<base::WeakPtr<content::WebContents>> dropped;
+       for (const auto& data : drag_controller_->GetSessionData().tab_drag_data_) {
+-        if (data.contents) {
++        // A strip's tab moved inside its own box changes nothing.
++        if (data.contents &&
++            (box_drag || brow::GetFilmId(data.contents).empty())) {
+           dropped.push_back(data.contents->GetWeakPtr());
+         }
+       }
+       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+           FROM_HERE,
+           base::BindOnce(
+-              [](std::vector<base::WeakPtr<content::WebContents>> dropped,
+-                 bool saved) {
++              [](base::WeakPtr<TabDragHandler> self,
++                 std::vector<base::WeakPtr<content::WebContents>> dropped,
++                 brow::DropZone zone, bool box_drag) {
+                 for (const auto& contents : dropped) {
+                   if (!contents) {
+                     continue;
+                   }
+                   brow::SetSavedTabAfterDrop(
+                       tabs::TabInterface::MaybeGetFromContents(contents.get()),
+-                      saved);
++                      zone);
++                }
++                // A strip was selected as a whole for the drag.
++                if (self && box_drag) {
++                  TabStripModel& model = *self->tab_strip_model_;
++                  if (model.active_index() != TabStripModel::kNoTab) {
++                    ui::ListSelectionModel selection;
++                    selection.SetSelectedIndex(model.active_index());
++                    model.SetSelectionFromModel(selection);
++                  }
+                 }
+               },
+-              std::move(dropped), saved));
++              weak_factory_.GetWeakPtr(), std::move(dropped), zone, box_drag));
+     }
+   }
+   brow_merge_target_ = nullptr;
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -60,6 +60,16 @@ class TabDragHandler : public TabDragCon
+   void InitializeDrag(TabCollectionNode& node,
+                       const ui::ListSelectionModel& original_selection_model,
+                       const ui::LocatedEvent& event);
++  // brow: a drag of a whole split (all tabs of `unit`), started by pressing
++  // the edge of its box in `event_view`.
++  void InitializeBrowBoxDrag(
++      views::View& event_view,
++      const std::vector<tabs::TabInterface*>& unit,
++      const ui::ListSelectionModel& original_selection_model,
++      const ui::LocatedEvent& event);
++  // Whether exactly the tabs of one split are being dragged, together.
++  bool IsDraggingBrowBox() const;
++
+   // Triggers updates to tab dragging state based on the latest mouse event.
+   // Returns a bool indicating whether the drag was successfully handled.
+   bool ContinueDrag(views::View& event_source_view,
+@@ -221,6 +231,12 @@ class TabDragHandler : public TabDragCon
+   raw_ptr<const tabs::TabInterface> brow_merge_target_ = nullptr;
+   std::optional<split_tabs::SplitTabId> brow_drag_split_;
+   gfx::Point brow_drag_start_;
++  // The tab pressed in that split, and where on it.
++  tabs::TabHandle brow_drag_tab_;
++  gfx::Point brow_drag_offset_;
++  // The split is about to come apart; the drag goes on with the tab alone.
++  bool brow_tearing_ = false;
++  void BrowTearOut(split_tabs::SplitTabId split_id);
+ #endif
+   const raw_ref<TabCollectionNode> root_node_;
+   const raw_ref<TabStripRegionView> tab_strip_region_view_;
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
++
+ #include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
+ 
+ #include "base/functional/bind.h"
+@@ -16,6 +18,7 @@
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+ 
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "ui/gfx/vector_icon_types.h"
+@@ -920,6 +923,7 @@ void TabView::OnMouseReleased(const ui::
+ void TabView::OnMouseMoved(const ui::MouseEvent& event) {
+   // Hover state is handled by the parent if it is split.
+   if (split_) {
++    SetBrowHoverSide(GetBrowSideAt(event.location()));
+     return;
+   }
+   // Windows synthesizes mouse move events if the user does a touch drag.
+@@ -950,7 +954,7 @@ void TabView::UpdateBrowAway() {
+   content::WebContents* const contents =
+       tab ? const_cast<tabs::TabInterface*>(tab)->GetContents() : nullptr;
+   const bool away = orientation_ == TabStripOrientation::kVertical && tab &&
+-                    !tab->IsPinned() && !tab->IsSplit() &&
++                    !tab->IsPinned() &&
+                     brow::IsAwayFromSavedPage(contents);
+   const bool other_website = away && brow::IsOnOtherWebsite(contents);
+   if (other_website) {
+@@ -1069,12 +1073,12 @@ void TabView::OnMouseEntered(const ui::M
+ void TabView::OnMouseExited(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
+ 
++  SetBrowHoverSide(BrowSide::kNone);
+   // Hover state is handled by the parent if it is split.
+   if (split_) {
+     return;
+   }
+ 
+-  SetBrowHoverSide(BrowSide::kNone);
+   UpdateHovered(false);
+ }
+ 
+@@ -1430,6 +1434,20 @@ views::BubbleBorder::Arrow TabView::GetA
+   return views::BubbleBorder::Arrow::LEFT_TOP;
+ }
+ 
++gfx::Rect TabView::GetAnchorBoundsInScreen() const {
++  gfx::Rect bounds = views::View::GetAnchorBoundsInScreen();
++  if (orientation_ == TabStripOrientation::kVertical && !pinned_ && parent() &&
++      !brow::GetFilmId(GetTabInterface() ? GetTabInterface()->GetContents()
++                                         : nullptr)
++           .empty()) {
++    const int right =
++        parent()->GetBoundsInScreen().right() -
++        GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
++    bounds.set_width(std::max(bounds.width(), right - bounds.x()));
++  }
++  return bounds;
++}
++
+ views::BubbleAnchor TabView::GetAnchor() {
+   if (orientation_ == TabStripOrientation::kVertical && split_ && !collapsed_) {
+     return views::BubbleAnchor(parent());
+@@ -1717,7 +1735,13 @@ void TabView::UpdateContrastRatioValues(
+ 
+ void TabView::BrowPinPressed() {
+   tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
+-  if (tab) {
++  if (!tab) {
++    return;
++  }
++  if (auto* const list =
++          views::AsViewClass<UnpinnedTabContainerView>(parent())) {
++    list->BrowTogglePin(tab);
++  } else {
+     brow::SetStuckTab(tab, !brow::IsStuckTab(tab));
+   }
+ }
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -11,6 +11,7 @@
+ #include "base/command_line.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+@@ -243,6 +244,7 @@ bool TabViewVerticalLayout::IsChildVisib
+         TabView().collection_node_ ? TabView().GetTabInterface() : nullptr;
+     return tab && !TabView().pinned_ && !TabView().collapsed_ &&
+            TabView().hovered_ && !tab->IsSplit() && !tab->GetGroup() &&
++           brow::GetFilmId(tab->GetContents()).empty() &&
+            width >= TabView().UncollapsedMinWidth();
+ #else
+     return false;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -5,7 +5,10 @@
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ 
+ #include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
+ 
++#include <algorithm>
++#include <utility>
+ #include <optional>
+ #include <vector>
+ 
+@@ -48,6 +51,8 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_layout_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
++#include "chrome/browser/ui/views/tabs/hovercard/hover_card_update_type.h"
++#include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_horizontal_layout.h"
+ #include "chrome/browser/ui/views/tabs/vertical/vertical_new_tab_button.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.h"
+@@ -56,7 +61,12 @@
+ #include "ui/base/class_property.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/compositor/layer.h"
++#include "ui/compositor/paint_recorder.h"
+ #include "ui/gfx/animation/tween.h"
++#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
++#include "ui/display/screen.h"
++#include "ui/events/event.h"
++#include "ui/events/event_handler.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/border.h"
+@@ -104,76 +114,107 @@ class BrowClearButtonView : public views
+ BEGIN_METADATA(BrowClearButtonView)
+ END_METADATA
+ 
+-// brow: cards move on the same 200 ms ease as the tabs inside them (they
++// brow: boxes move on the same 200 ms ease as the tabs inside them (they
+ // snapped while the tabs slid), and the drop outline fades in and out.
+ class UnpinnedTabContainerView::BrowCardMotion : public gfx::AnimationDelegate {
+  public:
+-  explicit BrowCardMotion(views::View* host)
+-      : host_(host), cards_(this), ring_(this) {
++  explicit BrowCardMotion(UnpinnedTabContainerView* host)
++      : host_(host), cards_(this), ring_(this), jump_(this) {
++    jump_.SetSlideDuration(
++        gfx::Animation::RichAnimationDuration(base::Milliseconds(240)));
++    jump_.SetTweenType(gfx::Tween::LINEAR);
+     cards_.SetSlideDuration(
+         gfx::Animation::RichAnimationDuration(base::Milliseconds(200)));
+-    cards_.SetTweenType(gfx::Tween::EASE_IN_OUT);
++    // (Same curve as the rows: tab_strip_collection_controller.cc.)
++    cards_.SetTweenType(gfx::Tween::EASE_OUT);
+     ring_.SetSlideDuration(
+         gfx::Animation::RichAnimationDuration(base::Milliseconds(140)));
+     ring_.SetTweenType(gfx::Tween::EASE_OUT);
+   }
+ 
+   struct Card {
+-    gfx::Rect bounds;
++    BrowBox box;
+     double alpha = 1;
++    // Where it is going (its own place once it's there).
++    gfx::Rect target;
+   };
+ 
+-  // Cards as they are drawn right now: moving ones glide, new ones fade in,
+-  // gone ones (e.g. a strip that became a plain split) fade out.
++  // Boxes as they are drawn right now: moving ones glide, new ones fade in,
++  // gone ones (e.g. a split that came apart) fade out.
+   std::vector<Card> Cards() const {
+     std::vector<Card> now;
+     const bool moving = cards_.is_animating();
+     const double value = moving ? cards_.GetCurrentValue() : 1;
+     for (size_t i = 0; i < to_.size(); ++i) {
+-      if (!moving) {
+-        now.push_back({to_[i], 1});
+-      } else if (from_[i]) {
+-        now.push_back(
+-            {gfx::Tween::RectValueBetween(value, *from_[i], to_[i]), 1});
+-      } else {
+-        now.push_back({to_[i], value});
++      Card card{to_[i], 1, to_[i].bounds};
++      if (moving && from_[i]) {
++        card.box.bounds = gfx::Tween::RectValueBetween(value, *from_[i],
++                                                       to_[i].bounds);
++      } else if (moving) {
++        card.alpha = value;
+       }
++      now.push_back(card);
+     }
+     if (moving) {
+-      for (const gfx::Rect& ghost : ghosts_) {
+-        now.push_back({ghost, 1 - value});
++      for (const BrowBox& ghost : ghosts_) {
++        now.push_back({ghost, 1 - value, ghost.bounds});
+       }
+     }
+     return now;
+   }
+ 
+-  void SetCards(std::vector<gfx::Rect> cards, bool animate) {
++  // `dropped`: where a dragged box was let go; the box there grows out of it.
++  // `picked_up`: a box just left the list to follow the pointer, so nothing
++  // fades out in its place.
++  void SetCards(std::vector<BrowBox> cards,
++                bool animate,
++                const std::optional<BrowBox>& dropped,
++                bool picked_up) {
+     std::vector<Card> now = Cards();
++    if (dropped) {
++      now.push_back({*dropped, 1, dropped->bounds});
++    }
+     from_.assign(cards.size(), std::nullopt);
+     ghosts_.clear();
+     if (animate) {
+-      // Each new card grows out of the old card it overlaps most.
++      // The same split keeps its box wherever it goes. A new box grows out of
++      // the box it overlaps most, if that one is gone (a pair that became a
++      // strip).
+       std::vector<bool> used(now.size(), false);
+       for (size_t i = 0; i < cards.size(); ++i) {
++        for (size_t j = 0; j < now.size(); ++j) {
++          if (!used[j] && now[j].box.key == cards[i].key &&
++              !host_->brow_jumping_boxes_.contains(cards[i].key)) {
++            used[j] = true;
++            from_[i] = now[j].box.bounds;
++            break;
++          }
++        }
++      }
++      for (size_t i = 0; i < cards.size(); ++i) {
+         int best = -1;
+         int best_area = 0;
+-        for (size_t j = 0; j < now.size(); ++j) {
+-          gfx::Rect overlap = gfx::IntersectRects(cards[i], now[j].bounds);
+-          // Vertical overlap is what counts (cards span the full width).
+-          const int area = overlap.height();
+-          if (!used[j] && now[j].alpha > 0.5 && area > best_area) {
++        for (size_t j = 0;
++             j < now.size() && !from_[i] &&
++             !host_->brow_jumping_boxes_.contains(cards[i].key);
++             ++j) {
++          // Vertical overlap is what counts (boxes span the full width).
++          const int area =
++              gfx::IntersectRects(cards[i].bounds, now[j].box.bounds).height();
++          if (!used[j] && now[j].alpha > 0.5 && area > best_area &&
++              !host_->brow_jumping_boxes_.contains(now[j].box.key)) {
+             best = static_cast<int>(j);
+             best_area = area;
+           }
+         }
+         if (best >= 0) {
+           used[best] = true;
+-          from_[i] = now[best].bounds;
++          from_[i] = now[best].box.bounds;
+         }
+       }
+-      for (size_t j = 0; j < now.size(); ++j) {
++      for (size_t j = 0; j < now.size() && !picked_up; ++j) {
+         if (!used[j] && now[j].alpha > 0.05) {
+-          ghosts_.push_back(now[j].bounds);
++          ghosts_.push_back(now[j].box);
+         }
+       }
+     }
+@@ -198,11 +239,22 @@ class UnpinnedTabContainerView::BrowCard
+   double ring_alpha() const { return ring_.GetCurrentValue(); }
+   const gfx::Rect& ring_bounds() const { return ring_bounds_; }
+ 
++  void StartJump() {
++    jump_.Reset(0);
++    jump_.Show();
++  }
++
+   // gfx::AnimationDelegate:
+-  void AnimationProgressed(const gfx::Animation*) override {
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    if (animation == &jump_) {
++      host_->BrowJumpProgressed(jump_.GetCurrentValue());
++    }
+     host_->SchedulePaint();
+   }
+-  void AnimationEnded(const gfx::Animation*) override {
++  void AnimationEnded(const gfx::Animation* animation) override {
++    if (animation == &jump_) {
++      host_->BrowJumpProgressed(1);
++    }
+     host_->SchedulePaint();
+   }
+   void AnimationCanceled(const gfx::Animation*) override {
+@@ -210,15 +262,165 @@ class UnpinnedTabContainerView::BrowCard
+   }
+ 
+  private:
+-  const raw_ptr<views::View> host_;
++  const raw_ptr<UnpinnedTabContainerView> host_;
+   gfx::SlideAnimation cards_;
+   gfx::SlideAnimation ring_;
++  gfx::SlideAnimation jump_;
+   std::vector<std::optional<gfx::Rect>> from_;
+-  std::vector<gfx::Rect> to_;
+-  std::vector<gfx::Rect> ghosts_;
++  std::vector<BrowBox> to_;
++  std::vector<BrowBox> ghosts_;
+   gfx::Rect ring_bounds_;
+ };
+ 
++// brow: the mark at the right end of a split's box. It says what kind of split
++// it is; under the pointer it becomes the pin for the whole split. A drag
++// from it moves the split, like the rest of the box.
++class UnpinnedTabContainerView::BrowSplitPin : public views::Button {
++  METADATA_HEADER(BrowSplitPin, views::Button)
++
++ public:
++  BrowSplitPin(UnpinnedTabContainerView* list, std::string key)
++      : views::Button(base::BindRepeating(
++            [](UnpinnedTabContainerView* list, const std::string& key) {
++              list->BrowPinClicked(key);
++            },
++            base::Unretained(list),
++            key)),
++        list_(list),
++        key_(std::move(key)) {
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    SetAnimationDuration(base::Milliseconds(120));
++    SetAnimateOnStateChange(true);
++    SetPreferredSize(gfx::Size(kBrowBoxMark, kBrowBoxMark));
++    GetViewAccessibility().SetName(u"Pin Split to Top");
++  }
++
++  void Update(bool pair, bool stuck) {
++    if (pair != pair_ || stuck != stuck_) {
++      pair_ = pair;
++      stuck_ = stuck;
++      SchedulePaint();
++    }
++    SetTooltipText(stuck ? u"Unpin Split from Top" : u"Pin Split to Top");
++  }
++
++  // views::Button:
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    views::Button::OnMouseEntered(event);
++    // The preview card of the tab next to it goes away.
++    if (list_->collection_node_ && list_->collection_node_->GetController()) {
++      if (TabHoverCardController* const cards =
++              list_->collection_node_->GetController()
++                  ->GetHoverCardController()) {
++        cards->UpdateHoverCard(nullptr, HoverCardUpdateType::kHover);
++      }
++    }
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    press_point_ = event.location();
++    dragging_ = false;
++    return views::Button::OnMousePressed(event);
++  }
++  bool OnMouseDragged(const ui::MouseEvent& event) override {
++    if (!list_->collection_node_ ||
++        !list_->collection_node_->GetController()) {
++      return false;
++    }
++    if (!dragging_ && event.IsLeftMouseButton() &&
++        (event.location() - press_point_).Length() > 6) {
++      dragging_ = true;
++      SetState(STATE_NORMAL);
++      gfx::Point point = press_point_;
++      views::View::ConvertPointToTarget(this, list_, &point);
++      list_->BrowStartBoxDrag(point);
++    }
++    if (dragging_) {
++      return list_->GetDragHandler().ContinueDrag(*this, event);
++    }
++    return views::Button::OnMouseDragged(event);
++  }
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    if (std::exchange(dragging_, false)) {
++      list_->brow_box_pressed_ = false;
++      if (list_->collection_node_ &&
++          list_->collection_node_->GetController()) {
++        list_->GetDragHandler().EndDrag(EndDragReason::kCancel);
++      }
++      return;
++    }
++    views::Button::OnMouseReleased(event);
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const ui::ColorProvider* const colors = GetColorProvider();
++    if (!colors) {
++      return;
++    }
++    const SkColor fg = colors->GetColor(kColorTabForegroundInactiveFrameActive);
++    const double hover = GetState() == STATE_PRESSED
++                             ? 1.0
++                             : hover_animation().GetCurrentValue();
++    const auto fade = [](double value) { return static_cast<U8CPU>(value); };
++    static const base::NoDestructor<gfx::VectorIcon> kBrowFilmIcon(
++        kSplitSceneIcon.reps.data(), kSplitSceneIcon.reps.size(),
++        "kBrowFilmIcon");
++    static const base::NoDestructor<gfx::VectorIcon> kBrowPinFilledIcon(
++        kKeepIcon.reps.data(), kKeepIcon.reps.size(), "kBrowPinFilledIcon");
++    constexpr int kIconSize = 14;
++    const gfx::Point icon(width() / 2 - kIconSize / 2,
++                          height() / 2 - kIconSize / 2);
++    if (hover < 1) {
++      canvas->DrawImageInt(
++          gfx::CreateVectorIcon(pair_ ? kSplitSceneIcon : *kBrowFilmIcon,
++                                kIconSize,
++                                SkColorSetA(fg, fade(0x99 * (1 - hover)))),
++          icon.x(), icon.y());
++    }
++    if (hover > 0) {
++      canvas->DrawImageInt(
++          gfx::CreateVectorIcon(stuck_ ? *kBrowPinFilledIcon : kKeepIcon,
++                                kIconSize, SkColorSetA(fg, fade(0xFF * hover))),
++          icon.x(), icon.y());
++    }
++  }
++
++ private:
++  const raw_ptr<UnpinnedTabContainerView> list_;
++  const std::string key_;
++  bool pair_ = true;
++  bool stuck_ = false;
++  bool dragging_ = false;
++  gfx::Point press_point_;
++};
++
++BEGIN_METADATA(UnpinnedTabContainerView, BrowSplitPin)
++END_METADATA
++
++class UnpinnedTabContainerViewTargeter : public views::ViewTargeterDelegate {
++ public:
++  explicit UnpinnedTabContainerViewTargeter(views::View* view) : view_(view) {}
++  ~UnpinnedTabContainerViewTargeter() override = default;
++
++  bool DoesIntersectRect(const views::View* target,
++                         const gfx::Rect& rect) const override {
++    gfx::Rect content_bounds;
++    for (const views::View* child : view_->children()) {
++      if (child->GetVisible()) {
++        content_bounds.Union(child->GetMirroredBounds());
++      }
++    }
++    // brow: a box reaches a little past the tabs in it.
++    for (const auto& box :
++         static_cast<const UnpinnedTabContainerView*>(view_.get())
++             ->brow_boxes_) {
++      content_bounds.Union(box.bounds);
++    }
++    return content_bounds.Intersects(rect);
++  }
++
++ private:
++  raw_ptr<views::View> view_;
++};
++
+ 
+ namespace {
+ 
+@@ -293,25 +495,6 @@ int HorizontalOverlapAdjustment() {
+   return TabStyle::Get()->GetTabOverlap() / 2;
+ }
+ 
+-class UnpinnedTabContainerViewTargeter : public views::ViewTargeterDelegate {
+- public:
+-  explicit UnpinnedTabContainerViewTargeter(views::View* view) : view_(view) {}
+-  ~UnpinnedTabContainerViewTargeter() override = default;
+-
+-  bool DoesIntersectRect(const views::View* target,
+-                         const gfx::Rect& rect) const override {
+-    gfx::Rect content_bounds;
+-    for (const views::View* child : view_->children()) {
+-      if (child->GetVisible()) {
+-        content_bounds.Union(child->GetMirroredBounds());
+-      }
+-    }
+-    return content_bounds.Intersects(rect);
+-  }
+-
+- private:
+-  raw_ptr<views::View> view_;
+-};
+ 
+ std::unique_ptr<UnpinnedTabContainerView::LayoutManager>
+ CreateUnpinnedTabContainerViewLayout(TabStripOrientation orientation) {
+@@ -388,7 +571,12 @@ UnpinnedTabContainerView::UnpinnedTabCon
+                           base::Unretained(this)));
+ }
+ 
+-UnpinnedTabContainerView::~UnpinnedTabContainerView() = default;
++UnpinnedTabContainerView::~UnpinnedTabContainerView() {
++  // The pins point back here, so they go first.
++  for (auto& [key, pin] : std::exchange(brow_pins_, {})) {
++    RemoveChildViewT(std::exchange(pin, nullptr).get());
++  }
++}
+ 
+ base::CallbackListSubscription
+ UnpinnedTabContainerView::RegisterLeadingEdgePaintScheduledCallback(
+@@ -397,20 +585,33 @@ UnpinnedTabContainerView::RegisterLeadin
+   return leading_edge_paint_scheduled_callbacks_.Add(std::move(callback));
+ }
+ 
+-// static
+-bool UnpinnedTabContainerView::IsBrowSavedChild(const views::View* child) {
++namespace {
++
++// The tab of a row, or the first tab of a two-tab split.
++const tabs::TabInterface* GetTabOfChild(const views::View* child) {
+   if (const auto* tab_view = views::AsViewClass<TabView>(child)) {
+-    return brow::IsSavedTab(tab_view->GetTabInterface());
++    return tab_view->GetTabInterface();
+   }
+-  // Groups only hold saved tabs; split views are never saved.
+-  return views::IsViewClass<TabGroupView>(child);
++  if (const auto* split_view = views::AsViewClass<SplitTabView>(child)) {
++    if (const TabCollectionNode* const node = split_view->collection_node();
++        node && !node->children().empty()) {
++      return GetTabOfChild(node->children()[0]->view());
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
++
++// static
++bool UnpinnedTabContainerView::IsBrowSavedChild(const views::View* child) {
++  // Groups only hold saved tabs.
++  return views::IsViewClass<TabGroupView>(child) ||
++         brow::IsSavedTab(GetTabOfChild(child));
+ }
+ 
+ bool UnpinnedTabContainerView::IsBrowStuckChild(const views::View* child) {
+-  if (const auto* tab_view = views::AsViewClass<TabView>(child)) {
+-    return brow::IsStuckTab(tab_view->GetTabInterface());
+-  }
+-  return false;
++  return brow::IsStuckTab(GetTabOfChild(child));
+ }
+ 
+ bool UnpinnedTabContainerView::IsBrowListMode() const {
+@@ -547,17 +748,241 @@ std::string UnpinnedTabContainerView::Br
+   return std::string();
+ }
+ 
+-void UnpinnedTabContainerView::BrowSetFilmBlocks(std::vector<gfx::Rect> blocks) {
+-  if (blocks != brow_film_blocks_) {
+-    if (!brow_card_motion_) {
+-      brow_card_motion_ = std::make_unique<BrowCardMotion>(this);
++// static
++std::string UnpinnedTabContainerView::BrowBoxKeyOf(const views::View* child) {
++  if (views::IsViewClass<SplitTabView>(child)) {
++    const tabs::TabInterface* const tab = GetTabOfChild(child);
++    return tab && tab->GetSplit() ? "split:" + tab->GetSplit()->ToString()
++                                  : std::string();
++  }
++  return BrowFilmIdOf(child);
++}
++
++void UnpinnedTabContainerView::BrowSetBoxes(std::vector<BrowBox> boxes,
++                                            std::optional<BrowBox> floating) {
++  if (boxes == brow_boxes_ && floating == brow_floating_box_) {
++    return;
++  }
++  if (!brow_card_motion_) {
++    brow_card_motion_ = std::make_unique<BrowCardMotion>(this);
++  }
++  const bool picked_up = floating && !brow_floating_box_;
++  std::optional<BrowBox> dropped;
++  if (!floating && brow_floating_box_ && !brow_floating_bounds_.IsEmpty()) {
++    dropped = brow_floating_box_;
++    dropped->bounds = brow_floating_bounds_;
++  }
++  brow_card_motion_->SetCards(boxes, GetWidget() && IsDrawn(), dropped,
++                              picked_up);
++  brow_boxes_ = std::move(boxes);
++  brow_floating_box_ = floating;
++  // Pins come and go with the boxes, but not in the middle of a layout.
++  if (!brow_pins_posted_ && GetWidget()) {
++    brow_pins_posted_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&UnpinnedTabContainerView::BrowSyncPins,
++                                  brow_weak_factory_.GetWeakPtr()));
++  }
++  if (GetWidget()) {
++    SchedulePaint();
++  }
++}
++
++bool UnpinnedTabContainerView::BrowIsDraggingBox() const {
++  return IsHandlingDrag() && collection_node_ &&
++         collection_node_->GetController() &&
++         GetDragHandler().IsDraggingBrowBox();
++}
++
++void UnpinnedTabContainerView::BrowSyncPins() {
++  brow_pins_posted_ = false;
++  if (!collection_node_ || !GetWidget()) {
++    return;
++  }
++  bool changed = false;
++  for (auto it = brow_pins_.begin(); it != brow_pins_.end();) {
++    // (A box being dragged keeps its pin: the press may have come from it.)
++    if (std::ranges::contains(brow_boxes_, it->first, &BrowBox::key) ||
++        (brow_floating_box_ && brow_floating_box_->key == it->first)) {
++      ++it;
++      continue;
++    }
++    BrowSplitPin* const pin = it->second;
++    it = brow_pins_.erase(it);
++    RemoveChildViewT(pin);
++    changed = true;
++  }
++  for (const BrowBox& box : brow_boxes_) {
++    raw_ptr<BrowSplitPin>& pin = brow_pins_[box.key];
++    if (!pin) {
++      pin = AddChildView(std::make_unique<BrowSplitPin>(this, box.key));
++      changed = true;
++    }
++    pin->Update(box.pair, brow::IsStuckTab(BrowTabInBox(box.bounds)));
++  }
++  if (changed) {
++    InvalidateLayout();
++  }
++}
++
++views::View* UnpinnedTabContainerView::BrowPinFor(
++    const std::string& key) const {
++  const auto it = brow_pins_.find(key);
++  return it == brow_pins_.end() ? nullptr : it->second.get();
++}
++
++void UnpinnedTabContainerView::BrowPinClicked(const std::string& key) {
++  const auto box = std::ranges::find(brow_boxes_, key, &BrowBox::key);
++  tabs::TabInterface* const tab =
++      box == brow_boxes_.end() ? nullptr : BrowTabInBox(box->bounds);
++  if (!tab) {
++    return;
++  }
++  // The icon answers the click at once; the split follows.
++  if (const auto pin = brow_pins_.find(key); pin != brow_pins_.end()) {
++    pin->second->Update(box->pair, !brow::IsStuckTab(tab));
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<UnpinnedTabContainerView> self,
++                        tabs::TabHandle handle) {
++                       if (self) {
++                         self->BrowTogglePin(handle.Get());
++                         self->BrowSyncPins();
++                       }
++                     },
++                     brow_weak_factory_.GetWeakPtr(), tab->GetHandle()));
++}
++
++// static
++gfx::Rect UnpinnedTabContainerView::BrowBoxPinBounds(const gfx::Rect& box) {
++  // In the column right of the tabs, halfway down.
++  constexpr int kSize = kBrowBoxMark;
++  return gfx::Rect(box.right() - kSize - 1,
++                   box.CenterPoint().y() - kSize / 2, kSize, kSize);
++}
++
++int UnpinnedTabContainerView::BrowLiveOffset(const std::string& key) const {
++  if (collection_node_) {
++    for (const views::View* child : collection_node_->GetDirectChildren()) {
++      if (BrowBoxKeyOf(child) != key || IsViewDragging(*child)) {
++        continue;
++      }
++      const views::ChildLayout* const target =
++          layout_manager_->target_layout().GetLayoutFor(child);
++      if (target && target->visible) {
++        return child->y() - target->bounds.y();
++      }
+     }
+-    brow_card_motion_->SetCards(blocks, GetWidget() && IsDrawn());
+-    brow_film_blocks_ = std::move(blocks);
+-    if (GetWidget()) {
+-      SchedulePaint();
++  }
++  return 0;
++}
++
++tabs::TabInterface* UnpinnedTabContainerView::BrowTabInBox(
++    const gfx::Rect& box) const {
++  for (const views::ChildLayout& layout :
++       layout_manager_->target_layout().child_layouts) {
++    if (layout.visible && box.Contains(layout.bounds.CenterPoint())) {
++      if (const tabs::TabInterface* tab = GetTabOfChild(layout.child_view)) {
++        return const_cast<tabs::TabInterface*>(tab);
++      }
+     }
+   }
++  return nullptr;
++}
++
++gfx::Rect UnpinnedTabContainerView::BrowFloatingBounds() const {
++  std::optional<int> top;
++  if (brow_floating_box_ && collection_node_) {
++    for (const views::View* child : collection_node_->GetDirectChildren()) {
++      if (IsViewDragging(*child)) {
++        const int y =
++            child->y() +
++            base::ClampRound(child->GetTransform().To2dTranslation().y());
++        top = top ? std::min(*top, y) : y;
++      }
++    }
++  }
++  if (!top) {
++    return gfx::Rect();
++  }
++  const gfx::Rect& box = brow_floating_box_->bounds;
++  return gfx::Rect(box.x(), *top - kBrowBoxInset, box.width(), box.height());
++}
++
++bool UnpinnedTabContainerView::OnMousePressed(const ui::MouseEvent& event) {
++  brow_box_pressed_ = false;
++  const std::optional<gfx::Rect> box = BrowFilmBlockAt(event.location());
++  tabs::TabInterface* const tab =
++      box && event.IsOnlyLeftMouseButton() && IsBrowListMode()
++          ? BrowTabInBox(*box)
++          : nullptr;
++  TabStripModel* const model =
++      tab && tab->GetBrowserWindowInterface()
++          ? tab->GetBrowserWindowInterface()->GetTabStripModel()
++          : nullptr;
++  if (!model) {
++    return views::View::OnMousePressed(event);
++  }
++  BrowStartBoxDrag(event.location());
++  return true;
++}
++
++// The edge: shows the split, and dragging moves the whole of it.
++void UnpinnedTabContainerView::BrowStartBoxDrag(const gfx::Point& point) {
++  const std::optional<gfx::Rect> box = BrowFilmBlockAt(point);
++  tabs::TabInterface* const tab = box ? BrowTabInBox(*box) : nullptr;
++  TabStripModel* const model =
++      tab && tab->GetBrowserWindowInterface()
++          ? tab->GetBrowserWindowInterface()->GetTabStripModel()
++          : nullptr;
++  if (!model) {
++    return;
++  }
++  auto* const controller = collection_node_->GetController();
++  const ui::ListSelectionModel original_selection =
++      controller->GetSelectionModel();
++  const std::vector<tabs::TabInterface*> unit =
++      brow::GetSplitUnit(*model, tab);
++  if (!std::ranges::contains(unit, model->GetActiveTab())) {
++    controller->SelectTab(
++        tab, TabStripUserGestureDetails(
++                 TabStripUserGestureDetails::GestureType::kMouse));
++  }
++  brow_box_pressed_ = true;
++  const ui::MouseEvent press(ui::EventType::kMousePressed, point, point,
++                             base::TimeTicks::Now(), ui::EF_LEFT_MOUSE_BUTTON,
++                             ui::EF_LEFT_MOUSE_BUTTON);
++  GetDragHandler().InitializeBrowBoxDrag(*this, unit, original_selection,
++                                         press);
++}
++
++bool UnpinnedTabContainerView::OnMouseDragged(const ui::MouseEvent& event) {
++  if (!collection_node_ || !collection_node_->GetController()) {
++    return false;
++  }
++  if (!brow_box_pressed_) {
++    return false;
++  }
++  return GetDragHandler().ContinueDrag(*this, event);
++}
++
++void UnpinnedTabContainerView::OnMouseReleased(const ui::MouseEvent& event) {
++  if (std::exchange(brow_box_pressed_, false) && collection_node_ &&
++      collection_node_->GetController()) {
++    // Nothing if the drag hasn't started (same as for a tab row).
++    GetDragHandler().EndDrag(EndDragReason::kCancel);
++    return;
++  }
++}
++
++ui::Cursor UnpinnedTabContainerView::GetCursor(const ui::MouseEvent& event) {
++  // An open hand on the edge: the box can be grabbed there.
++  const std::optional<gfx::Rect> box = BrowFilmBlockAt(event.location());
++  if (box) {
++    return ui::mojom::CursorType::kGrab;
++  }
++  return views::View::GetCursor(event);
+ }
+ 
+ void UnpinnedTabContainerView::BrowSetMergeBounds(
+@@ -590,19 +1015,53 @@ void UnpinnedTabContainerView::BrowSetDi
+   }
+ }
+ 
+-void UnpinnedTabContainerView::BrowSetDropSaved(std::optional<bool> saved) {
+-  if (saved != brow_drop_saved_) {
+-    brow_drop_saved_ = saved;
+-    if (GetWidget()) {
+-      SchedulePaint();
++void UnpinnedTabContainerView::BrowUpdateDropZone(const gfx::Rect& dragged) {
++  std::optional<brow::DropZone> zone;
++  if (IsBrowListMode() && brow_divider_y_ >= 0) {
++    // Where it is now; at first, where it came from.
++    brow::DropZone current = brow::DropZone::kSession;
++    if (brow_drop_zone_) {
++      current = *brow_drop_zone_;
++    } else if (collection_node_) {
++      for (const views::View* child : collection_node_->GetDirectChildren()) {
++        if (IsViewDragging(*child)) {
++          current = IsBrowSavedChild(child)   ? brow::DropZone::kSaved
++                    : IsBrowStuckChild(child) ? brow::DropZone::kPinned
++                                              : brow::DropZone::kSession;
++          break;
++        }
++      }
+     }
++    // A tab changes section with its middle, a whole split with the edge
++    // that gets there first.
++    const bool box = BrowIsDraggingBox();
++    const int up = box ? dragged.y() + kBrowBoxDragSlack
++                       : dragged.CenterPoint().y();
++    const int down = box ? dragged.bottom() - kBrowBoxDragSlack
++                         : dragged.CenterPoint().y();
++    zone = brow::DropZone::kSession;
++    const views::ChildLayout* const new_tab =
++        brow_new_tab_
++            ? layout_manager_->target_layout().GetLayoutFor(brow_new_tab_)
++            : nullptr;
++    if ((current == brow::DropZone::kSaved ? down : up) < brow_divider_y_) {
++      zone = brow::DropZone::kSaved;
++    } else if (new_tab && new_tab->visible &&
++               (current == brow::DropZone::kSession ? up : down) <
++                   new_tab->bounds.CenterPoint().y()) {
++      zone = brow::DropZone::kPinned;
++    }
++  }
++  if (zone != brow_drop_zone_) {
++    // The gap opens in the section the tabs would land in.
++    brow_drop_zone_ = zone;
++    InvalidateLayout();
++    SchedulePaint();
+   }
+ }
+ 
+-std::optional<bool> UnpinnedTabContainerView::TakeBrowDropSaved() {
+-  std::optional<bool> saved = brow_drop_saved_;
+-  BrowSetDropSaved(std::nullopt);
+-  return saved;
++std::optional<brow::DropZone> UnpinnedTabContainerView::TakeBrowDropZone() {
++  return std::exchange(brow_drop_zone_, std::nullopt);
+ }
+ 
+ void UnpinnedTabContainerView::BrowSetDividerX(int x) {
+@@ -614,6 +1073,74 @@ void UnpinnedTabContainerView::BrowSetDi
+   }
+ }
+ 
++void UnpinnedTabContainerView::Layout(PassKey) {
++  LayoutSuperclass<TabCollectionZOrderManager>(this);
++  if (!brow_boxes_.empty() || brow_floating_box_) {
++    SchedulePaint();  // The boxes follow their tabs.
++  }
++}
++
++void UnpinnedTabContainerView::PaintChildren(
++    const views::PaintInfo& paint_info) {
++  TabCollectionZOrderManager::PaintChildren(paint_info);
++  // A dragged split goes over the other rows (its own tabs are above it).
++  if (brow_floating_box_ && GetColorProvider()) {
++    if (const gfx::Rect bounds = BrowFloatingBounds(); !bounds.IsEmpty()) {
++      brow_floating_bounds_ = bounds;
++      BrowBox box = *brow_floating_box_;
++      box.bounds = bounds;
++      ui::PaintRecorder recorder(paint_info.context(),
++                                 paint_info.paint_recording_size(),
++                                 paint_info.paint_recording_scale_x(),
++                                 paint_info.paint_recording_scale_y(),
++                                 nullptr);
++      BrowPaintBox(recorder.canvas(), box, 1, true);
++    }
++  }
++}
++
++void UnpinnedTabContainerView::BrowPaintBox(gfx::Canvas* canvas,
++                                            const BrowBox& box,
++                                            double alpha,
++                                            bool floating) {
++  const ui::ColorProvider* const colors = GetColorProvider();
++  const SkColor fg = colors->GetColor(kColorTabForegroundInactiveFrameActive);
++  const gfx::Rect& block = box.bounds;
++  const auto fade = [&](double value) {
++    return static_cast<U8CPU>(value * alpha);
++  };
++  cc::PaintFlags fill;
++  fill.setAntiAlias(true);
++  if (floating) {
++    // Solid enough to hide the rows it passes over.
++    fill.setColor(SkColorSetA(colors->GetColor(ui::kColorSysBase), 0xE6));
++    canvas->DrawRoundRect(gfx::RectF(block), 12, fill);
++  }
++  fill.setColor(SkColorSetA(fg, fade(0x16)));
++  canvas->DrawRoundRect(gfx::RectF(block), 12, fill);
++  cc::PaintFlags stroke;
++  stroke.setAntiAlias(true);
++  stroke.setStyle(cc::PaintFlags::kStroke_Style);
++  stroke.setStrokeWidth(1);
++  stroke.setColor(SkColorSetA(fg, fade(0x2A)));
++  gfx::RectF edge(block);
++  edge.Inset(0.5f);
++  canvas->DrawRoundRect(edge, 11.5f, stroke);
++
++  if (floating) {
++    // Its pin button stays behind while the box is dragged: just the mark.
++    static const base::NoDestructor<gfx::VectorIcon> kBrowFilmIcon(
++        kSplitSceneIcon.reps.data(), kSplitSceneIcon.reps.size(),
++        "kBrowFilmIcon");
++    constexpr int kIconSize = 14;
++    const gfx::Point center = BrowBoxPinBounds(block).CenterPoint();
++    canvas->DrawImageInt(
++        gfx::CreateVectorIcon(box.pair ? kSplitSceneIcon : *kBrowFilmIcon,
++                              kIconSize, SkColorSetA(fg, 0x99)),
++        center.x() - kIconSize / 2, center.y() - kIconSize / 2);
++  }
++}
++
+ void UnpinnedTabContainerView::OnPaint(gfx::Canvas* canvas) {
+   TabCollectionZOrderManager::OnPaint(canvas);
+   const ui::ColorProvider* colors = GetColorProvider();
+@@ -650,44 +1177,17 @@ void UnpinnedTabContainerView::OnPaint(g
+     canvas->DrawRoundRect(ring_bounds, 10, ring);
+   }
+   if (colors && orientation_ == TabStripOrientation::kVertical) {
+-    // brow: a film strip reads as one block: a soft rounded card holding
+-    // its tabs, with a sideways-arrows mark on the right.
+-    const SkColor film_fg =
+-        colors->GetColor(kColorTabForegroundInactiveFrameActive);
+-    std::vector<BrowCardMotion::Card> cards;
++    // brow: a split reads as one block: a soft rounded box holding its tabs.
++    // The boxes move with their tabs, so they never come apart.
+     if (brow_card_motion_) {
+-      cards = brow_card_motion_->Cards();
+-    } else {
+-      for (const gfx::Rect& block : brow_film_blocks_) {
+-        cards.push_back({block, 1});
++      for (BrowCardMotion::Card& card : brow_card_motion_->Cards()) {
++        if (std::ranges::contains(brow_boxes_, card.box.key, &BrowBox::key)) {
++          card.box.bounds.set_y(card.target.y() +
++                                BrowLiveOffset(card.box.key));
++        }
++        BrowPaintBox(canvas, card.box, card.alpha, false);
+       }
+     }
+-    for (const BrowCardMotion::Card& card : cards) {
+-      const gfx::Rect& block = card.bounds;
+-      const auto fade = [&](int alpha) {
+-        return static_cast<U8CPU>(alpha * card.alpha);
+-      };
+-      cc::PaintFlags fill;
+-      fill.setAntiAlias(true);
+-      fill.setColor(SkColorSetA(film_fg, fade(0x16)));
+-      canvas->DrawRoundRect(gfx::RectF(block), 11, fill);
+-      cc::PaintFlags stroke;
+-      stroke.setAntiAlias(true);
+-      stroke.setStyle(cc::PaintFlags::kStroke_Style);
+-      stroke.setStrokeWidth(1);
+-      stroke.setColor(SkColorSetA(film_fg, fade(0x2A)));
+-      gfx::RectF edge(block);
+-      edge.Inset(0.5f);
+-      canvas->DrawRoundRect(edge, 10.5f, stroke);
+-      static const base::NoDestructor<gfx::VectorIcon> kBrowFilmIcon(
+-          kSplitSceneIcon.reps.data(), kSplitSceneIcon.reps.size(),
+-          "kBrowFilmIcon");
+-      constexpr int kIconSize = 14;
+-      const gfx::ImageSkia icon = gfx::CreateVectorIcon(
+-          *kBrowFilmIcon, kIconSize, SkColorSetA(film_fg, fade(0x99)));
+-      canvas->DrawImageInt(icon, block.right() - 4 - 16 + (16 - kIconSize) / 2,
+-                           block.CenterPoint().y() - kIconSize / 2);
+-    }
+   }
+   if (brow_title_.empty() || !colors ||
+       orientation_ != TabStripOrientation::kVertical ||
+@@ -718,7 +1218,7 @@ void UnpinnedTabContainerView::OnPaint(g
+   if (brow_divider_y_ >= 0) {
+     // While a drag would save the tab, the line lights up in the accent
+     // colour so it's clear which side the tab will land on.
+-    if (brow_drop_saved_.value_or(false) && IsHandlingDrag()) {
++    if (brow_drop_zone_ == brow::DropZone::kSaved && IsHandlingDrag()) {
+       canvas->FillRect(gfx::Rect(pad + 4, brow_divider_y_ - 1,
+                                  std::max(0, width() - 2 * pad - 8), 2),
+                        colors->GetColor(ui::kColorSysPrimary));
+@@ -927,7 +1427,63 @@ bool UnpinnedTabContainerView::ShouldAni
+ 
+ bool UnpinnedTabContainerView::ShouldSnapToTarget(
+     const views::View& child_view) const {
+-  return views::IsViewClass<SplitTabView>(&child_view);
++  return views::IsViewClass<SplitTabView>(&child_view) ||
++         views::IsViewClass<BrowSplitPin>(&child_view);
++}
++
++bool UnpinnedTabContainerView::ShouldJumpToTarget(
++    const views::View& child_view) const {
++  return brow_jumping_.contains(&child_view);
++}
++
++void UnpinnedTabContainerView::BrowTogglePin(tabs::TabInterface* tab) {
++  if (!tab || !collection_node_) {
++    return;
++  }
++  BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++  if (!browser) {
++    return;
++  }
++  BrowJumpProgressed(1);  // One at a time.
++  const std::vector<tabs::TabInterface*> unit =
++      brow::GetSplitUnit(*browser->GetTabStripModel(), tab);
++  for (views::View* child : collection_node_->GetDirectChildren()) {
++    if (std::ranges::contains(unit, GetTabOfChild(child))) {
++      brow_jumping_.insert(child);
++      if (std::string key = BrowBoxKeyOf(child); !key.empty()) {
++        if (views::View* const pin = BrowPinFor(key)) {
++          brow_jumping_.insert(pin);
++        }
++        brow_jumping_boxes_.insert(std::move(key));
++      }
++    }
++  }
++  if (!brow_card_motion_) {
++    brow_card_motion_ = std::make_unique<BrowCardMotion>(this);
++  }
++  BrowJumpProgressed(0);
++  brow_card_motion_->StartJump();
++  brow::SetStuckTab(tab, !brow::IsStuckTab(tab));
++  InvalidateLayout();
++}
++
++void UnpinnedTabContainerView::BrowJumpProgressed(double value) {
++  // The others make room first, then the row comes in.
++  const float opacity =
++      static_cast<float>(std::clamp((value - 0.3) / 0.7, 0.0, 1.0));
++  for (views::View* child : children()) {
++    if (brow_jumping_.contains(child)) {
++      if (value < 1) {
++        FadeViewForFocusTransition(child, opacity);
++      } else {
++        UnfadeViewForFocusTransition(child);
++      }
++    }
++  }
++  if (value >= 1) {
++    brow_jumping_.clear();
++    brow_jumping_boxes_.clear();
++  }
+ }
+ 
+ bool UnpinnedTabContainerView::ShouldAnimateLayout() {
+@@ -1053,7 +1609,9 @@ const views::ProposedLayout& UnpinnedTab
+ 
+ DraggedTabsContainer& UnpinnedTabContainerView::GetTabDragTarget(
+     const gfx::Point& point_in_screen) {
+-  if (GetDragHandler().IsDraggingGroups()) {
++  // brow: nor when a whole split is dragged: it stays out of groups.
++  if (GetDragHandler().IsDraggingGroups() ||
++      GetDragHandler().IsDraggingBrowBox()) {
+     // Don't consider other tab group views as a drag target if we're dragging
+     // a group header already.
+     return *this;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -5,13 +5,17 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_UNPINNED_TAB_CONTAINER_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_UNPINNED_TAB_CONTAINER_VIEW_H_
+ 
++#include <map>
+ #include <optional>
++#include <set>
+ #include <string>
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "ui/base/cursor/cursor.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/views/frame/browser_root_view.h"
+ #include "chrome/browser/ui/views/tabs/common/dragged_tabs_container.h"
+@@ -30,6 +34,13 @@ class TabGroupView;
+ // The view class that represents the unpinned tab region for the
+ // tab strip. It hosts all the unpinned tabs and serves as the drag target
+ // for unpinned tabs which aren't grouped.
++// brow: the edge of a split's box, where it can be grabbed.
++inline constexpr int kBrowBoxInset = 5;
++// The column on the right of the box with its mark and pin.
++inline constexpr int kBrowBoxMark = 24;
++// How deep a dragged box reaches into its neighbour before that makes room.
++inline constexpr int kBrowBoxDragSlack = 6;
++
+ class UnpinnedTabContainerView
+     : public TabCollectionZOrderManager,
+       public DraggedTabsContainer,
+@@ -75,6 +86,7 @@ class UnpinnedTabContainerView
+   bool IsDragging() const override;
+   bool IsViewDragging(const views::View& child_view) const override;
+   bool ShouldSnapToTarget(const views::View& child_view) const override;
++  bool ShouldJumpToTarget(const views::View& child_view) const override;
+   bool ShouldAnimateOpacityForAddAndRemove(
+       const views::View& child_view) const override;
+   bool ShouldAnimateLayout() override;
+@@ -96,10 +108,10 @@ class UnpinnedTabContainerView
+ 
+   // brow: y of the line between saved and session tabs (-1: none).
+   int brow_divider_y() const { return brow_divider_y_; }
+-  // brow: while tabs are dragged here, whether letting go now saves them
+-  // (the dragged tabs' middle is above the line). Kept after the drag ends
+-  // until TakeBrowDropSaved() reads it.
+-  void BrowSetDropSaved(std::optional<bool> saved);
++  // brow: while tabs are dragged here, the section they'd land in if let go
++  // now, decided by the dragged tabs' middle. Kept after the drag ends until
++  // TakeBrowDropZone() reads it.
++  void BrowUpdateDropZone(const gfx::Rect& dragged);
+   static std::string BrowFilmIdOf(const views::View* child);
+   // brow: the strip a dragged tab came from, so it can rejoin while the
+   // drag lasts (it leaves the strip as soon as it is off the card).
+@@ -112,16 +124,27 @@ class UnpinnedTabContainerView
+   double brow_drag_film_width() const { return brow_drag_film_width_; }
+   // brow: outline around the tab a dragged tab would be dropped onto.
+   void BrowSetMergeBounds(std::optional<gfx::Rect> bounds);
+-  // brow: the film strip card that holds `point`, if any.
++  // brow: the box of the split (two tabs or a strip) that holds `point`.
+   std::optional<gfx::Rect> BrowFilmBlockAt(const gfx::Point& point) const {
+-    for (const gfx::Rect& block : brow_film_blocks_) {
+-      if (block.Contains(point)) {
+-        return block;
++    for (const BrowBox& box : brow_boxes_) {
++      if (box.bounds.Contains(point)) {
++        return box.bounds;
+       }
+     }
+     return std::nullopt;
+   }
+-  std::optional<bool> TakeBrowDropSaved();
++  std::optional<brow::DropZone> TakeBrowDropZone();
++  // brow: pins `tab` (with its split) to the top of its section, or unpins
++  // it. It fades in at its new place while the other rows make room; flying
++  // across them, the texts ran through each other.
++  void BrowTogglePin(tabs::TabInterface* tab);
++
++  // brow: a split's box can be grabbed by its edge to move the whole split.
++  // views::View:
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  bool OnMouseDragged(const ui::MouseEvent& event) override;
++  void OnMouseReleased(const ui::MouseEvent& event) override;
++  ui::Cursor GetCursor(const ui::MouseEvent& event) override;
+ 
+   // Runs `callback` when horizontal paint is scheduled in the leading overlap.
+   base::CallbackListSubscription RegisterLeadingEdgePaintScheduledCallback(
+@@ -131,9 +154,21 @@ class UnpinnedTabContainerView
+   // views::View:
+   void OnDidSchedulePaint(const gfx::Rect& rect) override;
+   void OnPaint(gfx::Canvas* canvas) override;
++  void Layout(PassKey) override;
++  void PaintChildren(const views::PaintInfo& paint_info) override;
+ 
+  private:
+   friend class UnpinnedTabContainerViewVerticalLayout;
++  friend class UnpinnedTabContainerViewTargeter;
++
++  // The box around a split: two tabs side by side (`pair`) or a strip.
++  struct BrowBox {
++    gfx::Rect bounds;
++    bool pair = false;
++    // Which split it is, wherever it moves.
++    std::string key;
++    bool operator==(const BrowBox&) const = default;
++  };
+   friend class UnpinnedTabContainerViewHorizontalLayout;
+ 
+   // DraggedTabsContainer:
+@@ -172,14 +207,26 @@ class UnpinnedTabContainerView
+   int brow_divider_x_ = -1;
+   std::u16string brow_title_;
+   int brow_divider_y_ = -1;
+-  std::vector<gfx::Rect> brow_film_blocks_;
++  std::vector<BrowBox> brow_boxes_;
++  // The box that is being dragged (x, width and height; its y follows the
++  // tabs), and where it was last drawn.
++  std::optional<BrowBox> brow_floating_box_;
++  gfx::Rect brow_floating_bounds_;
++  // The box under the pointer, and whether its pin is being pressed.
++  bool brow_box_pressed_ = false;
++  class BrowSplitPin;
++  std::map<std::string, raw_ptr<BrowSplitPin>> brow_pins_;
++  bool brow_pins_posted_ = false;
++  // Rows (and boxes) that are fading in at a new place.
++  std::set<raw_ptr<const views::View, DisableDanglingPtrDetection>> brow_jumping_;
++  std::set<std::string> brow_jumping_boxes_;
+   std::optional<gfx::Rect> brow_merge_bounds_;
+   // Strip cards glide with their tabs; the drop outline fades.
+   class BrowCardMotion;
+   std::unique_ptr<BrowCardMotion> brow_card_motion_;
+   std::string brow_drag_film_;
+   double brow_drag_film_width_ = 0;
+-  std::optional<bool> brow_drop_saved_;
++  std::optional<brow::DropZone> brow_drop_zone_;
+   base::CallbackListSubscription brow_space_subscription_;
+   bool brow_new_tab_posted_ = false;
+ 
+@@ -208,9 +255,32 @@ class UnpinnedTabContainerView
+   // Returns the header height (0: no header).
+   int BrowUpdateHeader();
+   void BrowSetDividerY(int y);
+-  // brow: a film strip's tabs share one rounded block in the list.
+-  void BrowSetFilmBlocks(std::vector<gfx::Rect> blocks);
++  // brow: the tabs of a split share one rounded box in the list. `floating`:
++  // the one that is being dragged.
++  void BrowSetBoxes(std::vector<BrowBox> boxes,
++                    std::optional<BrowBox> floating);
++  // Whether a split is being dragged by its box in this list.
++  bool BrowIsDraggingBox() const;
++  static std::string BrowBoxKeyOf(const views::View* child);
++  // Presses on a split's edge (or pin) that turn into a drag.
++  void BrowStartBoxDrag(const gfx::Point& point);
++  // The mark on the right of every box, which is its pin button too.
++  void BrowSyncPins();
++  void BrowPinClicked(const std::string& key);
++  // Returns the pin button of a box, if it's there already.
++  views::View* BrowPinFor(const std::string& key) const;
++  // How far the tabs in a box still are from their places.
++  int BrowLiveOffset(const std::string& key) const;
++  void BrowPaintBox(gfx::Canvas* canvas,
++                    const BrowBox& box,
++                    double alpha,
++                    bool floating);
++  static gfx::Rect BrowBoxPinBounds(const gfx::Rect& box);
++  // The first tab of the split in `box`.
++  tabs::TabInterface* BrowTabInBox(const gfx::Rect& box) const;
++  gfx::Rect BrowFloatingBounds() const;
+   void BrowSetDividerX(int x);
++  void BrowJumpProgressed(double value);
+   base::WeakPtrFactory<UnpinnedTabContainerView> brow_weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -13,10 +13,13 @@
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_group_view.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ #include "components/tab_groups/tab_group_id.h"
++#include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/views/controls/scroll_view.h"
+@@ -90,7 +93,9 @@ UnpinnedTabContainerViewVerticalLayout::
+       const_cast<class UnpinnedTabContainerView&>(UnpinnedTabContainerView());
+   const int brow_header =
+       focused_group_id.has_value() ? 0 : host.BrowUpdateHeader();
+-  constexpr int kBrowDividerGap = 17;
++  // The line, with room for "Clear" at its end.
++  constexpr int kBrowDividerGap = 22;
++  constexpr int kBrowDividerAbove = 9;  // 13 pt from the row on either side.
+   const bool brow_list =
+       !focused_group_id.has_value() && host.IsBrowListMode();
+   bool brow_divider_done = !brow_list;
+@@ -104,7 +109,17 @@ UnpinnedTabContainerViewVerticalLayout::
+   const int horizontal_padding =
+       GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
+ 
+-  std::vector<gfx::Rect> brow_film_blocks;
++  std::vector<UnpinnedTabContainerView::BrowBox> brow_boxes;
++  std::optional<UnpinnedTabContainerView::BrowBox> brow_floating_box;
++  // A split dragged by its box: its tabs keep their places in it.
++  const bool brow_box_drag = brow_list && host.BrowIsDraggingBox();
++  const std::optional<brow::DropZone> brow_zone =
++      brow_list && host.IsHandlingDrag() ? host.brow_drop_zone_ : std::nullopt;
++  // A box right under the line stands a little further off ("Clear" sits
++  // there too).
++  constexpr int kBrowBoxUnderLine = 4;
++  // ... and one right above it as well.
++  bool brow_after_box = false;
+   for (size_t child_index = 0; child_index < children.size(); ++child_index) {
+     auto* child = children[child_index];
+     int x =
+@@ -148,16 +163,33 @@ UnpinnedTabContainerViewVerticalLayout::
+       continue;
+     }
+ 
+-    // Tabs being dragged float freely: the line stays between the others.
+-    if (!brow_divider_done && !drag_data &&
+-        !UnpinnedTabContainerView::IsBrowSavedChild(child)) {
+-      brow_divider_y = height + (kBrowDividerGap - kTabVerticalPadding) / 2;
++    // Tabs being dragged float freely; the gap they leave is in the section
++    // they would land in. (A strip's tab moved inside its own box counts as
++    // part of the strip.)
++    const bool brow_floating =
++        drag_data &&
++        (brow_box_drag || UnpinnedTabContainerView::BrowFilmIdOf(child).empty());
++    const bool brow_saved = UnpinnedTabContainerView::IsBrowSavedChild(child);
++    const bool brow_stuck = UnpinnedTabContainerView::IsBrowStuckChild(child);
++    // Before the drag has moved, it is still in the section it came from.
++    const brow::DropZone own_zone = brow_saved   ? brow::DropZone::kSaved
++                                    : brow_stuck ? brow::DropZone::kPinned
++                                                 : brow::DropZone::kSession;
++    const brow::DropZone child_zone =
++        brow_floating ? brow_zone.value_or(own_zone) : own_zone;
++    bool brow_under_line = false;
++    if (!brow_divider_done && child_zone != brow::DropZone::kSaved) {
++      if (brow_after_box) {
++        height += kBrowBoxUnderLine;
++      }
++      brow_divider_y = height + kBrowDividerAbove;
+       height += kBrowDividerGap;
++      brow_under_line = true;
+       brow_divider_done = true;
+     }
+-    if (brow_divider_done && !brow_new_tab_done && !drag_data &&
+-        !UnpinnedTabContainerView::IsBrowSavedChild(child) &&
+-        !UnpinnedTabContainerView::IsBrowStuckChild(child)) {
++    if (brow_divider_done && !brow_new_tab_done &&
++        child_zone == brow::DropZone::kSession) {
++      brow_under_line = false;
+       const gfx::Rect row(horizontal_padding, height, bounds.width(),
+                           GetLayoutConstant(LayoutConstant::kVerticalTabHeight));
+       layouts.child_layouts.emplace_back(brow_new_tab, true, row);
+@@ -179,14 +211,17 @@ UnpinnedTabContainerViewVerticalLayout::
+       const int span = static_cast<int>(end - child_index);
+       const int count = span;
+       if (!film.empty() && count >= 2) {
+-        constexpr int kInset = 3;
+-        constexpr int kMark = 20;
++        constexpr int kInset = kBrowBoxInset;
++        constexpr int kMark = kBrowBoxMark;
+         constexpr int kGap = 2;
+         // Two to a line, so titles stay readable; more tabs, more lines.
+         const int columns = 2;
+         const int lines = (count + columns - 1) / columns;
+         const int row_height =
+             GetLayoutConstant(LayoutConstant::kVerticalTabHeight);
++        if (brow_under_line) {
++          height += kBrowBoxUnderLine;
++        }
+         const gfx::Rect block(bounds.x(), height, bounds.width(),
+                               lines * row_height + (lines - 1) * kGap +
+                                   2 * kInset);
+@@ -194,9 +229,10 @@ UnpinnedTabContainerViewVerticalLayout::
+             1, (block.width() - 2 * kInset - kMark - (columns - 1) * kGap) /
+                    columns);
+         for (int i = 0, cell = 0; i < span; ++i) {
+-          if (auto member_drag =
+-                  UnpinnedTabContainerView().GetVisualDataForDraggedView(
+-                      *children[child_index + i])) {
++          auto member_drag =
++              UnpinnedTabContainerView().GetVisualDataForDraggedView(
++                  *children[child_index + i]);
++          if (member_drag && !brow_box_drag) {
+             // Still over its card: keeps an empty cell.
+             layouts.child_layouts.emplace_back(
+                 children[child_index + i], true,
+@@ -211,24 +247,62 @@ UnpinnedTabContainerViewVerticalLayout::
+           layouts.child_layouts.emplace_back(
+               children[child_index + i], true,
+               gfx::Rect(block.x() + kInset + column * (cell_width + kGap),
+-                        block.y() + kInset + line * (row_height + kGap),
++                        member_drag
++                            ? member_drag->offset.y()
++                            : block.y() + kInset + line * (row_height + kGap),
+                         cell_width, row_height));
+         }
+-        brow_film_blocks.push_back(block);
++        if (brow_floating && brow_box_drag) {
++          brow_floating_box = {block, /*pair=*/false, film};
++        } else {
++          brow_boxes.push_back({block, /*pair=*/false, film});
++        }
+         height += block.height() + kTabVerticalPadding;
++        brow_after_box = true;
+         width = std::max(width, block.right());
+         child_index = end - 1;
+         continue;
+       }
+     }
++    // Two tabs side by side: the same box.
++    if (brow_list && size_bounds.width().is_bounded() &&
++        views::IsViewClass<SplitTabView>(child)) {
++      bounds.Inset(gfx::Insets::TLBR(0, kBrowBoxInset, 0,
++                                     kBrowBoxInset + kBrowBoxMark));
++      bounds.set_height(
++          child->GetPreferredSize(views::SizeBounds(bounds.width(), {}))
++              .height());
++      if (brow_under_line) {
++        height += kBrowBoxUnderLine;
++      }
++      const std::string key = UnpinnedTabContainerView::BrowBoxKeyOf(child);
++      const gfx::Rect block(x, height,
++                            bounds.width() + 2 * kBrowBoxInset + kBrowBoxMark,
++                            bounds.height() + 2 * kBrowBoxInset);
++      bounds.set_y(drag_data ? drag_data->offset.y() : height + kBrowBoxInset);
++      layouts.child_layouts.emplace_back(child, true, bounds);
++      if (drag_data) {
++        brow_floating_box = {block, /*pair=*/true, key};
++      } else {
++        brow_boxes.push_back({block, /*pair=*/true, key});
++      }
++      height += block.height() + kTabVerticalPadding;
++        brow_after_box = true;
++      width = std::max(width, block.right());
++      continue;
++    }
+     bounds.set_y(drag_data ? drag_data->offset.y() : height);
+     layouts.child_layouts.emplace_back(child, true, bounds);
+     height += bounds.height() + kTabVerticalPadding;
++    brow_after_box = false;
+     width = std::max(width, bounds.width() + bounds.x());
+   }
+ 
+   if (!brow_divider_done) {
+-    brow_divider_y = height + (kBrowDividerGap - kTabVerticalPadding) / 2;
++    if (brow_after_box) {
++      height += kBrowBoxUnderLine;
++    }
++    brow_divider_y = height + kBrowDividerAbove;
+     height += kBrowDividerGap;
+   }
+   if (!brow_new_tab_done) {
+@@ -266,22 +340,25 @@ UnpinnedTabContainerViewVerticalLayout::
+       host.BrowSetDividerEnd(show_clear ? clear_bounds.x() - 4 : 0);
+     }
+   }
++  // Every box has its pin button at its right end.
++  for (const auto& [key, pin] : host.brow_pins_) {
++    const auto box = std::ranges::find(brow_boxes, key,
++                                       &UnpinnedTabContainerView::BrowBox::key);
++    const bool show = box != brow_boxes.end();
++    layouts.child_layouts.emplace_back(
++        host.BrowPinFor(key), show,
++        show ? UnpinnedTabContainerView::BrowBoxPinBounds(box->bounds)
++             : gfx::Rect());
++  }
+   if (!focused_group_id.has_value()) {
+     host.BrowSetDividerY(brow_divider_y);
+-    host.BrowSetFilmBlocks(std::move(brow_film_blocks));
++    host.BrowSetBoxes(std::move(brow_boxes), brow_floating_box);
+   }
+ 
+   if (height > 0) {
+     height -= kTabVerticalPadding;
+   }
+ 
+-  if (!focused_group_id.has_value() && brow_divider_y >= 0 &&
+-      host.IsHandlingDrag()) {
+-    // Decided by where the dragged tab is, not the pointer: what you see.
+-    host.BrowSetDropSaved(host.GetDraggingViewsBounds().CenterPoint().y() <
+-                          brow_divider_y);
+-  }
+-
+   if (UnpinnedTabContainerView().IsHandlingDrag()) {
+     dragged_view_bottom =
+         UnpinnedTabContainerView().GetDraggingViewsBounds().bottom();
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+@@ -149,6 +149,17 @@ void SplitTabView::OnPaint(gfx::Canvas*
+   views::View::OnPaint(canvas);
+ }
+ 
++gfx::Rect SplitTabView::GetAnchorBoundsInScreen() const {
++  gfx::Rect bounds = views::View::GetAnchorBoundsInScreen();
++  if (orientation_ == TabStripOrientation::kVertical && !pinned_ && parent()) {
++    const int right =
++        parent()->GetBoundsInScreen().right() -
++        GetLayoutConstant(LayoutConstant::kVerticalTabStripHorizontalPadding);
++    bounds.set_width(std::max(bounds.width(), right - bounds.x()));
++  }
++  return bounds;
++}
++
+ views::ProposedLayout SplitTabView::CalculateProposedLayout(
+     const views::SizeBounds& size_bounds) const {
+   if (orientation_ == TabStripOrientation::kHorizontal) {
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.h
+@@ -48,6 +48,8 @@ class SplitTabView : public TabCollectio
+   void OnMouseExited(const ui::MouseEvent& event) override;
+   void OnMouseMoved(const ui::MouseEvent& event) override;
+   void OnPaint(gfx::Canvas* canvas) override;
++  // brow: the preview card opens beside the split's box, not over its pin.
++  gfx::Rect GetAnchorBoundsInScreen() const override;
+ 
+   // LayoutDelegate:
+   views::ProposedLayout CalculateProposedLayout(
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -131,6 +131,8 @@ class TabView : public views::View,
+   bool NeedsToShowThumbnail() const override;
+   bool IsValidHoverCardTarget() const override;
+   views::BubbleAnchor GetAnchor() override;
++  // brow: in a split's box the card opens beside the box, not over its pin.
++  gfx::Rect GetAnchorBoundsInScreen() const override;
+   views::BubbleBorder::Arrow GetAnchorPosition() const override;
+ 
+  private:
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2050,6 +2050,11 @@ bool BrowserView::ShowBrowFilmFor(conten
+       page->GetController().LoadIfNecessary();
+     }
+   }
++  if (multi_contents_view_->IsShowingBrowFilm(pages, widths, asleep, active)) {
++    // Only its place in the sidebar changed.
++    brow_film_unchanged_ = true;
++    return true;
++  }
+   const bool entering = !multi_contents_view_->IsInBrowFilm();
+   multi_contents_view_->ShowBrowFilm(pages, widths, asleep, active);
+   if (entering && brow::TakeNewFilmCreated()) {
+@@ -2066,8 +2071,11 @@ void BrowserView::UpdateBrowFilm() {
+   if (!active) {
+     return;
+   }
++  brow_film_unchanged_ = false;
+   if (ShowBrowFilmFor(active)) {
+-    UpdateBrowSplitBars();
++    if (!brow_film_unchanged_) {
++      UpdateBrowSplitBars();
++    }
+     return;
+   }
+   if (!multi_contents_view_->IsInBrowFilm()) {
+@@ -4413,7 +4421,10 @@ void BrowserView::OnTabStripModelChanged
+       change.type() != TabStripModelChange::kSelectionOnly) {
+     StopTabCycling();
+   }
+-  if (change.type() != TabStripModelChange::kSelectionOnly) {
++  // (A move only matters to the pages of a strip on show.)
++  if (change.type() != TabStripModelChange::kSelectionOnly &&
++      (change.type() != TabStripModelChange::kMoved ||
++       (multi_contents_view_ && multi_contents_view_->IsInBrowFilm()))) {
+     PostBrowFilmUpdate();
+   }
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1534,6 +1534,8 @@ class BrowserView : public BrowserWindow
+   std::unique_ptr<brow::FilmController> brow_film_controller_;
+   base::CallbackListSubscription brow_film_subscription_;
+   bool brow_film_update_posted_ = false;
++  // The last ShowBrowFilmFor() found the strip on show already.
++  bool brow_film_unchanged_ = false;
+ #endif
+ 
+   mutable base::WeakPtrFactory<BrowserView> weak_ptr_factory_{this};
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -1341,6 +1341,28 @@ ContentsContainerView* MultiContentsView
+   return contents_container_views_[index];
+ }
+ 
++bool MultiContentsView::IsShowingBrowFilm(
++    const std::vector<content::WebContents*>& contents,
++    const std::vector<double>& widths,
++    const std::vector<bool>& asleep,
++    int active) const {
++  if (!IsInBrowFilm() || brow_film_active_ != active ||
++      brow_film_count_ != contents.size() || brow_film_widths_ != widths ||
++      brow_film_asleep_ != asleep) {
++    return false;
++  }
++  for (size_t pane = 0; pane < contents.size(); ++pane) {
++    const size_t index = BrowFilmContainerIndex(pane);
++    if (index >= contents_container_views_.size() ||
++        (!asleep[pane] &&
++         contents_container_views_[index]->contents_view()->web_contents() !=
++             contents[pane])) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ void MultiContentsView::ShowBrowFilm(
+     const std::vector<content::WebContents*>& contents,
+     const std::vector<double>& widths,
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -135,6 +135,11 @@ class MultiContentsView
+   // of the page area wide, makes `active` the active pane and slides it into
+   // view. The normal split (containers 0 and 1) is closed first; film panes
+   // use container 0 and containers 2, 3, ...
++  // Whether exactly this strip is on show already.
++  bool IsShowingBrowFilm(const std::vector<content::WebContents*>& contents,
++                         const std::vector<double>& widths,
++                         const std::vector<bool>& asleep,
++                         int active) const;
+   void ShowBrowFilm(const std::vector<content::WebContents*>& contents,
+                     const std::vector<double>& widths,
+                     const std::vector<bool>& asleep,
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
+ 
++#include "build/build_config.h"
++
+ #include <algorithm>
+ #include <memory>
+ #include <string_view>
+@@ -97,6 +99,11 @@ TabStripCollectionController::TabStripCo
+     animation_coordinator_.set_restart_on_update(true);
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: rows set off right away instead of easing in, which read as lag.
++  animation_coordinator_.SetTweenType(gfx::Tween::EASE_OUT);
++#endif
++
+   if (GlassFrameService* service = GlassFrameService::GetInstance()) {
+     glass_frame_service_subscription_ =
+         service->RegisterGlassFrameEligibilityChangedCallback(
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -125,6 +125,11 @@ bool TabCollectionAnimatingLayoutManager
+   return false;
+ }
+ 
++bool TabCollectionAnimatingLayoutManager::Delegate::ShouldJumpToTarget(
++    const views::View& child_view) const {
++  return false;
++}
++
+ bool TabCollectionAnimatingLayoutManager::Delegate::
+     ShouldAnimateOpacityForAddAndRemove(const views::View& child_view) const {
+   return false;
+@@ -867,7 +872,11 @@ views::ProposedLayout TabCollectionAnima
+         // Moved child.
+         // Interpolate between start and target bounds.
+         interpolated_child.bounds = host_offsets.InterpolateChildBounds(
+-            value, start_it->second.bounds, target_it->second.bounds);
++            value,
++            delegate_->ShouldJumpToTarget(*child_view)
++                ? target_it->second.bounds
++                : start_it->second.bounds,
++            target_it->second.bounds);
+         // Snap visibility to target.
+         interpolated_child.visible = target_it->second.visible;
+         // In the case layouts are updated mid-animation, ensure any previously
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
+@@ -105,6 +105,8 @@ class TabCollectionAnimatingLayoutManage
+     virtual bool IsDragging() const;
+     virtual bool IsViewDragging(const views::View& child_view) const;
+     virtual bool ShouldSnapToTarget(const views::View& child_view) const;
++    // brow: a child that is in its new place at once while the others slide.
++    virtual bool ShouldJumpToTarget(const views::View& child_view) const;
+     virtual bool ShouldAnimateOpacityForAddAndRemove(
+         const views::View& child_view) const;
+     virtual void OnAnimationEnded();
