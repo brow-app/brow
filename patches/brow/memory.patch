@@ -1,0 +1,203 @@
+--- a/chrome/browser/performance_manager/policies/discard_eligibility_policy.cc
++++ b/chrome/browser/performance_manager/policies/discard_eligibility_policy.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/strcat.h"
++#include "base/supports_user_data.h"
+ #include "chrome/browser/glic/public/glic_keyed_service.h"
+ #include "chrome/browser/glic/public/glic_keyed_service_factory.h"
+ #include "chrome/browser/glic/public/service/glic_instance_coordinator.h"
+@@ -51,8 +52,25 @@ const PageLiveStateDecorator::Data* GetP
+   return PageLiveStateDecorator::Data::FromPageNode(page_node);
+ }
+ 
++// brow: see SetInHiddenSpace().
++constexpr char kInHiddenSpaceKey[] = "brow.in_hidden_space";
++
++bool IsInHiddenSpace(const PageNode* page_node) {
++  content::WebContents* const contents = page_node->GetWebContents().get();
++  return contents && contents->GetUserData(kInHiddenSpaceKey);
++}
++
+ }  // namespace
+ 
++void SetInHiddenSpace(content::WebContents* contents, bool hidden) {
++  if (hidden) {
++    contents->SetUserData(kInHiddenSpaceKey,
++                          std::make_unique<base::SupportsUserData::Data>());
++  } else {
++    contents->RemoveUserData(kInHiddenSpaceKey);
++  }
++}
++
+ PageNodeSortProxy::PageNodeSortProxy(
+     base::WeakPtr<const PageNode> page_node,
+     CanDiscardResult can_discard_result,
+@@ -404,7 +422,8 @@ DiscardEligibilityPolicy::CanDiscardWith
+     // Don't discard the active tab in any window, even if the window is not
+     // visible. Otherwise the user would see a blank page when the window
+     // becomes visible again, as the tab isn't reloaded until they click on it.
+-    if (live_state_data->IsActiveTab()) {
++    // (brow loads it again itself when its space comes back.)
++    if (live_state_data->IsActiveTab() && !IsInHiddenSpace(page_node)) {
+       add_reason_and_update_result(CannotDiscardReason::kActiveTab,
+                                    CanDiscardResult::kProtected);
+     }
+--- a/chrome/browser/performance_manager/policies/discard_eligibility_policy.h
++++ b/chrome/browser/performance_manager/policies/discard_eligibility_policy.h
+@@ -24,8 +24,17 @@ namespace url_matcher {
+ class URLMatcher;
+ }  // namespace url_matcher
+ 
++namespace content {
++class WebContents;
++}  // namespace content
++
+ namespace performance_manager::policies {
+ 
++// brow: whether `contents` is the open tab of a space that isn't on show. Its
++// window is hidden, so Memory Saver may unload it like any tab in the
++// background; brow::SpacesController loads it again with the space.
++void SetInHiddenSpace(content::WebContents* contents, bool hidden);
++
+ namespace internal {
+ // kNonVisiblePagesUrgentProtectionTime is encapsulated in CanDiscard(). This is
+ // only accessible to testing code.
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_DOWNLOADS_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_DOWNLOADS_VIEW_H_
+ 
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -25,12 +26,12 @@ namespace brow {
+ class SidebarDownloadRow;
+ 
+ // brow: Arc's downloads list, drawn inside the sidebar itself (no popup): a
+-// column of recent downloads that rises out of the corner button, over the tabs,
+-// which fade out behind it. Newest at the bottom. Each row shows what's in the
+-// file (or its Finder icon), its name and "3 hours ago" or live progress;
+-// in-progress rows have a ✕ to cancel. Click a finished file to open it, or
+-// drag it into a page or any app. Two fingers up and down scroll through the
+-// older ones.
++// column of recent downloads that rises out of the corner button, over the
++// tabs, which fade out behind it. Newest at the bottom. Each row shows what's
++// in the file (or its Finder icon), its name and "3 hours ago" or live
++// progress; in-progress rows have a ✕ to cancel. Click a finished file to open
++// it, or drag it into a page or any app. Two fingers up and down scroll through
++// the older ones.
+ class SidebarDownloadsView : public views::View,
+                              public views::AnimationDelegateViews {
+   METADATA_HEADER(SidebarDownloadsView, views::View)
+@@ -72,6 +73,8 @@ class SidebarDownloadsView : public view
+   void ScrollBy(float delta);
+   // Puts the list above the corner row and fades the sidebar behind it.
+   void PlaceOverSidebar();
++  // Gives back the layers made for that fade.
++  void DropFadeLayers();
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   raw_ptr<views::View> empty_ = nullptr;
+@@ -85,6 +88,8 @@ class SidebarDownloadsView : public view
+   bool expanded_ = false;
+   bool hangs_down_ = false;
+   views::ViewTracker corner_row_;
++  // The parts of the sidebar that got a layer only to fade.
++  std::vector<std::unique_ptr<views::ViewTracker>> fade_layers_;
+   gfx::SlideAnimation animation_{this};
+   // Seconds since the list began to open or close.
+   double GetElapsed() const;
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
+@@ -685,6 +685,7 @@ void SidebarDownloadsView::PlaceOverSide
+     if (!sibling->layer()) {
+       sibling->SetPaintToLayer();
+       sibling->layer()->SetFillsBoundsOpaquely(false);
++      fade_layers_.push_back(std::make_unique<views::ViewTracker>(sibling));
+     }
+     const auto alpha = [&](double at) {
+       const double gone =
+@@ -701,6 +702,18 @@ void SidebarDownloadsView::PlaceOverSide
+     mask.AddStep(1.0f, alpha(top + tall));
+     sibling->layer()->SetGradientMask(mask);
+   }
++  if (hidden == 0) {
++    DropFadeLayers();
++  }
++}
++
++void SidebarDownloadsView::DropFadeLayers() {
++  // Each one keeps its own picture in graphics memory.
++  for (const auto& tracker : std::exchange(fade_layers_, {})) {
++    if (views::View* const view = tracker->view(); view && view->layer()) {
++      view->DestroyLayer();
++    }
++  }
+ }
+ 
+ void SidebarDownloadsView::AnimationEnded(const gfx::Animation* animation) {
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -24,6 +24,7 @@
+ #include "base/uuid.h"
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -336,6 +337,7 @@ void SpacesController::HideRestoredWindo
+     NotifyChanged();
+     return;
+   }
++  LetOpenTabSleep(browser, true);
+   browser->GetWindow()->Hide();
+ }
+ 
+@@ -437,7 +439,30 @@ void SpacesController::HideIfStillOpen(B
+   }
+ }
+ 
++void SpacesController::LetOpenTabSleep(BrowserWindowInterface* browser,
++                                       bool hidden) {
++  TabStripModel* const model = browser->GetTabStripModel();
++  tabs::TabInterface* const open = model ? model->GetActiveTab() : nullptr;
++  if (!open) {
++    return;
++  }
++  for (tabs::TabInterface* tab : *model) {
++    content::WebContents* const contents = tab->GetContents();
++    performance_manager::policies::SetInHiddenSpace(contents,
++                                                    hidden && tab == open);
++    // The page and the one beside it in a split, if they were unloaded in the
++    // meantime. (Not a tab you put to sleep yourself.)
++    const bool on_show =
++        tab == open || (tab->GetSplit() && tab->GetSplit() == open->GetSplit());
++    if (!hidden && on_show && contents->WasDiscarded() &&
++        !IsFilmTabAsleep(contents)) {
++      contents->GetController().LoadIfNecessary();
++    }
++  }
++}
++
+ void SpacesController::SetAway(BrowserWindowInterface* browser, bool away) {
++  LetOpenTabSleep(browser, away);
+   if (away) {
+     away_.insert(browser);
+   } else {
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -153,6 +153,9 @@ class SpacesController {
+   // Notes that `browser` leaves (or comes back on) the screen in a space
+   // switch, and lets its playing video pop out (or go back into the page).
+   void SetAway(BrowserWindowInterface* browser, bool away);
++  // Lets Memory Saver unload the open tab of a hidden space, and loads it again
++  // when the space comes back.
++  void LetOpenTabSleep(BrowserWindowInterface* browser, bool hidden);
+   // `to` is about to show in the place of `from`, which then hides.
+   void FadeOver(BrowserWindowInterface* from, BrowserWindowInterface* to);
+   void HideRestoredWindow(BrowserWindowInterface* browser);
