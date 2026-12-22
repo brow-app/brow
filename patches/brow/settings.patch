@@ -1,0 +1,2998 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -75,6 +75,7 @@
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/task_manager/task_manager_metrics_recorder.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
++#include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_live_tab_context.h"
+ #include "chrome/browser/ui/browser_mac.h"
+@@ -2102,6 +2103,11 @@ class AppControllerProfileObserver : pub
+     // Failed to load profile, show Profile Picker instead.
+     return;
+   }
++  // brow: its own settings window.
++  if (brow::g_show_settings_hook) {
++    brow::g_show_settings_hook(profile);
++    return;
++  }
+   // Re-use an existing browser, or create a new one.
+   if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
+     chrome::ShowSettings(browser);
+--- /dev/null
++++ b/chrome/browser/ui/brow_settings_hook.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_SETTINGS_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_SETTINGS_HOOK_H_
++
++class Profile;
++
++namespace brow {
++
++// brow: Settings (Command-comma, the menus) opens brow's own settings window;
++// Chromium's pages are linked from there. Set by the browser window; null
++// until the first one opens. Defined in browser_command_controller.cc.
++using ShowSettingsHook = void (*)(Profile* profile);
++extern ShowSettingsHook g_show_settings_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_SETTINGS_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -8,10 +8,12 @@
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
++#include "chrome/browser/ui/brow_settings_hook.h"
+ 
+ // brow: see brow_archive_hook.h.
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
+ brow::NewTabHook brow::g_new_tab_hook = nullptr;
++brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+ base::TimeTicks brow::g_bar_for_next_window;
+ 
+@@ -1414,6 +1416,10 @@ void BrowserCommandController::HandleCom
+                           chrome::kPerformanceSubPage);
+       break;
+     case IDC_OPTIONS:
++      if (brow::g_show_settings_hook) {
++        brow::g_show_settings_hook(browser_->GetProfile());
++        break;
++      }
+       ShowSettings(webui::GetBrowserForOpeningWebUi(browser_));
+       break;
+     case IDC_EDIT_SEARCH_ENGINES:
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -47,6 +47,8 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterStringPref("brow.spaces.current", std::string());
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
++  // brow: settings that are the same in every profile (settings_sync.h).
++  registry->RegisterDictionaryPref("brow.settings.shared");
+   registry->RegisterBooleanPref(prefs::kAllowFileSelectionDialogs, true);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -147,6 +149,15 @@ void RegisterBrowserUserPrefs(user_prefs
+   // brow: sites that have offered their web app (each does it once).
+   registry->RegisterListPref("brow.web_app.offered");
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
++  // brow: the rest of brow Settings.
++  registry->RegisterBooleanPref("brow.command_bar.open_tabs", true);
++  registry->RegisterBooleanPref("brow.film.enabled", true);
++  registry->RegisterIntegerPref("brow.film.default_percent", 50);
++  registry->RegisterBooleanPref("brow.saved.close_removes", false);
++  registry->RegisterBooleanPref("brow.now_playing.enabled", true);
++  // Your own bangs, and which search engines of this profile stand for them.
++  registry->RegisterListPref("brow.bangs");
++  registry->RegisterListPref("brow.bangs.installed");
+   registry->RegisterIntegerPref("brow.command_bar.offset_y", 0);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -121,12 +121,18 @@ void ApplyAutoDiscardable(content::WebCo
+   }
+ }
+ 
++// Without a `width`: the one chosen in brow Settings.
+ void SetFilm(content::WebContents* contents,
+              const std::string& id,
+-             double width = kDefaultFilmWidth) {
++             std::optional<double> chosen_width = std::nullopt) {
+   if (!contents) {
+     return;
+   }
++  const double width = chosen_width.value_or(
++      Profile::FromBrowserContext(contents->GetBrowserContext())
++          ->GetPrefs()
++          ->GetInteger(kFilmDefaultPercentPref) /
++      100.0);
+   if (id.empty()) {
+     if (!FilmTabData::FromWebContents(contents)) {
+       return;
+@@ -218,9 +224,14 @@ bool IsFilmAllowed(const BrowserWindowIn
+              2;
+ }
+ 
++bool IsFilmOn(const BrowserWindowInterface* browser) {
++  return IsFilmAllowed(browser) &&
++         browser->GetProfile()->GetPrefs()->GetBoolean(kFilmEnabledPref);
++}
++
+ bool CanAddTabToActiveSplit(const TabStripModel& model,
+                             const tabs::TabInterface* tab) {
+-  if (!tab || !IsFilmAllowed(tab->GetBrowserWindowInterface())) {
++  if (!tab || !IsFilmOn(tab->GetBrowserWindowInterface())) {
+     return false;
+   }
+   tabs::TabInterface* const active = model.GetActiveTab();
+@@ -390,6 +401,9 @@ bool TakeNewFilmCreated() {
+ }
+ 
+ void AddTabToActiveSplit(TabStripModel* model, tabs::TabInterface* tab) {
++  if (!tab || !IsFilmOn(tab->GetBrowserWindowInterface())) {
++    return;
++  }
+   if (!model || !CanAddTabToActiveSplit(*model, tab)) {
+     return;
+   }
+@@ -494,6 +508,9 @@ FilmController::FilmController(BrowserWi
+   film_changed_subscription_ = AddFilmChangedCallback(base::BindRepeating(
+       &FilmController::PostNormalize, weak_factory_.GetWeakPtr()));
+   layout_prefs_.Init(browser_->GetProfile()->GetPrefs());
++  layout_prefs_.Add(kFilmEnabledPref,
++                    base::BindRepeating(&FilmController::PostNormalize,
++                                        weak_factory_.GetWeakPtr()));
+   layout_prefs_.Add(prefs::kHeliumLayout,
+                     base::BindRepeating(&FilmController::PostNormalize,
+                                         weak_factory_.GetWeakPtr()));
+@@ -625,8 +642,8 @@ void FilmController::Normalize() {
+   base::AutoReset<bool> reset(&normalizing_, true);
+   bool changed = false;
+ 
+-  // Not the Vertical layout: every strip comes apart into normal tabs.
+-  if (!IsFilmAllowed(browser_)) {
++  // Not the Vertical layout, or turned off in Settings: every strip comes apart into normal tabs.
++  if (!IsFilmOn(browser_)) {
+     for (int index = 0; index < model->count(); ++index) {
+       content::WebContents* contents =
+           model->GetTabAtIndex(index)->GetContents();
+--- a/chrome/browser/ui/tabs/brow_film.h
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -53,6 +53,10 @@ void SetFilmWidth(content::WebContents*
+ // Whether `tab` can join the split (or film) the active tab is in.
+ // Scrolling Split View works only with the Vertical (sidebar) layout.
+ bool IsFilmAllowed(const BrowserWindowInterface* browser);
++// The same, and it isn't turned off in brow Settings.
++inline constexpr char kFilmEnabledPref[] = "brow.film.enabled";
++inline constexpr char kFilmDefaultPercentPref[] = "brow.film.default_percent";
++bool IsFilmOn(const BrowserWindowInterface* browser);
+ 
+ bool CanAddTabToActiveSplit(const TabStripModel& model,
+                             const tabs::TabInterface* tab);
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_utils.h"
+ #include "chrome/common/webui_url_constants.h"
++#include "components/prefs/pref_service.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/favicon_base/favicon_types.h"
+ #include "components/keyed_service/core/service_access_type.h"
+@@ -914,6 +915,11 @@ std::vector<tabs::TabHandle> HandleUserC
+   if (!browser || browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+     return tab_handles;
+   }
++  // brow Settings: closing a saved tab can also just close it.
++  if (browser->GetProfile()->GetPrefs()->GetBoolean(
++          "brow.saved.close_removes")) {
++    return tab_handles;
++  }
+   std::vector<tabs::TabInterface*> to_offload;
+   std::erase_if(tab_handles, [&to_offload](tabs::TabHandle handle) {
+     tabs::TabInterface* const tab = handle.Get();
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -367,7 +367,8 @@ class CommandBar : public views::BubbleD
+     config.provider_types =
+         AutocompleteClassifier::DefaultOmniboxProviders(false);
+     // Open tabs show up while typing, not only after "@tabs".
+-    config.unscoped_open_tab_suggestions = true;
++    config.unscoped_open_tab_suggestions =
++        profile->GetPrefs()->GetBoolean("brow.command_bar.open_tabs");
+     controller_ = std::make_unique<AutocompleteController>(
+         std::make_unique<ChromeAutocompleteProviderClient>(profile), config);
+     controller_->AddObserver(this);
+--- a/chrome/browser/ui/views/brow/library_spaces.h
++++ b/chrome/browser/ui/views/brow/library_spaces.h
+@@ -107,7 +107,6 @@ class LibrarySpaces : public views::View
+   void AddProfiles(ui::SimpleMenuModel* model, int first_command);
+   void RunMenu(views::View* anchor);
+   void Run(int command_id);
+-  void UseProfile(const std::string& space, const base::FilePath& profile_dir);
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;
+   const base::RepeatingClosure on_resized_;
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -115,16 +115,6 @@ void DrawText(gfx::Canvas* canvas,
+   canvas->DrawStringRectWithFlags(text, font, colour, box, align);
+ }
+ 
+-std::u16string ProfileName(const base::FilePath& profile_dir) {
+-  ProfileManager* const manager = g_browser_process->profile_manager();
+-  ProfileAttributesEntry* const entry =
+-      manager ? manager->GetProfileAttributesStorage()
+-                    .GetProfileAttributesWithPath(
+-                        manager->user_data_dir().Append(profile_dir))
+-              : nullptr;
+-  return entry ? entry->GetName() : u"Profile";
+-}
+-
+ // A button that draws itself, with a soft highlight under the pointer.
+ class QuietButton : public views::Button {
+   METADATA_HEADER(QuietButton, views::Button)
+@@ -450,7 +440,7 @@ class LibrarySpaceColumn : public views:
+                             id_),
+         name_, icon_)));
+     pill_ = AddChildView(std::make_unique<ProfilePill>(
+-        views::Button::PressedCallback(), ProfileName(space.profile_dir)));
++        views::Button::PressedCallback(), GetProfileName(space.profile_dir)));
+     static_cast<views::Button*>(pill_)->SetCallback(
+         base::BindRepeating(&LibrarySpaces::ShowProfileMenu,
+                             base::Unretained(page), id_, pill_.get()));
+@@ -1099,31 +1089,7 @@ void LibrarySpaces::Run(int command_id)
+   }
+   const size_t index = command_id - kProfileFirst;
+   if (command_id >= kProfileFirst && index < menu_profiles_.size()) {
+-    UseProfile(space, menu_profiles_[index]);
+-  }
+-}
+-
+-void LibrarySpaces::UseProfile(const std::string& id,
+-                               const base::FilePath& profile_dir) {
+-  const std::optional<Space> space = SpacesController::Get()->FindSpace(id);
+-  if (!space || space->profile_dir == profile_dir) {
+-    return;
+-  }
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = [NSString
+-      stringWithFormat:@"Use the profile “%@” for “%@”?",
+-                       base::SysUTF16ToNSString(ProfileName(profile_dir)),
+-                       base::SysUTF8ToNSString(space->name)];
+-  alert.informativeText =
+-      @"The space keeps its tabs, but they load again with that profile's "
+-      @"sign-ins, passwords and extensions. Anything you typed into a page "
+-      @"and didn't send is lost.";
+-  [alert addButtonWithTitle:@"Change Profile"];
+-  [alert addButtonWithTitle:@"Cancel"];
+-  const base::WeakPtr<LibrarySpaces> self = weak_factory_.GetWeakPtr();
+-  if ([alert runModal] == NSAlertFirstButtonReturn && self) {
+-    // May close this window; nothing here is used after it.
+-    SpacesController::Get()->SetSpaceProfile(browser_, id, profile_dir);
++    PromptSpaceProfile(browser_, space, menu_profiles_[index]);
+   }
+ }
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/settings_kit.h
+@@ -0,0 +1,92 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_KIT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_KIT_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: the building blocks of the Settings window, plain AppKit only. What
++// is on each page is in settings_window.mm.
++
++// One page in the list on the left.
++@interface BrowSettingsPage : NSObject
++@property(nonatomic, copy) NSString* identifier;
++@property(nonatomic, copy) NSString* title;
++@property(nonatomic, copy) NSString* symbol;  // SF Symbol.
+++ (instancetype)pageWithId:(NSString*)identifier
++                     title:(NSString*)title
++                    symbol:(NSString*)symbol;
++@end
++
++// Fills a page from top to bottom, like a classic macOS form: names on the
++// left, ending at one line, and the controls beside them.
++@interface BrowSettingsForm : NSObject
++// A thin line, then the next group of rows.
++- (void)beginSection;
++// The name on the left of the next row, for rows that don't take one.
++- (void)label:(NSString*)label;
++- (void)addCheckbox:(NSString*)title
++             detail:(NSString*)detail
++                 on:(BOOL)on
++             action:(void (^)(BOOL on))action;
++// `selected` can be -1.
++- (void)addChoice:(NSString*)label
++           detail:(NSString*)detail
++            items:(NSArray<NSString*>*)items
++         selected:(NSInteger)selected
++           action:(void (^)(NSInteger index))action;
++- (void)addButton:(NSString*)button
++            label:(NSString*)label
++           detail:(NSString*)detail
++           action:(void (^)(void))action;
++// Opens something in the browser: icon, name, arrow.
++- (void)addLink:(NSString*)title
++         symbol:(NSString*)symbol
++         action:(void (^)(void))action;
++// A white box with a row per item, over the width of the page.
++- (void)beginList:(NSString*)title;
++- (void)addItem:(NSString*)title
++         detail:(NSString*)detail
++        leading:(NSView*)leading
++          views:(NSArray<NSView*>*)views;
++// Under the list: a button on the left.
++- (void)addListButton:(NSString*)title action:(void (^)(void))action;
++// One segment per profile on the edge of a darker panel that holds the rest
++// of the page.
++- (void)addSegments:(NSArray<NSString*>*)names
++           selected:(NSInteger)selected
++             action:(void (^)(NSInteger index))action;
++// Picture, name and small text, centred.
++- (void)addCentredImage:(NSImage*)image
++                  title:(NSString*)title
++                 detail:(NSString*)detail;
++// Small grey text.
++- (void)addNote:(NSString*)text;
++@end
++
++// Controls that run a block.
++NSButton* BrowMakeButton(NSString* title, void (^action)(void));
++NSButton* BrowMakeIconButton(NSString* symbol,
++                             NSString* description,
++                             void (^action)(void));
++NSMenuItem* BrowMakeMenuItem(NSString* title, void (^action)(void));
++
++// The window itself.
++@interface BrowSettingsShell : NSObject <NSWindowDelegate>
++@property(nonatomic, readonly) NSWindow* window;
++@property(nonatomic, readonly) NSString* pageId;
++// Fills a page; called every time it shows or something on it changed.
++@property(nonatomic, copy) void (^fillPage)
++    (NSString* pageId, BrowSettingsForm* form);
++@property(nonatomic, copy) void (^closed)(void);
++- (instancetype)initWithPages:(NSArray<BrowSettingsPage*>*)pages
++                   footerLink:(NSString*)footerLink
++                 footerAction:(void (^)(void))footerAction;
++- (void)showPage:(NSString*)pageId;
++// Fills the page anew soon (safe to call from a control on it).
++- (void)reloadSoon;
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_KIT_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -0,0 +1,991 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/settings_kit.h"
++
++#import <objc/runtime.h>
++
++#include <algorithm>
++
++namespace {
++
++constexpr CGFloat kWindowWidth = 820;
++constexpr CGFloat kWindowHeight = 640;
++constexpr CGFloat kSidebarWidth = 190;
++constexpr CGFloat kPageWidth = kWindowWidth - kSidebarWidth;
++constexpr CGFloat kHeaderHeight = 52;
++constexpr CGFloat kPageMargin = 36;
++// Names end here, controls start a little further.
++constexpr CGFloat kLabelEnd = 196;
++constexpr CGFloat kControlStart = 206;
++constexpr CGFloat kControlWidth = kPageWidth - kControlStart - kPageMargin;
++constexpr CGFloat kListWidth = kPageWidth - 2 * kPageMargin;
++constexpr CGFloat kRowGap = 14;
++constexpr CGFloat kSectionGap = 22;
++
++NSColor* Dynamic(NSColor* light, NSColor* dark) {
++  return [NSColor
++      colorWithName:nil
++    dynamicProvider:^NSColor*(NSAppearance* appearance) {
++      NSAppearanceName name = [appearance bestMatchFromAppearancesWithNames:@[
++        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++      ]];
++      return [name isEqualToString:NSAppearanceNameDarkAqua] ? dark : light;
++    }];
++}
++
++NSColor* PageColour() {
++  return Dynamic([NSColor colorWithWhite:0.957 alpha:1],
++                 [NSColor colorWithWhite:0.135 alpha:1]);
++}
++
++NSColor* PanelColour() {
++  return Dynamic([NSColor colorWithWhite:0.925 alpha:1],
++                 [NSColor colorWithWhite:0.105 alpha:1]);
++}
++
++NSColor* CardColour() {
++  return Dynamic(NSColor.whiteColor, [NSColor colorWithWhite:0.175 alpha:1]);
++}
++
++NSColor* HairlineColour() {
++  return Dynamic([NSColor colorWithWhite:0 alpha:0.09],
++                 [NSColor colorWithWhite:1 alpha:0.10]);
++}
++
++NSImage* Symbol(NSString* name, CGFloat size, NSFontWeight weight) {
++  NSImage* image = [NSImage imageWithSystemSymbolName:name
++                             accessibilityDescription:nil];
++  return [image
++      imageWithSymbolConfiguration:[NSImageSymbolConfiguration
++                                       configurationWithPointSize:size
++                                                           weight:weight]];
++}
++
++NSTextField* Label(NSString* text, NSFont* font, NSColor* colour) {
++  NSTextField* label = [NSTextField wrappingLabelWithString:text];
++  label.selectable = NO;
++  label.font = font;
++  label.textColor = colour;
++  label.translatesAutoresizingMaskIntoConstraints = NO;
++  return label;
++}
++
++void Pin(NSView* view, NSView* parent, NSEdgeInsets insets) {
++  view.translatesAutoresizingMaskIntoConstraints = NO;
++  [parent addSubview:view];
++  [NSLayoutConstraint activateConstraints:@[
++    [view.leadingAnchor constraintEqualToAnchor:parent.leadingAnchor
++                                       constant:insets.left],
++    [view.trailingAnchor constraintEqualToAnchor:parent.trailingAnchor
++                                        constant:-insets.right],
++    [view.topAnchor constraintEqualToAnchor:parent.topAnchor
++                                   constant:insets.top],
++    [view.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor
++                                      constant:-insets.bottom],
++  ]];
++}
++
++}  // namespace
++
++// Runs a block for a control, which keeps it alive.
++@interface BrowBlockTarget : NSObject
++@property(nonatomic, copy) void (^block)(id sender);
++- (void)run:(id)sender;
++@end
++
++@implementation BrowBlockTarget
++@synthesize block = _block;
++- (void)run:(id)sender {
++  // The block can fill the page anew, which drops the control and this.
++  void (^block)(id) = self.block;
++  if (block) {
++    block(sender);
++  }
++}
++@end
++
++namespace {
++
++template <typename T>
++void SetBlock(T* control, void (^block)(id sender)) {
++  static char key;
++  BrowBlockTarget* target = [[BrowBlockTarget alloc] init];
++  target.block = block;
++  control.target = target;
++  control.action = @selector(run:);
++  objc_setAssociatedObject(control, &key, target,
++                           OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++}
++
++}  // namespace
++
++NSButton* BrowMakeButton(NSString* title, void (^action)(void)) {
++  NSButton* button = [NSButton buttonWithTitle:title target:nil action:nil];
++  SetBlock(button, ^(id sender) {
++    action();
++  });
++  return button;
++}
++
++NSButton* BrowMakeIconButton(NSString* symbol,
++                             NSString* description,
++                             void (^action)(void)) {
++  NSButton* button = [NSButton buttonWithImage:Symbol(symbol, 13,
++                                                      NSFontWeightRegular)
++                                        target:nil
++                                        action:nil];
++  button.bordered = NO;
++  button.contentTintColor = NSColor.secondaryLabelColor;
++  button.toolTip = description;
++  button.accessibilityLabel = description;
++  [button.widthAnchor constraintEqualToConstant:24].active = YES;
++  [button.heightAnchor constraintEqualToConstant:24].active = YES;
++  SetBlock(button, ^(id sender) {
++    action();
++  });
++  return button;
++}
++
++NSMenuItem* BrowMakeMenuItem(NSString* title, void (^action)(void)) {
++  NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:title
++                                                action:nil
++                                         keyEquivalent:@""];
++  SetBlock(item, ^(id sender) {
++    action();
++  });
++  return item;
++}
++
++@implementation BrowSettingsPage
++@synthesize identifier = _identifier;
++@synthesize title = _title;
++@synthesize symbol = _symbol;
+++ (instancetype)pageWithId:(NSString*)identifier
++                     title:(NSString*)title
++                    symbol:(NSString*)symbol {
++  BrowSettingsPage* page = [[BrowSettingsPage alloc] init];
++  page.identifier = identifier;
++  page.title = title;
++  page.symbol = symbol;
++  return page;
++}
++@end
++
++// Content starts at the top.
++@interface BrowFlippedView : NSView
++@end
++@implementation BrowFlippedView
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++@interface BrowFill : NSView
++@property(nonatomic, copy) NSColor* colour;
++@end
++@implementation BrowFill
++@synthesize colour = _colour;
++- (void)drawRect:(NSRect)rect {
++  [self.colour setFill];
++  NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
++}
++@end
++
++@interface BrowCardView : NSView
++@end
++@implementation BrowCardView
++- (void)drawRect:(NSRect)rect {
++  NSBezierPath* path =
++      [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5)
++                                      xRadius:10
++                                      yRadius:10];
++  [CardColour() setFill];
++  [path fill];
++  [HairlineColour() setStroke];
++  [path stroke];
++}
++@end
++
++// A whole row that can be clicked, with a soft highlight under the pointer.
++// Used for the links in cards and for the pages on the left.
++@interface BrowClickRow : NSView
++@property(nonatomic, copy) void (^clicked)(void);
++@property(nonatomic) BOOL chosen;
++@property(nonatomic) CGFloat radius;
++@end
++@implementation BrowClickRow {
++  BOOL _hovered;
++  BOOL _pressed;
++}
++@synthesize clicked = _clicked;
++@synthesize chosen = _chosen;
++@synthesize radius = _radius;
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in [self.trackingAreas copy]) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:NSZeroRect
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveInKeyWindow |
++                                         NSTrackingInVisibleRect
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  self.needsDisplay = YES;
++}
++- (void)mouseDown:(NSEvent*)event {
++  _pressed = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseUp:(NSEvent*)event {
++  _pressed = NO;
++  self.needsDisplay = YES;
++  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++                    self.bounds)) {
++    [self run];
++  }
++}
++- (NSView*)hitTest:(NSPoint)point {
++  // Labels and icons don't take the click.
++  return [super hitTest:point] ? self : nil;
++}
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++- (void)run {
++  void (^clicked)(void) = self.clicked;
++  if (clicked) {
++    clicked();
++  }
++}
++- (void)setChosen:(BOOL)chosen {
++  _chosen = chosen;
++  self.needsDisplay = YES;
++}
++- (void)drawRect:(NSRect)rect {
++  const CGFloat strength =
++      _chosen ? 0.09 : (_pressed ? 0.08 : (_hovered ? 0.04 : 0));
++  if (strength == 0) {
++    return;
++  }
++  [[NSColor.labelColor colorWithAlphaComponent:strength] setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:_radius
++                                   yRadius:_radius] fill];
++}
++- (BOOL)acceptsFirstResponder {
++  return NSApp.fullKeyboardAccessEnabled;
++}
++- (void)drawFocusRingMask {
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:_radius
++                                   yRadius:_radius] fill];
++}
++- (NSRect)focusRingMaskBounds {
++  return self.bounds;
++}
++- (void)keyDown:(NSEvent*)event {
++  if ([event.charactersIgnoringModifiers isEqualToString:@" "] ||
++      [event.charactersIgnoringModifiers isEqualToString:@"\r"]) {
++    [self run];
++    return;
++  }
++  [super keyDown:event];
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityButtonRole;
++}
++- (BOOL)isAccessibilitySelected {
++  return _chosen;
++}
++- (BOOL)accessibilityPerformPress {
++  [self run];
++  return YES;
++}
++@end
++
++@interface BrowSettingsForm ()
++// The darker panel starts at the middle of this view.
++@property(nonatomic, readonly) NSView* panelTop;
++- (instancetype)initWithStack:(NSStackView*)page;
++@end
++
++@implementation BrowSettingsForm {
++  NSStackView* __strong _page;
++  NSStackView* __strong _list;
++  NSString* __strong _label;
++  CGFloat _nextGap;
++  CGFloat _listGap;
++}
++@synthesize panelTop = _panelTop;
++
++- (instancetype)initWithStack:(NSStackView*)page {
++  if ((self = [super init])) {
++    _page = page;
++  }
++  return self;
++}
++
++- (void)addToPage:(NSView*)view gap:(CGFloat)gap {
++  if (NSView* last = _page.arrangedSubviews.lastObject) {
++    [_page setCustomSpacing:std::max(gap, _nextGap) afterView:last];
++  }
++  _nextGap = 0;
++  [_page addArrangedSubview:view];
++  [view.widthAnchor constraintEqualToConstant:kPageWidth].active = YES;
++}
++
++- (void)beginSection {
++  _list = nil;
++  if (!_page.arrangedSubviews.count || _nextGap > 0) {
++    return;
++  }
++  NSView* holder = [[NSView alloc] init];
++  BrowFill* line = [[BrowFill alloc] init];
++  line.colour = HairlineColour();
++  Pin(line, holder, NSEdgeInsetsMake(0, kPageMargin, 0, kPageMargin));
++  [holder.heightAnchor constraintEqualToConstant:1].active = YES;
++  [self addToPage:holder gap:kSectionGap];
++  _nextGap = kSectionGap;
++}
++
++- (void)label:(NSString*)label {
++  _label = [label copy];
++}
++
++// The next label on the left, `control` beside it, `detail` under that.
++- (void)addControl:(NSView*)control
++            detail:(NSString*)detail
++      detailIndent:(CGFloat)indent
++               gap:(CGFloat)gap {
++  _list = nil;
++  NSView* row = [[NSView alloc] init];
++  control.translatesAutoresizingMaskIntoConstraints = NO;
++  [row addSubview:control];
++  [NSLayoutConstraint activateConstraints:@[
++    [control.leadingAnchor constraintEqualToAnchor:row.leadingAnchor
++                                          constant:kControlStart],
++    [control.topAnchor constraintEqualToAnchor:row.topAnchor],
++    [control.widthAnchor constraintLessThanOrEqualToConstant:kControlWidth],
++  ]];
++  NSView* last = control;
++  if (detail.length) {
++    NSTextField* more = Label(detail, [NSFont systemFontOfSize:11],
++                              NSColor.secondaryLabelColor);
++    more.preferredMaxLayoutWidth = kControlWidth - indent;
++    [row addSubview:more];
++    [NSLayoutConstraint activateConstraints:@[
++      [more.leadingAnchor constraintEqualToAnchor:row.leadingAnchor
++                                         constant:kControlStart + indent],
++      [more.topAnchor constraintEqualToAnchor:control.bottomAnchor constant:4],
++      [more.widthAnchor
++          constraintLessThanOrEqualToConstant:kControlWidth - indent],
++    ]];
++    last = more;
++  }
++  [last.bottomAnchor constraintEqualToAnchor:row.bottomAnchor].active = YES;
++  if (_label.length) {
++    NSTextField* name = [NSTextField
++        labelWithString:[_label stringByAppendingString:@":"]];
++    name.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addSubview:name];
++    [NSLayoutConstraint activateConstraints:@[
++      [name.trailingAnchor constraintEqualToAnchor:row.leadingAnchor
++                                          constant:kLabelEnd],
++      [name.leadingAnchor
++          constraintGreaterThanOrEqualToAnchor:row.leadingAnchor
++                                      constant:12],
++      [control isKindOfClass:[BrowClickRow class]]
++          ? [name.centerYAnchor constraintEqualToAnchor:control.centerYAnchor]
++          : [name.firstBaselineAnchor
++                constraintEqualToAnchor:control.firstBaselineAnchor],
++    ]];
++  }
++  _label = nil;
++  [self addToPage:row gap:gap];
++}
++
++- (void)addCheckbox:(NSString*)title
++             detail:(NSString*)detail
++                 on:(BOOL)on
++             action:(void (^)(BOOL on))action {
++  NSButton* box = [NSButton checkboxWithTitle:title target:nil action:nil];
++  box.state = on ? NSControlStateValueOn : NSControlStateValueOff;
++  SetBlock(box, ^(NSButton* sender) {
++    action(sender.state == NSControlStateValueOn);
++  });
++  // The text under it starts where its own text does.
++  const CGFloat indent = [box.cell titleRectForBounds:box.bounds].origin.x;
++  [self addControl:box
++            detail:detail
++      detailIndent:indent > 0 ? indent + 2 : 20
++               gap:kRowGap];
++}
++
++- (void)addChoice:(NSString*)label
++           detail:(NSString*)detail
++            items:(NSArray<NSString*>*)items
++         selected:(NSInteger)selected
++           action:(void (^)(NSInteger index))action {
++  NSPopUpButton* choice = [[NSPopUpButton alloc] init];
++  for (NSString* item in items) {
++    // Not addItemWithTitle: on the button, which drops equal names.
++    [choice.menu addItemWithTitle:item action:nil keyEquivalent:@""];
++  }
++  [choice selectItemAtIndex:selected < static_cast<NSInteger>(items.count)
++                                ? selected
++                                : -1];
++  choice.accessibilityLabel = label;
++  // All the same width, so their ends line up too.
++  [choice.widthAnchor constraintEqualToConstant:210].active = YES;
++  SetBlock(choice, ^(NSPopUpButton* sender) {
++    action(sender.indexOfSelectedItem);
++  });
++  _label = label;
++  [self addControl:choice detail:detail detailIndent:2 gap:kRowGap];
++}
++
++- (void)addButton:(NSString*)button
++            label:(NSString*)label
++           detail:(NSString*)detail
++           action:(void (^)(void))action {
++  _label = label;
++  [self addControl:BrowMakeButton(button, action)
++            detail:detail
++      detailIndent:2
++               gap:kRowGap];
++}
++
++- (void)addLink:(NSString*)title
++         symbol:(NSString*)symbol
++         action:(void (^)(void))action {
++  BrowClickRow* row = [[BrowClickRow alloc] init];
++  row.clicked = action;
++  row.radius = 7;
++  row.accessibilityLabel = title;
++
++  NSImageView* icon = [NSImageView
++      imageViewWithImage:Symbol(symbol, 12, NSFontWeightSemibold)];
++  icon.contentTintColor = NSColor.controlAccentColor;
++  NSBox* tile = [[NSBox alloc] init];
++  tile.boxType = NSBoxCustom;
++  tile.borderWidth = 0;
++  tile.cornerRadius = 5;
++  tile.fillColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.2];
++  NSTextField* name =
++      Label(title, [NSFont systemFontOfSize:13], NSColor.labelColor);
++  NSImageView* arrow = [NSImageView
++      imageViewWithImage:Symbol(@"arrow.right", 12, NSFontWeightMedium)];
++  arrow.contentTintColor = NSColor.controlAccentColor;
++  for (NSView* view in @[ tile, icon, name, arrow ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addSubview:view];
++    [view.centerYAnchor constraintEqualToAnchor:row.centerYAnchor].active = YES;
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [row.widthAnchor constraintEqualToConstant:kControlWidth],
++    [row.heightAnchor constraintEqualToConstant:32],
++    [tile.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:4],
++    [tile.widthAnchor constraintEqualToConstant:24],
++    [tile.heightAnchor constraintEqualToConstant:24],
++    [icon.centerXAnchor constraintEqualToAnchor:tile.centerXAnchor],
++    [name.leadingAnchor constraintEqualToAnchor:tile.trailingAnchor
++                                       constant:9],
++    [arrow.trailingAnchor constraintEqualToAnchor:row.trailingAnchor
++                                         constant:-8],
++  ]];
++  const BOOL first = _label.length > 0;
++  [self addControl:row detail:nil detailIndent:0 gap:first ? kRowGap : 4];
++}
++
++- (void)beginList:(NSString*)title {
++  CGFloat gap = kSectionGap;
++  if (title.length) {
++    NSTextField* name =
++        Label(title, [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
++              NSColor.labelColor);
++    NSView* holder = [[NSView alloc] init];
++    Pin(name, holder, NSEdgeInsetsMake(0, kPageMargin + 2, 0, kPageMargin));
++    [self addToPage:holder gap:gap];
++    gap = 8;
++  }
++  _list = [[NSStackView alloc] init];
++  _list.orientation = NSUserInterfaceLayoutOrientationVertical;
++  _list.spacing = 0;
++  _listGap = gap;
++}
++
++- (void)addItem:(NSString*)title
++         detail:(NSString*)detail
++        leading:(NSView*)leading
++          views:(NSArray<NSView*>*)views {
++  if (!_list.superview) {
++    BrowCardView* card = [[BrowCardView alloc] init];
++    Pin(_list, card, NSEdgeInsetsMake(0, 0, 0, 0));
++    NSView* holder = [[NSView alloc] init];
++    Pin(card, holder, NSEdgeInsetsMake(0, kPageMargin, 0, kPageMargin));
++    NSStackView* list = _list;
++    [self addToPage:holder gap:_listGap];
++    _list = list;
++  } else {
++    NSView* holder = [[NSView alloc] init];
++    BrowFill* line = [[BrowFill alloc] init];
++    line.colour = HairlineColour();
++    Pin(line, holder, NSEdgeInsetsMake(0, 16, 0, 0));
++    [holder.heightAnchor constraintEqualToConstant:1].active = YES;
++    [holder.widthAnchor constraintEqualToConstant:kListWidth].active = YES;
++    [_list addArrangedSubview:holder];
++  }
++  NSView* row = [[NSView alloc] init];
++  CGFloat text_start = 16;
++  if (leading) {
++    // In a column of their own, on one centre line.
++    leading.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addSubview:leading];
++    [NSLayoutConstraint activateConstraints:@[
++      [leading.centerXAnchor constraintEqualToAnchor:row.leadingAnchor
++                                            constant:28],
++      [leading.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++    ]];
++    text_start = 50;
++  }
++  NSStackView* controls = [NSStackView stackViewWithViews:views];
++  controls.spacing = 8;
++  controls.translatesAutoresizingMaskIntoConstraints = NO;
++  [row addSubview:controls];
++  const CGFloat text_width =
++      kListWidth - text_start - 16 - 12 - controls.fittingSize.width;
++  NSStackView* text = [[NSStackView alloc] init];
++  text.orientation = NSUserInterfaceLayoutOrientationVertical;
++  text.alignment = NSLayoutAttributeLeading;
++  text.spacing = 2;
++  NSTextField* name = [NSTextField labelWithString:title];
++  name.lineBreakMode = NSLineBreakByTruncatingTail;
++  [text addArrangedSubview:name];
++  if (detail.length) {
++    NSTextField* more = [NSTextField labelWithString:detail];
++    more.font = [NSFont systemFontOfSize:11];
++    more.textColor = NSColor.secondaryLabelColor;
++    more.lineBreakMode = NSLineBreakByTruncatingTail;
++    [text addArrangedSubview:more];
++  }
++  for (NSView* line in text.arrangedSubviews) {
++    [line setContentCompressionResistancePriority:
++              NSLayoutPriorityDefaultLow
++                                   forOrientation:
++                                       NSLayoutConstraintOrientationHorizontal];
++    [line.widthAnchor constraintLessThanOrEqualToConstant:text_width].active =
++        YES;
++  }
++  text.translatesAutoresizingMaskIntoConstraints = NO;
++  [row addSubview:text];
++  [NSLayoutConstraint activateConstraints:@[
++    [row.widthAnchor constraintEqualToConstant:kListWidth],
++    [row.heightAnchor constraintEqualToConstant:52],
++    [text.leadingAnchor constraintEqualToAnchor:row.leadingAnchor
++                                       constant:text_start],
++    [text.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++    [controls.trailingAnchor constraintEqualToAnchor:row.trailingAnchor
++                                            constant:-16],
++    [controls.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++  ]];
++  [_list addArrangedSubview:row];
++}
++
++- (void)addListButton:(NSString*)title action:(void (^)(void))action {
++  NSButton* button = BrowMakeButton(title, action);
++  button.translatesAutoresizingMaskIntoConstraints = NO;
++  NSView* holder = [[NSView alloc] init];
++  [holder addSubview:button];
++  [NSLayoutConstraint activateConstraints:@[
++    [button.leadingAnchor constraintEqualToAnchor:holder.leadingAnchor
++                                         constant:kPageMargin],
++    [button.topAnchor constraintEqualToAnchor:holder.topAnchor],
++    [button.bottomAnchor constraintEqualToAnchor:holder.bottomAnchor],
++  ]];
++  [self addToPage:holder gap:_list.superview ? 12 : _listGap];
++  _list = nil;
++}
++
++- (void)addSegments:(NSArray<NSString*>*)names
++           selected:(NSInteger)selected
++             action:(void (^)(NSInteger index))action {
++  NSControl* control;
++  if (names.count <= 4) {
++    NSSegmentedControl* segments = [NSSegmentedControl
++        segmentedControlWithLabels:names
++                      trackingMode:NSSegmentSwitchTrackingSelectOne
++                            target:nil
++                            action:nil];
++    segments.selectedSegment = selected;
++    SetBlock(segments, ^(NSSegmentedControl* sender) {
++      action(sender.selectedSegment);
++    });
++    control = segments;
++  } else {
++    // Too many to sit side by side.
++    NSPopUpButton* menu = [[NSPopUpButton alloc] init];
++    for (NSString* name in names) {
++      [menu.menu addItemWithTitle:name action:nil keyEquivalent:@""];
++    }
++    [menu selectItemAtIndex:selected];
++    SetBlock(menu, ^(NSPopUpButton* sender) {
++      action(sender.indexOfSelectedItem);
++    });
++    control = menu;
++  }
++  control.accessibilityLabel = @"Profile";
++  control.translatesAutoresizingMaskIntoConstraints = NO;
++  NSView* holder = [[NSView alloc] init];
++  [holder addSubview:control];
++  [NSLayoutConstraint activateConstraints:@[
++    [control.centerXAnchor constraintEqualToAnchor:holder.centerXAnchor],
++    [control.widthAnchor constraintLessThanOrEqualToConstant:kListWidth],
++    [control.topAnchor constraintEqualToAnchor:holder.topAnchor],
++    [control.bottomAnchor constraintEqualToAnchor:holder.bottomAnchor],
++  ]];
++  _list = nil;
++  [self addToPage:holder gap:28];
++  _panelTop = holder;
++  _nextGap = kSectionGap;
++}
++
++- (void)addCentredImage:(NSImage*)image
++                  title:(NSString*)title
++                 detail:(NSString*)detail {
++  NSImageView* picture = [NSImageView imageViewWithImage:image];
++  picture.imageScaling = NSImageScaleProportionallyUpOrDown;
++  [picture.widthAnchor constraintEqualToConstant:88].active = YES;
++  [picture.heightAnchor constraintEqualToConstant:88].active = YES;
++  NSTextField* name = [NSTextField labelWithString:title];
++  name.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
++  NSTextField* more = [NSTextField labelWithString:detail];
++  more.textColor = NSColor.secondaryLabelColor;
++  NSStackView* stack =
++      [NSStackView stackViewWithViews:@[ picture, name, more ]];
++  stack.orientation = NSUserInterfaceLayoutOrientationVertical;
++  stack.alignment = NSLayoutAttributeCenterX;
++  stack.spacing = 4;
++  [stack setCustomSpacing:10 afterView:picture];
++  [self addToPage:stack gap:0];
++}
++
++- (void)addNote:(NSString*)text {
++  NSTextField* note = Label(text, [NSFont systemFontOfSize:11],
++                            NSColor.secondaryLabelColor);
++  // Under a list it starts at the list's edge, else with the controls.
++  const CGFloat start = _list ? kPageMargin + 2 : kControlStart + 2;
++  note.preferredMaxLayoutWidth = kPageWidth - start - kPageMargin;
++  NSView* holder = [[NSView alloc] init];
++  Pin(note, holder, NSEdgeInsetsMake(0, start, 0, kPageMargin));
++  [self addToPage:holder gap:8];
++}
++
++@end
++
++@implementation BrowSettingsShell {
++  NSArray<BrowSettingsPage*>* __strong _pages;
++  NSMutableDictionary<NSString*, BrowClickRow*>* __strong _rows;
++  NSMutableDictionary<NSString*, NSArray<NSView*>*>* __strong _rowParts;
++  NSScrollView* __strong _scroll;
++  NSTextField* __strong _title;
++  BOOL _reloadPending;
++}
++@synthesize window = _window;
++@synthesize pageId = _pageId;
++@synthesize fillPage = _fillPage;
++@synthesize closed = _closed;
++
++- (instancetype)initWithPages:(NSArray<BrowSettingsPage*>*)pages
++                   footerLink:(NSString*)footerLink
++                 footerAction:(void (^)(void))footerAction {
++  if (!(self = [super init])) {
++    return nil;
++  }
++  _pages = pages;
++  _rows = [NSMutableDictionary dictionary];
++  _rowParts = [NSMutableDictionary dictionary];
++  _window = [[NSWindow alloc]
++      initWithContentRect:NSMakeRect(0, 0, kWindowWidth, kWindowHeight)
++                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
++                          NSWindowStyleMaskMiniaturizable |
++                          NSWindowStyleMaskResizable |
++                          NSWindowStyleMaskFullSizeContentView
++                  backing:NSBackingStoreBuffered
++                    defer:YES];
++  _window.releasedWhenClosed = NO;
++  _window.restorable = NO;
++  _window.tabbingMode = NSWindowTabbingModeDisallowed;
++  _window.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
++  _window.titlebarAppearsTransparent = YES;
++  _window.titleVisibility = NSWindowTitleHidden;
++  // Only its height changes.
++  _window.contentMinSize = NSMakeSize(kWindowWidth, 420);
++  _window.contentMaxSize = NSMakeSize(kWindowWidth, 1400);
++  _window.delegate = self;
++
++  NSView* content = _window.contentView;
++  NSVisualEffectView* sidebar = [[NSVisualEffectView alloc] init];
++  sidebar.material = NSVisualEffectMaterialSidebar;
++  sidebar.blendingMode = NSVisualEffectBlendingModeBehindWindow;
++  BrowFill* background = [[BrowFill alloc] init];
++  background.colour = PageColour();
++  BrowFill* edge = [[BrowFill alloc] init];
++  edge.colour = HairlineColour();
++  for (NSView* view in @[ sidebar, background, edge ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    [content addSubview:view];
++    [view.topAnchor constraintEqualToAnchor:content.topAnchor].active = YES;
++    [view.bottomAnchor constraintEqualToAnchor:content.bottomAnchor].active =
++        YES;
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [sidebar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
++    [sidebar.widthAnchor constraintEqualToConstant:kSidebarWidth],
++    [edge.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
++    [edge.widthAnchor constraintEqualToConstant:1],
++    [background.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
++    [background.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
++  ]];
++
++  NSStackView* list = [[NSStackView alloc] init];
++  list.orientation = NSUserInterfaceLayoutOrientationVertical;
++  list.spacing = 2;
++  list.translatesAutoresizingMaskIntoConstraints = NO;
++  [sidebar addSubview:list];
++  __weak BrowSettingsShell* weakSelf = self;
++  for (BrowSettingsPage* page in pages) {
++    NSString* identifier = page.identifier;
++    BrowClickRow* row = [self addPageRow:page.title
++                                  symbol:page.symbol
++                              identifier:identifier];
++    row.clicked = ^{
++      [weakSelf showPage:identifier];
++    };
++    [list addArrangedSubview:row];
++  }
++  BrowClickRow* footer = [self addPageRow:footerLink
++                                   symbol:@"arrow.up.forward.square"
++                               identifier:nil];
++  footer.clicked = footerAction;
++  footer.translatesAutoresizingMaskIntoConstraints = NO;
++  [sidebar addSubview:footer];
++  [NSLayoutConstraint activateConstraints:@[
++    [list.topAnchor constraintEqualToAnchor:sidebar.topAnchor
++                                   constant:kHeaderHeight],
++    [list.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor
++                                       constant:10],
++    [footer.leadingAnchor constraintEqualToAnchor:list.leadingAnchor],
++    [footer.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor
++                                        constant:-10],
++  ]];
++
++  _scroll = [[NSScrollView alloc] init];
++  _scroll.drawsBackground = NO;
++  _scroll.hasVerticalScroller = YES;
++  _scroll.autohidesScrollers = YES;
++  _scroll.scrollerStyle = NSScrollerStyleOverlay;
++  _scroll.automaticallyAdjustsContentInsets = NO;
++  Pin(_scroll, background, NSEdgeInsetsMake(kHeaderHeight, 0, 0, 0));
++
++  // The page's name in a white strip, where a toolbar would be.
++  BrowFill* header = [[BrowFill alloc] init];
++  header.colour = CardColour();
++  BrowFill* line = [[BrowFill alloc] init];
++  line.colour = HairlineColour();
++  _title = [NSTextField labelWithString:@""];
++  _title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightBold];
++  for (NSView* view in @[ header, line, _title ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++  }
++  [background addSubview:header];
++  [header addSubview:line];
++  [header addSubview:_title];
++  [NSLayoutConstraint activateConstraints:@[
++    [header.topAnchor constraintEqualToAnchor:background.topAnchor],
++    [header.leadingAnchor constraintEqualToAnchor:background.leadingAnchor
++                                         constant:1],
++    [header.trailingAnchor constraintEqualToAnchor:background.trailingAnchor],
++    [header.heightAnchor constraintEqualToConstant:kHeaderHeight],
++    [line.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
++    [line.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
++    [line.bottomAnchor constraintEqualToAnchor:header.bottomAnchor],
++    [line.heightAnchor constraintEqualToConstant:1],
++    [_title.centerXAnchor constraintEqualToAnchor:header.centerXAnchor],
++    [_title.centerYAnchor constraintEqualToAnchor:header.centerYAnchor],
++  ]];
++  [_window center];
++  return self;
++}
++
++- (BrowClickRow*)addPageRow:(NSString*)title
++                     symbol:(NSString*)symbol
++                 identifier:(NSString*)identifier {
++  BrowClickRow* row = [[BrowClickRow alloc] init];
++  row.radius = 8;
++  row.accessibilityLabel = title;
++  NSImageView* icon = [NSImageView
++      imageViewWithImage:Symbol(symbol, 14, NSFontWeightRegular)];
++  NSTextField* name =
++      Label(title, [NSFont systemFontOfSize:13], NSColor.labelColor);
++  for (NSView* view in @[ icon, name ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addSubview:view];
++    [view.centerYAnchor constraintEqualToAnchor:row.centerYAnchor].active = YES;
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [row.widthAnchor constraintEqualToConstant:kSidebarWidth - 20],
++    [row.heightAnchor constraintEqualToConstant:32],
++    // Icons share one centre line.
++    [icon.centerXAnchor constraintEqualToAnchor:row.leadingAnchor constant:20],
++    [name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:38],
++  ]];
++  icon.contentTintColor = NSColor.secondaryLabelColor;
++  if (identifier) {
++    _rows[identifier] = row;
++    _rowParts[identifier] = @[ icon, name ];
++  }
++  return row;
++}
++
++- (void)showPage:(NSString*)pageId {
++  const BOOL same = [_pageId isEqualToString:pageId];
++  _pageId = [pageId copy];
++  BrowSettingsPage* page = nil;
++  for (BrowSettingsPage* candidate in _pages) {
++    const BOOL chosen = [candidate.identifier isEqualToString:pageId];
++    if (chosen) {
++      page = candidate;
++    }
++    _rows[candidate.identifier].chosen = chosen;
++    NSArray<NSView*>* parts = _rowParts[candidate.identifier];
++    static_cast<NSImageView*>(parts[0]).contentTintColor =
++        chosen ? NSColor.controlAccentColor : NSColor.secondaryLabelColor;
++    static_cast<NSTextField*>(parts[1]).textColor =
++        chosen ? NSColor.controlAccentColor : NSColor.labelColor;
++  }
++  if (!page) {
++    return;
++  }
++  _window.title = page.title;
++  _title.stringValue = page.title;
++
++  const NSPoint offset = _scroll.contentView.bounds.origin;
++  BrowFlippedView* document = [[BrowFlippedView alloc] init];
++  NSStackView* stack = [[NSStackView alloc] init];
++  stack.orientation = NSUserInterfaceLayoutOrientationVertical;
++  stack.alignment = NSLayoutAttributeLeading;
++  stack.spacing = 0;
++  stack.translatesAutoresizingMaskIntoConstraints = NO;
++  [document addSubview:stack];
++  [NSLayoutConstraint activateConstraints:@[
++    [stack.topAnchor constraintEqualToAnchor:document.topAnchor constant:28],
++    [stack.leadingAnchor constraintEqualToAnchor:document.leadingAnchor],
++    [stack.trailingAnchor constraintEqualToAnchor:document.trailingAnchor],
++    [document.bottomAnchor
++        constraintGreaterThanOrEqualToAnchor:stack.bottomAnchor
++                                    constant:32],
++  ]];
++  BrowSettingsForm* form = [[BrowSettingsForm alloc] initWithStack:stack];
++  if (_fillPage) {
++    _fillPage(pageId, form);
++  }
++  if (form.panelTop) {
++    BrowFill* panel = [[BrowFill alloc] init];
++    panel.colour = PanelColour();
++    BrowFill* line = [[BrowFill alloc] init];
++    line.colour = HairlineColour();
++    for (NSView* view in @[ panel, line ]) {
++      view.translatesAutoresizingMaskIntoConstraints = NO;
++      [document addSubview:view positioned:NSWindowBelow relativeTo:stack];
++      [NSLayoutConstraint activateConstraints:@[
++        [view.leadingAnchor constraintEqualToAnchor:document.leadingAnchor],
++        [view.trailingAnchor constraintEqualToAnchor:document.trailingAnchor],
++        [view.topAnchor constraintEqualToAnchor:form.panelTop.centerYAnchor],
++      ]];
++    }
++    [panel.bottomAnchor constraintEqualToAnchor:document.bottomAnchor].active =
++        YES;
++    [line.heightAnchor constraintEqualToConstant:1].active = YES;
++  }
++  document.translatesAutoresizingMaskIntoConstraints = NO;
++  _scroll.documentView = document;
++  NSClipView* clip = _scroll.contentView;
++  [NSLayoutConstraint activateConstraints:@[
++    [document.topAnchor constraintEqualToAnchor:clip.topAnchor],
++    [document.leadingAnchor constraintEqualToAnchor:clip.leadingAnchor],
++    [document.widthAnchor constraintEqualToConstant:kPageWidth],
++    [document.heightAnchor
++        constraintGreaterThanOrEqualToAnchor:clip.heightAnchor],
++  ]];
++  [_window.contentView layoutSubtreeIfNeeded];
++  [clip scrollToPoint:same ? [clip constrainBoundsRect:NSMakeRect(
++                                                   offset.x, offset.y,
++                                                   clip.bounds.size.width,
++                                                   clip.bounds.size.height)]
++                                 .origin
++                           : NSZeroPoint];
++  [_scroll reflectScrolledClipView:clip];
++
++  if (!same && _window.visible &&
++      !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    document.alphaValue = 0;
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = 0.16;
++      document.animator.alphaValue = 1;
++    }];
++  }
++}
++
++- (void)reloadSoon {
++  if (_reloadPending) {
++    return;
++  }
++  _reloadPending = YES;
++  __weak BrowSettingsShell* weakSelf = self;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [weakSelf reloadNow];
++  });
++}
++
++- (void)reloadNow {
++  _reloadPending = NO;
++  if (_pageId && _closed) {
++    [self showPage:_pageId];
++  }
++}
++
++// Something may have been changed elsewhere meanwhile.
++- (void)windowDidBecomeKey:(NSNotification*)notification {
++  [self reloadSoon];
++}
++
++- (void)windowWillClose:(NSNotification*)notification {
++  void (^closed)(void) = _closed;
++  _closed = nil;
++  _fillPage = nil;
++  // Dropped by its owner now, but macOS is still busy closing the window.
++  BrowSettingsShell* keep = self;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    (void)keep;
++  });
++  if (closed) {
++    closed();
++  }
++}
++
++@end
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -0,0 +1,210 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/settings_sync.h"
++
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/common/pref_names.h"
++#include "components/helium_services/pref_names.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_data.h"
++#include "components/search_engines/template_url_service.h"
++
++namespace brow {
++
++namespace {
++
++constexpr char kSharedPref[] = "brow.settings.shared";
++constexpr char kBangsPref[] = "brow.bangs";
++constexpr char kInstalledBangsPref[] = "brow.bangs.installed";
++constexpr char kPageColourPref[] = "brow.window.page_colour";
++
++constexpr const char* kSharedNames[] = {
++    prefs::kHeliumLayout,
++    prefs::kHeliumVerticalRightAligned,
++    prefs::kBrowserColorScheme,
++    prefs::kRestoreOnStartup,
++    prefs::kHeliumBangsEnabled,
++    kPageColourPref,
++    kBangsPref,
++    "brow.address_bar.original",
++    "brow.archive.after_hours",
++    "brow.auto_pip.enabled",
++    "brow.command_bar.open_tabs",
++    "brow.film.default_percent",
++    "brow.film.enabled",
++    "brow.now_playing.enabled",
++    "brow.saved.close_removes",
++};
++
++}  // namespace
++
++std::vector<OwnBang> GetOwnBangs(const PrefService& prefs) {
++  std::vector<OwnBang> bangs;
++  for (const base::Value& value : prefs.GetList(kBangsPref)) {
++    const base::DictValue* const dict = value.GetIfDict();
++    const std::string* const name = dict ? dict->FindString("name") : nullptr;
++    const std::string* const bang = dict ? dict->FindString("bang") : nullptr;
++    const std::string* const url = dict ? dict->FindString("url") : nullptr;
++    if (name && bang && url) {
++      bangs.push_back({*name, *bang, *url});
++    }
++  }
++  return bangs;
++}
++
++void SetOwnBangs(PrefService* prefs, const std::vector<OwnBang>& bangs) {
++  base::ListValue list;
++  for (const OwnBang& bang : bangs) {
++    list.Append(base::DictValue()
++                    .Set("name", bang.name)
++                    .Set("bang", bang.bang)
++                    .Set("url", bang.url));
++  }
++  prefs->SetList(kBangsPref, std::move(list));
++}
++
++// static
++SettingsSync* SettingsSync::Get() {
++  static base::NoDestructor<SettingsSync> instance;
++  return instance.get();
++}
++
++// static
++base::span<const char* const> SettingsSync::GetSharedNames() {
++  return kSharedNames;
++}
++
++SettingsSync::SettingsSync() = default;
++SettingsSync::~SettingsSync() = default;
++
++void SettingsSync::OnWindowCreated(BrowserWindowInterface* browser) {
++  Profile* const profile = browser ? browser->GetProfile() : nullptr;
++  PrefService* const local_state = g_browser_process->local_state();
++  if (!profile || !profile->IsRegularProfile() || !local_state ||
++      profiles_.contains(profile)) {
++    return;
++  }
++  observations_.AddObservation(profile);
++  auto registrar = std::make_unique<PrefChangeRegistrar>();
++  registrar->Init(profile->GetPrefs());
++  for (const char* name : kSharedNames) {
++    registrar->Add(name, base::BindRepeating(&SettingsSync::OnChanged,
++                                             base::Unretained(this), profile,
++                                             std::string(name)));
++  }
++  profiles_[profile] = std::move(registrar);
++
++  // What was chosen while this profile was closed. A copy: setting one can
++  // write to the original.
++  const base::DictValue shared = local_state->GetDict(kSharedPref).Clone();
++  for (const char* name : kSharedNames) {
++    if (const base::Value* const value = shared.Find(name);
++        value && profile->GetPrefs()->GetValue(name) != *value &&
++        profile->GetPrefs()->IsUserModifiablePreference(name)) {
++      profile->GetPrefs()->Set(name, *value);
++    }
++  }
++  if (!profile->GetPrefs()->GetList(kBangsPref).empty() &&
++      profile->GetPrefs()->GetList(kInstalledBangsPref).empty()) {
++    InstallBangs(profile);
++  }
++}
++
++void SettingsSync::OnProfileWillBeDestroyed(Profile* profile) {
++  waiting_for_engines_.erase(profile);
++  profiles_.erase(profile);
++  observations_.RemoveObservation(profile);
++}
++
++void SettingsSync::OnChanged(Profile* profile, const std::string& name) {
++  const base::Value value = profile->GetPrefs()->GetValue(name).Clone();
++  PrefService* const local_state = g_browser_process->local_state();
++  const base::Value* const before =
++      local_state->GetDict(kSharedPref).Find(name);
++  if (!before || *before != value) {
++    ScopedDictPrefUpdate(local_state, kSharedPref)->Set(name, value.Clone());
++    std::vector<PrefService*> others;
++    for (const auto& [other, registrar] : profiles_) {
++      if (other != profile) {
++        others.push_back(other->GetPrefs());
++      }
++    }
++    for (PrefService* other : others) {
++      if (other->GetValue(name) != value &&
++          other->IsUserModifiablePreference(name)) {
++        other->Set(name, value);
++      }
++    }
++  }
++  if (name == kBangsPref) {
++    InstallBangs(profile);
++  } else if (name == kPageColourPref) {
++    ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++        [profile](BrowserWindowInterface* browser) {
++          if (browser->GetProfile() == profile) {
++            if (BrowserView* const view =
++                    BrowserView::GetBrowserViewForBrowser(browser)) {
++              view->UpdateBrowPageTint();
++            }
++          }
++          return true;
++        });
++  }
++}
++
++void SettingsSync::InstallBangs(Profile* profile) {
++  TemplateURLService* const engines =
++      TemplateURLServiceFactory::GetForProfile(profile);
++  if (!engines) {
++    return;
++  }
++  if (!engines->loaded()) {
++    waiting_for_engines_[profile] =
++        engines->RegisterOnLoadedCallback(base::BindOnce(
++            &SettingsSync::InstallBangs, base::Unretained(this), profile));
++    engines->Load();
++    return;
++  }
++  PrefService* const prefs = profile->GetPrefs();
++  for (const base::Value& guid :
++       prefs->GetList(kInstalledBangsPref).Clone()) {
++    const TemplateURL* const engine =
++        guid.is_string() ? engines->GetTemplateURLForGUID(guid.GetString())
++                         : nullptr;
++    if (engine && engine != engines->GetDefaultSearchProvider()) {
++      engines->Remove(engine);
++    }
++  }
++  base::ListValue installed;
++  for (const OwnBang& bang : GetOwnBangs(*prefs)) {
++    TemplateURLData data;
++    data.SetShortName(base::UTF8ToUTF16(bang.name));
++    data.SetKeyword(base::UTF8ToUTF16(bang.bang));
++    data.SetURL(
++        TemplateURLRef::DisplayURLToURLRef(base::UTF8ToUTF16(bang.url)));
++    // Yours wins over a built-in one with the same letters.
++    data.safe_for_autoreplace = false;
++    data.is_active = TemplateURLData::ActiveStatus::kTrue;
++    if (const TemplateURL* const engine =
++            engines->Add(std::make_unique<TemplateURL>(data))) {
++      installed.Append(engine->sync_guid());
++    }
++  }
++  prefs->SetList(kInstalledBangsPref, std::move(installed));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/settings_sync.h
+@@ -0,0 +1,72 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_SYNC_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_SYNC_H_
++
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/containers/span.h"
++#include "base/no_destructor.h"
++#include "base/scoped_multi_source_observation.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_observer.h"
++
++class BrowserWindowInterface;
++class PrefChangeRegistrar;
++
++namespace brow {
++
++// One of your own bangs.
++struct OwnBang {
++  std::string name;
++  // With its "!".
++  std::string bang;
++  // The address, with %s for what you search.
++  std::string url;
++};
++std::vector<OwnBang> GetOwnBangs(const PrefService& prefs);
++void SetOwnBangs(PrefService* prefs, const std::vector<OwnBang>& bangs);
++
++// brow: spaces can have different profiles, and Chromium keeps every setting
++// per profile. How brow looks and works should be the same in all of them, so
++// when one of those settings changes in a profile (in Settings, a menu or
++// anywhere else), the others follow, also those opened later. Sign-ins,
++// search engine, downloads and the like stay per profile. All on this Mac.
++class SettingsSync : public ProfileObserver {
++ public:
++  static SettingsSync* Get();
++  SettingsSync(const SettingsSync&) = delete;
++  SettingsSync& operator=(const SettingsSync&) = delete;
++
++  // The names of the settings that are the same everywhere.
++  static base::span<const char* const> GetSharedNames();
++
++  void OnWindowCreated(BrowserWindowInterface* browser);
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
++ private:
++  friend class base::NoDestructor<SettingsSync>;
++  SettingsSync();
++  ~SettingsSync() override;
++
++  void OnChanged(Profile* profile, const std::string& name);
++  // Makes this profile's search engines match your own bangs.
++  void InstallBangs(Profile* profile);
++
++  std::map<Profile*, std::unique_ptr<PrefChangeRegistrar>> profiles_;
++  std::map<Profile*, base::CallbackListSubscription> waiting_for_engines_;
++  base::ScopedMultiSourceObservation<Profile, ProfileObserver> observations_{
++      this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_SYNC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/settings_window.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_WINDOW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_WINDOW_H_
++
++class Profile;
++
++namespace brow {
++
++// brow: its settings, in a macOS window of their own: pages on the left, the
++// options on the right. Brings it to the front if it's open already.
++// Chromium's own settings pages stay and are linked from here.
++void ShowSettingsWindow(Profile* profile);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SETTINGS_WINDOW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -0,0 +1,1149 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/settings_window.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/i18n/case_conversion.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_multi_source_observation.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/version_info/version_info.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/download/download_prefs.h"
++#include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
++#include "chrome/browser/prefs/session_startup_pref.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/profiles/profile_observer.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/shell_integration.h"
++#include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/profiles/profile_picker.h"
++#include "chrome/browser/ui/singleton_tabs.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#import "chrome/browser/ui/views/brow/settings_kit.h"
++#include "chrome/browser/ui/views/brow/settings_sync.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/brow/tab_archive.h"
++#include "chrome/common/pref_names.h"
++#include "chrome/common/webui_url_constants.h"
++#include "components/helium_services/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++#include "ui/base/base_window.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++constexpr char kReleasesUrl[] =
++    "https://github.com/emreefekaksa/brow/releases";
++constexpr char kSourceUrl[] = "https://github.com/emreefekaksa/brow";
++constexpr char kExtensionsUrl[] = "chrome://extensions/";
++
++NSString* ToNS(std::string_view text) {
++  return base::SysUTF8ToNSString(text);
++}
++
++NSArray<BrowSettingsPage*>* MakePages() {
++  NSMutableArray<BrowSettingsPage*>* pages = [NSMutableArray array];
++  for (NSArray<NSString*>* page in @[
++         @[ @"general", @"General", @"gearshape" ],
++         @[ @"appearance", @"Appearance", @"paintbrush" ],
++         @[ @"tabs", @"Tabs", @"rectangle.on.rectangle" ],
++         @[ @"spaces", @"Spaces", @"square.stack.3d.up" ],
++         @[ @"split", @"Split View", @"rectangle.split.3x1" ],
++         @[ @"search", @"Search", @"magnifyingglass" ],
++         @[ @"media", @"Media", @"play.rectangle" ],
++         @[ @"privacy", @"Privacy", @"hand.raised" ],
++         @[ @"about", @"About", @"info.circle" ],
++       ]) {
++    [pages addObject:[BrowSettingsPage pageWithId:page[0]
++                                            title:page[1]
++                                           symbol:page[2]]];
++  }
++  return pages;
++}
++
++// The window in front, or the last one that was. Private windows don't count.
++BrowserWindowInterface* FrontWindow(Profile* profile = nullptr) {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++            browser->GetProfile()->IsRegularProfile() &&
++            (!profile || browser->GetProfile() == profile)) {
++          found = browser;
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
++// brow's Settings: what's on the pages. Lives as long as its window.
++class SettingsWindow : public ProfileObserver {
++ public:
++  explicit SettingsWindow(Profile* profile)
++      : main_(profile), chosen_(profile) {
++    Observe(profile);
++    spaces_changed_ = SpacesController::Get()->AddChangedCallback(
++        base::BindRepeating(&SettingsWindow::Reload, base::Unretained(this)));
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    shell_ = [[BrowSettingsShell alloc] initWithPages:MakePages()
++                                           footerLink:@"All Browser Settings"
++                                         footerAction:^{
++                                           if (weak) {
++                                             weak->OpenPage(std::string());
++                                           }
++                                         }];
++    shell_.fillPage = ^(NSString* page, BrowSettingsForm* form) {
++      if (weak) {
++        weak->Fill(base::SysNSStringToUTF8(page), form);
++      }
++    };
++    shell_.closed = ^{
++      if (weak) {
++        weak->OnClosed();
++      }
++    };
++    CheckDefaultBrowser();
++    [shell_ showPage:@"general"];
++  }
++  SettingsWindow(const SettingsWindow&) = delete;
++  SettingsWindow& operator=(const SettingsWindow&) = delete;
++  ~SettingsWindow() override = default;
++
++  static SettingsWindow*& Instance() {
++    static SettingsWindow* instance = nullptr;
++    return instance;
++  }
++
++  void Show(Profile* profile) {
++    if (profile != main_) {
++      Observe(profile);
++      main_ = profile;
++      chosen_ = profile;
++      Reload();
++    }
++    [shell_.window makeKeyAndOrderFront:nil];
++    [NSApp activateIgnoringOtherApps:YES];
++  }
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override {
++    observations_.RemoveObservation(profile);
++    if (chosen_ == profile) {
++      chosen_ = main_ == profile ? nullptr : main_.get();
++    }
++    if (main_ == profile) {
++      BrowserWindowInterface* const front = FrontWindow();
++      Profile* const next = front ? front->GetProfile() : nullptr;
++      if (!next || next == profile || browser_shutdown_started()) {
++        main_ = nullptr;
++        chosen_ = nullptr;
++        [shell_.window close];  // Deletes this.
++        return;
++      }
++      Observe(next);
++      main_ = next;
++      if (!chosen_) {
++        chosen_ = next;
++      }
++    }
++    Reload();
++  }
++
++ private:
++  // What a control does; not run any more once the window is gone.
++  using Action = void (^)(void);
++
++  static bool browser_shutdown_started() {
++    return g_browser_process->IsShuttingDown();
++  }
++
++  void Observe(Profile* profile) {
++    if (!observations_.IsObservingSource(profile)) {
++      observations_.AddObservation(profile);
++    }
++  }
++
++  void OnClosed() {
++    Instance() = nullptr;
++    delete this;
++  }
++
++  void Reload() { [shell_ reloadSoon]; }
++
++  PrefService* main_prefs() { return main_->GetPrefs(); }
++  PrefService* chosen_prefs() { return chosen_->GetPrefs(); }
++
++  // ---- Building pages.
++
++  void Fill(const std::string& page, BrowSettingsForm* form) {
++    if (!main_ || !chosen_) {
++      return;
++    }
++    if (page == "general") {
++      FillGeneral(form);
++    } else if (page == "appearance") {
++      FillAppearance(form);
++    } else if (page == "tabs") {
++      FillTabs(form);
++    } else if (page == "spaces") {
++      FillSpaces(form);
++    } else if (page == "split") {
++      FillSplit(form);
++    } else if (page == "search") {
++      FillSearch(form);
++    } else if (page == "media") {
++      FillMedia(form);
++    } else if (page == "privacy") {
++      FillPrivacy(form);
++    } else if (page == "about") {
++      FillAbout(form);
++    }
++  }
++
++  // An on/off setting of the main profile (SettingsSync tells the others).
++  void AddSwitch(BrowSettingsForm* form,
++                 NSString* title,
++                 NSString* detail,
++                 std::string name) {
++    AddSwitchFor(form, title, detail, std::move(name), /*chosen=*/false);
++  }
++
++  void AddSwitchFor(BrowSettingsForm* form,
++                    NSString* title,
++                    NSString* detail,
++                    std::string name,
++                    bool chosen) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    PrefService* const prefs = chosen ? chosen_prefs() : main_prefs();
++    [form addCheckbox:title
++               detail:detail
++                   on:prefs->GetBoolean(name)
++               action:^(BOOL on) {
++                 if (weak && weak->main_) {
++                   (chosen ? weak->chosen_prefs() : weak->main_prefs())
++                       ->SetBoolean(name, on);
++                 }
++               }];
++  }
++
++  // A setting with a number per choice.
++  void AddNumbers(BrowSettingsForm* form,
++                  NSString* title,
++                  NSString* detail,
++                  std::string name,
++                  NSArray<NSString*>* items,
++                  std::vector<int> numbers) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const auto current =
++        std::ranges::find(numbers, main_prefs()->GetInteger(name));
++    [form addChoice:title
++             detail:detail
++              items:items
++           selected:current == numbers.end() ? -1 : current - numbers.begin()
++             action:^(NSInteger index) {
++               if (weak && weak->main_ && index >= 0) {
++                 weak->main_prefs()->SetInteger(name, numbers.at(index));
++               }
++             }];
++  }
++
++  void AddButton(BrowSettingsForm* form,
++                 NSString* title,
++                 NSString* detail,
++                 NSString* button,
++                 void (SettingsWindow::*method)()) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form addButton:button
++              label:title
++             detail:detail
++             action:^{
++               if (weak && weak->main_) {
++                 (weak.get()->*method)();
++               }
++             }];
++  }
++
++  // Opens one of Chromium's settings pages, or `url` if it has a scheme.
++  void AddLink(BrowSettingsForm* form,
++               NSString* title,
++               NSString* symbol,
++               std::string page) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form addLink:title
++           symbol:symbol
++           action:^{
++             if (weak && weak->chosen_) {
++               weak->OpenPage(page);
++             }
++           }];
++  }
++
++  void OpenPage(const std::string& page) {
++    Profile* const profile = chosen_;
++    if (!profile) {
++      return;
++    }
++    BrowserWindowInterface* browser = FrontWindow(profile);
++    if (BrowserWindowInterface* const front = FrontWindow();
++        browser && front && browser != front) {
++      // It's another space's window, which is hidden: go to that space.
++      SpacesController* const spaces = SpacesController::Get();
++      if (const std::string space = spaces->GetSpaceOf(browser);
++          !space.empty() && !spaces->GetSpaceOf(front).empty()) {
++        spaces->SwitchTo(front, space);
++      }
++    }
++    if (!browser) {
++      // No window with this profile: these open one.
++      if (page.find("://") != std::string::npos) {
++        ShowSingletonTab(profile, GURL(page));
++      } else {
++        chrome::ShowSettingsSubPageForProfile(profile, page);
++      }
++      return;
++    }
++    if (page.find("://") != std::string::npos) {
++      ShowSingletonTab(browser, GURL(page));
++    } else {
++      chrome::ShowSettingsSubPage(browser, page);
++    }
++    browser->GetWindow()->Activate();
++  }
++
++  // The profiles side by side, when there's more than one; what follows on
++  // the page is about the chosen one.
++  void AddProfiles(BrowSettingsForm* form) {
++    ProfileManager* const manager = g_browser_process->profile_manager();
++    std::vector<ProfileAttributesEntry*> entries =
++        manager->GetProfileAttributesStorage()
++            .GetAllProfilesAttributesSortedByNameWithCheck();
++    std::vector<base::FilePath> paths;
++    NSMutableArray<NSString*>* names = [NSMutableArray array];
++    NSInteger selected = -1;
++    for (ProfileAttributesEntry* entry : entries) {
++      if (entry->IsOmitted()) {
++        continue;
++      }
++      if (entry->GetPath() == chosen_->GetPath()) {
++        selected = paths.size();
++      }
++      paths.push_back(entry->GetPath());
++      [names addObject:base::SysUTF16ToNSString(entry->GetName())];
++    }
++    if (paths.size() < 2) {
++      return;
++    }
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form addSegments:names
++             selected:selected
++               action:^(NSInteger index) {
++                 if (weak && index >= 0) {
++                   weak->ChooseProfile(paths.at(index));
++                 }
++               }];
++  }
++
++  void ChooseProfile(const base::FilePath& path) {
++    // Loads it if it isn't open.
++    g_browser_process->profile_manager()->CreateProfileAsync(
++        path, base::BindOnce(
++                  [](base::WeakPtr<SettingsWindow> self, Profile* profile) {
++                    if (!self || !self->main_) {
++                      return;
++                    }
++                    if (profile) {
++                      self->Observe(profile);
++                      self->chosen_ = profile;
++                    }
++                    self->Reload();
++                  },
++                  weak_factory_.GetWeakPtr()));
++  }
++
++  // ---- General.
++
++  void FillGeneral(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    PrefService* const local_state = g_browser_process->local_state();
++    if (default_browser_ == shell_integration::IS_DEFAULT) {
++      [form label:@"Default browser"];
++      [form addCheckbox:@"brow is your default browser"
++                 detail:@"To change it, open System Settings › Desktop & Dock."
++                     on:YES
++                 action:^(BOOL on) {
++                   if (weak) {
++                     weak->Reload();  // macOS decides; it stays on.
++                   }
++                 }];
++    } else {
++      AddButton(form, @"Default browser",
++                @"Links from other apps open in another browser.",
++                @"Make brow Default", &SettingsWindow::MakeDefaultBrowser);
++    }
++    [form label:@"Quit"];
++    [form addCheckbox:@"Warn before quitting"
++               detail:@"Hold ⌘Q to quit, so a slip doesn't close everything."
++                   on:local_state->GetBoolean(prefs::kConfirmToQuitEnabled)
++               action:^(BOOL on) {
++                 g_browser_process->local_state()->SetBoolean(
++                     prefs::kConfirmToQuitEnabled, on);
++               }];
++    const SessionStartupPref startup =
++        SessionStartupPref::GetStartupPref(main_.get());
++    const bool own_pages = startup.type != SessionStartupPref::DEFAULT &&
++                           startup.type != SessionStartupPref::LAST;
++    [form addChoice:@"When brow opens"
++             detail:own_pages ? @"Now: the pages chosen in All Browser Settings."
++                              : nil
++              items:@[ @"Bring back my tabs", @"Start with a new tab" ]
++           selected:own_pages ? -1
++                              : (startup.type == SessionStartupPref::LAST ? 0
++                                                                          : 1)
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 SessionStartupPref::SetStartupPref(
++                     weak->main_.get(),
++                     SessionStartupPref(index == 0
++                                            ? SessionStartupPref::LAST
++                                            : SessionStartupPref::DEFAULT));
++                 weak->Reload();
++               }
++             }];
++
++    AddProfiles(form);
++    [form beginSection];
++    AddSearchEngine(form);
++    [form beginSection];
++    DownloadPrefs* const downloads =
++        DownloadPrefs::FromBrowserContext(chosen_.get());
++    NSString* const folder =
++        base::SysUTF8ToNSString(downloads->DownloadPath().value());
++    AddButton(form, @"Downloads folder",
++              folder.stringByAbbreviatingWithTildeInPath, @"Choose…",
++              &SettingsWindow::ChooseDownloadsFolder);
++    AddSwitchFor(form, @"Ask where to save each file", nil,
++                 prefs::kPromptForDownload, /*chosen=*/true);
++
++    [form beginSection];
++    [form label:@"Your data"];
++    AddLink(form, @"Privacy and Security", @"lock.fill",
++            chrome::kPrivacySubPage);
++    AddLink(form, @"Passwords", @"key.fill", chrome::kPasswordManagerSubPage);
++    AddLink(form, @"Payment Methods", @"creditcard.fill",
++            chrome::kPaymentsSubPage);
++    [form beginSection];
++    [form label:@"Set up"];
++    AddLink(form, @"Import from Another Browser", @"square.and.arrow.down",
++            chrome::kImportDataSubPage);
++    AddLink(form, @"Welcome Setup", @"sparkles", chrome::kHeliumSetupURL);
++  }
++
++  void CheckDefaultBrowser() {
++    base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
++        ->StartCheckIsDefault(base::BindOnce(
++            &SettingsWindow::OnDefaultBrowser, weak_factory_.GetWeakPtr()));
++  }
++
++  void MakeDefaultBrowser() {
++    // macOS asks first, in its own window.
++    base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
++        ->StartSetAsDefault(base::BindOnce(&SettingsWindow::OnDefaultBrowser,
++                                           weak_factory_.GetWeakPtr()));
++  }
++
++  void OnDefaultBrowser(shell_integration::DefaultWebClientState state) {
++    default_browser_ = state;
++    Reload();
++  }
++
++  void AddSearchEngine(BrowSettingsForm* form) {
++    TemplateURLService* const engines =
++        TemplateURLServiceFactory::GetForProfile(chosen_);
++    if (!engines) {
++      return;
++    }
++    if (!engines->loaded()) {
++      engines_loaded_ = engines->RegisterOnLoadedCallback(base::BindOnce(
++          &SettingsWindow::Reload, weak_factory_.GetWeakPtr()));
++      engines->Load();
++    }
++    std::vector<std::string> guids;
++    NSMutableArray<NSString*>* names = [NSMutableArray array];
++    NSInteger selected = -1;
++    for (const TemplateURL* engine : engines->GetTemplateURLs()) {
++      if (!engines->ShowInDefaultList(engine) || engine->bang_id() > 0) {
++        continue;
++      }
++      if (engine == engines->GetDefaultSearchProvider()) {
++        selected = guids.size();
++      }
++      guids.push_back(engine->sync_guid());
++      [names addObject:base::SysUTF16ToNSString(engine->short_name())];
++    }
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form addChoice:@"Search engine"
++             detail:nil
++              items:names
++           selected:selected
++             action:^(NSInteger index) {
++               if (weak && weak->chosen_ && index >= 0) {
++                 weak->UseEngine(guids.at(index));
++               }
++             }];
++    AddSwitchFor(form, @"Suggestions while typing",
++                 @"Sends what you type to your search engine, letter by "
++                 @"letter.",
++                 prefs::kSearchSuggestEnabled, /*chosen=*/true);
++  }
++
++  void UseEngine(const std::string& guid) {
++    TemplateURLService* const engines =
++        TemplateURLServiceFactory::GetForProfile(chosen_);
++    TemplateURL* const engine =
++        engines ? engines->GetTemplateURLForGUID(guid) : nullptr;
++    if (engine && engines->CanMakeDefault(engine)) {
++      engines->SetUserSelectedDefaultSearchProvider(engine);
++    }
++    Reload();
++  }
++
++  void ChooseDownloadsFolder() {
++    NSOpenPanel* panel = [NSOpenPanel openPanel];
++    panel.canChooseFiles = NO;
++    panel.canChooseDirectories = YES;
++    panel.canCreateDirectories = YES;
++    panel.prompt = @"Choose";
++    panel.directoryURL = [NSURL
++        fileURLWithPath:base::SysUTF8ToNSString(
++                            DownloadPrefs::FromBrowserContext(chosen_.get())
++                                ->DownloadPath()
++                                .value())];
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const base::FilePath profile = chosen_->GetPath();
++    [panel beginSheetModalForWindow:shell_.window
++                  completionHandler:^(NSModalResponse response) {
++                    if (response != NSModalResponseOK || !weak ||
++                        !weak->chosen_ ||
++                        weak->chosen_->GetPath() != profile) {
++                      return;
++                    }
++                    DownloadPrefs::FromBrowserContext(weak->chosen_.get())
++                        ->SetDownloadPath(base::FilePath(
++                            base::SysNSStringToUTF8(panel.URL.path)));
++                    weak->Reload();
++                  }];
++  }
++
++  // ---- Appearance.
++
++  void FillAppearance(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    // 2 and 0 are HeliumLayoutType::kVertical and kClassic.
++    const int layout = main_prefs()->GetInteger(prefs::kHeliumLayout);
++    [form addChoice:@"Tabs"
++             detail:nil
++              items:@[ @"In the sidebar", @"On top" ]
++           selected:layout == 2 ? 0 : 1
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetInteger(prefs::kHeliumLayout,
++                                                index == 0 ? 2 : 0);
++                 weak->Reload();
++               }
++             }];
++    if (layout == 2) {
++      [form addChoice:@"Sidebar"
++               detail:nil
++                items:@[ @"On the left", @"On the right" ]
++             selected:main_prefs()->GetBoolean(
++                          prefs::kHeliumVerticalRightAligned)
++                          ? 1
++                          : 0
++               action:^(NSInteger index) {
++                 if (weak && weak->main_) {
++                   weak->main_prefs()->SetBoolean(
++                       prefs::kHeliumVerticalRightAligned, index == 1);
++                 }
++               }];
++      [form addChoice:@"Address bar"
++               detail:@"brow keeps its icons away until you point at it. "
++                      @"Original always shows them."
++                items:@[ @"brow", @"Original" ]
++             selected:main_prefs()->GetBoolean("brow.address_bar.original") ? 1
++                                                                            : 0
++               action:^(NSInteger index) {
++                 if (weak && weak->main_) {
++                   weak->main_prefs()->SetBoolean("brow.address_bar.original",
++                                                  index == 1);
++                 }
++               }];
++    }
++    [form beginSection];
++    AddNumbers(form, @"Light or dark", nil, prefs::kBrowserColorScheme,
++               @[ @"Like macOS", @"Light", @"Dark" ],
++               {static_cast<int>(ThemeService::BrowserColorScheme::kSystem),
++                static_cast<int>(ThemeService::BrowserColorScheme::kLight),
++                static_cast<int>(ThemeService::BrowserColorScheme::kDark)});
++    [form label:@"Window"];
++    AddSwitch(form, @"Takes the website's colour",
++              @"Off: clear glass, which shows what's behind the window.",
++              "brow.window.page_colour");
++    [form addNote:@"These are the same in every profile."];
++  }
++
++  // ---- Tabs.
++
++  void FillTabs(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    AddNumbers(form, @"Archive tabs after",
++               @"Tabs you haven't looked at for this long close and go to the "
++               @"Library. Pinned and saved tabs stay.",
++               kArchiveAfterHoursPref,
++               @[ @"12 hours", @"24 hours", @"7 days", @"30 days", @"Never" ],
++               {12, 24, 24 * 7, 24 * 30, 0});
++    [form addChoice:@"Closing a saved tab"
++             detail:nil
++              items:@[ @"Puts it to sleep", @"Closes it" ]
++           selected:main_prefs()->GetBoolean("brow.saved.close_removes") ? 1 : 0
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetBoolean("brow.saved.close_removes",
++                                                index == 1);
++               }
++             }];
++    if (UserTuning::HasInstance()) {
++      [form beginSection];
++      [form label:@"Hibernation"];
++      [form addCheckbox:@"Hibernate tabs you aren't using"
++                 detail:@"They stay in the list, free up memory and battery, "
++                        @"and load again when you click them."
++                     on:UserTuning::GetInstance()->IsMemorySaverModeActive()
++                 action:^(BOOL on) {
++                   UserTuning::GetInstance()->SetMemorySaverModeEnabled(on);
++                 }];
++      AddLink(form, @"Sites That Never Hibernate", @"moon.zzz.fill",
++              chrome::kPerformanceSubPage);
++    }
++  }
++
++  // ---- Spaces.
++
++  void FillSpaces(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const std::vector<Space> spaces = SpacesController::Get()->GetSpaces();
++    [form beginList:nil];
++    for (size_t i = 0; i < spaces.size(); ++i) {
++      const std::string space_id = spaces[i].id;
++      NSTextField* icon =
++          [NSTextField labelWithString:ToNS(spaces[i].icon)];
++      icon.font = [NSFont systemFontOfSize:17];
++
++      std::vector<base::FilePath> folders;
++      NSPopUpButton* profile = [[NSPopUpButton alloc] init];
++      for (ProfileAttributesEntry* entry :
++           g_browser_process->profile_manager()
++               ->GetProfileAttributesStorage()
++               .GetAllProfilesAttributesSortedByNameWithCheck()) {
++        if (entry->IsOmitted()) {
++          continue;
++        }
++        const base::FilePath folder = entry->GetPath().BaseName();
++        NSMenuItem* item = BrowMakeMenuItem(
++            base::SysUTF16ToNSString(entry->GetName()), ^{
++              if (weak) {
++                weak->OnSpace(^{
++                  PromptSpaceProfile(FrontWindow(), space_id, folder);
++                });
++              }
++            });
++        [profile.menu addItem:item];
++        if (folder == spaces[i].profile_dir) {
++          [profile selectItem:item];
++        }
++      }
++      [profile.menu addItem:[NSMenuItem separatorItem]];
++      [profile.menu addItem:BrowMakeMenuItem(@"Manage Profiles…", ^{
++                      ProfilePicker::Show(ProfilePicker::Params::FromEntryPoint(
++                          ProfilePicker::EntryPoint::
++                              kProfileMenuManageProfiles));
++                      if (weak) {
++                        weak->Reload();
++                      }
++                    })];
++      profile.accessibilityLabel = @"Profile";
++      [profile.widthAnchor constraintEqualToConstant:150].active = YES;
++
++      NSPopUpButton* more = [[NSPopUpButton alloc] initWithFrame:NSZeroRect
++                                                       pullsDown:YES];
++      more.bordered = NO;
++      more.accessibilityLabel = @"More";
++      static_cast<NSPopUpButtonCell*>(more.cell).arrowPosition =
++          NSPopUpNoArrow;
++      NSMenuItem* face = [[NSMenuItem alloc] init];
++      face.image = [NSImage imageWithSystemSymbolName:@"ellipsis.circle"
++                             accessibilityDescription:@"More"];
++      more.menu.autoenablesItems = NO;
++      [more.menu addItem:face];
++      [more.menu addItem:SpaceItem(@"Rename…", true, ^{
++                   PromptSpaceName(space_id);
++                 })];
++      [more.menu addItem:SpaceItem(@"Change Icon…", true, ^{
++                   PromptSpaceIcon(space_id);
++                 })];
++      [more.menu addItem:[NSMenuItem separatorItem]];
++      [more.menu addItem:SpaceItem(@"Move Up", i > 0, ^{
++                   SpacesController::Get()->MoveSpace(space_id, i - 1);
++                 })];
++      [more.menu addItem:SpaceItem(@"Move Down", i + 1 < spaces.size(), ^{
++                   SpacesController::Get()->MoveSpace(space_id, i + 1);
++                 })];
++      [more.menu addItem:[NSMenuItem separatorItem]];
++      [more.menu addItem:SpaceItem(@"Delete…", spaces.size() > 1, ^{
++                   if (BrowserWindowInterface* const front = FrontWindow()) {
++                     PromptDeleteSpace(front, space_id);
++                   }
++                 })];
++      [form addItem:ToNS(spaces[i].name)
++             detail:nil
++            leading:icon
++              views:@[ profile, more ]];
++    }
++    [form addNote:@"Each space has its own tabs and uses one profile, which "
++                  @"several can share."];
++    [form addListButton:@"Add Space"
++                 action:^{
++                   if (weak) {
++                     weak->AddSpace();
++                   }
++                 }];
++  }
++
++  NSMenuItem* SpaceItem(NSString* title, bool enabled, Action action) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    NSMenuItem* item = BrowMakeMenuItem(title, ^{
++      if (weak) {
++        weak->OnSpace(action);
++      }
++    });
++    item.enabled = enabled;
++    return item;
++  }
++
++  // Deleting a space or changing its profile can close windows and even this
++  // one's profile: only after the menu is done.
++  void OnSpace(Action action) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    dispatch_async(dispatch_get_main_queue(), ^{
++      if (!weak) {
++        return;
++      }
++      action();
++      if (weak) {
++        weak->Reload();
++      }
++    });
++  }
++
++  void AddSpace() {
++    OnSpace(^{
++      if (BrowserWindowInterface* const front = FrontWindow()) {
++        SpacesController::Get()->AddSpace(front);
++      }
++    });
++  }
++
++  // ---- Split View.
++
++  void FillSplit(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form label:@"Scrolling Split View"];
++    [form addCheckbox:@"Three or more pages in one strip"
++               detail:@"You swipe through them. Only with tabs in the "
++                      @"sidebar. Turning it off makes open "
++                      @"strips normal tabs again."
++                   on:main_prefs()->GetBoolean(kFilmEnabledPref)
++               action:^(BOOL on) {
++                 if (weak && weak->main_) {
++                   weak->main_prefs()->SetBoolean(kFilmEnabledPref, on);
++                   weak->Reload();
++                 }
++               }];
++    if (main_prefs()->GetBoolean(kFilmEnabledPref)) {
++      AddNumbers(form, @"Width of a new page",
++                 @"You can still drag the edges between pages.",
++                 kFilmDefaultPercentPref,
++                 @[
++                   @"A third of the window", @"Half the window",
++                   @"Two thirds", @"The whole window"
++                 ],
++                 {33, 50, 67, 100});
++    }
++    [form beginSection];
++    AddButton(form, @"Tips you turned off",
++              @"The note about strips and memory, and the box for your first "
++              @"pinned tab.",
++              @"Show Again", &SettingsWindow::BringBackTips);
++  }
++
++  // In every open profile.
++  template <typename F>
++  void ForEachProfile(F&& change) {
++    for (Profile* profile :
++         g_browser_process->profile_manager()->GetLoadedProfiles()) {
++      if (profile->IsRegularProfile()) {
++        change(profile->GetPrefs());
++      }
++    }
++  }
++
++  void BringBackTips() {
++    ForEachProfile([](PrefService* prefs) {
++      prefs->ClearPref("brow.film.notice_hidden");
++      prefs->ClearPref("brow.film.layout_notice_shown");
++      prefs->ClearPref("brow.pin_hint.closed");
++    });
++    Say(@"The tips will show again.", nil);
++  }
++
++  // ---- Search.
++
++  void FillSearch(BrowSettingsForm* form) {
++    [form label:@"Search pop-up"];
++    AddSwitch(form, @"Finds tabs you have open", nil,
++              "brow.command_bar.open_tabs");
++    AddButton(form, @"Its place",
++              @"Puts it back in the middle if you dragged it somewhere else.",
++              @"Reset", &SettingsWindow::ResetPopUp);
++
++    [form beginSection];
++    [form label:@"Bangs"];
++    AddSwitch(form, @"Use bangs",
++              @"Type !w before or after your search to go straight to "
++              @"Wikipedia, and so on. Your own ones below always work.",
++              prefs::kHeliumBangsEnabled);
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const std::vector<OwnBang> bangs = GetOwnBangs(*main_prefs());
++    [form beginList:@"Your own bangs"];
++    for (const OwnBang& bang : bangs) {
++      const std::string key = bang.bang;
++      [form addItem:[NSString stringWithFormat:@"%@  %@", ToNS(bang.bang),
++                                               ToNS(bang.name)]
++             detail:ToNS(bang.url)
++            leading:nil
++              views:@[
++               BrowMakeButton(@"Edit…",
++                              ^{
++                                if (weak && weak->main_) {
++                                  weak->EditBang(key);
++                                }
++                              }),
++               BrowMakeIconButton(@"trash", @"Delete",
++                                  ^{
++                                    if (weak && weak->main_) {
++                                      weak->DeleteBang(key);
++                                    }
++                                  }),
++             ]];
++    }
++    [form addListButton:@"Add Bang…"
++                 action:^{
++                   if (weak && weak->main_) {
++                     weak->AddBang();
++                   }
++                 }];
++
++    AddProfiles(form);
++    [form beginSection];
++    AddSearchEngine(form);
++    [form beginSection];
++    [form label:@"Manage"];
++    AddLink(form, @"Search Engines", @"list.bullet",
++            chrome::kSearchEnginesSubPage);
++  }
++
++  void ResetPopUp() {
++    ForEachProfile([](PrefService* prefs) {
++      prefs->ClearPref("brow.command_bar.offset_x");
++      prefs->ClearPref("brow.command_bar.offset_y");
++    });
++    Say(@"The pop-up is back in the middle.", nil);
++  }
++
++  void AddBang() { AskForBang({}, /*replaces=*/std::string()); }
++
++  void EditBang(const std::string& key) {
++    for (const OwnBang& bang : GetOwnBangs(*main_prefs())) {
++      if (bang.bang == key) {
++        AskForBang(bang, key);
++        return;
++      }
++    }
++  }
++
++  void DeleteBang(const std::string& key) {
++    std::vector<OwnBang> bangs = GetOwnBangs(*main_prefs());
++    std::erase_if(bangs,
++                  [&key](const OwnBang& bang) { return bang.bang == key; });
++    SetOwnBangs(main_prefs(), bangs);
++    Reload();
++  }
++
++  void AskForBang(OwnBang bang, const std::string& replaces) {
++    NSAlert* alert = [[NSAlert alloc] init];
++    alert.messageText = replaces.empty() ? @"Add a bang" : @"Edit bang";
++    alert.informativeText =
++        @"Search the site once, copy the address and put %s where your "
++        @"words are.";
++    [alert addButtonWithTitle:replaces.empty() ? @"Add" : @"Save"];
++    [alert addButtonWithTitle:@"Cancel"];
++    NSTextField* name = Field(@"Name, e.g. YouTube", bang.name);
++    NSTextField* letters = Field(@"Bang, e.g. !yt", bang.bang);
++    NSTextField* url =
++        Field(@"https://www.youtube.com/results?search_query=%s", bang.url);
++    NSView* fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 92)];
++    name.frame = NSMakeRect(0, 68, 320, 24);
++    letters.frame = NSMakeRect(0, 34, 320, 24);
++    url.frame = NSMakeRect(0, 0, 320, 24);
++    for (NSView* field in @[ name, letters, url ]) {
++      [fields addSubview:field];
++    }
++    name.nextKeyView = letters;
++    letters.nextKeyView = url;
++    url.nextKeyView = name;
++    alert.accessoryView = fields;
++    alert.window.initialFirstResponder = name;
++
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    // Asks again until it's right or cancelled.
++    while ([alert runModal] == NSAlertFirstButtonReturn) {
++      if (!weak || !main_) {
++        return;
++      }
++      bang.name = Trimmed(name.stringValue);
++      bang.bang = base::UTF16ToUTF8(
++          base::i18n::ToLower(base::UTF8ToUTF16(Trimmed(letters.stringValue))));
++      bang.url = Trimmed(url.stringValue);
++      if (!bang.bang.empty() && bang.bang.front() != '!') {
++        bang.bang.insert(0, "!");
++      }
++      if (!bang.url.empty() && bang.url.find("://") == std::string::npos) {
++        bang.url.insert(0, "https://");
++      }
++      NSString* problem = nil;
++      std::vector<OwnBang> bangs = GetOwnBangs(*main_prefs());
++      std::string test = bang.url;
++      base::ReplaceSubstringsAfterOffset(&test, 0, "%s", "x");
++      if (bang.name.empty()) {
++        problem = @"Give it a name.";
++      } else if (bang.bang.size() < 2 ||
++                 bang.bang.find_first_of(base::kWhitespaceASCII) !=
++                     std::string::npos) {
++        problem = @"The bang is an exclamation mark and a few letters, without "
++                  @"spaces.";
++      } else if (bang.bang != replaces &&
++                 std::ranges::contains(bangs, bang.bang, &OwnBang::bang)) {
++        problem = @"You already have a bang with these letters.";
++      } else if (bang.url.find("%s") == std::string::npos) {
++        problem = @"The address needs %s where your words go.";
++      } else if (!GURL(test).is_valid() || !GURL(test).SchemeIsHTTPOrHTTPS()) {
++        problem = @"That isn't a web address.";
++      }
++      if (problem) {
++        alert.informativeText = problem;
++        continue;
++      }
++      auto old = std::ranges::find(bangs, replaces, &OwnBang::bang);
++      if (old != bangs.end()) {
++        *old = bang;
++      } else {
++        bangs.push_back(bang);
++      }
++      SetOwnBangs(main_prefs(), bangs);
++      Reload();
++      return;
++    }
++  }
++
++  static NSTextField* Field(NSString* placeholder, const std::string& text) {
++    NSTextField* field = [NSTextField textFieldWithString:ToNS(text)];
++    field.placeholderString = placeholder;
++    field.usesSingleLineMode = YES;
++    field.cell.scrollable = YES;
++    return field;
++  }
++
++  static std::string Trimmed(NSString* text) {
++    return base::SysNSStringToUTF8([text
++        stringByTrimmingCharactersInSet:NSCharacterSet
++                                            .whitespaceAndNewlineCharacterSet]);
++  }
++
++  // ---- Media.
++
++  void FillMedia(BrowSettingsForm* form) {
++    [form label:@"Videos"];
++    AddSwitch(form, @"Pop out when you leave their tab",
++              @"A playing video keeps floating on top, and goes back into the "
++              @"page when you return.",
++              "brow.auto_pip.enabled");
++    AddLink(form, @"Sites That May Not Pop Out", @"pip.exit",
++            chrome::kAutoPictureInPictureSubPage);
++    [form beginSection];
++    [form label:@"Sidebar"];
++    AddSwitch(form, @"Show what's playing",
++              @"The player at the bottom of the sidebar.",
++              "brow.now_playing.enabled");
++  }
++
++  // ---- Privacy.
++
++  void FillPrivacy(BrowSettingsForm* form) {
++    AddProfiles(form);
++    [form beginSection];
++    [form label:@"Services"];
++    if (chosen_prefs()->GetBoolean(prefs::kHeliumServicesConsented)) {
++      AddSwitchFor(form, @"Use Helium's services",
++                   @"Extensions, ad-block lists, bangs and spell check are "
++                   @"downloaded through Helium's servers.",
++                   prefs::kHeliumServicesEnabled, /*chosen=*/true);
++      AddLink(form, @"Choose Which Ones", @"checklist",
++              chrome::kHeliumServicesSubPage);
++    } else {
++      AddLink(form, @"Finish Setup to Install Extensions", @"sparkles",
++              chrome::kHeliumSetupURL);
++    }
++    [form beginSection];
++    [form label:@"Your data"];
++    AddLink(form, @"Clear Browsing Data", @"trash.fill",
++            chrome::kClearBrowserDataSubPage);
++    AddLink(form, @"Site Permissions", @"slider.horizontal.3",
++            chrome::kContentSettingsSubPage);
++    AddLink(form, @"Cookies", @"circle.dotted",
++            chrome::kCookieSettingsSubPage);
++    AddLink(form, @"Passwords", @"key.fill", chrome::kPasswordManagerSubPage);
++    AddLink(form, @"Extensions", @"puzzlepiece.extension.fill",
++            kExtensionsUrl);
++  }
++
++  // ---- About.
++
++  void FillAbout(BrowSettingsForm* form) {
++    [form addCentredImage:NSApp.applicationIconImage
++                    title:@"brow"
++                   detail:[NSString
++                              stringWithFormat:
++                                  @"Version %@ (Chromium %@)",
++                                  ToNS(version_info::GetHeliumVersionNumber()),
++                                  ToNS(version_info::GetVersionNumber())]];
++    [form beginSection];
++    [form label:@"Updates"];
++    AddLink(form, @"Look for a New Version", @"arrow.down.circle.fill",
++            kReleasesUrl);
++    [form addNote:@"brow never checks by itself. This opens its page on "
++                  @"GitHub."];
++    [form beginSection];
++    [form label:@"Built on Helium"];
++    AddLink(form, @"Source Code", @"chevron.left.forwardslash.chevron.right",
++            kSourceUrl);
++    AddLink(form, @"Licences", @"doc.text.fill", chrome::kChromeUICreditsURL);
++    [form beginSection];
++    AddButton(form, @"Start over",
++              @"Puts brow's own settings back to how they came. Tabs, spaces, "
++              @"your bangs and your data stay.",
++              @"Reset…", &SettingsWindow::ResetAll);
++  }
++
++  void ResetAll() {
++    NSAlert* alert = [[NSAlert alloc] init];
++    alert.messageText = @"Put brow's settings back to how they came?";
++    alert.informativeText =
++        @"Tabs move back to the sidebar if they are on top. Your tabs, spaces, "
++        @"own bangs, passwords and history stay.";
++    [alert addButtonWithTitle:@"Reset"];
++    [alert addButtonWithTitle:@"Cancel"];
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    if ([alert runModal] != NSAlertFirstButtonReturn || !weak || !main_) {
++      return;
++    }
++    for (const char* name : SettingsSync::GetSharedNames()) {
++      if (std::string_view(name) != "brow.bangs") {
++        main_prefs()->ClearPref(name);
++      }
++    }
++    Reload();
++  }
++
++  void Say(NSString* text, NSString* more) {
++    NSAlert* alert = [[NSAlert alloc] init];
++    alert.messageText = text;
++    alert.informativeText = more ? more : @"";
++    [alert beginSheetModalForWindow:shell_.window completionHandler:nil];
++  }
++
++  using UserTuning =
++      performance_manager::user_tuning::UserPerformanceTuningManager;
++
++  BrowSettingsShell* __strong shell_;
++  // Settings that are the same everywhere are written here.
++  raw_ptr<Profile> main_;
++  // The one picked on pages with a row of profiles.
++  raw_ptr<Profile> chosen_;
++  shell_integration::DefaultWebClientState default_browser_ =
++      shell_integration::UNKNOWN_DEFAULT;
++  base::CallbackListSubscription spaces_changed_;
++  base::CallbackListSubscription engines_loaded_;
++  base::ScopedMultiSourceObservation<Profile, ProfileObserver> observations_{
++      this};
++  base::WeakPtrFactory<SettingsWindow> weak_factory_{this};
++};
++
++}  // namespace
++
++void ShowSettingsWindow(Profile* profile) {
++  profile = profile ? profile->GetOriginalProfile() : nullptr;
++  if (!profile) {
++    return;
++  }
++  if (!profile->IsRegularProfile()) {
++    // Guest: nothing of brow's to set.
++    chrome::ShowSettingsSubPageForProfile(profile, std::string());
++    return;
++  }
++  SettingsWindow*& window = SettingsWindow::Instance();
++  if (!window) {
++    window = new SettingsWindow(profile);
++  }
++  window->Show(profile);
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
+@@ -15,6 +15,7 @@
+ #include "base/scoped_observation.h"
+ #include "components/global_media_controls/public/media_dialog_delegate.h"
+ #include "components/global_media_controls/public/media_item_manager_observer.h"
++#include "components/prefs/pref_member.h"
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_observer.h"
+@@ -84,6 +85,8 @@ class SidebarNowPlayingView : public vie
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   raw_ptr<global_media_controls::MediaItemManager> manager_ = nullptr;
++  // brow Settings: whether the card shows at all.
++  BooleanPrefMember enabled_;
+   std::map<std::string, raw_ptr<NowPlayingCard>> cards_;
+   // Front card first.
+   std::vector<std::string> order_;
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
+@@ -29,6 +29,7 @@
+ #include "services/media_session/public/cpp/media_metadata.h"
+ #include "services/media_session/public/mojom/media_session.mojom.h"
+ #include "skia/ext/skia_utils_mac.h"
++#include "components/prefs/pref_service.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+@@ -405,6 +406,18 @@ SidebarNowPlayingView::SidebarNowPlaying
+   if (manager_) {
+     manager_->AddObserver(this);
+   }
++  enabled_.Init("brow.now_playing.enabled", browser->GetProfile()->GetPrefs(),
++                base::BindRepeating(
++                    [](SidebarNowPlayingView* self) {
++                      if (!self->enabled_.GetValue()) {
++                        self->Release();
++                      } else if (self->GetWidget() &&
++                                 self->GetWidget()->IsVisible()) {
++                        // Settings is in front now, so not only the active one.
++                        self->Claim();
++                      }
++                    },
++                    base::Unretained(this)));
+ }
+ 
+ SidebarNowPlayingView::~SidebarNowPlayingView() {
+@@ -415,7 +428,7 @@ SidebarNowPlayingView::~SidebarNowPlayin
+ }
+ 
+ void SidebarNowPlayingView::Claim() {
+-  if (!manager_) {
++  if (!manager_ || !enabled_.GetValue()) {
+     return;
+   }
+   auto& owners = Owners();
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -31,6 +31,13 @@ void PromptSpaceName(const std::string&
+ void PromptSpaceIcon(const std::string& space_id);
+ void PromptDeleteSpace(BrowserWindowInterface* browser,
+                        const std::string& space_id);
++// Asks, then moves the space and its tabs to another profile. It can close
++// `browser`.
++void PromptSpaceProfile(BrowserWindowInterface* browser,
++                        const std::string& space_id,
++                        const base::FilePath& profile_dir);
++// A profile's name, given its folder.
++std::u16string GetProfileName(const base::FilePath& profile_dir);
+ 
+ // brow: the spaces switcher, centred at the bottom of the sidebar. One
+ // round badge per space (its initial; the current one filled), then ＋ for
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -425,6 +425,42 @@ void PromptDeleteSpace(BrowserWindowInte
+   }
+ }
+ 
++std::u16string GetProfileName(const base::FilePath& profile_dir) {
++  ProfileManager* const manager = g_browser_process->profile_manager();
++  ProfileAttributesEntry* const entry =
++      manager ? manager->GetProfileAttributesStorage()
++                    .GetProfileAttributesWithPath(
++                        manager->user_data_dir().Append(profile_dir))
++              : nullptr;
++  return entry ? entry->GetName() : u"Profile";
++}
++
++void PromptSpaceProfile(BrowserWindowInterface* browser,
++                        const std::string& space_id,
++                        const base::FilePath& profile_dir) {
++  const std::optional<Space> space =
++      SpacesController::Get()->FindSpace(space_id);
++  if (!browser || !space || space->profile_dir == profile_dir) {
++    return;
++  }
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = [NSString
++      stringWithFormat:@"Use the profile “%@” for “%@”?",
++                       base::SysUTF16ToNSString(GetProfileName(profile_dir)),
++                       base::SysUTF8ToNSString(space->name)];
++  alert.informativeText =
++      @"The space keeps its tabs, but they load again with that profile's "
++      @"sign-ins, passwords and extensions. Anything you typed into a page "
++      @"and didn't send is lost.";
++  [alert addButtonWithTitle:@"Change Profile"];
++  [alert addButtonWithTitle:@"Cancel"];
++  const base::WeakPtr<BrowserWindowInterface> window = browser->GetWeakPtr();
++  if ([alert runModal] == NSAlertFirstButtonReturn && window) {
++    SpacesController::Get()->SetSpaceProfile(window.get(), space_id,
++                                             profile_dir);
++  }
++}
++
+ BEGIN_METADATA(SpacesBar)
+ END_METADATA
+ 
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -590,6 +590,12 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/library_spaces.mm",
+       "../brow/library_view.h",
+       "../brow/library_view.mm",
++      "../brow/settings_kit.h",
++      "../brow/settings_kit.mm",
++      "../brow/settings_sync.cc",
++      "../brow/settings_sync.h",
++      "../brow/settings_window.h",
++      "../brow/settings_window.mm",
+       "../brow/sidebar_downloads_view.h",
+       "../brow/sidebar_downloads_view.mm",
+       "../brow/sidebar_now_playing_view.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -39,6 +39,9 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/brow_settings_hook.h"
++#include "chrome/browser/ui/views/brow/settings_sync.h"
++#include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -1073,6 +1076,8 @@ BrowserView::BrowserView(BrowserWindowIn
+ #if BUILDFLAG(IS_MAC)
+   // brow: New Tab opens the search pop-up.
+   brow::g_new_tab_hook = &brow::ShowCommandBar;
++  // brow: Settings opens brow's own window.
++  brow::g_show_settings_hook = &brow::ShowSettingsWindow;
+   brow::g_saved_pages_hook = [](BrowserWindowInterface* browser) {
+     std::vector<brow::GuessPage> pages;
+     for (tabs::TabInterface* tab : *browser->GetTabStripModel()) {
+@@ -6064,6 +6069,7 @@ void BrowserView::AddedToWidget() {
+ #if BUILDFLAG(IS_MAC)
+   // brow: every window belongs to a space.
+   brow::SpacesController::Get()->OnWindowCreated(browser_.get());
++  brow::SettingsSync::Get()->OnWindowCreated(browser_.get());
+ #endif
+ 
+   views::ClientView::AddedToWidget();
