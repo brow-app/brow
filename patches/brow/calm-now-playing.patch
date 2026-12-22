@@ -1,0 +1,143 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -104,6 +104,7 @@ DownloadsCornerButton::DownloadsCornerBu
+     }
+   }
+   views::ConfigureVectorImageButton(this);
++  views::EnableBrowPressHighlight(this);
+   views::EnableBrowPressSpring(this);
+   views::SetImageFromVectorIconWithColor(
+       this, GetArchiveIcon(), kIconSize,
+@@ -112,7 +113,7 @@ DownloadsCornerButton::DownloadsCornerBu
+   SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
+   const std::u16string name = u"Archive and Downloads";
+   GetViewAccessibility().SetName(name);
+-  SetTooltipText(name);
++  // No tooltip: hovering opens the list, and it would cover the newest row.
+ }
+ 
+ DownloadsCornerButton::~DownloadsCornerButton() {
+@@ -618,7 +619,6 @@ void DownloadsCornerButton::UpdateProgre
+                           : std::u16string(u"Downloading"))
+                    : std::u16string(u"Archive and Downloads");
+   GetViewAccessibility().SetName(name);
+-  SetTooltipText(name);
+   SchedulePaint();
+ }
+ 
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
+@@ -264,15 +264,7 @@ class NowPlayingCard : public media_mess
+     button->SetTooltipText(name);
+     button->GetViewAccessibility().SetName(name);
+     views::InstallCircleHighlightPathGenerator(button);
+-    views::InkDrop::Get(button)->SetMode(views::InkDropHost::InkDropMode::ON);
+-    views::InkDrop::Get(button)->SetBaseColorCallback(base::BindRepeating(
+-        [](views::View* host) {
+-          return host->GetColorProvider()
+-                     ? host->GetColorProvider()->GetColor(
+-                           ui::kColorLabelForeground)
+-                     : gfx::kPlaceholderColor;
+-        },
+-        button));
++    views::EnableBrowPressHighlight(button);
+     views::EnableBrowPressSpring(button);
+     return button;
+   }
+--- a/ui/views/animation/brow_motion.cc
++++ b/ui/views/animation/brow_motion.cc
+@@ -11,8 +11,15 @@
+ 
+ #include "base/functional/bind.h"
+ #include "ui/base/class_property.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
+ #include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
+ #include "ui/gfx/geometry/transform.h"
++#include "ui/views/animation/ink_drop.h"
++#include "ui/views/animation/ink_drop_host.h"
++#include "ui/views/background.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/view.h"
+ 
+@@ -131,6 +138,64 @@ void EnableBrowPressSpring(Button* butto
+   }
+ }
+ 
++namespace {
++
++class PressHighlight : public Background {
++ public:
++  explicit PressHighlight(Button* button)
++      : button_(button),
++        hover_(button, base::Milliseconds(100)),
++        press_(button, base::Milliseconds(120)) {
++    subscription_ = button->AddStateChangedCallback(base::BindRepeating(
++        &PressHighlight::OnStateChanged, base::Unretained(this)));
++  }
++  PressHighlight(const PressHighlight&) = delete;
++  PressHighlight& operator=(const PressHighlight&) = delete;
++  ~PressHighlight() override = default;
++
++  // Background:
++  void Paint(gfx::Canvas* canvas, View* view) const override {
++    const double alpha = 0.09 * hover_.value() + 0.10 * press_.value();
++    if (alpha <= 0 || !view->GetColorProvider()) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(
++        SkColorSetA(view->GetColorProvider()->GetColor(
++                        ui::kColorLabelForeground),
++                    static_cast<U8CPU>(std::min(alpha, 1.0) * 255)));
++    const gfx::RectF bounds(view->GetLocalBounds());
++    canvas->DrawCircle(bounds.CenterPoint(),
++                       std::min(bounds.width(), bounds.height()) / 2, flags);
++  }
++
++ private:
++  void OnStateChanged() {
++    const Button::ButtonState state = button_->GetState();
++    const bool pressed = state == Button::STATE_PRESSED;
++    hover_.SetOn(pressed || state == Button::STATE_HOVERED, /*animate=*/true);
++    press_.SetOn(pressed, /*animate=*/!pressed);
++  }
++
++  raw_ptr<Button> button_;
++  BrowFade hover_;
++  BrowFade press_;
++  base::CallbackListSubscription subscription_;
++};
++
++}  // namespace
++
++void EnableBrowPressHighlight(Button* button) {
++  InkDrop::Get(button)->SetMode(InkDropHost::InkDropMode::OFF);
++  // The press spring scales the button, which needs a layer. Without one of
++  // its own the button would get a solid one: a black box for as long as the
++  // spring runs.
++  button->SetPaintToLayer();
++  button->layer()->SetFillsBoundsOpaquely(false);
++  button->SetBackground(std::make_unique<PressHighlight>(button));
++}
++
+ BrowFade::BrowFade(View* view, base::TimeDelta duration)
+     : AnimationDelegateViews(view), view_(view) {
+   animation_.SetSlideDuration(duration);
+--- a/ui/views/animation/brow_motion.h
++++ b/ui/views/animation/brow_motion.h
+@@ -24,6 +24,11 @@ class View;
+ // not a fixed curve). Off when the user asks for reduced motion.
+ VIEWS_EXPORT void EnableBrowPressSpring(Button* button);
+ 
++// Round highlight for an icon button, in place of Chromium's ink drop (whose
++// press ripple lingers for half a second): there at once when pressed, gone
++// ~120 ms after release; a soft circle stays while the pointer is on it.
++VIEWS_EXPORT void EnableBrowPressHighlight(Button* button);
++
+ // A 0..1 value that eases between off and on and repaints `view` as it goes;
+ // used to cross-fade the selected sidebar row.
+ class VIEWS_EXPORT BrowFade : public AnimationDelegateViews {

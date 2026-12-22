@@ -1,0 +1,1294 @@
+--- a/chrome/browser/ui/omnibox/omnibox_edit_model.cc
++++ b/chrome/browser/ui/omnibox/omnibox_edit_model.cc
+@@ -753,6 +753,11 @@ void OmniboxEditModel::StartAutocomplete
+   input_.set_prevent_inline_autocomplete(prevent_inline_autocomplete ||
+                                          just_deleted_text_ ||
+                                          paste_state_ != PasteState::kNone);
++#if BUILDFLAG(IS_MAC)
++  // brow: Enter always takes exactly what was typed. The rest of the best
++  // guess is only drawn in grey, for Tab (OmniboxViewViews).
++  input_.set_prevent_inline_autocomplete(true);
++#endif
+   input_.set_in_keyword_mode(is_keyword_selected());
+   input_.set_allow_exact_keyword_match(is_keyword_selected() ||
+                                        allow_exact_keyword_match_);
+@@ -1030,6 +1035,24 @@ void OmniboxEditModel::OpenSelection(
+ 
+   const AutocompleteInput& input = snapshot ? snapshot->input : input_;
+ 
++  // brow: picking a bang from the "!" list types it, which makes the chip.
++  if (view_ && match.type == omnibox::AutocompleteMatchType::kHistoryKeyword &&
++      match.fill_into_edit.starts_with(u'!')) {
++    const std::u16string bang = match.fill_into_edit;
++    const TemplateURLService* const engines =
++        controller_->client()->GetTemplateURLService();
++    const TemplateURL* const engine =
++        engines->GetTemplateURLForKeyword(bang);
++    if (engine && engine->SupportsReplacement(engines->search_terms_data())) {
++      for (const std::u16string& text : {bang, bang + u" "}) {
++        view_->OnBeforePossibleChange();
++        view_->SetWindowTextAndCaretPos(text, text.size(), false, false);
++        view_->OnAfterPossibleChange(true);
++      }
++      return;
++    }
++  }
++
+   // Selecting a featured search match should enter keyword mode instead of
+   // navigating to the suggestion.
+   if (selection.state == OmniboxPopupSelection::LineState::kNormal &&
+@@ -1079,6 +1102,15 @@ void OmniboxEditModel::OpenCurrentSelect
+   OpenSelection(popup_selection_, timestamp, disposition, via_keyboard);
+ }
+ 
++void OmniboxEditModel::BrowOpenMatch(
++    const AutocompleteMatch& match,
++    ui::mojom::WindowOpenDisposition disposition,
++    base::TimeTicks timestamp) {
++  controller_->StopAutocomplete(/*clear_result=*/false);
++  OpenMatch(OmniboxPopupSelection(OmniboxPopupSelection::kNoMatch), match,
++            disposition, GURL(), std::u16string(), timestamp);
++}
++
+ void OmniboxEditModel::MaybeAcceptTrailingBang() {
+   if (!HasTrailingBangKeyword()) {
+     return;
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -12,7 +12,10 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+-#include "base/memory/weak_ptr.h"
++#include "base/i18n/case_conversion.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
+ #include "base/task/cancelable_task_tracker.h"
+ #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
+ #include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
+@@ -29,6 +32,12 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#include "chrome/browser/ui/views/omnibox/brow_guess.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "components/favicon_base/favicon_types.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++#include "ui/gfx/render_text.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/omnibox/browser/autocomplete_classifier.h"
+ #include "components/omnibox/browser/autocomplete_controller.h"
+@@ -53,6 +62,7 @@
+ #include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/insets.h"
+@@ -174,10 +184,13 @@ class Row : public views::Button {
+       return;
+     }
+     const ui::ColorProvider* colours = GetColorProvider();
+-    const SkColor main = chosen_ ? SK_ColorWHITE
++    // Black or white, whichever reads better on the accent colour.
++    const SkColor on_accent = color_utils::GetColorWithMaxContrast(
++        colours->GetColor(ui::kColorAccent));
++    const SkColor main = chosen_ ? on_accent
+                                  : colours->GetColor(ui::kColorLabelForeground);
+     const SkColor dim =
+-        chosen_ ? SkColorSetA(SK_ColorWHITE, 0xC0)
++        chosen_ ? SkColorSetA(on_accent, 0xC0)
+                 : colours->GetColor(ui::kColorLabelForegroundSecondary);
+     // Exact colours: Label would otherwise "fix" white on the accent.
+     for (views::Label* label : {contents_.get(), description_.get(),
+@@ -210,6 +223,88 @@ class Row : public views::Button {
+ BEGIN_METADATA(Row)
+ END_METADATA
+ 
++// The text field, with the grey guess behind the cursor.
++class Field : public views::Textfield {
++  METADATA_HEADER(Field, views::Textfield)
++
++ public:
++  void SetGuess(const std::u16string& rest) {
++    if (guess_ != rest) {
++      guess_ = rest;
++      SchedulePaint();
++    }
++  }
++  bool ShowsGuess() const {
++    return !guess_.empty() && !HasSelection() && !IsIMEComposing() &&
++           GetCursorPosition() == GetText().size();
++  }
++
++  // views::Textfield:
++  void OnPaint(gfx::Canvas* canvas) override {
++    views::Textfield::OnPaint(canvas);
++    if (ShowsGuess()) {
++      PaintGuess(canvas, *this, GetRenderText()->GetUpdatedCursorBounds(),
++                 guess_);
++    }
++  }
++  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
++    // Tab takes the guess instead of moving on.
++    return (event.key_code() == ui::VKEY_TAB && ShowsGuess()) ||
++           views::Textfield::SkipDefaultKeyEventProcessing(event);
++  }
++
++ private:
++  std::u16string guess_;
++};
++
++BEGIN_METADATA(Field)
++END_METADATA
++
++// The site a bang searches, at the start of the field: its logo and name.
++class Chip : public views::View {
++  METADATA_HEADER(Chip, views::View)
++
++ public:
++  Chip() {
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(5, 9), 6));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
++    label_ = AddChildView(std::make_unique<views::Label>());
++    label_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
++    SetVisible(false);
++  }
++
++  void SetSite(const std::u16string& name) {
++    label_->SetText(name);
++    icon_->SetImage(ui::ImageModel::FromVectorIcon(
++        vector_icons::kSearchIcon, ui::kColorLabelForegroundSecondary,
++        kIconSize));
++  }
++  void SetLogo(const gfx::Image& image) {
++    icon_->SetImage(ui::ImageModel::FromImage(image));
++  }
++
++  // views::View:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(
++        GetColorProvider()->GetColor(ui::kColorLabelForeground), 0x1C));
++    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), height() / 2.0f,
++                          flags);
++  }
++
++ private:
++  raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> label_;
++};
++
++BEGIN_METADATA(Chip)
++END_METADATA
++
+ }  // namespace
+ 
+ // Profile prefs: how far the panel was dragged from its usual spot.
+@@ -250,7 +345,8 @@ class CommandBar : public views::BubbleD
+     field_row->SetPreferredSize(gfx::Size(0, kFieldHeight));
+     search_icon_ =
+         field_row->AddChildView(std::make_unique<views::ImageView>());
+-    field_ = field_row->AddChildView(std::make_unique<views::Textfield>());
++    chip_ = field_row->AddChildView(std::make_unique<Chip>());
++    field_ = field_row->AddChildView(std::make_unique<Field>());
+     field_layout->SetFlexForView(field_, 1);
+     field_->set_controller(this);
+     field_->SetBorder(nullptr);
+@@ -369,6 +465,10 @@ class CommandBar : public views::BubbleD
+     Query(new_contents);
+   }
+ 
++  void OnAfterUserAction(views::Textfield* sender) override {
++    TakeBangFromText();
++  }
++
+   bool HandleKeyEvent(views::Textfield* sender,
+                       const ui::KeyEvent& event) override {
+     if (event.type() != ui::EventType::kKeyPressed) {
+@@ -384,6 +484,21 @@ class CommandBar : public views::BubbleD
+       case ui::VKEY_RETURN:
+         OpenChosen();
+         return true;
++      case ui::VKEY_TAB:
++        if (!event.IsShiftDown() && field_->ShowsGuess()) {
++          AcceptGuess();
++          return true;
++        }
++        return false;
++      case ui::VKEY_BACK:
++        // At the very start: takes the bang's chip away.
++        if (!bang_.empty() && !field_->HasSelection() &&
++            field_->GetCursorPosition() == 0) {
++          SetBang(std::u16string());
++          Query(std::u16string(field_->GetText()));
++          return true;
++        }
++        return false;
+       default:
+         return false;
+     }
+@@ -396,12 +511,126 @@ class CommandBar : public views::BubbleD
+   }
+ 
+  private:
++  TemplateURLService* GetEngines() {
++    return TemplateURLServiceFactory::GetForProfile(browser_->GetProfile());
++  }
++
++  // What the engine gets to see: the text, with the chip's bang in front.
++  std::u16string GetFullText() const {
++    const std::u16string text(field_->GetText());
++    return bang_.empty() ? text : bang_ + u" " + text;
++  }
++
++  // The chip: from now on the text is a search on that bang's site. Empty
++  // takes it away.
++  void SetBang(const std::u16string& bang) {
++    bang_ = bang;
++    const TemplateURL* const engine =
++        bang_.empty() ? nullptr : GetEngines()->GetTemplateURLForKeyword(bang_);
++    chip_->SetVisible(engine != nullptr);
++    search_icon_->SetVisible(engine == nullptr);
++    field_->SetPlaceholderText(engine ? u"Search " + engine->short_name() +
++                                            u"\u2026"
++                                      : u"Search or Enter URL\u2026");
++    chip_tracker_.TryCancelAll();
++    if (engine) {
++      chip_->SetSite(engine->short_name());
++      LoadSiteLogo(*engine, &chip_tracker_,
++                   base::BindOnce(&Chip::SetLogo, base::Unretained(chip_)));
++    }
++  }
++
++  // "!w " anywhere in the text becomes the chip.
++  void TakeBangFromText() {
++    if (!bang_.empty()) {
++      return;
++    }
++    const std::u16string text(field_->GetText());
++    for (size_t start = text.find(u'!'); start != std::u16string::npos;
++         start = text.find(u'!', start + 1)) {
++      if (start > 0 && !base::IsUnicodeWhitespace(text[start - 1])) {
++        continue;
++      }
++      const size_t end = text.find_first_of(base::kWhitespaceUTF16, start);
++      if (end == std::u16string::npos) {
++        return;  // Still being typed.
++      }
++      const std::u16string bang =
++          base::i18n::ToLower(text.substr(start, end - start));
++      const TemplateURL* const engine =
++          GetEngines()->GetTemplateURLForKeyword(bang);
++      if (!engine || !engine->SupportsReplacement(
++                         GetEngines()->search_terms_data())) {
++        continue;
++      }
++      SetBang(bang);
++      SetFieldText(text.substr(0, start) + text.substr(end + 1), start);
++      return;
++    }
++  }
++
++  void SetFieldText(const std::u16string& text, size_t cursor) {
++    field_->SetText(text);
++    field_->SetSelectedRange(gfx::Range(cursor));
++    Query(text);
++  }
++
++  void AcceptGuess() {
++    const Guess guess = guess_;
++    const std::u16string text = std::u16string(field_->GetText()) + guess.rest;
++    accepted_text_ = text;
++    accepted_page_ = guess.page;
++    SetFieldText(guess.is_bang ? text + u" " : text,
++                 text.size() + (guess.is_bang ? 1 : 0));
++    if (guess.is_bang) {
++      TakeBangFromText();
++    }
++  }
++
++  // The site's own logo, if you've been there before (it is never fetched).
++  void LoadSiteLogo(const TemplateURL& engine,
++                    base::CancelableTaskTracker* tracker,
++                    base::OnceCallback<void(const gfx::Image&)> done) {
++    favicon::FaviconService* const favicons =
++        FaviconServiceFactory::GetForProfile(
++            browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
++    const GURL site = GetEngineSite(engine, *GetEngines());
++    if (!favicons || !site.is_valid()) {
++      return;
++    }
++    favicons->GetRawFaviconForPageURL(
++        site, {favicon_base::IconType::kFavicon}, 2 * kIconSize,
++        /*fallback_to_host=*/true,
++        base::BindOnce(
++            [](base::OnceCallback<void(const gfx::Image&)> done,
++               const favicon_base::FaviconRawBitmapResult& result) {
++              const gfx::Image image =
++                  result.is_valid()
++                      ? gfx::Image::CreateFrom1xPNGBytes(result.bitmap_data)
++                      : gfx::Image();
++              if (!image.IsEmpty()) {
++                std::move(done).Run(image);
++              }
++            },
++            std::move(done)),
++        tracker);
++  }
++
+   void Query(const std::u16string& text) {
++    if (!bang_.empty() &&
++        base::ContainsOnlyChars(text, base::kWhitespaceUTF16)) {
++      controller_->Stop(AutocompleteStopReason::kClobbered);
++      UpdateMatches();
++      return;
++    }
+     AutocompleteInput input(
+-        text, kPageType, ChromeAutocompleteSchemeClassifier(
+-                             browser_->GetProfile()));
++        GetFullText(), kPageType, ChromeAutocompleteSchemeClassifier(
++                                      browser_->GetProfile()));
+     input.set_prevent_inline_autocomplete(true);
+-    if (text.empty()) {
++    if (!bang_.empty()) {
++      input.set_in_keyword_mode(true);
++      input.set_allow_exact_keyword_match(true);
++    } else if (text.empty()) {
+       input.set_focus_type(metrics::OmniboxFocusType::INTERACTION_FOCUS);
+     }
+     controller_->Start(input);
+@@ -409,31 +638,103 @@ class CommandBar : public views::BubbleD
+   }
+ 
+   // The first row is always what Enter does with the text as typed: a search
+-  // with the default engine, or the site if it is an address. Open tabs,
+-  // history, settings pages and the rest come below it, never in its place.
++  // with the default engine (or the bang's), or the site if it is an address.
++  // Open tabs, history, settings pages and the rest come below it, never in
++  // its place.
+   void UpdateMatches() {
+     const std::u16string text(field_->GetText());
++    const bool empty = base::ContainsOnlyChars(text, base::kWhitespaceUTF16);
+     std::vector<AutocompleteMatch> matches;
+-    if (!text.empty()) {
++    row_bangs_.clear();
++    if (!bang_.empty() && empty) {
++      // Only the chip: Enter opens the site itself.
++      if (const TemplateURL* engine =
++              GetEngines()->GetTemplateURLForKeyword(bang_)) {
++        AutocompleteMatch site;
++        site.type = omnibox::AutocompleteMatchType::kUrlWhatYouTyped;
++        site.destination_url = GetEngineSite(*engine, *GetEngines());
++        site.contents = u"Open " + engine->short_name();
++        site.transition = ui::PAGE_TRANSITION_TYPED;
++        if (site.destination_url.is_valid()) {
++          matches.push_back(std::move(site));
++        }
++      }
++      ShowMatches(std::move(matches), Guess());
++      return;
++    }
++    if (accepted_page_.is_valid() && text == accepted_text_ && bang_.empty()) {
++      // The title of a page, taken with Tab: that page.
++      AutocompleteMatch page;
++      page.type = omnibox::AutocompleteMatchType::kHistoryUrl;
++      page.destination_url = accepted_page_;
++      page.contents = accepted_text_;
++      page.description = base::UTF8ToUTF16(accepted_page_.host());
++      page.transition = ui::PAGE_TRANSITION_TYPED;
++      matches.push_back(std::move(page));
++    } else if (!empty) {
+       AutocompleteMatch typed;
+       AutocompleteClassifierFactory::GetForProfile(browser_->GetProfile())
+-          ->Classify(text, false, true, kPageType, &typed, nullptr);
++          ->Classify(GetFullText(), !bang_.empty(), true, kPageType, &typed,
++                     nullptr);
+       if (typed.destination_url.is_valid()) {
+         // Never offered as "Switch to Tab": Enter searches / opens.
+         typed.has_tab_match = false;
++        if (typed.keyword.starts_with(u'!')) {
++          if (const TemplateURL* engine =
++                  GetEngines()->GetTemplateURLForKeyword(typed.keyword)) {
++            std::u16string query = text;
++            if (bang_.empty()) {
++              AutocompleteInput::SplitKeywordFromInput(text, true, &query);
++            }
++            typed.contents = u"Search " + engine->short_name() + u" for " +
++                             std::u16string(base::TrimWhitespace(
++                                 query, base::TRIM_ALL));
++            typed.description.clear();
++          }
++        }
+         matches.push_back(std::move(typed));
+       }
+     }
+-    for (const AutocompleteMatch& match : controller_->result()) {
+-      if (matches.size() >= static_cast<size_t>(kMaxRows)) {
+-        break;
+-      }
+-      if (!matches.empty() &&
+-          match.destination_url == matches.front().destination_url) {
+-        continue;  // Already the first row.
++    // "!" and a few letters: the bangs that start like that.
++    if (const std::u16string typed_bang =
++            bang_.empty() ? GetTypedBang(text) : std::u16string();
++        !typed_bang.empty()) {
++      row_bangs_.resize(matches.size());
++      for (const TemplateURL* engine : FindBangs(typed_bang, GetEngines())) {
++        if (matches.size() >= static_cast<size_t>(kMaxRows)) {
++          break;
++        }
++        AutocompleteMatch match;
++        match.type = omnibox::AutocompleteMatchType::kHistoryKeyword;
++        match.contents = engine->short_name();
++        match.description = engine->keyword();
++        matches.push_back(std::move(match));
++        row_bangs_.push_back(engine->keyword());
++      }
++    } else {
++      for (const AutocompleteMatch& match : controller_->result()) {
++        if (matches.size() >= static_cast<size_t>(kMaxRows)) {
++          break;
++        }
++        if (!matches.empty() &&
++            match.destination_url == matches.front().destination_url) {
++          continue;  // Already the first row.
++        }
++        if (!bang_.empty() && match.keyword != bang_) {
++          continue;  // Not from the chip's site.
++        }
++        matches.push_back(match);
+       }
+-      matches.push_back(match);
+     }
++    ShowMatches(std::move(matches),
++                bang_.empty() || !empty
++                    ? FindGuess(text, GetEngines(), controller_->result(),
++                                bang_.empty() ? browser_.get() : nullptr)
++                    : Guess());
++  }
++
++  void ShowMatches(std::vector<AutocompleteMatch> matches, Guess guess) {
++    best_guess_ = std::move(guess);
+     matches_ = std::move(matches);
+     RebuildRows();
+   }
+@@ -453,6 +754,15 @@ class CommandBar : public views::BubbleD
+           base::BindRepeating(&CommandBar::Choose, base::Unretained(this),
+                               static_cast<int>(i))));
+       row_views_.push_back(row);
++      if (i < row_bangs_.size() && !row_bangs_[i].empty()) {
++        if (const TemplateURL* engine =
++                GetEngines()->GetTemplateURLForKeyword(row_bangs_[i])) {
++          LoadSiteLogo(*engine, &favicon_tracker_,
++                       base::BindOnce(&CommandBar::SetRowLogo,
++                                      weak_factory_.GetWeakPtr(), i));
++        }
++        continue;
++      }
+       // Sites get their own icon (searches keep the magnifying glass).
+       if (favicons && !AutocompleteMatch::IsSearchType(match.type) &&
+           match.destination_url.is_valid()) {
+@@ -478,24 +788,83 @@ class CommandBar : public views::BubbleD
+   void Choose(int index) {
+     if (row_views_.empty()) {
+       chosen_ = 0;
++      UpdateGuess();
+       return;
+     }
+     chosen_ = std::clamp(index, 0, static_cast<int>(row_views_.size()) - 1);
+     for (size_t i = 0; i < row_views_.size(); ++i) {
+       row_views_[i]->SetChosen(static_cast<int>(i) == chosen_);
+     }
++    UpdateGuess();
++  }
++
++  // The grey text belongs to the chosen row: the first one (what you typed)
++  // shows the best guess, any other the rest of its own text, if it starts
++  // with what you typed.
++  void UpdateGuess() {
++    const std::u16string text(field_->GetText());
++    if (chosen_ == 0) {
++      guess_ = best_guess_;
++    } else if (const size_t row = static_cast<size_t>(chosen_);
++               row < row_bangs_.size() && !row_bangs_[row].empty()) {
++      guess_ = Guess();
++      guess_.rest = row_bangs_[row].substr(
++          std::min(row_bangs_[row].size(), GetTypedBang(text).size()));
++      guess_.is_bang = true;
++    } else {
++      guess_ = text.empty() ? Guess() : GuessFromMatch(text, matches_[row]);
++    }
++    field_->SetGuess(guess_.rest);
++  }
++
++  void SetRowLogo(size_t index, const gfx::Image& image) {
++    if (index < row_views_.size()) {
++      row_views_[index]->SetFavicon(image);
++    }
+   }
+ 
+   void OpenChosen() {
+-    if (chosen_ >= 0 && chosen_ < static_cast<int>(matches_.size())) {
+-      OpenMatch(matches_[chosen_]);
++    if (chosen_ >= 0) {
++      Open(static_cast<size_t>(chosen_));
+     }
+   }
+ 
+   void Open(size_t index) {
+-    if (index < matches_.size()) {
+-      OpenMatch(matches_[index]);
++    if (index >= matches_.size()) {
++      return;
++    }
++    if (index < row_bangs_.size() && !row_bangs_[index].empty()) {
++      // Not while the clicked row is still handling its click.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&CommandBar::PickBang, weak_factory_.GetWeakPtr(),
++                         row_bangs_[index]));
++      return;
+     }
++    OpenMatch(matches_[index]);
++  }
++
++  // A bang from the list: finished in the text, which makes the chip (or, if
++  // it takes no search words, opened).
++  void PickBang(const std::u16string& bang) {
++    const TemplateURL* const engine =
++        GetEngines()->GetTemplateURLForKeyword(bang);
++    if (!engine) {
++      return;
++    }
++    if (!engine->SupportsReplacement(GetEngines()->search_terms_data())) {
++      AutocompleteMatch match;
++      match.destination_url =
++          engine->GenerateSearchURL(GetEngines()->search_terms_data());
++      match.transition = ui::PAGE_TRANSITION_TYPED;
++      OpenMatch(match);
++      return;
++    }
++    const std::u16string text(field_->GetText());
++    const std::u16string before =
++        text.substr(0, text.size() - GetTypedBang(text).size());
++    SetBang(bang);
++    SetFieldText(before, before.size());
+   }
+ 
+   void OpenMatch(const AutocompleteMatch& match) {
+@@ -522,10 +891,20 @@ class CommandBar : public views::BubbleD
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   raw_ptr<views::ImageView> search_icon_ = nullptr;
+-  raw_ptr<views::Textfield> field_ = nullptr;
++  raw_ptr<Chip> chip_ = nullptr;
++  raw_ptr<Field> field_ = nullptr;
+   raw_ptr<views::View> rows_ = nullptr;
+   std::vector<raw_ptr<Row>> row_views_;
+   std::vector<AutocompleteMatch> matches_;
++  // For the rows that are bangs: which one (else empty, or no entry).
++  std::vector<std::u16string> row_bangs_;
++  // The chip's bang ("!w"), or empty.
++  std::u16string bang_;
++  Guess guess_;
++  Guess best_guess_;
++  // The text and page of a guess that was a page's title.
++  std::u16string accepted_text_;
++  GURL accepted_page_;
+   int chosen_ = 0;
+   // How far the panel was dragged from its usual spot.
+   gfx::Vector2d drag_offset_;
+@@ -533,6 +912,7 @@ class CommandBar : public views::BubbleD
+   gfx::Point drag_start_;
+   std::unique_ptr<AutocompleteController> controller_;
+   base::CancelableTaskTracker favicon_tracker_;
++  base::CancelableTaskTracker chip_tracker_;
+   base::WeakPtrFactory<CommandBar> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -222,6 +222,7 @@
+ #include "chrome/browser/ui/views/interaction/browser_elements_views_impl.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+ #include "chrome/browser/ui/views/new_tab_footer/footer_web_view.h"
++#include "chrome/browser/ui/views/omnibox/brow_guess.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_closer.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_view_browser_view.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_view_views.h"
+@@ -1072,6 +1073,16 @@ BrowserView::BrowserView(BrowserWindowIn
+ #if BUILDFLAG(IS_MAC)
+   // brow: New Tab opens the search pop-up.
+   brow::g_new_tab_hook = &brow::ShowCommandBar;
++  brow::g_saved_pages_hook = [](BrowserWindowInterface* browser) {
++    std::vector<brow::GuessPage> pages;
++    for (tabs::TabInterface* tab : *browser->GetTabStripModel()) {
++      if (tab->IsPinned() || brow::IsSavedTab(tab)) {
++        pages.push_back({tab->GetContents()->GetTitle(),
++                         tab->GetContents()->GetVisibleURL()});
++      }
++    }
++    return pages;
++  };
+   brow::g_link_copied_hook = [](BrowserWindowInterface* browser) {
+     BrowserView* const view =
+         browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
+--- a/chrome/browser/ui/views/location_bar/BUILD.gn
++++ b/chrome/browser/ui/views/location_bar/BUILD.gn
+@@ -175,7 +175,10 @@ source_set("impl") {
+       "//components/commerce/core:feature_list",
+       "//components/contextual_search:public",
+       "//components/contextual_tasks/public:feature_list",
++      "//chrome/browser/favicon",
+       "//components/favicon/content",
++      "//components/favicon/core",
++      "//components/favicon_base",
+       "//components/feature_engagement/public:feature_constants",
+       "//components/lens",
+       "//components/omnibox/browser",
+--- a/chrome/browser/ui/views/location_bar/selected_keyword_view.cc
++++ b/chrome/browser/ui/views/location_bar/selected_keyword_view.cc
+@@ -7,7 +7,10 @@
+ #include "build/branding_buildflags.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/extensions/api/omnibox/omnibox_api.h"
++#include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "components/favicon/core/favicon_service.h"
++#include "components/favicon_base/favicon_types.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -242,6 +245,45 @@ void SelectedKeywordView::SetLabelForCur
+ void SelectedKeywordView::UpdateIcon() {
+   IconLabelBubbleView::SetImageModel(
+       GetKeywordIcon(keyword_, omnibox_controller_, profile_));
++#if BUILDFLAG(IS_MAC)
++  // brow: a bang shows its site's own logo, if you've been there before (it is
++  // never fetched).
++  brow_logo_tracker_.TryCancelAll();
++  if (!profile_ || !keyword_.starts_with(u'!')) {
++    return;
++  }
++  const TemplateURLService* const service =
++      TemplateURLServiceFactory::GetForProfile(profile_);
++  const TemplateURL* const engine =
++      service ? service->GetTemplateURLForKeyword(keyword_) : nullptr;
++  favicon::FaviconService* const favicons =
++      FaviconServiceFactory::GetForProfile(profile_,
++                                           ServiceAccessType::EXPLICIT_ACCESS);
++  if (!engine || !favicons) {
++    return;
++  }
++  favicons->GetRawFaviconForPageURL(
++      engine->GenerateSearchURL(service->search_terms_data()),
++      {favicon_base::IconType::kFavicon}, 32, /*fallback_to_host=*/true,
++      base::BindOnce(
++          [](SelectedKeywordView* view,
++             const favicon_base::FaviconRawBitmapResult& result) {
++            if (!result.is_valid()) {
++              return;
++            }
++            const gfx::Image image =
++                gfx::Image::CreateFrom1xPNGBytes(result.bitmap_data);
++            if (!image.IsEmpty()) {
++              view->SetImageModel(ui::ImageModel::FromImageSkia(
++                  gfx::ImageSkiaOperations::CreateResizedImage(
++                      image.AsImageSkia(),
++                      skia::ImageOperations::RESIZE_LANCZOS3,
++                      gfx::Size(16, 16))));
++            }
++          },
++          base::Unretained(this)),
++      &brow_logo_tracker_);
++#endif
+ }
+ 
+ BEGIN_METADATA(SelectedKeywordView)
+--- a/chrome/browser/ui/views/location_bar/selected_keyword_view.h
++++ b/chrome/browser/ui/views/location_bar/selected_keyword_view.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "base/task/cancelable_task_tracker.h"
+ #include "chrome/browser/ui/views/location_bar/icon_label_bubble_view.h"
+ #include "components/omnibox/browser/searchbox_utils.h"
+ #include "third_party/skia/include/core/SkColor.h"
+@@ -91,6 +92,8 @@ class SelectedKeywordView : public IconL
+   // enough room to display the complete description.
+   views::Label full_label_;
+   views::Label partial_label_;
++
++  base::CancelableTaskTracker brow_logo_tracker_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_LOCATION_BAR_SELECTED_KEYWORD_VIEW_H_
+--- a/chrome/browser/ui/views/omnibox/BUILD.gn
++++ b/chrome/browser/ui/views/omnibox/BUILD.gn
+@@ -17,6 +17,7 @@ source_set("omnibox") {
+     "omnibox_latency_tracker.h",
+     "omnibox_local_answer_header_view.h",
+     "omnibox_match_cell_view.h",
++    "brow_guess.h",
+     "omnibox_mouse_enter_exit_handler.h",
+     "omnibox_placeholder_util.h",
+     "omnibox_popup_aim_presenter.h",
+@@ -116,6 +117,7 @@ source_set("impl") {
+     "omnibox_popup_tab_selection_listener.cc",
+     "omnibox_popup_view_browser_view.cc",
+     "omnibox_popup_view_full_webui.cc",
++    "brow_guess.cc",
+     "omnibox_popup_view_views.cc",
+     "omnibox_popup_view_webui.cc",
+     "omnibox_popup_webui_base_content.cc",
+--- /dev/null
++++ b/chrome/browser/ui/views/omnibox/brow_guess.cc
+@@ -0,0 +1,214 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#include "chrome/browser/ui/views/omnibox/brow_guess.h"
++
++#include <algorithm>
++
++#include "base/i18n/case_conversion.h"
++#include "base/strings/string_util.h"
++#include "components/omnibox/browser/autocomplete_match.h"
++#include "components/omnibox/browser/autocomplete_result.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++#include "components/url_formatter/url_formatter.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_palette.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/controls/textfield/textfield.h"
++
++namespace brow {
++
++SavedPagesHook g_saved_pages_hook = nullptr;
++
++namespace {
++
++constexpr size_t kMaxListedBangs = 7;
++
++// What `candidate` adds to `text`, or empty if it doesn't start with it.
++std::u16string RestOf(const std::u16string& text,
++                      const std::u16string& candidate) {
++  if (candidate.size() <= text.size() ||
++      base::i18n::ToLower(candidate.substr(0, text.size())) !=
++          base::i18n::ToLower(text)) {
++    return std::u16string();
++  }
++  std::u16string rest = candidate.substr(text.size());
++  std::ranges::replace(rest, u'\n', u' ');
++  return base::ContainsOnlyChars(rest, base::kWhitespaceUTF16)
++             ? std::u16string()
++             : rest;
++}
++
++// The same for an address, as people type it (no https://, no www.). Only
++// the site's name until the text goes further than that.
++std::u16string RestOfAddress(const std::u16string& text, const GURL& url) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return std::u16string();
++  }
++  std::u16string address = url_formatter::FormatUrl(
++      url,
++      url_formatter::kFormatUrlOmitDefaults |
++          url_formatter::kFormatUrlOmitHTTPS |
++          url_formatter::kFormatUrlOmitTrivialSubdomains,
++      base::UnescapeRule::SPACES, nullptr, nullptr, nullptr);
++  if (text.find(u'/') == std::u16string::npos) {
++    address = address.substr(0, address.find(u'/'));
++  }
++  return RestOf(text, address);
++}
++
++// A page, by its address or else its title.
++Guess GuessPageRest(const std::u16string& text,
++                    const std::u16string& title,
++                    const GURL& url) {
++  Guess guess;
++  guess.rest = RestOfAddress(text, url);
++  if (guess.rest.empty()) {
++    guess.rest = RestOf(text, title);
++    if (!guess.rest.empty()) {
++      guess.page = url;
++    }
++  }
++  return guess;
++}
++
++}  // namespace
++
++Guess GuessFromMatch(const std::u16string& text,
++                     const AutocompleteMatch& match) {
++  Guess guess;
++  if (AutocompleteMatch::IsSearchType(match.type)) {
++    std::u16string query = match.fill_into_edit;
++    if (!match.keyword.empty() && query.starts_with(match.keyword)) {
++      query = base::TrimWhitespace(query.substr(match.keyword.size()),
++                                   base::TRIM_LEADING);
++    }
++    guess.rest = RestOf(text, query);
++  } else if (match.destination_url.is_valid()) {
++    guess = GuessPageRest(text, match.description, match.destination_url);
++    if (guess.rest.empty()) {
++      guess = GuessPageRest(text, match.contents, match.destination_url);
++    }
++  }
++  return guess;
++}
++
++std::u16string GetTypedBang(const std::u16string& text) {
++  const size_t start = text.rfind(u'!');
++  if (start == std::u16string::npos ||
++      (start > 0 && !base::IsUnicodeWhitespace(text[start - 1])) ||
++      text.find_first_of(base::kWhitespaceUTF16, start) !=
++          std::u16string::npos) {
++    return std::u16string();
++  }
++  return base::i18n::ToLower(text.substr(start));
++}
++
++std::vector<TemplateURL*> FindBangs(const std::u16string& typed,
++                                    TemplateURLService* engines) {
++  std::vector<TemplateURL*> bangs;
++  if (!engines || !typed.starts_with(u'!')) {
++    return bangs;
++  }
++  TemplateURLService::TemplateURLVector found;
++  engines->AddMatchingKeywordsAndBangs(typed, false, &found);
++  for (TemplateURL* engine : found) {
++    if (!std::ranges::contains(bangs, engine) &&
++        engine->CanBeUsedForKeywordMatching()) {
++      bangs.push_back(engine);
++    }
++  }
++  std::ranges::stable_sort(bangs, {}, [](const TemplateURL* engine) {
++    return std::pair(engine->keyword().size(), engine->keyword());
++  });
++  if (bangs.size() > kMaxListedBangs) {
++    bangs.resize(kMaxListedBangs);
++  }
++  return bangs;
++}
++
++GURL GetEngineSite(const TemplateURL& engine,
++                   const TemplateURLService& engines) {
++  const GURL url = engine.GenerateSearchURL(engines.search_terms_data());
++  return url.is_valid() && url.has_host() ? url.GetWithEmptyPath() : GURL();
++}
++
++Guess FindGuess(const std::u16string& text,
++                TemplateURLService* engines,
++                const AutocompleteResult& result,
++                BrowserWindowInterface* browser) {
++  Guess guess;
++  if (base::ContainsOnlyChars(text, base::kWhitespaceUTF16)) {
++    return guess;
++  }
++
++  if (const std::u16string typed = GetTypedBang(text); !typed.empty()) {
++    if (typed.size() < 2) {
++      return guess;
++    }
++    const std::vector<TemplateURL*> bangs = FindBangs(typed, engines);
++    if (bangs.empty()) {
++      return guess;
++    }
++    const TemplateURL* pick = bangs.front();
++    if (pick->keyword() == typed) {
++      // Already a bang: only a longer name of the same site.
++      const auto it = std::ranges::find_if(
++          bangs.begin() + 1, bangs.end(), [&](const TemplateURL* other) {
++            return other->short_name() == pick->short_name();
++          });
++      if (it == bangs.end()) {
++        return guess;
++      }
++      pick = *it;
++    }
++    guess.rest = pick->keyword().substr(typed.size());
++    guess.is_bang = true;
++    return guess;
++  }
++
++  if (g_saved_pages_hook && browser) {
++    for (const GuessPage& page : g_saved_pages_hook(browser)) {
++      guess = GuessPageRest(text, page.title, page.url);
++      if (!guess.rest.empty()) {
++        return guess;
++      }
++    }
++  }
++  for (const AutocompleteMatch& match : result) {
++    guess = GuessFromMatch(text, match);
++    if (guess.rest.empty()) {
++      continue;
++    }
++    if (AutocompleteMatch::IsSearchType(match.type)) {
++      // "lakers" rather than "lakers roster", if both are suggested.
++      for (const AutocompleteMatch& other : result) {
++        if (AutocompleteMatch::IsSearchType(other.type)) {
++          const std::u16string rest = GuessFromMatch(text, other).rest;
++          if (!rest.empty() && guess.rest.starts_with(rest + u" ")) {
++            guess.rest = rest;
++          }
++        }
++      }
++    }
++    return guess;
++  }
++  return guess;
++}
++
++void PaintGuess(gfx::Canvas* canvas,
++                const views::Textfield& field,
++                const gfx::Rect& cursor,
++                const std::u16string& rest) {
++  const gfx::Rect area = field.GetContentsBounds();
++  const gfx::Rect bounds(cursor.x(), cursor.y(), area.right() - cursor.x(),
++                         cursor.height());
++  if (rest.empty() || bounds.width() < 8) {
++    return;
++  }
++  canvas->DrawStringRectWithFlags(
++      rest, field.GetFontList(), SkColorSetA(field.GetTextColor(), 0x73),
++      bounds, gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/omnibox/brow_guess.h
+@@ -0,0 +1,78 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_OMNIBOX_BROW_GUESS_H_
++#define CHROME_BROWSER_UI_VIEWS_OMNIBOX_BROW_GUESS_H_
++
++#include <string>
++#include <vector>
++
++#include "url/gurl.h"
++
++struct AutocompleteMatch;
++class AutocompleteResult;
++class BrowserWindowInterface;
++class TemplateURL;
++class TemplateURLService;
++
++namespace gfx {
++class Canvas;
++class Rect;
++}  // namespace gfx
++
++namespace views {
++class Textfield;
++}  // namespace views
++
++// The grey guess behind the cursor in the search pop-up and the address bar:
++// "Los Angeles La" shows "kers". Tab takes it; Enter alone never does.
++namespace brow {
++
++struct GuessPage {
++  std::u16string title;
++  GURL url;
++};
++
++struct Guess {
++  // What is missing from the text, in the guess's own spelling.
++  std::u16string rest;
++  // The page the finished text names, if the guess is a page's title.
++  GURL page;
++  // The guess finishes a bang ("!wiki" -> "pedia").
++  bool is_bang = false;
++};
++
++// The saved tabs of a window (set by the browser window's own code).
++using SavedPagesHook = std::vector<GuessPage> (*)(BrowserWindowInterface*);
++extern SavedPagesHook g_saved_pages_hook;
++
++// The best guess for `text`: a bang if one is being typed, else saved tabs,
++// then `result` in its order (search suggestions, bookmarks, history).
++Guess FindGuess(const std::u16string& text,
++                TemplateURLService* engines,
++                const AutocompleteResult& result,
++                BrowserWindowInterface* browser);
++
++// The same for one suggestion only: what it adds to `text`, if it starts with
++// it.
++Guess GuessFromMatch(const std::u16string& text,
++                     const AutocompleteMatch& match);
++
++// The bang being typed at the end of `text` ("!wi" in "cats !wi"), or empty.
++std::u16string GetTypedBang(const std::u16string& text);
++
++// Bangs that start with `typed`, the exact one first, then the shortest.
++std::vector<TemplateURL*> FindBangs(const std::u16string& typed,
++                                    TemplateURLService* engines);
++
++// The start page of the site a search engine or bang belongs to.
++GURL GetEngineSite(const TemplateURL& engine, const TemplateURLService& engines);
++
++// Draws the guess where the text ends (`cursor`: the cursor's bounds there).
++void PaintGuess(gfx::Canvas* canvas,
++                const views::Textfield& field,
++                const gfx::Rect& cursor,
++                const std::u16string& rest);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_OMNIBOX_BROW_GUESS_H_
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -252,6 +252,11 @@ void OmniboxViewViews::Init() {
+   GetRenderText()->SetElideBehavior(gfx::ELIDE_TAIL);
+   GetRenderText()->set_symmetric_selection_visual_bounds(true);
+   InstallPlaceholderText();
++#if BUILDFLAG(IS_MAC)
++  if (controller()->autocomplete_controller()) {
++    brow_results_observation_.Observe(controller()->autocomplete_controller());
++  }
++#endif
+   scoped_template_url_service_observation_.Observe(
+       controller()->client()->GetTemplateURLService());
+ 
+@@ -748,6 +753,10 @@ void OmniboxViewViews::OnPaint(gfx::Canv
+       GetRenderText()->set_focused(HasFocus() || is_mouse_pressed_);
+     }
+     Textfield::OnPaint(canvas);
++    if (!brow_guess_.rest.empty() && ShouldShowBrowGuess()) {
++      brow::PaintGuess(canvas, *this, GetRenderText()->GetUpdatedCursorBounds(),
++                       brow_guess_.rest);
++    }
+   }
+ 
+   // Record an impression of the AIM hint text if it is being shown. With the
+@@ -1056,12 +1065,67 @@ void OmniboxViewViews::OnOmniboxPasteCom
+   UpdateAccessibleTextSelection();
+ }
+ 
++void OmniboxViewViews::OnResultChanged(AutocompleteController* controller,
++                                       bool default_match_changed) {
++  UpdateBrowGuess();
++}
++
++bool OmniboxViewViews::ShouldShowBrowGuess() const {
++  // Only behind text the user is typing, with the cursor at its end.
++  const OmniboxEditModel* const model = controller()->edit_model();
++  return HasFocus() && !HasSelection() && !IsIMEComposing() &&
++         model->user_input_in_progress() &&
++         GetCursorPosition() == GetText().size() &&
++         GetText() == model->user_text();
++}
++
++void OmniboxViewViews::UpdateBrowGuess() {
++  brow::Guess guess;
++  if (ShouldShowBrowGuess() && location_bar_view_ &&
++      location_bar_view_->browser() &&
++      controller()->autocomplete_controller()) {
++    guess = brow::FindGuess(
++        std::u16string(GetText()),
++        TemplateURLServiceFactory::GetForProfile(
++            location_bar_view_->browser()->GetProfile()),
++        controller()->autocomplete_controller()->result(),
++        location_bar_view_->browser());
++  }
++  if (guess.rest != brow_guess_.rest) {
++    SchedulePaint();
++  }
++  brow_guess_ = std::move(guess);
++}
++
++void OmniboxViewViews::AcceptBrowGuess() {
++  const brow::Guess guess = brow_guess_;
++  const auto type = [this](const std::u16string& text) {
++    OnBeforePossibleChange();
++    SetTextAndSelectedRange(text, gfx::Range(text.size()));
++    OnAfterPossibleChange(true);
++  };
++  const std::u16string text = std::u16string(GetText()) + guess.rest;
++  type(text);
++  if (guess.is_bang) {
++    type(text + u" ");  // Which turns it into the chip.
++  } else if (guess.page.is_valid()) {
++    brow_accepted_text_ = text;
++    brow_accepted_page_ = guess.page;
++  }
++  UpdateBrowGuess();
++}
++
+ bool OmniboxViewViews::HandleEarlyTabActions(const ui::KeyEvent& event) {
+   // This must run before accelerator handling invokes a focus change on tab.
+   // Note the parallel with SkipDefaultKeyEventProcessing above.
+   if (!views::FocusManager::IsTabTraversalKeyEvent(event)) {
+     return false;
+   }
++  if (!event.IsShiftDown() && !brow_guess_.rest.empty() &&
++      ShouldShowBrowGuess()) {
++    AcceptBrowGuess();
++    return true;
++  }
+ 
+   if (controller()->IsPopupOpen()) {
+     controller()->edit_model()->OnTabPressed(event.IsShiftDown());
+@@ -1392,6 +1456,7 @@ bool OmniboxViewViews::OnAfterPossibleCh
+   // OmniboxEditModel::OnChanged(), which is called in TextChanged().
+   // But we still need to call EmphasizeURLComponents() to make sure the text
+   // attributes are updated correctly.
++  UpdateBrowGuess();
+   if (something_changed &&
+       (state_changes.text_differs || state_changes.keyword_differs)) {
+     TextChanged();
+@@ -1830,6 +1895,9 @@ bool OmniboxViewViews::SkipDefaultKeyEve
+     //    `OmniboxPopupSelection`.
+     if ((controller()->edit_model()->is_keyword_hint() &&
+          !event.IsShiftDown()) ||
++        // brow: Tab takes the grey guess.
++        (!event.IsShiftDown() && !brow_guess_.rest.empty() &&
++         ShouldShowBrowGuess()) ||
+ #if BUILDFLAG(IS_MAC)
+         (AimButtonVisible() && !GetFocusManager()->keyboard_accessible()) ||
+ #endif
+@@ -2304,6 +2372,23 @@ bool OmniboxViewViews::HandleKeyEvent(vi
+       ui::mojom::WindowOpenDisposition disposition =
+           searchbox::ComputeOpenDispositionFromModifiersAndLogToUma(
+               shift, control, alt, command);
++      if (brow_accepted_page_.is_valid() && GetText() == brow_accepted_text_ &&
++          !controller()->edit_model()->is_keyword_selected() &&
++          (!controller()->IsPopupOpen() ||
++           controller()->edit_model()->GetPopupSelection().line == 0)) {
++        // brow: the text is the title of a page the user took with Tab.
++        AutocompleteMatch match;
++        match.type = omnibox::AutocompleteMatchType::kHistoryUrl;
++        match.destination_url = brow_accepted_page_;
++        match.contents = brow_accepted_text_;
++        match.contents_class = {{0, ACMatchClassification::URL}};
++        match.fill_into_edit = brow_accepted_text_;
++        match.transition = ui::PAGE_TRANSITION_TYPED;
++        brow_accepted_page_ = GURL();
++        controller()->edit_model()->BrowOpenMatch(match, disposition,
++                                                  event.time_stamp());
++        return true;
++      }
+       if (controller()->IsPopupOpen() && !control) {
+         // Normal case of pressing <return> when the popup is open.
+         controller()->edit_model()->MaybeAcceptTrailingBang();
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.h
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.h
+@@ -21,6 +21,8 @@
+ #include "chrome/browser/ui/omnibox/omnibox_edit_model.h"
+ #include "chrome/browser/ui/omnibox/omnibox_popup_view.h"
+ #include "chrome/browser/ui/omnibox/omnibox_view.h"
++#include "chrome/browser/ui/views/omnibox/brow_guess.h"
++#include "components/omnibox/browser/autocomplete_controller.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_context_menu_mixin.h"
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/search_engines/template_url_service.h"
+@@ -88,6 +90,7 @@ class OmniboxViewViews
+       public views::TextfieldController,
+       public ui::CompositorObserver,
+       public TemplateURLServiceObserver,
++      public AutocompleteController::Observer,
+       public content::WebContentsObserver {
+   // TODO(crbug.com/392015004): Remove this macro once it gets fixed.
+   //
+@@ -465,6 +468,22 @@ class OmniboxViewViews
+   State state_before_change_;
+   bool ime_composing_before_change_ = false;
+ 
++  // brow: the grey guess behind the cursor. Tab takes it; Enter never does.
++  // AutocompleteController::Observer:
++  void OnResultChanged(AutocompleteController* controller,
++                       bool default_match_changed) override;
++  void UpdateBrowGuess();
++  void AcceptBrowGuess();
++  bool ShouldShowBrowGuess() const;
++
++  brow::Guess brow_guess_;
++  // The text and page of a guess that was a page's title.
++  std::u16string brow_accepted_text_;
++  GURL brow_accepted_page_;
++  base::ScopedObservation<AutocompleteController,
++                          AutocompleteController::Observer>
++      brow_results_observation_{this};
++
+   // |location_bar_view_| can be NULL in tests.
+   raw_ptr<LocationBarView> location_bar_view_;
+ 
+--- a/components/omnibox/browser/keyword_provider.cc
++++ b/components/omnibox/browser/keyword_provider.cc
+@@ -16,6 +16,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "components/omnibox/browser/autocomplete_enums.h"
+ #include "components/omnibox/browser/autocomplete_input.h"
++#include "build/build_config.h"
+ #include "components/omnibox/browser/autocomplete_match.h"
+ #include "components/omnibox/browser/autocomplete_provider_client.h"
+ #include "components/omnibox/browser/autocomplete_provider_listener.h"
+@@ -240,6 +241,39 @@ void KeywordProvider::Start(const Autoco
+   model_->AddMatchingKeywordsAndBangs(keyword, !remaining_input.empty(),
+                                       &turls);
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: "!" and a few letters list the bangs that start like that.
++  if (keyword.starts_with(u'!') && remaining_input.empty() &&
++      !input.allow_exact_keyword_match() &&
++      input.text().find_first_of(base::kWhitespaceUTF16) ==
++          std::u16string::npos) {
++    std::ranges::stable_sort(turls, {}, [](const TemplateURL* turl) {
++      return std::pair(turl->keyword().size(), turl->keyword());
++    });
++    constexpr size_t kMaxBangs = 7;
++    int relevance = 1100;
++    for (const TemplateURL* turl : turls) {
++      if (matches_.size() >= kMaxBangs) {
++        break;
++      }
++      const GURL url = turl->GenerateSearchURL(model_->search_terms_data());
++      if (!turl->CanBeUsedForKeywordMatching() || !url.is_valid()) {
++        continue;
++      }
++      AutocompleteMatch match(this, relevance--, false,
++                              omnibox::AutocompleteMatchType::kHistoryKeyword);
++      match.fill_into_edit = turl->keyword();
++      match.destination_url = url;
++      match.contents = turl->short_name();
++      match.contents_class = {{0, ACMatchClassification::NONE}};
++      match.description = turl->keyword();
++      match.description_class = {{0, ACMatchClassification::DIM}};
++      matches_.push_back(std::move(match));
++    }
++    return;
++  }
++#endif
++
+   for (auto i(turls.begin()); i != turls.end();) {
+     const TemplateURL* template_url = *i;
+ 
+--- a/chrome/browser/ui/omnibox/omnibox_edit_model.h
++++ b/chrome/browser/ui/omnibox/omnibox_edit_model.h
+@@ -53,6 +53,12 @@ class OmniboxEditModel {
+   SANITIZED_OBJECT();
+ 
+  public:
++  // brow: opens the page whose title the user took with Tab from the grey
++  // guess.
++  void BrowOpenMatch(const AutocompleteMatch& match,
++                     ui::mojom::WindowOpenDisposition disposition,
++                     base::TimeTicks timestamp);
++
+   struct State {
+     State(bool user_input_in_progress,
+           const std::u16string& user_text,

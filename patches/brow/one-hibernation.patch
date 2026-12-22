@@ -1,0 +1,665 @@
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -48,7 +48,6 @@ class FilmTabData : public content::WebC
+ 
+   std::string id;
+   double width = kDefaultFilmWidth;
+-  bool asleep = false;
+ 
+  private:
+   explicit FilmTabData(content::WebContents* contents)
+@@ -59,6 +58,26 @@ class FilmTabData : public content::WebC
+ 
+ WEB_CONTENTS_USER_DATA_KEY_IMPL(FilmTabData);
+ 
++// Present on the WebContents of a tab the user put to sleep.
++class SleepTabData : public content::WebContentsUserData<SleepTabData> {
++ public:
++  ~SleepTabData() override = default;
++
++ private:
++  explicit SleepTabData(content::WebContents* contents)
++      : content::WebContentsUserData<SleepTabData>(*contents) {}
++  friend class content::WebContentsUserData<SleepTabData>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SleepTabData);
++
++// The tab last pressed in the tab list, if it was asleep at that moment.
++tabs::TabHandle& PressedSleepingTab() {
++  static tabs::TabHandle tab = tabs::TabHandle::Null();
++  return tab;
++}
++
+ base::RepeatingClosureList& FilmChangedCallbacks() {
+   static base::NoDestructor<base::RepeatingClosureList> callbacks;
+   return *callbacks;
+@@ -216,18 +235,48 @@ bool CanAddTabToActiveSplit(const TabStr
+ }
+ 
+ bool IsFilmTabAsleep(content::WebContents* contents) {
+-  const FilmTabData* data =
+-      contents ? FilmTabData::FromWebContents(contents) : nullptr;
+-  return data && data->asleep;
++  return contents && SleepTabData::FromWebContents(contents);
++}
++
++bool IsTabHibernated(content::WebContents* contents) {
++  return IsFilmTabAsleep(contents) || IsOffloadedTab(contents);
++}
++
++std::vector<tabs::TabInterface*> GetTabsBeside(const TabStripModel& model,
++                                               const tabs::TabInterface* tab) {
++  std::vector<tabs::TabInterface*> tabs;
++  if (!tab) {
++    return tabs;
++  }
++  if (tab->IsSplit()) {
++    if (split_tabs::SplitTabData* data =
++            model.GetSplitData(tab->GetSplit().value())) {
++      tabs = data->ListTabs();
++    }
++  } else {
++    tabs = GetFilmTabs(model, tab);
++  }
++  std::erase(tabs, tab);
++  return tabs;
++}
++
++bool CanHibernateTab(const TabStripModel& model,
++                     const tabs::TabInterface* tab) {
++  if (!tab || IsTabHibernated(tab->GetContents())) {
++    return false;
++  }
++  const std::vector<tabs::TabInterface*> beside = GetTabsBeside(model, tab);
++  return model.GetActiveTab() != tab || beside.empty() ||
++         std::ranges::any_of(beside, [](tabs::TabInterface* other) {
++           return !IsFilmTabAsleep(other->GetContents());
++         });
+ }
+ 
+ void WakeFilmTab(content::WebContents* contents) {
+-  FilmTabData* data =
+-      contents ? FilmTabData::FromWebContents(contents) : nullptr;
+-  if (!data || !data->asleep) {
++  if (!IsFilmTabAsleep(contents)) {
+     return;
+   }
+-  data->asleep = false;
++  contents->RemoveUserData(SleepTabData::UserDataKey());
+   ApplyAutoDiscardable(contents);
+   NotifyFilmChanged();
+ }
+@@ -267,17 +316,31 @@ void UnloadSleepingFilmTab(tabs::TabHand
+ 
+ }  // namespace
+ 
+-void HibernateFilmTab(TabStripModel* model, tabs::TabInterface* tab) {
+-  FilmTabData* data =
+-      tab ? FilmTabData::FromWebContents(tab->GetContents()) : nullptr;
+-  if (!model || !data || data->asleep) {
++namespace {
++
++void MarkAsleep(tabs::TabInterface* tab) {
++  SleepTabData::CreateForWebContents(tab->GetContents());
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce(&UnloadSleepingFilmTab, tab->GetHandle()),
++      base::Seconds(1));
++}
++
++}  // namespace
++
++void HibernateTab(TabStripModel* model, tabs::TabInterface* tab) {
++  if (!model || !CanHibernateTab(*model, tab)) {
++    return;
++  }
++  const std::vector<tabs::TabInterface*> beside = GetTabsBeside(*model, tab);
++  if (beside.empty()) {
++    OffloadTab(tab);
+     return;
+   }
+   if (model->GetActiveTab() == tab) {
+-    // Another awake page of the strip takes over.
++    // Another awake page beside it takes over.
+     tabs::TabInterface* next = nullptr;
+-    for (tabs::TabInterface* member : GetFilmTabs(*model, tab)) {
+-      if (member != tab && !IsFilmTabAsleep(member->GetContents())) {
++    for (tabs::TabInterface* member : beside) {
++      if (!IsFilmTabAsleep(member->GetContents())) {
+         next = member;
+         if (model->GetIndexOfTab(member) > model->GetIndexOfTab(tab)) {
+           break;
+@@ -285,15 +348,31 @@ void HibernateFilmTab(TabStripModel* mod
+       }
+     }
+     if (!next) {
+-      return;  // The last awake page can't sleep.
++      return;
+     }
+     model->ActivateTabAt(model->GetIndexOfTab(next));
+   }
+-  data->asleep = true;
++  MarkAsleep(tab);
+   NotifyFilmChanged();
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+-      FROM_HERE, base::BindOnce(&UnloadSleepingFilmTab, tab->GetHandle()),
+-      base::Seconds(1));
++}
++
++void KeepAsleepInSplit(tabs::TabInterface* tab) {
++  if (!tab || IsFilmTabAsleep(tab->GetContents())) {
++    return;
++  }
++  const bool pressed = PressedSleepingTab() == tab->GetHandle();
++  if (pressed) {
++    PressedSleepingTab() = tabs::TabHandle::Null();
++  }
++  if (pressed || IsOffloadedTab(tab->GetContents())) {
++    MarkAsleep(tab);
++  }
++}
++
++void NotePressedTab(tabs::TabInterface* tab) {
++  PressedSleepingTab() = tab && IsTabHibernated(tab->GetContents())
++                             ? tab->GetHandle()
++                             : tabs::TabHandle::Null();
+ }
+ 
+ void SetFilmTabDragging(bool dragging) {
+@@ -333,6 +412,7 @@ void AddTabToActiveSplit(TabStripModel*
+   if (members.empty()) {
+     return;
+   }
++  KeepAsleepInSplit(tab);
+   // Saved and pinned (or not) like the split it joins.
+   MatchSavedState(tab, members.front());
+   const int last = model->GetIndexOfTab(members.back());
+@@ -343,7 +423,9 @@ void AddTabToActiveSplit(TabStripModel*
+   }
+   SetFilm(tab->GetContents(), id);
+   NotifyFilmChanged();
+-  model->ActivateTabAt(model->GetIndexOfTab(tab));
++  if (!IsFilmTabAsleep(tab->GetContents())) {
++    model->ActivateTabAt(model->GetIndexOfTab(tab));
++  }
+ }
+ 
+ void RemoveTabFromFilm(TabStripModel* model, tabs::TabInterface* tab) {
+@@ -424,6 +506,10 @@ void FilmController::OnTabStripModelChan
+     TabStripModel* tab_strip_model,
+     const TabStripModelChange& change,
+     const TabStripSelectionChange& selection) {
++  if (selection.active_tab_changed() && selection.new_contents) {
++    // The page you go to is never left asleep.
++    WakeFilmTab(selection.new_contents);
++  }
+   if (normalizing_) {
+     return;
+   }
+@@ -483,12 +569,11 @@ void FilmController::OnTabStripModelChan
+       const TabStripModelChange::Replace* replace = change.GetReplace();
+       if (const FilmTabData* data =
+               FilmTabData::FromWebContents(replace->old_contents)) {
+-        const bool asleep = data->asleep;
+         SetFilm(replace->new_contents, data->id, data->width);
+-        if (FilmTabData* copy =
+-                FilmTabData::FromWebContents(replace->new_contents)) {
+-          copy->asleep = asleep;
+-        }
++      }
++      if (IsFilmTabAsleep(replace->old_contents)) {
++        SleepTabData::CreateForWebContents(replace->new_contents);
++        NotifyFilmChanged();
+       }
+       break;
+     }
+--- a/chrome/browser/ui/tabs/brow_film.h
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -74,11 +74,26 @@ void StashRestoredFilmState(
+     content::WebContents* contents,
+     const std::map<std::string, std::string>& extra_data);
+ 
+-// Hibernate: the user puts a film tab to sleep (its pane shows a quiet card
+-// and the page is unloaded a moment later), or wakes it again.
++// Hibernate: the one way tabs are put to sleep by hand, for every tab. A
++// normal tab is unloaded. In a split or a film the page's pane shows a quiet
++// card instead (and the page is unloaded a moment later), until the user
++// wakes it.
+ bool IsFilmTabAsleep(content::WebContents* contents);
+-void HibernateFilmTab(TabStripModel* model, tabs::TabInterface* tab);
++// Asleep as above, or unloaded in any other way (Memory Saver, a restart).
++bool IsTabHibernated(content::WebContents* contents);
++// The other tabs in `tab`'s split or film.
++std::vector<tabs::TabInterface*> GetTabsBeside(const TabStripModel& model,
++                                               const tabs::TabInterface* tab);
++// The last page awake in the split you're looking at can't sleep.
++bool CanHibernateTab(const TabStripModel& model, const tabs::TabInterface* tab);
++void HibernateTab(TabStripModel* model, tabs::TabInterface* tab);
+ void WakeFilmTab(content::WebContents* contents);
++// A sleeping tab that is put into a split or film stays asleep there. Call
++// before it joins; does nothing for a tab that is awake.
++void KeepAsleepInSplit(tabs::TabInterface* tab);
++// A press on a tab selects it and so wakes it, even if it is the start of a
++// drag. Remembers if it was asleep before, for KeepAsleepInSplit().
++void NotePressedTab(tabs::TabInterface* tab);
+ 
+ // True once after the user turned a split into a film (for the first-time
+ // notice); reading it clears it.
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -928,17 +928,14 @@ std::vector<tabs::TabHandle> HandleUserC
+     return tab_handles;
+   }
+   TabStripModel* const model = browser->GetTabStripModel();
+-  // In the strip you're looking at, the page goes to sleep in its place.
+-  if (tabs::TabInterface* const active = model->GetActiveTab()) {
+-    const std::vector<tabs::TabInterface*> film = GetFilmTabs(*model, active);
+-    std::erase_if(to_offload, [&](tabs::TabInterface* tab) {
+-      if (!std::ranges::contains(film, tab)) {
+-        return false;
+-      }
+-      HibernateFilmTab(model, tab);
+-      return IsFilmTabAsleep(tab->GetContents());
+-    });
+-  }
++  // In a split or a strip, the page goes to sleep in its place.
++  std::erase_if(to_offload, [&](tabs::TabInterface* tab) {
++    if (GetTabsBeside(*model, tab).empty()) {
++      return false;
++    }
++    HibernateTab(model, tab);
++    return IsFilmTabAsleep(tab->GetContents());
++  });
+   // If the active tab is offloaded, show one that stays loaded (not one of
+   // those closing). Same for a page next to it in its split: a page that is
+   // on screen can't be unloaded.
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -596,10 +596,6 @@ void TabMenuModel::Build(tabs::TabHandle
+     AddItem(TabStripModel::CommandBrowFilm, u"Add Tab to Split View");
+   } else if (!brow::GetFilmTabs(*tab_strip_, context_tab_ptr).empty()) {
+     AddItem(TabStripModel::CommandBrowFilm, u"Remove from Split View");
+-    AddItem(TabStripModel::CommandBrowFilmSleep,
+-            brow::IsFilmTabAsleep(context_tab_ptr->GetContents())
+-                ? u"Wake Tab"
+-                : u"Hibernate Tab");
+   }
+   if (!context_tab_ptr->IsPinned()) {
+     const bool in_split =
+@@ -756,11 +752,21 @@ void TabMenuModel::Build(tabs::TabHandle
+ #endif
+ 
+   AddSeparator(ui::NORMAL_SEPARATOR);
+-  AddItemWithStringId(
+-      TabStripModel::CommandDiscard,
+-      tab_strip_->IsTabInForeground(tab_strip_->GetIndexOfTab(context_tab_ptr))
+-          ? IDS_TAB_CXMENU_HIBERNATE_OTHER_TABS
+-          : IDS_TAB_CXMENU_HIBERNATE);
++  // brow: one kind of hibernation, the same item on every tab.
++  AddItem(TabStripModel::CommandBrowFilmSleep,
++          brow::IsTabHibernated(context_tab_ptr->GetContents())
++              ? u"Wake Tab"
++          : tab_strip_->IsTabSelected(
++                  tab_strip_->GetIndexOfTab(context_tab_ptr)) &&
++                  tab_strip_->selection_model().size() > 1 &&
++                  !context_tab_ptr->IsSplit()
++              ? u"Hibernate Tabs"
++              : u"Hibernate Tab");
++  if (tab_strip_->IsTabInForeground(
++          tab_strip_->GetIndexOfTab(context_tab_ptr))) {
++    AddItemWithStringId(TabStripModel::CommandDiscard,
++                        IDS_TAB_CXMENU_HIBERNATE_OTHER_TABS);
++  }
+ 
+   // Separator Close Tab items
+   AddSeparator(ui::NORMAL_SEPARATOR);
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -2224,6 +2224,13 @@ split_tabs::SplitTabId TabStripModel::Ad
+ 
+   split_tabs::SplitTabId split_id = split_tabs::SplitTabId::GenerateNew();
+ 
++  // brow: a hibernated tab stays asleep in its new split.
++  for (int index : indices) {
++    if (index != active_index()) {
++      brow::KeepAsleepInSplit(GetTabAtIndex(index));
++    }
++  }
++
+   AddToSplitImpl(split_id, indices, pivot_index, visual_data,
+                  SplitTabChange::SplitTabAddReason::kNewSplitTabAdded);
+   split_tabs::LogSplitViewCreatedUKM(this, split_id);
+@@ -3202,7 +3209,8 @@ bool TabStripModel::IsContextMenuCommand
+              !brow::GetFilmTabs(*this, context_tab_ptr).empty();
+ 
+     case CommandBrowFilmSleep:
+-      return !brow::GetFilmTabs(*this, context_tab_ptr).empty();
++      return brow::IsTabHibernated(context_tab_ptr->GetContents()) ||
++             brow::CanHibernateTab(*this, context_tab_ptr);
+   }
+   SCOPED_CRASH_KEY_NUMBER("TabStripModel", "command_id", command_id);
+   NOTREACHED() << "Unsupported command: " << command_id;
+@@ -3313,6 +3321,11 @@ void TabStripModel::ExecuteContextMenuCo
+         if (!page_node) {
+           continue;
+         }
++        // brow: in a split or strip its pane shows the sleeping card.
++        if (!brow::GetTabsBeside(*this, tab.Get()).empty()) {
++          brow::HibernateTab(this, tab.Get());
++          continue;
++        }
+ 
+         performance_manager::user_tuning::DiscardPage(
+             page_node.get(), kHibernateDiscardReason,
+@@ -3479,11 +3492,18 @@ void TabStripModel::ExecuteContextMenuCo
+     }
+ 
+     case CommandBrowFilmSleep: {
+-      if (brow::IsFilmTabAsleep(context_tab_ptr->GetContents())) {
++      if (brow::IsTabHibernated(context_tab_ptr->GetContents())) {
+         brow::WakeFilmTab(context_tab_ptr->GetContents());
+         ActivateTabAt(GetIndexOfTab(context_tab_ptr));
++      } else if (context_tab_ptr->IsSplit()) {
++        // Both sides of a split count as selected; only this one was meant.
++        brow::HibernateTab(this, context_tab_ptr);
+       } else {
+-        brow::HibernateFilmTab(this, context_tab_ptr);
++        for (tabs::TabHandle tab : GetTabsForCommand(context_tab)) {
++          if (tab.Get()) {
++            brow::HibernateTab(this, tab.Get());
++          }
++        }
+       }
+       break;
+     }
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -19,6 +19,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/favicon/content/content_favicon_driver.h"
+ #include "components/url_formatter/url_formatter.h"
+@@ -344,7 +345,9 @@ void SplitPaneBar::ReloadOrStop() {
+   if (!contents) {
+     return;
+   }
+-  if (contents->IsLoading()) {
++  if (IsFilmTabAsleep(contents)) {
++    Activate();  // Which wakes it.
++  } else if (contents->IsLoading()) {
+     contents->Stop();
+   } else {
+     contents->GetController().Reload(content::ReloadType::NORMAL,
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1987,7 +1987,10 @@ void BrowserView::UpdateBrowSplitBars()
+       if (container == active && toolbar) {
+         bar->HostToolbar(std::move(toolbar));
+       }
+-      bar->ShowAddressOf(container->contents_view()->web_contents());
++      tabs::TabInterface* const sleeping = container->brow_sleeping_tab();
++      bar->ShowAddressOf(sleeping && multi_contents_view_->IsInSplitView()
++                             ? sleeping->GetContents()
++                             : container->contents_view()->web_contents());
+     }
+   }
+   if (toolbar_) {
+@@ -2077,12 +2080,25 @@ void BrowserView::UpdateBrowFilm() {
+     }
+     return;
+   }
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::MaybeGetFromContents(active);
+   if (!multi_contents_view_->IsInBrowFilm()) {
++    // A page beside this one fell asleep or woke up.
++    if (tab && tab->IsSplit() && multi_contents_view_->IsInSplitView()) {
++      const std::vector<tabs::TabInterface*> beside =
++          brow::GetTabsBeside(*browser_->GetTabStripModel(), tab);
++      const ContentsContainerView* const other =
++          multi_contents_view_->GetInactiveContentsContainerView();
++      if (!beside.empty() &&
++          (brow::IsFilmTabAsleep(beside.front()->GetContents())
++               ? beside.front()
++               : nullptr) != other->brow_sleeping_tab()) {
++        ShowSplitView(/*focus_active_view=*/false);
++      }
++    }
+     return;
+   }
+   multi_contents_view_->HideBrowFilm();
+-  tabs::TabInterface* const tab =
+-      tabs::TabInterface::MaybeGetFromContents(active);
+   if (tab && tab->IsSplit()) {
+     ShowSplitView(/*focus_active_view=*/false);
+   } else {
+@@ -5259,8 +5275,14 @@ void BrowserView::ShowSplitView(bool foc
+ 
+   std::vector<tabs::TabInterface*> split_tabs = split_data->ListTabs();
+ 
++  // brow: the page you're on is awake; one that was put to sleep shows a card.
++  brow::WakeFilmTab(
++      browser_->GetTabStripModel()->GetTabAtIndex(active_index)->GetContents());
+   for (size_t i = 0; tabs::TabInterface* tab : split_tabs) {
+-    multi_contents_view_->SetWebContentsAtIndex(tab->GetContents(), i++);
++    const bool asleep = brow::IsFilmTabAsleep(tab->GetContents());
++    multi_contents_view_->SetBrowSplitAsleep(i, asleep ? tab : nullptr);
++    multi_contents_view_->SetWebContentsAtIndex(
++        asleep ? nullptr : tab->GetContents(), i++);
+   }
+   const int first_split_tab_index =
+       browser_->GetTabStripModel()->GetIndexOfTab(split_tabs[0]);
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -378,6 +378,17 @@ void ContentsContainerView::SetBrowTopBa
+   InvalidateLayout();
+ }
+ 
++void ContentsContainerView::SetBrowSleepCard(
++    std::unique_ptr<views::View> card) {
++  CHECK(!brow_sleep_card_);
++  // On its own layer: the page view under it has one.
++  card->SetPaintToLayer();
++  card->layer()->SetFillsBoundsOpaquely(false);
++  brow_sleep_card_ = AddChildViewAt(std::move(card),
++                                    GetIndexOf(contents_view_).value() + 1);
++  InvalidateLayout();
++}
++
+ void ContentsContainerView::Layout(PassKey pass_key) {
+   LayoutSuperclass<views::View>(this);
+ 
+@@ -596,6 +607,11 @@ views::ProposedLayout ContentsContainerV
+   const auto& contents_rect = GetMirroredRect(contents_view_bounds);
+   layouts.child_layouts.emplace_back(
+       contents_view_.get(), contents_view_->GetVisible(), contents_rect);
++  if (brow_sleep_card_) {
++    layouts.child_layouts.emplace_back(brow_sleep_card_.get(),
++                                       brow_sleep_card_->GetVisible(),
++                                       contents_rect);
++  }
+ 
+   layouts.child_layouts.emplace_back(
+       toast_anchor_view_.get(), toast_anchor_view_->GetVisible(),
+--- a/chrome/browser/ui/views/frame/contents_container_view.h
++++ b/chrome/browser/ui/views/frame/contents_container_view.h
+@@ -12,6 +12,7 @@
+ #include "base/scoped_observation.h"
+ #include "chrome/browser/devtools/devtools_contents_resizing_strategy.h"
+ #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
+ #include "ui/views/focus/external_focus_tracker.h"
+ #include "ui/views/layout/delegating_layout_manager.h"
+@@ -75,6 +76,15 @@ class ContentsContainerView : public vie
+   // address bar); the page starts below it while it's visible.
+   void SetBrowTopBar(std::unique_ptr<views::View> bar);
+   views::View* brow_top_bar() { return brow_top_bar_; }
++  // brow: a card over the page area for a hibernated page (see
++  // MultiContentsView::SetBrowSplitAsleep()). `brow_sleeping_tab` is the tab
++  // it stands for, or null.
++  void SetBrowSleepCard(std::unique_ptr<views::View> card);
++  views::View* brow_sleep_card() { return brow_sleep_card_; }
++  void set_brow_sleeping_tab(tabs::TabHandle tab) { brow_sleeping_tab_ = tab; }
++  tabs::TabInterface* brow_sleeping_tab() const {
++    return brow_sleeping_tab_.Get();
++  }
+   ScrimView* contents_scrim_view() { return contents_scrim_view_; }
+   views::WebView* devtools_web_view() { return devtools_web_view_; }
+   ScrimView* devtools_scrim_view() { return devtools_scrim_view_; }
+@@ -232,6 +242,8 @@ class ContentsContainerView : public vie
+ 
+   raw_ptr<ContentsContainerOutline> container_outline_ = nullptr;
+   raw_ptr<views::View> brow_top_bar_ = nullptr;
++  raw_ptr<views::View> brow_sleep_card_ = nullptr;
++  tabs::TabHandle brow_sleeping_tab_ = tabs::TabHandle::Null();
+ 
+   raw_ptr<ContentsCaptureBorderView> capture_contents_border_view_ = nullptr;
+ 
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -184,10 +184,9 @@ class BrowFilmSleepCard : public views::
+   METADATA_HEADER(BrowFilmSleepCard, views::View)
+ 
+  public:
+-  BrowFilmSleepCard(MultiContentsView* host, int pane)
+-      : host_(host), pane_(pane) {}
++  explicit BrowFilmSleepCard(base::RepeatingClosure on_wake)
++      : on_wake_(std::move(on_wake)) {}
+ 
+-  void set_pane(int pane) { pane_ = pane; }
+   void set_title(std::u16string title) {
+     if (title != title_) {
+       title_ = std::move(title);
+@@ -204,7 +203,7 @@ class BrowFilmSleepCard : public views::
+   }
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+     if (HitTestPoint(event.location())) {
+-      host_->OnBrowFilmWake(pane_);
++      on_wake_.Run();
+     }
+   }
+   void OnMouseEntered(const ui::MouseEvent& event) override {
+@@ -255,8 +254,7 @@ class BrowFilmSleepCard : public views::
+   }
+ 
+  private:
+-  raw_ptr<MultiContentsView> host_;
+-  int pane_;
++  base::RepeatingClosure on_wake_;
+   std::u16string title_;
+   bool hovered_ = false;
+ };
+@@ -520,6 +518,37 @@ void MultiContentsView::SetWebContentsAt
+       .Then(&SadTabHelper::ReinstallInWebView);
+ }
+ 
++void MultiContentsView::SetBrowSplitAsleep(int index,
++                                           tabs::TabInterface* tab) {
++  CHECK(index >= 0 && index < 2);
++  ContentsContainerView* const container = contents_container_views_[index];
++  container->set_brow_sleeping_tab(tab ? tab->GetHandle()
++                                       : tabs::TabHandle::Null());
++  if (tab && !container->brow_sleep_card()) {
++    container->SetBrowSleepCard(
++        std::make_unique<BrowFilmSleepCard>(base::BindRepeating(
++            [](ContentsContainerView* container, BrowserView* browser_view) {
++              tabs::TabInterface* const tab = container->brow_sleeping_tab();
++              TabStripModel* const model =
++                  browser_view->browser()->GetTabStripModel();
++              const int index = tab ? model->GetIndexOfTab(tab)
++                                    : TabStripModel::kNoTab;
++              if (index != TabStripModel::kNoTab) {
++                model->ActivateTabAt(index);  // Which wakes it.
++              }
++            },
++            base::Unretained(container), base::Unretained(browser_view_))));
++  }
++  if (container->brow_sleep_card()) {
++    auto* card =
++        static_cast<BrowFilmSleepCard*>(container->brow_sleep_card());
++    card->SetVisible(tab != nullptr);
++    if (tab) {
++      card->set_title(tab->GetContents()->GetTitle());
++    }
++  }
++}
++
+ void MultiContentsView::ShowSplitView(
+     split_tabs::SplitTabVisualData visual_data) {
+   if (!contents_container_views_[1]->GetVisible()) {
+@@ -540,6 +569,8 @@ void MultiContentsView::CloseSplitView()
+   if (!IsInSplitView()) {
+     return;
+   }
++  SetBrowSplitAsleep(0, nullptr);
++  SetBrowSplitAsleep(1, nullptr);
+ 
+   if (active_index_ != 0) {
+     SwapContentsInSplitView();
+@@ -1425,14 +1456,14 @@ void MultiContentsView::ShowBrowFilm(
+   // The cards shown for hibernated panes.
+   while (brow_film_sleep_cards_.size() < count) {
+     brow_film_sleep_cards_.push_back(AddChildViewAt(
+-        std::make_unique<BrowFilmSleepCard>(this,
+-                                            brow_film_sleep_cards_.size()),
++        std::make_unique<BrowFilmSleepCard>(base::BindRepeating(
++            &MultiContentsView::OnBrowFilmWake, base::Unretained(this),
++            static_cast<int>(brow_film_sleep_cards_.size()))),
+         GetIndexOf(drop_target_view_).value()));
+   }
+   for (size_t pane = 0; pane < brow_film_sleep_cards_.size(); ++pane) {
+     auto* card = static_cast<BrowFilmSleepCard*>(
+         brow_film_sleep_cards_[pane].get());
+-    card->set_pane(pane);
+     card->SetVisible(pane < count && brow_film_asleep_[pane]);
+     if (pane < count) {
+       card->set_title(contents[pane]->GetTitle());
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -24,6 +24,10 @@
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view.h"
+ 
++namespace tabs {
++class TabInterface;
++}
++
+ namespace brow {
+ class FilmSwipeMonitor;
+ }
+@@ -154,6 +158,9 @@ class MultiContentsView
+   void OnBrowFilmEdgeDragged(int pane, int delta, bool done);
+   // The "asleep" card of a hibernated pane was clicked.
+   void OnBrowFilmWake(int pane);
++  // brow: pane `index` of a normal split shows the hibernated card for `tab`
++  // instead of a page (null = back to showing its page).
++  void SetBrowSplitAsleep(int index, tabs::TabInterface* tab);
+ 
+   // SplitTabHighlightController::Delegate:
+   void SetHighlightActiveContentsView(bool needs_attention) override;
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -820,6 +820,7 @@ bool TabView::OnMousePressed(const ui::M
+   brow_press_side_ =
+       brow_plain_click ? GetBrowSideAt(event.location()) : BrowSide::kNone;
+   brow_press_point_ = event.location();
++  brow::NotePressedTab(const_cast<tabs::TabInterface*>(GetTabInterface()));
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
+   RecordMousePressedInTab();
+   UpdateHoverCard(nullptr, HoverCardUpdateType::kEvent);
+--- a/chrome/browser/ui/views/frame/multi_contents_view_delegate.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view_delegate.cc
+@@ -31,6 +31,9 @@ MultiContentsViewDelegateImpl::MultiCont
+ 
+ void MultiContentsViewDelegateImpl::WebContentsFocused(
+     content::WebContents* web_contents) {
++  if (!web_contents) {
++    return;  // brow: a hibernated pane.
++  }
+   const tabs::TabInterface* tab =
+       tabs::TabInterface::MaybeGetFromContents(web_contents);
+   if (!tab || !tab->IsSplit()) {

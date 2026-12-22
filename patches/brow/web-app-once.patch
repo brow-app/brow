@@ -1,0 +1,144 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -142,6 +142,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.pin_hint.closed", false);
+   // brow: which space each pinned tab belongs to.
+   registry->RegisterDictionaryPref("brow.pins.spaces");
++  // brow: sites that have offered their web app (each does it once).
++  registry->RegisterListPref("brow.web_app.offered");
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   registry->RegisterIntegerPref("brow.command_bar.offset_y", 0);
+ #endif
+--- a/chrome/browser/ui/web_applications/pwa_install_page_action.cc
++++ b/chrome/browser/ui/web_applications/pwa_install_page_action.cc
+@@ -7,6 +7,7 @@
+ #include <string>
+ 
+ #include "base/auto_reset.h"
++#include "build/build_config.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "base/types/optional_ref.h"
+ #include "chrome/browser/banners/app_banner_manager_desktop.h"
+@@ -21,6 +22,7 @@
+ #include "chrome/browser/web_applications/web_app_pref_guardrails.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/feature_engagement/public/feature_constants.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ #include "components/site_engagement/content/site_engagement_service.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/webapps/browser/banners/app_banner_manager.h"
+@@ -174,13 +176,41 @@ void PwaInstallPageActionController::Upd
+     return;
+   }
+ 
+-  if (manager_->IsProbablyPromotableWebApp()) {
++  if (manager_->IsProbablyPromotableWebApp() && BrowMayOffer(web_contents)) {
+     Show(web_contents, manager_->MaybeConsumeInstallAnimation());
+   } else {
+     Hide();
+   }
+ }
+ 
++bool PwaInstallPageActionController::BrowMayOffer(
++    content::WebContents* web_contents) {
++#if BUILDFLAG(IS_MAC)
++  const std::string host(web_contents->GetLastCommittedURL().host());
++  if (host == brow_offer_host_) {
++    return true;  // Still the same visit.
++  }
++  brow_offer_host_.clear();
++  ScopedListPrefUpdate offered(
++      Profile::FromBrowserContext(web_contents->GetBrowserContext())
++          ->GetPrefs(),
++      "brow.web_app.offered");
++  if (offered->contains(host)) {
++    return false;
++  }
++  offered->Append(host);
++  brow_offer_host_ = host;
++#endif
++  return true;
++}
++
++void PwaInstallPageActionController::BrowOfferAnswered() {
++#if BUILDFLAG(IS_MAC)
++  brow_offer_host_.clear();
++  UpdateVisibility();
++#endif
++}
++
+ void PwaInstallPageActionController::Show(content::WebContents* web_contents,
+                                           bool showChip) {
+   // Controller responsible for all page actions
+--- a/chrome/browser/ui/web_applications/pwa_install_page_action.h
++++ b/chrome/browser/ui/web_applications/pwa_install_page_action.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_UI_WEB_APPLICATIONS_PWA_INSTALL_PAGE_ACTION_H_
+ #define CHROME_BROWSER_UI_WEB_APPLICATIONS_PWA_INSTALL_PAGE_ACTION_H_
+ 
++#include <string>
++
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
+@@ -60,6 +62,12 @@ class PwaInstallPageActionController
+ 
+   bool GetIsExecuting() const { return is_executing_; }
+ 
++  // brow: installed or cancelled: this site's offer is over.
++  void BrowOfferAnswered();
++  base::WeakPtr<PwaInstallPageActionController> BrowGetWeakPtr() {
++    return weak_ptr_factory_.GetWeakPtr();
++  }
++
+   // Returns whether an iph is pending.
+   bool GetIphIsPending() const { return iph_pending_; }
+ 
+@@ -128,6 +136,12 @@ class PwaInstallPageActionController
+   std::optional<page_actions::ScopedPageActionActivity> iph_activity_ =
+       std::nullopt;
+ 
++  // brow: each site offers its web app once. True if this visit may show it;
++  // the first time, the site is remembered.
++  bool BrowMayOffer(content::WebContents* web_contents);
++  // The site whose one offer is on show in this tab.
++  std::string brow_offer_host_;
++
+   // Whether the IPH feature is enabled.
+   const bool iph_is_enabled_ = false;
+ 
+--- a/chrome/browser/ui/web_applications/web_app_dialog_utils.cc
++++ b/chrome/browser/ui/web_applications/web_app_dialog_utils.cc
+@@ -492,7 +492,18 @@ void ShowPwaInstallDialog(BrowserWindowI
+ 
+   CreateWebAppFromManifest(web_contents,
+                            webapps::WebappInstallSource::OMNIBOX_INSTALL_ICON,
+-                           base::DoNothing(), iph_state);
++                           // brow: cancelled or installed, the offer is over.
++                           base::BindOnce(
++                               [](base::WeakPtr<PwaInstallPageActionController>
++                                      controller,
++                                  const webapps::AppId& app_id,
++                                  webapps::InstallResultCode code) {
++                                 if (controller) {
++                                   controller->BrowOfferAnswered();
++                                 }
++                               },
++                               pwa_install_controller->BrowGetWeakPtr()),
++                           iph_state);
+   pwa_install_controller->SetIsExecuting(false);
+ }
+ 
+--- a/chrome/browser/ui/cocoa/main_menu_builder.mm
++++ b/chrome/browser/ui/cocoa/main_menu_builder.mm
+@@ -154,6 +154,10 @@ NSMenuItem* BuildFileMenu(NSApplication*
+                   .remove_if(is_pwa),
+               Item(IDS_SAVE_PAGE_MAC)
+                   .command_id(IDC_SAVE_PAGE),
++              // brow: the way to install a site's web app by hand.
++              Item(IDS_INSTALL_DIY_TO_OS_LAUNCH_SURFACE)
++                  .command_id(IDC_INSTALL_PWA)
++                  .remove_if(is_pwa),
+               Item().is_separator()
+                   .remove_if(is_pwa),
+               Item(IDS_SHARE_MAC)

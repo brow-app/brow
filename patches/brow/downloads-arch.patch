@@ -1,0 +1,320 @@
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.h
+@@ -14,6 +14,7 @@
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/view.h"
+ 
+ class BrowserWindowInterface;
+@@ -27,7 +28,9 @@ class SidebarDownloadRow;
+ // bottom edge, right above the corner button. Newest at the bottom. Each row
+ // shows the file's icon, name and "3 hours ago" or live progress; in-progress
+ // rows have a ✕ to cancel. Click a finished file to open it, or drag it
+-// into a page or any app.
++// into a page or any app. Two fingers up and down scroll through the older
++// ones; the rows sit on a gentle arch that bows out in the middle, and
++// follow it as they scroll.
+ class SidebarDownloadsView : public views::View,
+                              public views::AnimationDelegateViews {
+   METADATA_HEADER(SidebarDownloadsView, views::View)
+@@ -45,6 +48,9 @@ class SidebarDownloadsView : public view
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+   void Layout(PassKey) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++  void OnScrollEvent(ui::ScrollEvent* event) override;
++  bool OnMouseWheel(const ui::MouseWheelEvent& event) override;
+ 
+   // views::AnimationDelegateViews:
+   void AnimationProgressed(const gfx::Animation* animation) override;
+@@ -55,8 +61,19 @@ class SidebarDownloadsView : public view
+   // text (progress) in place, so a row being hovered or dragged stays put.
+   void Refresh();
+ 
++  // The height of the open list, and how far it can scroll.
++  int GetOpenHeight() const;
++  int GetMaxScroll() const;
++  void ScrollBy(float delta);
++  void UpdateEdgeFade();
++
+   raw_ptr<BrowserWindowInterface> browser_;
+-  raw_ptr<views::View> content_;
++  raw_ptr<views::View> empty_ = nullptr;
++  // How far up from the newest download, in points.
++  float scroll_ = 0;
++  // The thin scroll bar, on show while scrolling.
++  views::BrowFade bar_{this, base::Milliseconds(200)};
++  base::OneShotTimer bar_timer_;
+   std::vector<std::string> guids_;
+   std::vector<raw_ptr<SidebarDownloadRow>> rows_;
+   bool expanded_ = false;
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
+@@ -15,7 +15,9 @@
+ #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
++#include <numbers>
+ #include <utility>
+ 
+ #include "base/byte_size.h"
+@@ -37,7 +39,10 @@
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/animation/tween.h"
++#include "ui/events/event.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/linear_gradient.h"
++#include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/brow_motion.h"
+@@ -55,9 +60,20 @@ namespace brow {
+ 
+ namespace {
+ 
+-constexpr size_t kMaxRows = 5;
++constexpr size_t kMaxRows = 30;
++// Rows on show at once; with more, the next one peeks out at the top.
++constexpr int kShownRows = 5;
++constexpr int kPeek = 18;
++// The arch: a bow, the middle rows furthest out, the first and last one back at
++// the edge. How far out with a full list, and per row with a shorter one.
++constexpr double kArch = 28;
++constexpr double kArchPerRow = 7;
++constexpr float kEdgeFade = 26;
+ constexpr int kRowHeight = 44;
+ constexpr int kFileIconSize = 28;
++// Puts the file icons on the same centre line as the tabs' logos above and the
++// archive button below.
++constexpr int kRowInset = 5;
+ constexpr base::TimeDelta kRefreshInterval = base::Seconds(1);
+ constexpr base::TimeDelta kExpandDuration = base::Milliseconds(260);
+ constexpr base::TimeDelta kListWindow = base::Days(30);
+@@ -160,10 +176,13 @@ class SidebarDownloadRow : public views:
+         browser_(browser),
+         guid_(std::move(guid)) {
+     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+-        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 6), 8));
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, kRowInset), 8));
+     layout->set_cross_axis_alignment(
+         views::BoxLayout::CrossAxisAlignment::kCenter);
+     SetPreferredSize(gfx::Size(0, kRowHeight));
++    // Its own see-through layer, for its place on the arch.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
+ 
+     icon_ = AddChildView(std::make_unique<views::ImageView>());
+     icon_->SetImageSize(gfx::Size(kFileIconSize, kFileIconSize));
+@@ -379,11 +398,6 @@ SidebarDownloadsView::SidebarDownloadsVi
+   layer()->SetOpacity(0.0f);
+   animation_.SetSlideDuration(kExpandDuration);
+   animation_.SetTweenType(gfx::Tween::EASE_OUT_3);
+-  content_ = AddChildView(std::make_unique<views::BoxLayoutView>());
+-  static_cast<views::BoxLayoutView*>(content_.get())
+-      ->SetOrientation(views::BoxLayout::Orientation::kVertical);
+-  static_cast<views::BoxLayoutView*>(content_.get())
+-      ->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kStretch);
+   GetViewAccessibility().SetRole(ax::mojom::Role::kList);
+   GetViewAccessibility().SetName(u"Downloads");
+ }
+@@ -396,6 +410,7 @@ void SidebarDownloadsView::SetExpanded(b
+   }
+   expanded_ = expanded;
+   if (expanded) {
++    scroll_ = 0;  // Opens at the newest.
+     Refresh();
+     refresh_timer_.Start(FROM_HERE, kRefreshInterval,
+                          base::BindRepeating(&SidebarDownloadsView::Refresh,
+@@ -414,17 +429,145 @@ void SidebarDownloadsView::SetExpanded(b
+   }
+ }
+ 
++int SidebarDownloadsView::GetOpenHeight() const {
++  if (empty_) {
++    return empty_->GetPreferredSize({}).height();
++  }
++  const int count = static_cast<int>(rows_.size());
++  return count > kShownRows ? kShownRows * kRowHeight + kPeek
++                            : count * kRowHeight;
++}
++
++int SidebarDownloadsView::GetMaxScroll() const {
++  return std::max(
++      0, static_cast<int>(rows_.size()) * kRowHeight - GetOpenHeight());
++}
++
+ gfx::Size SidebarDownloadsView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+-  const int full = content_->GetPreferredSize(available_size).height();
+-  return gfx::Size(
+-      0, gfx::Tween::IntValueBetween(animation_.GetCurrentValue(), 0, full));
++  return gfx::Size(0, gfx::Tween::IntValueBetween(animation_.GetCurrentValue(),
++                                                  0, GetOpenHeight()));
+ }
+ 
+ void SidebarDownloadsView::Layout(PassKey) {
+-  // Pinned to the bottom, so the list grows upward out of the corner.
+-  const int full = content_->GetPreferredSize({width(), {}}).height();
+-  content_->SetBounds(0, height() - full, width(), full);
++  if (empty_) {
++    const int full = GetOpenHeight();
++    empty_->SetBounds(0, height() - full, width(), full);
++    return;
++  }
++  // Pinned to the bottom, so the list grows upward out of the corner. How far
++  // out a row sits on the bow comes from how high it is right now, so rows
++  // follow the curve as they scroll; it bends into shape as the list opens.
++  const int count = static_cast<int>(rows_.size());
++  const double last = std::min(count, kShownRows) - 1;
++  const double out =
++      std::min(kArch, kArchPerRow * last) * animation_.GetCurrentValue();
++  const int row_width = width() - static_cast<int>(kArch);
++  const int scroll = static_cast<int>(std::floor(scroll_));
++  for (int i = 0; i < count; ++i) {
++    SidebarDownloadRow* const row = rows_[i];
++    const int y = height() - (count - i) * kRowHeight + scroll;
++    row->SetBounds(0, y, row_width, kRowHeight);
++    // 0 for the lowest row's place, 1 for the highest one's.
++    const double up =
++        last > 0 ? std::clamp((height() - y - kRowHeight - (scroll_ - scroll)) /
++                                  (last * kRowHeight),
++                              0.0, 1.0)
++                 : 0.0;
++    // On whole screen pixels, so the text stays sharp.
++    gfx::Transform place;
++    place.Translate(
++        std::round(2 * out * std::sin(up * std::numbers::pi)) / 2,
++        std::round(2 * (scroll_ - scroll)) / 2);
++    row->SetTransform(place);
++    // Rows out of sight aren't kept up to date (nor their pictures made).
++    const bool shown = y + kRowHeight > height() - GetOpenHeight() &&
++                       y < height();
++    if (shown && !row->GetVisible()) {
++      row->Update();
++    }
++    row->SetVisible(shown);
++  }
++  UpdateEdgeFade();
++}
++
++void SidebarDownloadsView::UpdateEdgeFade() {
++  const bool above = scroll_ < GetMaxScroll();
++  const bool below = scroll_ > 0;
++  if ((!above && !below) || height() < 3 * kEdgeFade) {
++    if (layer()->HasGradientMask()) {
++      layer()->SetGradientMask(gfx::LinearGradient::GetEmpty());
++    }
++    return;
++  }
++  const float edge = kEdgeFade / height();
++  gfx::LinearGradient mask;
++  mask.set_angle(270);
++  mask.AddStep(0.0f, above ? 0 : 255);
++  mask.AddStep(edge, 255);
++  mask.AddStep(1.0f - edge, 255);
++  mask.AddStep(1.0f, below ? 0 : 255);
++  if (layer()->gradient_mask() != mask) {
++    layer()->SetGradientMask(mask);
++  }
++}
++
++void SidebarDownloadsView::ScrollBy(float delta) {
++  const float to =
++      std::clamp(scroll_ + delta, 0.0f, static_cast<float>(GetMaxScroll()));
++  bar_.SetOn(true, /*animate=*/true);
++  bar_timer_.Start(FROM_HERE, base::Milliseconds(700),
++                   base::BindOnce(&views::BrowFade::SetOn,
++                                  base::Unretained(&bar_), false, true));
++  if (to == scroll_) {
++    return;
++  }
++  scroll_ = to;
++  InvalidateLayout();
++  SchedulePaint();
++  if (views::Widget* widget = GetWidget()) {
++    // Another row is under the pointer now.
++    widget->SynthesizeMouseMoveEvent();
++  }
++}
++
++void SidebarDownloadsView::OnScrollEvent(ui::ScrollEvent* event) {
++  // Sideways belongs to the spaces.
++  if (!expanded_ || GetMaxScroll() == 0 ||
++      event->type() != ui::EventType::kScroll ||
++      std::abs(event->x_offset()) > std::abs(event->y_offset())) {
++    return;
++  }
++  ScrollBy(event->y_offset());
++  event->SetHandled();
++}
++
++bool SidebarDownloadsView::OnMouseWheel(const ui::MouseWheelEvent& event) {
++  if (!expanded_ || GetMaxScroll() == 0 || event.y_offset() == 0) {
++    return false;
++  }
++  ScrollBy(event.y_offset());
++  return true;
++}
++
++void SidebarDownloadsView::OnPaint(gfx::Canvas* canvas) {
++  views::View::OnPaint(canvas);
++  const int max = GetMaxScroll();
++  if (bar_.value() <= 0 || max == 0 || !GetColorProvider()) {
++    return;
++  }
++  constexpr float kInset = 4;
++  const float track = height() - 2 * kInset;
++  const float thumb = std::max(
++      24.0f, track * height() / static_cast<float>(max + height()));
++  const float y = kInset + (track - thumb) * (1.0f - scroll_ / max);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(SkColorSetA(
++      GetColorProvider()->GetColor(ui::kColorLabelForeground),
++      static_cast<U8CPU>(0x59 * bar_.value())));
++  canvas->DrawRoundRect(gfx::RectF(width() - 4.0f, y, 3.0f, thumb), 1.5f,
++                        flags);
+ }
+ 
+ void SidebarDownloadsView::AnimationProgressed(
+@@ -447,22 +590,30 @@ void SidebarDownloadsView::Refresh() {
+   if (guids != guids_) {
+     guids_ = std::move(guids);
+     rows_.clear();
+-    content_->RemoveAllChildViews();
++    empty_ = nullptr;
++    RemoveAllChildViews();
+     if (guids_.empty()) {
+-      auto* empty = content_->AddChildView(std::make_unique<views::Label>(
++      auto* empty = AddChildView(std::make_unique<views::Label>(
+           u"Files you download appear here", views::style::CONTEXT_LABEL,
+           views::style::STYLE_SECONDARY));
+       empty->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+       empty->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(10, 8)));
++      empty_ = empty;
+     }
+     for (const std::string& guid : guids_) {
+-      rows_.push_back(content_->AddChildView(
+-          std::make_unique<SidebarDownloadRow>(browser_, guid)));
++      auto* row =
++          AddChildView(std::make_unique<SidebarDownloadRow>(browser_, guid));
++      row->SetVisible(false);  // Until Layout() finds it in sight.
++      rows_.push_back(row);
+     }
++    scroll_ = std::min(scroll_, static_cast<float>(GetMaxScroll()));
+     PreferredSizeChanged();
++    InvalidateLayout();
+   }
+   for (auto& row : rows_) {
+-    row->Update();
++    if (row->GetVisible()) {
++      row->Update();
++    }
+   }
+ }
+ 

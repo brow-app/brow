@@ -1,0 +1,310 @@
+--- a/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.cc
++++ b/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.cc
+@@ -26,6 +26,8 @@
+ #include "components/content_settings/browser/page_specific_content_settings.h"
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+ #include "components/permissions/permission_decision_auto_blocker.h"
++#include "components/prefs/pref_service.h"
++#include "build/build_config.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/media_session.h"
+ #include "content/public/browser/media_session_service.h"
+@@ -490,6 +492,26 @@ void AutoPictureInPictureTabHelper::OnTa
+   }
+ }
+ 
++void AutoPictureInPictureTabHelper::BrowSetWindowHidden(bool hidden) {
++  if (brow_window_hidden_ == hidden) {
++    return;
++  }
++  brow_window_hidden_ = hidden;
++  if (!is_enter_auto_picture_in_picture_available_ &&
++      !is_in_auto_picture_in_picture_) {
++    return;
++  }
++  if (!tab_observer_helper_->IsTabActivated()) {
++    return;  // Wasn't on screen before, isn't now.
++  }
++  if (hidden) {
++    MaybeEnterAutoPictureInPicture();
++    MaybeScheduleAsyncTasks();
++  } else {
++    OnTabBecameActive();
++  }
++}
++
+ void AutoPictureInPictureTabHelper::OnOcclusionStateChanged(
+     OcclusionState occlusion_state) {
+   // If the tab is not the active tab in its window, then the window becoming
+@@ -702,7 +724,7 @@ void AutoPictureInPictureTabHelper::
+ }
+ 
+ bool AutoPictureInPictureTabHelper::IsTabActiveAndVisible() const {
+-  return tab_observer_helper_->IsTabActivated() &&
++  return tab_observer_helper_->IsTabActivated() && !brow_window_hidden_ &&
+          (!window_occlusion_helper_ ||
+           window_occlusion_helper_->GetOcclusionState() ==
+               OcclusionState::kVisible);
+@@ -727,6 +749,15 @@ void AutoPictureInPictureTabHelper::Mayb
+ 
+ bool AutoPictureInPictureTabHelper::IsEligibleForAutoPictureInPicture(
+     bool should_record_blocking_metrics) {
++#if BUILDFLAG(IS_MAC)
++  // brow: the user's switch, and muted tabs stay where they are.
++  if (web_contents()->IsAudioMuted() ||
++      !Profile::FromBrowserContext(web_contents()->GetBrowserContext())
++           ->GetPrefs()
++           ->GetBoolean("brow.auto_pip.enabled")) {
++    return false;
++  }
++#endif
+   // Don't try to autopip if picture-in-picture is currently disabled.
+   if (PictureInPictureWindowManager::GetInstance()
+           ->IsPictureInPictureDisabled()) {
+@@ -867,6 +898,15 @@ ContentSetting AutoPictureInPictureTabHe
+           url, ContentSettingsType::AUTO_PICTURE_IN_PICTURE)) {
+     return CONTENT_SETTING_BLOCK;
+   }
++#if BUILDFLAG(IS_MAC)
++  // brow: videos pop out without asking on each site first (like Arc). A site
++  // can still be blocked in its site settings.
++  if (setting == CONTENT_SETTING_ASK &&
++      !Profile::FromBrowserContext(web_contents()->GetBrowserContext())
++           ->IsOffTheRecord()) {
++    return CONTENT_SETTING_ALLOW;
++  }
++#endif
+   return setting;
+ }
+ 
+@@ -955,11 +995,15 @@ AutoPictureInPictureTabHelper::GetPrimar
+   // registered a MediaSession `enterpictureinpicture` action handler). This is
+   // in line with the current requirement of only allowing auto picture in
+   // picture from the top frame.
+-  if ((base::FeatureList::IsEnabled(
+-           blink::features::kBrowserInitiatedAutomaticPictureInPicture) ||
+-       base::FeatureList::IsEnabled(
+-           media::kBrowserInitiatedAutomaticPictureInPictureDryRun)) &&
+-      rfh == nullptr) {
++  bool browser_initiated =
++      base::FeatureList::IsEnabled(
++          blink::features::kBrowserInitiatedAutomaticPictureInPicture) ||
++      base::FeatureList::IsEnabled(
++          media::kBrowserInitiatedAutomaticPictureInPictureDryRun);
++#if BUILDFLAG(IS_MAC)
++  browser_initiated = true;  // brow
++#endif
++  if (browser_initiated && rfh == nullptr) {
+     rfh = web_contents()->GetPrimaryMainFrame();
+   }
+ 
+@@ -1071,6 +1115,12 @@ AutoPictureInPictureTabHelper::CreateOve
+     return nullptr;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (GetCurrentContentSetting() == CONTENT_SETTING_ALLOW) {
++    return nullptr;  // brow: nothing to ask.
++  }
++#endif
++
+   // If we don't have a setting helper associated with this session (site) yet,
+   // then create one.
+   EnsureAutoPipSettingHelper();
+--- a/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h
++++ b/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h
+@@ -176,6 +176,16 @@ class AutoPictureInPictureTabHelper
+   // any auto-pip window we have open, though there might also not be one.
+   void OnTabBecameActive();
+ 
++ public:
++  // brow: the tab's window is hidden because another space is shown (or is
++  // shown again). Counts like leaving the tab (or coming back to it).
++  void BrowSetWindowHidden(bool hidden);
++
++ private:
++  bool brow_window_hidden_ = false;
++
++ public:
++
+   void set_clock_for_testing(const base::TickClock* testing_clock) {
+     clock_ = testing_clock;
+   }
+--- a/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_strip_observer_helper.cc
++++ b/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_strip_observer_helper.cc
+@@ -4,9 +4,12 @@
+ 
+ #include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_strip_observer_helper.h"
+ 
++#include <algorithm>
++
+ #include "chrome/browser/ui/browser_tab_strip_tracker.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_interface.h"
+@@ -119,7 +122,11 @@ void AutoPictureInPictureTabStripObserve
+     is_tab_activated_ =
+         (tab_strip_model->GetActiveWebContents() == GetObservedWebContents()) ||
+         (active_tab->IsSplit() &&
+-         active_tab->GetSplit() == observed_tab->GetSplit());
++         active_tab->GetSplit() == observed_tab->GetSplit()) ||
++        // brow: the same goes for a page in the strip on show.
++        (!brow::IsFilmTabAsleep(GetObservedWebContents()) &&
++         std::ranges::contains(brow::GetFilmTabs(*tab_strip_model, active_tab),
++                               observed_tab));
+   }
+ }
+ 
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -142,6 +142,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.pin_hint.closed", false);
+   // brow: which space each pinned tab belongs to.
+   registry->RegisterDictionaryPref("brow.pins.spaces");
++  // brow: a playing video pops out when you leave its tab.
++  registry->RegisterBooleanPref("brow.auto_pip.enabled", true);
+   // brow: sites that have offered their web app (each does it once).
+   registry->RegisterListPref("brow.web_app.offered");
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -21,6 +21,7 @@
+ #include "base/uuid.h"
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/sessions/session_service.h"
+@@ -368,6 +369,7 @@ void SpacesController::MergeSameSpaceWin
+ }
+ 
+ void SpacesController::OnWindowDestroyed(BrowserWindowInterface* browser) {
++  away_.erase(browser);
+   if (windows_.erase(browser)) {
+     NotifyChanged();
+   }
+@@ -375,9 +377,30 @@ void SpacesController::OnWindowDestroyed
+ 
+ void SpacesController::OnWindowActivated(BrowserWindowInterface* browser) {
+   const std::string id = GetSpaceOf(browser);
+-  if (!id.empty()) {
++  if (id.empty()) {
++    return;
++  }
++  // A hidden space's window came forward by itself ("back to tab" on a
++  // popped-out video): it takes the place of the one on show.
++  if (away_.contains(browser)) {
++    SetAway(browser, false);
++    PrefService* const prefs = LocalState();
++    BrowserWindowInterface* const shown =
++        prefs ? FindWindow(prefs->GetString(kCurrentSpacePref), browser)
++              : nullptr;
++    if (shown && !away_.contains(shown)) {
++      browser->GetWindow()->SetBounds(shown->GetWindow()->GetBounds());
++      SetAway(shown, true);
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&SpacesController::HideIfStillOpen,
++                                    base::Unretained(this),
++                                    base::UnsafeDanglingUntriaged(shown)));
++    }
+     SetCurrent(id);
++    NotifyChanged();
++    return;
+   }
++  SetCurrent(id);
+ }
+ 
+ BrowserWindowInterface* SpacesController::FindWindow(
+@@ -401,11 +424,27 @@ void SpacesController::HideIfStillOpen(B
+   }
+ }
+ 
++void SpacesController::SetAway(BrowserWindowInterface* browser, bool away) {
++  if (away) {
++    away_.insert(browser);
++  } else {
++    away_.erase(browser);
++  }
++  for (tabs::TabInterface* tab : *browser->GetTabStripModel()) {
++    if (auto* helper = AutoPictureInPictureTabHelper::From(tab)) {
++      helper->BrowSetWindowHidden(away);
++    }
++  }
++}
++
+ void SpacesController::FadeOver(BrowserWindowInterface* from,
+                                 BrowserWindowInterface* to) {
++  // First, so that its video is back in the page before another pops out.
++  SetAway(to, false);
+   if (!from || !IsOpen(from)) {
+     return;
+   }
++  SetAway(from, true);
+   fade_.Begin(from->GetWindow()->GetNativeWindow(),
+               to->GetWindow()->GetNativeWindow(),
+               base::BindOnce(&SpacesController::HideIfStillOpen,
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -7,6 +7,7 @@
+ 
+ #include <map>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+@@ -107,6 +108,9 @@ class SpacesController {
+                   bool show,
+                   BrowserWindowInterface* hide_after);
+   void HideIfStillOpen(BrowserWindowInterface* browser);
++  // Notes that `browser` leaves (or comes back on) the screen in a space
++  // switch, and lets its playing video pop out (or go back into the page).
++  void SetAway(BrowserWindowInterface* browser, bool away);
+   // `to` is about to show in the place of `from`, which then hides.
+   void FadeOver(BrowserWindowInterface* from, BrowserWindowInterface* to);
+   void HideRestoredWindow(BrowserWindowInterface* browser);
+@@ -117,6 +121,7 @@ class SpacesController {
+ 
+   std::map<BrowserWindowInterface*, std::string> windows_;
+   bool merge_posted_ = false;
++  std::set<raw_ptr<BrowserWindowInterface>> away_;
+   WindowCrossFade fade_;
+   base::RepeatingClosureList callbacks_;
+ };
+--- a/content/browser/media/session/media_session_impl.cc
++++ b/content/browser/media/session/media_session_impl.cc
+@@ -2403,8 +2403,13 @@ void MediaSessionImpl::MaybeEnterBrowser
+   // initiated automatic picture-in-picture.
+   CHECK_EQ(normal_players_.size(), 1u);
+ 
+-  if (base::FeatureList::IsEnabled(
+-          blink::features::kBrowserInitiatedAutomaticPictureInPicture)) {
++  // brow: always on (the user's switch is in AutoPictureInPictureTabHelper).
++  bool enter = base::FeatureList::IsEnabled(
++      blink::features::kBrowserInitiatedAutomaticPictureInPicture);
++#if BUILDFLAG(IS_MAC)
++  enter = true;
++#endif
++  if (enter) {
+     auto& first = normal_players_.begin()->first;
+     first.observer->OnEnterPictureInPicture(first.player_id,
+                                             kBrowserAutoPipMinSize);
+@@ -2418,10 +2423,14 @@ void MediaSessionImpl::MaybeEnterBrowser
+ }
+ 
+ bool MediaSessionImpl::IsBrowserInitiatedPictureInPictureEnabled() const {
++#if BUILDFLAG(IS_MAC)
++  return true;  // brow: see above.
++#else
+   return base::FeatureList::IsEnabled(
+              blink::features::kBrowserInitiatedAutomaticPictureInPicture) ||
+          base::FeatureList::IsEnabled(
+              media::kBrowserInitiatedAutomaticPictureInPictureDryRun);
++#endif
+ }
+ 
+ void MediaSessionImpl::NotifyPlayerOfAutoPictureInPictureInfo(
