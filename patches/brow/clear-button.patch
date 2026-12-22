@@ -1,0 +1,358 @@
+--- a/chrome/browser/ui/browser_tab_restorer.cc
++++ b/chrome/browser/ui/browser_tab_restorer.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/ui/browser_live_tab_context.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "components/sessions/core/tab_restore_service.h"
+ #include "components/sessions/core/tab_restore_service_observer.h"
+ 
+@@ -121,6 +122,21 @@ void RestoreTab(BrowserWindowInterface*
+     // This can destroy the browser if the last tabs there are in a group and
+     // are moved to a different browser as part of the restore. Do not attempt
+     // to access `browser` after this.
++    // brow: tabs closed together with "Clear" come back together.
++    const base::WeakPtr<BrowserWindowInterface> weak_browser =
++        browser->GetWeakPtr();
++    while (!service->entries().empty() &&
++           brow::IsFromLastClear(service->entries().front()->id)) {
++      const SessionID id = service->entries().front()->id;
++      service->RestoreMostRecentEntry(live_tab_context);
++      const bool more =
++          weak_browser && !service->entries().empty() &&
++          service->entries().front()->id != id &&
++          brow::IsFromLastClear(service->entries().front()->id);
++      if (!more) {
++        return;
++      }
++    }
+     service->RestoreMostRecentEntry(live_tab_context);
+     return;
+   }
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -8,8 +8,10 @@
+ #include <set>
+ #include <utility>
+ 
++#include "base/containers/adapters.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
++#include "base/no_destructor.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+@@ -17,13 +19,16 @@
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_utils.h"
+ #include "components/performance_manager/public/performance_manager.h"
+ #include "components/sessions/content/session_tab_helper.h"
++#include "components/sessions/core/tab_restore_service.h"
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_group.h"
+ #include "content/public/browser/web_contents.h"
+@@ -490,6 +495,81 @@ std::vector<tabs::TabHandle> HandleUserC
+   return tab_handles;
+ }
+ 
++namespace {
++
++// Recently closed entries made by the last clear.
++std::set<SessionID>& LastClear() {
++  static base::NoDestructor<std::set<SessionID>> entries;
++  return *entries;
++}
++
++}  // namespace
++
++std::vector<tabs::TabInterface*> GetClearableTabs(const TabStripModel& model) {
++  std::vector<tabs::TabInterface*> clearable;
++  tabs::TabInterface* const active = model.GetActiveTab();
++  if (!active) {
++    return clearable;
++  }
++  const std::string active_film = GetFilmId(active->GetContents());
++  for (int index = model.IndexOfFirstNonPinnedTab(); index < model.count();
++       ++index) {
++    tabs::TabInterface* const tab = model.GetTabAtIndex(index);
++    if (tab == active || IsSavedTab(tab) || IsStuckTab(tab) ||
++        tab->GetGroup() ||
++        (tab->IsSplit() && tab->GetSplit() == active->GetSplit()) ||
++        (!active_film.empty() &&
++         GetFilmId(tab->GetContents()) == active_film)) {
++      continue;
++    }
++    clearable.push_back(tab);
++  }
++  return clearable;
++}
++
++void ClearSessionTabs(BrowserWindowInterface* browser) {
++  TabStripModel* const model = browser ? browser->GetTabStripModel() : nullptr;
++  if (!model) {
++    return;
++  }
++  std::vector<tabs::TabHandle> handles;
++  for (tabs::TabInterface* tab : GetClearableTabs(*model)) {
++    handles.push_back(tab->GetHandle());
++  }
++
++  sessions::TabRestoreService* const restore =
++      TabRestoreServiceFactory::GetForProfile(browser->GetProfile());
++  std::set<SessionID> before;
++  if (restore) {
++    for (const auto& entry : restore->entries()) {
++      before.insert(entry->id);
++    }
++  }
++  // From the bottom up, so that restoring them (last closed first) brings
++  // them back in their order.
++  for (tabs::TabHandle handle : base::Reversed(handles)) {
++    tabs::TabInterface* const tab = handle.Get();
++    const int index = tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++    if (index != TabStripModel::kNoTab) {
++      model->CloseWebContentsAt(index,
++                                TabCloseTypes::CLOSE_USER_GESTURE |
++                                    TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
++    }
++  }
++  LastClear().clear();
++  if (restore) {
++    for (const auto& entry : restore->entries()) {
++      if (!before.contains(entry->id)) {
++        LastClear().insert(entry->id);
++      }
++    }
++  }
++}
++
++bool IsFromLastClear(SessionID restore_entry_id) {
++  return LastClear().contains(restore_entry_id);
++}
++
+ SavedTabsController::SavedTabsController(BrowserWindowInterface* browser)
+     : browser_(browser) {
+   browser_->GetTabStripModel()->AddObserver(this);
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -15,6 +15,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/sessions/core/session_id.h"
+ #include "components/tabs/public/tab_interface.h"
+ 
+ class BrowserWindowInterface;
+@@ -88,6 +89,16 @@ std::vector<tabs::TabHandle> HandleUserC
+ // loaded tab (or a new tab) is shown first.
+ void OffloadTab(tabs::TabInterface* tab);
+ 
++// "Clear" on the line: the session tabs it would close, in order. Never the
++// tab you're on (nor the split or strip it is in), nor tabs pinned in their
++// row.
++std::vector<tabs::TabInterface*> GetClearableTabs(const TabStripModel& model);
++// Closes them. They go to the archive like any closed tab.
++void ClearSessionTabs(BrowserWindowInterface* browser);
++// Whether this recently closed entry is from the last clear: those come back
++// all at once.
++bool IsFromLastClear(SessionID restore_entry_id);
++
+ // Keeps saved tabs in order in one window: takes restored flags, keeps the
+ // block together, unsaves tabs that join a split or get pinned, and saves
+ // tabs that join a group.
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
+@@ -527,6 +527,12 @@ void TabStripView::OnChildMoved(TabColle
+ }
+ 
+ void TabStripView::OnActiveTabChanged(const tabs::TabInterface* active_tab) {
++  // brow: the Clear button spares the tab you're on.
++  if (unpinned_tabs_container_view_ &&
++      orientation_ == TabStripOrientation::kVertical) {
++    unpinned_tabs_container_view_->InvalidateLayout();
++  }
++
+   if (!collection_node_ || !active_tab || is_first_window_presentation_) {
+     return;
+   }
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -19,6 +19,8 @@
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/gfx/vector_icon_types.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "cc/paint/paint_flags.h"
+@@ -56,6 +58,10 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/label_button.h"
++#include "ui/views/controls/label.h"
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/layout/layout_types.h"
+ #include "ui/views/layout/normalized_geometry.h"
+@@ -66,6 +72,38 @@
+ #include "ui/views/view_targeter_delegate.h"
+ #include "ui/views/view_utils.h"
+ 
++// brow: "Clear" on the line between the saved and the session tabs. Small and
++// grey, brighter under the pointer.
++class BrowClearButtonView : public views::LabelButton {
++  METADATA_HEADER(BrowClearButtonView, views::LabelButton)
++
++ public:
++  explicit BrowClearButtonView(PressedCallback callback)
++      : views::LabelButton(std::move(callback), u"\u2193 Clear") {
++    label()->SetFontList(views::Label::GetDefaultFontList().Derive(
++        -2, gfx::Font::NORMAL, gfx::Font::Weight::MEDIUM));
++    label()->SetAutoColorReadabilityEnabled(false);
++    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 4)));
++    SetMinSize(gfx::Size());
++    SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    SetTooltipText(u"Close the tabs below the line");
++    GetViewAccessibility().SetName(u"Clear session tabs");
++  }
++
++  // views::LabelButton:
++  void OnThemeChanged() override {
++    views::LabelButton::OnThemeChanged();
++    const SkColor fg =
++        GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive);
++    SetTextColor(STATE_NORMAL, SkColorSetA(fg, 0x90));
++    SetTextColor(STATE_HOVERED, fg);
++    SetTextColor(STATE_PRESSED, fg);
++  }
++};
++
++BEGIN_METADATA(BrowClearButtonView)
++END_METADATA
++
+ // brow: cards move on the same 200 ms ease as the tabs inside them (they
+ // snapped while the tabs slid), and the drop outline fades in and out.
+ class UnpinnedTabContainerView::BrowCardMotion : public gfx::AnimationDelegate {
+@@ -415,6 +453,18 @@ views::View* UnpinnedTabContainerView::B
+               new_tab->SetLabelInsets(insets, insets);
+               new_tab->SetImageLabelSpacing(10);
+               weak->brow_new_tab_ = weak->AddChildView(std::move(new_tab));
++              auto clear = std::make_unique<BrowClearButtonView>(
++                  base::BindRepeating(
++                      [](base::WeakPtr<UnpinnedTabContainerView> weak) {
++                        if (weak && weak->collection_node_ &&
++                            weak->collection_node_->GetController()) {
++                          brow::ClearSessionTabs(
++                              weak->collection_node_->GetController()
++                                  ->GetBrowserWindowInterface());
++                        }
++                      },
++                      weak));
++              weak->brow_clear_ = weak->AddChildView(std::move(clear));
+               weak->InvalidateLayout();
+             },
+             brow_weak_factory_.GetWeakPtr()));
+@@ -422,6 +472,24 @@ views::View* UnpinnedTabContainerView::B
+   return brow_new_tab_.get();
+ }
+ 
++bool UnpinnedTabContainerView::BrowHasClearableTabs() const {
++  BrowserWindowInterface* const browser =
++      collection_node_ && collection_node_->GetController()
++          ? collection_node_->GetController()->GetBrowserWindowInterface()
++          : nullptr;
++  TabStripModel* const model = browser ? browser->GetTabStripModel() : nullptr;
++  return model && !brow::GetClearableTabs(*model).empty();
++}
++
++void UnpinnedTabContainerView::BrowSetDividerEnd(int end) {
++  if (end != brow_divider_end_) {
++    brow_divider_end_ = end;
++    if (GetWidget()) {
++      SchedulePaint();
++    }
++  }
++}
++
+ int UnpinnedTabContainerView::BrowUpdateHeader() {
+ #if BUILDFLAG(IS_MAC)
+   if (orientation_ != TabStripOrientation::kVertical || !collection_node_ ||
+@@ -655,8 +723,10 @@ void UnpinnedTabContainerView::OnPaint(g
+                                  std::max(0, width() - 2 * pad - 8), 2),
+                        colors->GetColor(ui::kColorSysPrimary));
+     } else {
++      const int line_end =
++          brow_divider_end_ > 0 ? brow_divider_end_ : width() - pad - 6;
+       canvas->FillRect(gfx::Rect(pad + 6, brow_divider_y_,
+-                                 std::max(0, width() - 2 * pad - 12), 1),
++                                 std::max(0, line_end - pad - 6), 1),
+                        SkColorSetA(fg, 0x70));
+     }
+   }
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -166,6 +166,9 @@ class UnpinnedTabContainerView
+   // brow fields come before layout_manager_: setting that up runs a layout
+   // in the constructor, which reads them.
+   raw_ptr<views::View> brow_new_tab_ = nullptr;
++  raw_ptr<views::View> brow_clear_ = nullptr;
++  // Where the line ends: short of the Clear button (0: at the edge).
++  int brow_divider_end_ = 0;
+   int brow_divider_x_ = -1;
+   std::u16string brow_title_;
+   int brow_divider_y_ = -1;
+@@ -197,6 +200,11 @@ class UnpinnedTabContainerView
+   bool IsBrowListMode() const;
+   // The New Tab row under the line (made on first use, once in a widget).
+   views::View* BrowNewTabRow();
++  // "Clear" at the right end of the line, made along with the New Tab row.
++  views::View* BrowClearButton() { return brow_clear_; }
++  // Whether there are session tabs that Clear would close.
++  bool BrowHasClearableTabs() const;
++  void BrowSetDividerEnd(int end);
+   // Returns the header height (0: no header).
+   int BrowUpdateHeader();
+   void BrowSetDividerY(int y);
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -244,6 +244,28 @@ UnpinnedTabContainerViewVerticalLayout::
+   } else if (brow_new_tab && !brow_list) {
+     layouts.child_layouts.emplace_back(brow_new_tab, false, gfx::Rect());
+   }
++  // "Clear" sits at the right end of the line, which stops short of it.
++  if (views::View* const clear = host.BrowClearButton()) {
++    constexpr int kClearHeight = 17;
++    constexpr int kSide = 4;
++    const gfx::Size size = clear->GetPreferredSize();
++    const bool show_clear = brow_list && brow_divider_y >= 0 &&
++                            size_bounds.width().is_bounded() &&
++                            !host.IsHandlingDrag() &&
++                            host.BrowHasClearableTabs();
++    const int right =
++        size_bounds.width().is_bounded()
++            ? size_bounds.width().value() - horizontal_padding - kSide
++            : 0;
++    const gfx::Rect clear_bounds(right - size.width(),
++                                 brow_divider_y - kClearHeight / 2,
++                                 size.width(), kClearHeight);
++    layouts.child_layouts.emplace_back(
++        clear, show_clear, show_clear ? clear_bounds : gfx::Rect());
++    if (!focused_group_id.has_value() && size_bounds.width().is_bounded()) {
++      host.BrowSetDividerEnd(show_clear ? clear_bounds.x() - 4 : 0);
++    }
++  }
+   if (!focused_group_id.has_value()) {
+     host.BrowSetDividerY(brow_divider_y);
+     host.BrowSetFilmBlocks(std::move(brow_film_blocks));

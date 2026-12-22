@@ -1,0 +1,510 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -137,6 +137,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   // brow: the address bar in the sidebar: brow's own look (false) or
+   // Chromium's (true).
+   registry->RegisterBooleanPref("brow.address_bar.original", false);
++  registry->RegisterBooleanPref("brow.pin_hint.closed", false);
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   registry->RegisterIntegerPref("brow.command_bar.offset_y", 0);
+ #endif
+--- a/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/base_tab_strip_region_view.cc
+@@ -501,6 +501,7 @@ TabDragTarget* BaseTabStripRegionView::G
+   }
+   gfx::Rect tab_strip_draggable_bounds = GetTabStripDraggableBounds();
+   if (!tab_strip_draggable_bounds.Contains(point_in_screen)) {
++    tab_strip_view_->BrowEndPinHintDrag();
+     return nullptr;
+   }
+ 
+@@ -511,6 +512,11 @@ TabDragTarget* BaseTabStripRegionView::G
+   // Tabs are pinned while they are dragged over the pinned tabs.
+   const views::ScrollView* const pinned_tabs_scroll_view =
+       tab_strip_view_->pinned_tabs_scroll_view();
++  // brow: without pins, the "drag tabs here" box is the place to pin tabs.
++  if (!drag_handler_->IsDraggingGroups() &&
++      tab_strip_view_->BrowUpdatePinHintDrag(point_in_screen)) {
++    return &GetPinnedTabsContainer()->GetTabDragTarget(point_in_screen);
++  }
+   if (!drag_handler_->IsDraggingGroups() &&
+       pinned_tabs_scroll_view->GetVisible() &&
+       pinned_tabs_scroll_view->GetBoundsInScreen().Contains(point_in_screen)) {
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -47,6 +47,8 @@ source_set("common") {
+ 
+ source_set("impl") {
+   sources = [
++    "brow_pin_hint_view.cc",
++    "brow_pin_hint_view.h",
+     "brow_pin_tile.h",
+     "brow_pinned_tab_container_view_vertical_layout.cc",
+     "child_view_targeter_delegate.cc",
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_pin_hint_view.cc
+@@ -0,0 +1,127 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/tabs/common/brow_pin_hint_view.h"
++
++#include <algorithm>
++#include <array>
++#include <memory>
++#include <utility>
++
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/path_effect.h"
++#include "cc/paint/paint_shader.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
++#include "components/vector_icons/vector_icons.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPoint.h"
++#include "third_party/skia/include/core/SkTileMode.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/label.h"
++
++BrowPinHintView::BrowPinHintView(base::RepeatingClosure on_close) {
++  auto label = std::make_unique<views::Label>(
++      u"Drag tabs here to keep your favourite sites close");
++  label->SetFontList(views::Label::GetDefaultFontList().Derive(
++      -1, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD));
++  label->SetMultiLine(true);
++  label->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++  label->SetAutoColorReadabilityEnabled(false);
++  label->SetBackgroundColor(SK_ColorTRANSPARENT);
++  label->SetCanProcessEventsWithinSubtree(false);
++  label_ = AddChildView(std::move(label));
++
++  auto close = std::make_unique<views::ImageButton>(std::move(on_close));
++  close->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
++  close->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
++  close->SetTooltipText(u"Hide this box");
++  close->GetViewAccessibility().SetName(u"Hide this box");
++  close_ = AddChildView(std::move(close));
++}
++
++BrowPinHintView::~BrowPinHintView() = default;
++
++void BrowPinHintView::SetHighlighted(bool highlighted) {
++  if (highlighted_ == highlighted) {
++    return;
++  }
++  highlighted_ = highlighted;
++  // The dragged tab is drawn where the text is.
++  label_->SetVisible(!highlighted);
++  close_->SetVisible(!highlighted);
++  SchedulePaint();
++}
++
++void BrowPinHintView::Layout(PassKey) {
++  constexpr int kCloseSize = 20;
++  constexpr int kSide = 26;
++  close_->SetBoundsRect(
++      gfx::Rect(width() - kCloseSize - 4, 4, kCloseSize, kCloseSize));
++  const int text_width = std::max(0, width() - 2 * kSide);
++  const int text_height = label_->GetHeightForWidth(text_width);
++  label_->SetBoundsRect(gfx::Rect(kSide, (height() - text_height) / 2,
++                                  text_width, text_height));
++}
++
++void BrowPinHintView::OnPaint(gfx::Canvas* canvas) {
++  const ui::ColorProvider* const colors = GetColorProvider();
++  if (!colors) {
++    return;
++  }
++  brow::PaintSunkFill(canvas, GetLocalBounds(), colors);
++
++  gfx::RectF edge(GetLocalBounds());
++  edge.Inset(1);
++  const float radius =
++      GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius) - 1;
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  if (highlighted_) {
++    // "Let go here": a solid outline in the accent colour.
++    flags.setStrokeWidth(2);
++    flags.setColor(colors->GetColor(ui::kColorSysPrimary));
++  } else {
++    flags.setStrokeWidth(1.5f);
++    const std::array<SkPoint, 2> points = {
++        SkPoint::Make(0, 0), SkPoint::Make(width(), height())};
++    const std::array<SkColor4f, 2> ends = {
++        SkColor4f::FromColor(SkColorSetARGB(0xD0, 0xF0, 0x7F, 0xA8)),
++        SkColor4f::FromColor(SkColorSetARGB(0xD0, 0x6F, 0x9B, 0xF5))};
++    flags.setShader(cc::PaintShader::MakeLinearGradient(
++        points.data(), ends.data(), nullptr, ends.size(), SkTileMode::kClamp));
++    const std::array<SkScalar, 2> dashes = {5, 4};
++    flags.setPathEffect(
++        cc::PathEffect::MakeDash(dashes.data(), dashes.size(), 0));
++  }
++  canvas->DrawRoundRect(edge, radius, flags);
++}
++
++void BrowPinHintView::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  UpdateColors();
++}
++
++void BrowPinHintView::UpdateColors() {
++  const SkColor fg =
++      GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive);
++  label_->SetEnabledColor(SkColorSetA(fg, 0xD0));
++  close_->SetImageModel(
++      views::Button::STATE_NORMAL,
++      ui::ImageModel::FromVectorIcon(vector_icons::kCloseChromeRefreshOldIcon,
++                                     SkColorSetA(fg, 0x90), 14));
++}
++
++BEGIN_METADATA(BrowPinHintView)
++END_METADATA
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_pin_hint_view.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PIN_HINT_VIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PIN_HINT_VIEW_H_
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/view.h"
++
++namespace views {
++class ImageButton;
++class Label;
++}  // namespace views
++
++// brow: the box under the address bar of a sidebar without pins. Tabs dropped
++// on it get pinned.
++class BrowPinHintView : public views::View {
++  METADATA_HEADER(BrowPinHintView, views::View)
++
++ public:
++  static constexpr int kHeight = 84;
++
++  explicit BrowPinHintView(base::RepeatingClosure on_close);
++  BrowPinHintView(const BrowPinHintView&) = delete;
++  BrowPinHintView& operator=(const BrowPinHintView&) = delete;
++  ~BrowPinHintView() override;
++
++  // Whether a tab is held over the box.
++  void SetHighlighted(bool highlighted);
++
++  // views::View:
++  void Layout(PassKey) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++  void OnThemeChanged() override;
++
++ private:
++  void UpdateColors();
++
++  bool highlighted_ = false;
++  raw_ptr<views::Label> label_ = nullptr;
++  raw_ptr<views::ImageButton> close_ = nullptr;
++};
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PIN_HINT_VIEW_H_
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -274,6 +274,22 @@ PinnedTabContainerView::GetLinkDropIndex
+   return GetLinkDropIndexForHorizontal(loc_in_container);
+ }
+ 
++bool PinnedTabContainerView::BrowIsEmpty() const {
++  return !collection_node_ || collection_node_->children().empty();
++}
++
++bool PinnedTabContainerView::BrowHoldsOnlyDraggedTabs() const {
++  if (BrowIsEmpty() || !IsDragging()) {
++    return false;
++  }
++  for (const views::View* child : collection_node_->GetDirectChildren()) {
++    if (!IsViewDragging(*child)) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ void PinnedTabContainerView::ResetCollectionNode() {
+   collapsed_state_changed_subscription_ = {};
+   collection_node_ = nullptr;
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
+@@ -54,6 +54,11 @@ class PinnedTabContainerView
+   std::optional<BrowserRootView::DropIndex> GetLinkDropIndex(
+       const gfx::Point& loc_in_container);
+ 
++  // brow: whether no tab is pinned, and whether the only pins are the ones
++  // being dragged right now.
++  bool BrowIsEmpty() const;
++  bool BrowHoldsOnlyDraggedTabs() const;
++
+  private:
+   friend class PinnedTabContainerViewVerticalLayout;
+   friend class PinnedTabContainerViewHorizontalLayout;
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -72,6 +72,13 @@ DEFINE_UI_CLASS_PROPERTY_TYPE(gfx::Vecto
+ 
+ namespace {
+ 
++// brow: the "drag tabs here" box goes back to rest.
++void BrowEndPinHintDrag(views::View* view) {
++  if (auto* const strip = views::AsViewClass<TabStripView>(view)) {
++    strip->BrowEndPinHintDrag();
++  }
++}
++
+ // Stores the offset of the view's initial position to the target position
+ // it should be, relative to the source dragged view's origin.
+ DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(gfx::Vector2d, kOffsetAtTabDragStart)
+@@ -974,12 +981,14 @@ void TabDragHandler::DraggedTabsDetached
+ #if BUILDFLAG(IS_MAC)
+   brow::SetFilmTabDragging(false);
+ #endif
++  BrowEndPinHintDrag(tab_strip_region_view_->GetTabStripView());
+   expand_on_hover_lock_.reset();
+   scroll_synchronizers_.clear();
+   detached_drag_range_ = gfx::Range();
+ }
+ 
+ void TabDragHandler::StoppedDragging() {
++  BrowEndPinHintDrag(tab_strip_region_view_->GetTabStripView());
+   expand_on_hover_lock_.reset();
+   scroll_synchronizers_.clear();
+ #if BUILDFLAG(IS_MAC)
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/brow_pin_hint_view.h"
++
+ #include <algorithm>
+ 
+ #include "base/callback_list.h"
+@@ -60,6 +62,12 @@
+ #include "ui/views/view_targeter_delegate.h"
+ #include "ui/views/view_utils.h"
+ 
++namespace {
++// brow: the "drag tabs here" box was closed with its x.
++// Registered in browser_ui_prefs.cc.
++constexpr char kPinHintClosedPref[] = "brow.pin_hint.closed";
++}  // namespace
++
+ // Excludes visible leading and seam overflow indicator opaque regions from
+ // scroll view hit-testing so events pass through to the overlapping view.
+ class TabStripView::ScrollViewTargeter : public views::ViewTargeterDelegate {
+@@ -247,6 +255,17 @@ TabStripView::TabStripView(TabCollection
+       views::ScrollView::ScrollWithLayers::kEnabled));
+   SetScrollViewProperties(pinned_tabs_scroll_view_);
+ 
++  if (orientation_ == TabStripOrientation::kVertical) {
++    // Under the pins: a tab held over the box is drawn on top of it. Both
++    // scroll views paint to layers, so the box needs none.
++    brow_pin_hint_ = AddChildViewAt(
++        std::make_unique<BrowPinHintView>(
++            base::BindRepeating(&TabStripView::BrowHidePinHintForGood,
++                                base::Unretained(this))),
++        0);
++    brow_pin_hint_->SetVisible(false);
++  }
++
+   unpinned_tabs_scroll_view_ = AddChildView(std::make_unique<views::ScrollView>(
+       views::ScrollView::ScrollWithLayers::kEnabled));
+   SetScrollViewProperties(unpinned_tabs_scroll_view_);
+@@ -314,6 +333,9 @@ const TabStripCollectionController* TabS
+ void TabStripView::Layout(PassKey) {
+   LayoutSuperclass<views::View>(this);
+   UpdateScrollViewLayers();
++  if (brow_pin_hint_ && collection_node_) {
++    brow_pin_hint_->SetHighlighted(brow_pin_hint_hovered_);
++  }
+ }
+ 
+ views::View::Views TabStripView::GetChildrenInZOrder() {
+@@ -711,12 +733,81 @@ void TabStripView::SetIsAnimatingSize(bo
+   }
+ }
+ 
++bool TabStripView::BrowShouldShowPinHint() const {
++  if (!brow_pin_hint_ || is_collapsed_ || !pinned_tabs_container_view_) {
++    return false;
++  }
++  if (brow_pin_hint_hovered_) {
++    return true;
++  }
++  if (!pinned_tabs_container_view_->BrowIsEmpty()) {
++    return false;
++  }
++  PrefService* const prefs = GetPrefs();
++  BrowserWindowInterface* const browser =
++      collection_node_ && collection_node_->GetController()
++          ? collection_node_->GetController()->GetBrowserWindowInterface()
++          : nullptr;
++  return prefs && browser &&
++         browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++         !browser->GetProfile()->IsOffTheRecord() &&
++         !prefs->GetBoolean(kPinHintClosedPref);
++}
++
++void TabStripView::BrowHidePinHintForGood() {
++  if (PrefService* const prefs = GetPrefs()) {
++    prefs->SetBoolean(kPinHintClosedPref, true);
++  }
++  InvalidateLayout();
++}
++
++bool TabStripView::BrowUpdatePinHintDrag(const gfx::Point& point_in_screen) {
++  bool hovered = false;
++  if (brow_pin_hint_ && !is_collapsed_ && pinned_tabs_container_view_ &&
++      (pinned_tabs_container_view_->BrowIsEmpty() ||
++       (brow_pin_hint_hovered_ &&
++        pinned_tabs_container_view_->BrowHoldsOnlyDraggedTabs()))) {
++    // A box that isn't on screen opens at the very top of the list.
++    constexpr int kOpenZone = 40;
++    const int zone = brow_pin_hint_->GetVisible()
++                         ? brow_pin_hint_->bounds().bottom()
++                         : kOpenZone;
++    const gfx::Point point =
++        views::View::ConvertPointFromScreen(this, point_in_screen);
++    hovered = point.y() < zone;
++  }
++  if (hovered != brow_pin_hint_hovered_) {
++    brow_pin_hint_hovered_ = hovered;
++    InvalidateLayout();
++    // The pins' area has to have its place before tabs are dragged into it.
++    if (views::Widget* const widget = GetWidget()) {
++      widget->LayoutRootViewIfNecessary();
++    }
++  }
++  return hovered;
++}
++
++void TabStripView::BrowEndPinHintDrag() {
++  if (brow_pin_hint_) {
++    brow_pin_hint_hovered_ = false;
++    InvalidateLayout();
++  }
++}
++
+ bool TabStripView::IsPositionInWindowCaption(const gfx::Point& point) {
+   for (views::View* child : children()) {
+     if (!child->GetVisible()) {
+       continue;
+     }
+ 
++    // brow: the box isn't a handle to move the window with.
++    if (child == brow_pin_hint_) {
++      if (child->bounds().Contains(point)) {
++        return false;
++      }
++      continue;
++    }
++
+     gfx::Point point_in_child = point;
+     ConvertPointToTarget(this, child, &point_in_child);
+     if (!child->HitTestPoint(point_in_child)) {
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_view.h
+@@ -19,6 +19,7 @@ class HorizontalTabStripOverflowIndicato
+ class PrefService;
+ class TabCollectionNode;
+ class TabStripCollectionController;
++class BrowPinHintView;
+ class PinnedTabContainerView;
+ class UnpinnedTabContainerView;
+ class TabScrollButtonContainer;
+@@ -79,6 +80,12 @@ class TabStripView final : public views:
+ 
+   bool IsPositionInWindowCaption(const gfx::Point& point);
+ 
++  // brow: the "drag tabs here" box of a sidebar without pins. Called while
++  // tabs are dragged over the strip; returns whether letting go here pins
++  // them into the box.
++  bool BrowUpdatePinHintDrag(const gfx::Point& point_in_screen);
++  void BrowEndPinHintDrag();
++
+   // views::View:
+   void Layout(PassKey) override;
+   views::View::Views GetChildrenInZOrder() override;
+@@ -181,6 +188,13 @@ class TabStripView final : public views:
+ 
+   PrefService* GetPrefs() const;
+ 
++  // brow: whether the box is on screen (it is a drop target even when it was
++  // hidden for good, but then only shows while tabs are dragged to the top).
++  bool BrowShouldShowPinHint() const;
++  void BrowHidePinHintForGood();
++  raw_ptr<BrowPinHintView> brow_pin_hint_ = nullptr;
++  bool brow_pin_hint_hovered_ = false;
++
+   friend class TabStripViewLayout;
+ 
+   PrefChangeRegistrar pref_change_registrar_;
+--- a/chrome/browser/ui/views/tabs/common/tab_strip_view_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_strip_view_layout.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/ui/views/tabs/horizontal/horizontal_tab_closing_helper.h"
+ #include "chrome/browser/ui/views/tabs/horizontal/tab_scroll_button_container.h"
+ #include "ui/views/controls/scroll_view.h"
++#include "chrome/browser/ui/views/tabs/common/brow_pin_hint_view.h"
+ #include "ui/views/controls/separator.h"
+ #include "ui/views/view_utils.h"
+ 
+@@ -315,11 +316,34 @@ views::ProposedLayout TabStripViewLayout
+       pinned_horizontal_padding, y,
+       pinned_tab_container_size_bounds.width().value(),
+       pinned_container_height);
++  // brow: without pins, the "drag tabs here" box takes their place. A tab
++  // held over it is laid out inside the box until it's let go.
++  if (tab_strip_view->brow_pin_hint_) {
++    const bool show_hint = tab_strip_view->BrowShouldShowPinHint();
++    const gfx::Rect hint_bounds(
++        pinned_horizontal_padding, 0,
++        pinned_tab_container_size_bounds.width().value(),
++        show_hint ? BrowPinHintView::kHeight : 0);
++    layouts.child_layouts.emplace_back(tab_strip_view->brow_pin_hint_.get(),
++                                       show_hint, hint_bounds);
++    if (show_hint) {
++      pinned_container_bounds = hint_bounds;
++      if (tab_strip_view->brow_pin_hint_hovered_) {
++        pinned_container_bounds.Inset(6);
++      } else {
++        pinned_container_bounds.set_height(0);
++      }
++      const int taken = hint_bounds.height() + region_vertical_padding;
++      remaining_height =
++          std::max(0, remaining_height - taken + pinned_container_height);
++      y = taken;
++    }
++  }
+   layouts.child_layouts.emplace_back(pinned_tabs_scroll_view,
+                                      pinned_tabs_scroll_view->GetVisible(),
+                                      pinned_container_bounds);
+ 
+-  if (pinned_container_bounds.height()) {
++  if (y == 0 && pinned_container_bounds.height()) {
+     y += pinned_container_bounds.height() + pinned_bottom_padding;
+   }
+ 

@@ -1,0 +1,371 @@
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -47,10 +47,11 @@ source_set("common") {
+ 
+ source_set("impl") {
+   sources = [
++    "brow_pin_tile.h",
++    "brow_pinned_tab_container_view_vertical_layout.cc",
+     "child_view_targeter_delegate.cc",
+     "child_view_targeter_delegate.h",
+     "dragged_tabs_container.cc",
+-    "helium_pinned_tab_container_view_vertical_layout.cc",
+     "horizontal_tab_style_views.cc",
+     "horizontal_tab_style_views.h",
+     "pinned_tab_container_view.cc",
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_pin_tile.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PIN_TILE_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PIN_TILE_H_
++
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/layout_constants.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/rect.h"
++
++// brow: pinned tabs are a grid of big square tiles under the address bar.
++namespace brow {
++
++inline constexpr int kPinTileHeight = 48;
++inline constexpr int kPinTileGap = 6;
++inline constexpr int kPinTilesPerRow = 4;
++
++// The soft fill of a tile (and of the "drag tabs here" box): sunk into the
++// sidebar with the same tone as the address field.
++inline void PaintSunkFill(gfx::Canvas* canvas,
++                          const gfx::Rect& bounds,
++                          const ui::ColorProvider* colors) {
++  if (!colors) {
++    return;
++  }
++  const bool dark =
++      !color_utils::IsDark(colors->GetColor(kColorToolbarButtonIcon));
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(SkColorSetA(SK_ColorBLACK, dark ? 0x2E : 0x12));
++  canvas->DrawRoundRect(
++      bounds, GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius),
++      flags);
++}
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PIN_TILE_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_pinned_tab_container_view_vertical_layout.cc
+@@ -0,0 +1,192 @@
++// Copyright 2026 The Helium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// brow: Helium's layout of the pins, changed into a grid of square tiles, four
++// to a row, that start at the left.
++
++#include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.h"
++
++#include <algorithm>
++#include <optional>
++
++#include "base/numerics/safe_conversions.h"
++#include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
++#include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
++#include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
++#include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/views/layout/proposed_layout.h"
++#include "ui/views/view.h"
++#include "ui/views/view_utils.h"
++
++PinnedTabContainerViewVerticalLayout::PinnedTabContainerViewVerticalLayout() =
++    default;
++PinnedTabContainerViewVerticalLayout::~PinnedTabContainerViewVerticalLayout() =
++    default;
++
++gfx::Size PinnedTabContainerViewVerticalLayout::GetMinimumSize(
++    const views::View* host) const {
++  if (!PinnedTabContainerView().collection_node_ ||
++      PinnedTabContainerView().collection_node_->GetDirectChildren().empty()) {
++    return gfx::Size();
++  }
++
++  // The minimum size should be enough to show a row and a half, if needed.
++  auto collapse_state = PinnedTabContainerView().GetTabStripCollapseState();
++  const int num_children =
++      PinnedTabContainerView().collection_node_->GetDirectChildren().size();
++  const float min_rows = std::min(
++      (collapse_state != tabs::VerticalTabStripCollapseState::kExpanded ? 1.5f
++                                                                        : 1.0f),
++      static_cast<float>(num_children));
++  const int min_height =
++      base::ClampCeil(
++          (collapse_state != tabs::VerticalTabStripCollapseState::kExpanded
++               ? GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight)
++               : brow::kPinTileHeight) *
++          min_rows) +
++      (min_rows > 1 ? PinnedTabContainerView::kTabPadding : 0) +
++      PinnedTabContainerView().GetInsets().height();
++  return gfx::Size(GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth),
++                   min_height);
++}
++
++views::ProposedLayout
++PinnedTabContainerViewVerticalLayout::CalculateProposedLayout(
++    const views::SizeBounds& size_bounds) const {
++  views::ProposedLayout layouts;
++  const auto children =
++      PinnedTabContainerView().collection_node_
++          ? PinnedTabContainerView().collection_node_->GetDirectChildren()
++          : TabCollectionNode::ChildViews();
++
++  // Pins are laid out within the container's outline, if any.
++  const gfx::Insets insets = PinnedTabContainerView().GetInsets();
++
++  int total_width = 0;
++  int total_height = 0;
++
++  int y = insets.top();
++
++  if (children.empty()) {
++    layouts.host_size = gfx::Size();
++    return layouts;
++  }
++
++  // Pins share a uniform slot width, and pinned splits take two slots.
++  const auto get_slots = [](const views::View* child) {
++    return views::IsViewClass<SplitTabView>(child) ? 2 : 1;
++  };
++  int total_slots = 0;
++  for (const views::View* child : children) {
++    total_slots += get_slots(child);
++  }
++
++  // Pins are wider while uncollapsed, so that fewer of them share a row.
++  const auto collapse_state =
++      PinnedTabContainerView().GetTabStripCollapseState();
++  const int slot_width =
++      collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed
++          ? GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth)
++          : PinnedTabContainerView::kUncollapsedTabMinWidth;
++  int slots_per_row = total_slots;
++  std::optional<int> row_width;
++
++  // If the width is bounded, calculate how many slots fit on a row, and spread
++  // the pins evenly over the rows they need, so that the last row isn't left
++  // with fewer of them.
++  if (size_bounds.width().is_bounded() && size_bounds.width().value() > 0) {
++    row_width = size_bounds.width().value() - insets.width();
++
++    // When we are in collapsed state, only one child should be shown per row.
++    // During collapse animation and other cases, fit as many as possible.
++    if (collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed) {
++      slots_per_row = 1;
++    } else {
++      // Four to a row; fewer when the sidebar is too narrow for that, more
++      // when it is very wide.
++      constexpr int kWideTile = 90;
++      const int gap = PinnedTabContainerView::kTabPadding;
++      const int fits = std::max(1, (*row_width + gap) / (slot_width + gap));
++      const int wide = (*row_width + gap) / (kWideTile + gap);
++      slots_per_row = std::min(fits, std::max(brow::kPinTilesPerRow, wide));
++    }
++  }
++
++  // Returns the left edge of the slot at `index` of a row. The rounding of the
++  // slot widths is spread over the row, so that the last pin of a full row
++  // ends right at its edge.
++  const auto get_slot_x = [&](int index) {
++    return insets.left() +
++           (row_width
++                ? index * (*row_width + PinnedTabContainerView::kTabPadding) /
++                      slots_per_row
++                : index * (slot_width + PinnedTabContainerView::kTabPadding));
++  };
++
++  int row_slots = 0;
++  for (auto* child : children) {
++    const int slots = get_slots(child);
++
++    auto drag_data =
++        PinnedTabContainerView().GetVisualDataForDraggedView(*child);
++    const bool should_show_child = !(drag_data && drag_data->should_hide);
++    if (!should_show_child) {
++      layouts.child_layouts.emplace_back(child, false, gfx::Rect());
++      continue;
++    }
++
++    // Start a new row if the child doesn't fit on this one.
++    const bool takes_space = !drag_data || !drag_data->should_float;
++    if (takes_space && row_slots > 0 && row_slots + slots > slots_per_row) {
++      y = total_height + PinnedTabContainerView::kTabPadding;
++      row_slots = 0;
++    }
++
++    // A split wider than the row takes all of it.
++    const int first_slot = takes_space ? row_slots : 0;
++    const int end_slot = std::min(first_slot + slots, slots_per_row);
++    const int child_width = get_slot_x(end_slot) -
++                            PinnedTabContainerView::kTabPadding -
++                            get_slot_x(first_slot);
++    gfx::Rect bounds =
++        gfx::Rect(child->GetPreferredSize(views::SizeBounds(child_width, {})));
++    bounds.set_width(child_width);
++
++    bounds.set_y(drag_data ? drag_data->offset.y() : y);
++    // Pins that can only be dragged vertically, i.e. while the tab strip is
++    // collapsed, stay within the outline instead of moving to the edge of the
++    // container. The drag offset is already where the pin is drawn, so it
++    // isn't padded from the pin before it, which would make a dropped pin jump
++    // aside before it animates into its slot.
++    if (drag_data && PinnedTabContainerView().drag_axes() !=
++                         PinnedTabContainerView::DragAxes::kVerticalOnly) {
++      bounds.set_x(drag_data->offset.x());
++    } else {
++      bounds.set_x(get_slot_x(first_slot));
++    }
++
++    if (takes_space) {
++      total_width = std::max(total_width, get_slot_x(first_slot) + child_width);
++      total_height = std::max(total_height, (y + bounds.height()));
++      row_slots += slots;
++    }
++
++    layouts.child_layouts.emplace_back(child, true, bounds);
++  }
++
++  // Make sure we snap to bounded width if defined. This is necessary as the
++  // `child_width` calculation above rounds width down and this can result in
++  // off-by-one width calculations when the number of children on a row changes.
++  // Changes in host width can be interpreted as a resize and animations may
++  // otherwise snap to target.
++  layouts.host_size =
++      gfx::Size(size_bounds.width().value_or(total_width + insets.right()),
++                total_height + insets.bottom());
++  return layouts;
++}
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -30,10 +30,6 @@
+ 
+ namespace {
+ 
+-// The outline around the pins of the vertical tab strip.
+-constexpr int kBorderThickness = 1;
+-constexpr int kBorderPadding = 2;
+-
+ std::unique_ptr<PinnedTabContainerView::LayoutManager>
+ CreatePinnedTabContainerViewLayout(TabStripOrientation orientation) {
+   if (orientation == TabStripOrientation::kVertical) {
+@@ -81,16 +77,7 @@ PinnedTabContainerView::PinnedTabContain
+                      base::Unretained(this)));
+ 
+   if (orientation_ == TabStripOrientation::kVertical) {
+-    // The pins are outlined like the contents of the window. The outline
+-    // follows the corners of the pins inside it.
+-    const int corner_radius =
+-        GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius) +
+-        kBorderPadding + kBorderThickness;
+-    SetBorder(views::CreatePaddedBorder(
+-        views::CreateRoundedRectBorder(kBorderThickness, corner_radius,
+-                                       kColorToolbarContentAreaSeparator),
+-        gfx::Insets(kBorderPadding)));
+-
++    // brow: no outline around the pins, each one is a tile of its own.
+     auto* state_controller =
+         collection_node_->GetController()->GetStateController();
+     CHECK(state_controller);
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
+@@ -58,7 +58,7 @@ class PinnedTabContainerView
+   friend class PinnedTabContainerViewVerticalLayout;
+   friend class PinnedTabContainerViewHorizontalLayout;
+ 
+-  static constexpr int kTabPadding = 2;
++  static constexpr int kTabPadding = 6;
+ 
+   // The minimum width of a pin in the uncollapsed vertical tab strip.
+   static constexpr int kUncollapsedTabMinWidth = 42;
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
++
+ #include <algorithm>
+ #include <vector>
+ 
+@@ -118,6 +120,10 @@ void SplitTabView::OnPaint(gfx::Canvas*
+                               : TabCollectionNode::ChildViews();
+     auto* tab = children.empty() ? nullptr
+                                  : views::AsViewClass<TabView>(children[0]);
++    if (tab && tab->GetSelectionState() !=
++                   TabStyle::TabSelectionState::kActive) {
++      brow::PaintSunkFill(canvas, GetContentsBounds(), GetColorProvider());
++    }
+     const auto background_color =
+         tab ? tab->GetBackgroundColor() : std::nullopt;
+     if (background_color.has_value()) {
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
++
+ #include "base/no_destructor.h"
+ 
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+@@ -937,6 +939,12 @@ void TabView::OnPaint(gfx::Canvas* canva
+     return;
+   }
+ 
++  // brow: pinned tabs are soft tiles; the selected one looks like a selected
++  // row.
++  if (orientation_ == TabStripOrientation::kVertical && pinned_ &&
++      !collapsed_ && !IsActive()) {
++    brow::PaintSunkFill(canvas, GetLocalBounds(), GetColorProvider());
++  }
+   tab_styling()->PaintTab(canvas);
+   container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
++
+ #include "build/build_config.h"
+ 
+ #include "base/command_line.h"
+@@ -64,9 +66,12 @@ views::ProposedLayout TabViewVerticalLay
+     const views::SizeBounds& size_bounds) const {
+   const int width =
+       size_bounds.width().value_or(tabs::kVerticalTabStripUncollapsedMaxWidth);
+-  const int height = GetLayoutConstant(
+-      TabView().pinned_ ? LayoutConstant::kVerticalTabPinnedHeight
+-                        : LayoutConstant::kVerticalTabHeight);
++  const int height =
++      TabView().pinned_ && !TabView().collapsed_
++          ? brow::kPinTileHeight
++          : GetLayoutConstant(TabView().pinned_
++                                  ? LayoutConstant::kVerticalTabPinnedHeight
++                                  : LayoutConstant::kVerticalTabHeight);
+   views::ProposedLayout layouts;
+   layouts.host_size = gfx::Size(width, height);
+ 
