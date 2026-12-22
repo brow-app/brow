@@ -27,6 +27,8 @@ never phones home.
 
 ## Features
 
+The moving pictures are drawings of how each part works, not recordings.
+
 ### The sidebar
 - **Liquid Glass**: the sidebar is real macOS glass. Pinned open it shows
   your desktop through it; tucked away it floats over the page when you
@@ -36,18 +38,41 @@ never phones home.
   and dark to stay readable.
 - **Address bar in the sidebar**, with back / forward / reload and the window
   buttons in one tidy row at the top.
+- **Bangs**: type `!w cats` to search Wikipedia straight away, in the address
+  bar or the search pop-up. Add your own in Settings.
 - **Tabs on top** if you prefer the classic look (Settings › Appearance).
 
 ### Tabs
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/saved-dark.webp">
+    <img src="resources/brow-assets/clips/saved-light.webp" width="560" alt="A tab is dragged above the line in the sidebar and stays there">
+  </picture>
+</p>
+
 - **Saved tabs** sit above the line and stay with you; **session tabs** below
   the line are for now. Drag a tab across the line to move it.
 - Closing a saved tab only puts it to sleep (−); close it again to remove it.
 - **Pin a tab to the top** of its section with the pin that appears on hover;
   unpin it and it goes back where it was.
+- **Pinned tiles** at the top of the sidebar, a set for each Space.
+- **Folders**, and folders inside folders, for saved tabs.
+- **Back to where it was**: when a saved tab wandered off to another page, click
+  its icon to return to the page you saved.
+- **Clear** on the line closes everything below it; ⇧⌘T brings it all back.
 - **Auto-archive**: tabs you haven't looked at in 12 hours (you can change
   this) are closed and kept in the archive.
 
 ### Spaces
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/spaces-dark.webp">
+    <img src="resources/brow-assets/clips/spaces-light.webp" width="560" alt="The sidebar slides from one Space to the next, and the window takes its colours">
+  </picture>
+</p>
+
 - Each Space has its own tabs, emoji and profile. Switch with the emoji row at
   the bottom of the sidebar or a two-finger swipe.
 
@@ -57,25 +82,55 @@ never phones home.
 - Drag it anywhere; brow remembers where you put it.
 
 ### Split view
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/split-dark.webp">
+    <img src="resources/brow-assets/clips/split-light.webp" width="560" alt="A second and a third page slide in next to the first one">
+  </picture>
+</p>
+
 - **Drop a tab onto another tab** to view them side by side.
 - **Scrolling Split View**: add a third tab (or more) and the pages sit in a
   strip you glide through with two fingers. Drag the edges to resize, and put
   panes you're not using to sleep to save battery. Each pane has its own
   back / forward / reload. (Vertical tabs only.)
 
-### Downloads and archive
-- One corner button at the bottom of the sidebar. Hover it and your recent
-  downloads unfold right in the sidebar: drag a file straight into any app.
+### The Library
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/library-dark.webp">
+    <img src="resources/brow-assets/clips/library-light.webp" width="560" alt="The Library slides in with downloads, pictures and all Spaces">
+  </picture>
+</p>
+
+- Click the box at the bottom of the sidebar and the Library slides in:
+  your **media**, **downloads**, all your **Spaces** side by side, and
+  **archived tabs** with your history (also ⌘Y). Everything can be searched.
+- Hover the box and your recent downloads rise out of it: drag a file straight
+  into any app.
 - It shows a little preview of your latest download and a progress ring while
   a file comes in.
-- Click it for the archive: closed tabs and your history in one searchable
-  panel (also ⌘Y).
+
+### Passwords
+- brow offers to save your passwords, fills them in and suggests strong ones.
+  They stay on your Mac, locked with a key in your keychain, and aren't synced.
+- **Bring yours along** from another browser or Apple's Passwords app with the
+  file they export.
+
+### Settling in
+- A short welcome sets up the look, search and privacy, and brings bookmarks,
+  history and extensions from your other browsers. From Arc it can also bring
+  your spaces, folders and pinned tabs.
+- brow's own Settings window (⌘,) has everything that is special to brow.
 
 ### Feels like a Mac
 - Real macOS menus, glass pop-ups, SF Symbols icons, Apple text sizes and
   gentle animations. Reduce Motion and Reduce Transparency are respected.
 - Now Playing cards in the sidebar for music and video, with play / pause,
-  skip, mute and Picture in Picture.
+  skip, mute and Picture in Picture. A playing video pops out by itself when
+  you leave its tab.
 
 ## Download
 

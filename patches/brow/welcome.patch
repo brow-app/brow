@@ -1,0 +1,3953 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -49,6 +49,8 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterDictionaryPref("brow.folders");
+   // brow: settings that are the same in every profile (settings_sync.h).
+   registry->RegisterDictionaryPref("brow.settings.shared");
++  // brow: what was answered in the welcome setup (welcome_window.h).
++  registry->RegisterDictionaryPref("brow.welcome.answers");
+   registry->RegisterBooleanPref(prefs::kAllowFileSelectionDialogs, true);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/ui/startup/startup_browser_creator_impl.cc
++++ b/chrome/browser/ui/startup/startup_browser_creator_impl.cc
+@@ -653,22 +653,6 @@ StartupBrowserCreatorImpl::DetermineStar
+   LaunchResult launch_result =
+       tabs.empty() ? LaunchResult::kNormally : LaunchResult::kWithGivenUrls;
+ 
+-  bool no_first_run =
+-      base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kNoFirstRun);
+-  if (!is_incognito_or_guest && !no_first_run) {
+-    // brow: open the setup page once. Extension downloads need the consent it
+-    // asks for. If it's left unfinished, session restore brings that tab back,
+-    // so opening it on every launch would pile up copies.
+-    PrefService* prefs = profile_->GetPrefs();
+-    if (!prefs->GetBoolean(prefs::kHeliumDidOnboarding) &&
+-        !prefs->GetBoolean(prefs::kHeliumServicesConsented) &&
+-        !prefs->GetBoolean("brow.setup.shown")) {
+-      prefs->SetBoolean("brow.setup.shown", true);
+-      UrlsToTabs({GURL(chrome::kHeliumSetupURL)}, &tabs);
+-      return {tabs, LaunchResult::kWithGivenUrls};
+-    }
+-  }
+-
+   if (whats_new_enabled && (launch_result == LaunchResult::kWithGivenUrls ||
+                             is_incognito_or_guest || is_post_crash_launch)) {
+     whats_new::LogStartupType(whats_new::StartupType::kIneligible);
+--- a/chrome/browser/ui/tabs/brow_folders.cc
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -771,6 +771,15 @@ void OnActiveTabChanged(BrowserWindowInt
+   }
+ }
+ 
++void SetFoldersOfNewSpace(const std::string& space,
++                          std::vector<Folder> folders) {
++  if (FolderList* const list = GetList(space)) {
++    *list = std::move(folders);
++    Save(space);
++    Callbacks().Notify();
++  }
++}
++
+ void ForgetFolders(const std::string& space) {
+   AllFolders().erase(space);
+   if (LocalState()) {
+--- a/chrome/browser/ui/tabs/brow_folders.h
++++ b/chrome/browser/ui/tabs/brow_folders.h
+@@ -126,6 +126,9 @@ std::pair<int, int> GetFolderRange(const
+ bool TurnGroupsIntoFolders(TabStripModel* model);
+ // The tab you're on shows even in a closed folder: another one is it now.
+ void OnActiveTabChanged(BrowserWindowInterface* browser);
++// The folders of a space that is about to get its first window (from another
++// browser). Their tabs come with folder marks.
++void SetFoldersOfNewSpace(const std::string& space, std::vector<Folder> folders);
+ // The space is gone.
+ void ForgetFolders(const std::string& space);
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/arc_import.cc
+@@ -0,0 +1,229 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// How Arc's file is laid out was learned from Volet's src/lib/import/arc.ts
++// (github.com/pierregoutheraud/volet, GPL-3.0-or-later) and from Helium's
++// chrome/utility/importer/arc_sidebar_importer.cc (GPL-3.0).
++
++#include "chrome/browser/ui/views/brow/arc_import.h"
++
++#include <map>
++#include <set>
++#include <utility>
++
++#include "base/base_paths.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/memory/raw_ref.h"
++#include "base/path_service.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++
++namespace brow {
++
++namespace {
++
++// Much more than any sidebar; keeps a broken file from filling memory.
++constexpr size_t kMaxFileSize = 64 * 1024 * 1024;
++constexpr size_t kMaxTabs = 1000;
++constexpr int kMaxDepth = 30;
++
++using Items = std::map<std::string, const base::DictValue*>;
++
++// Fills one space from the items inside a container.
++struct Walker {
++  const raw_ref<const Items> items;
++  const raw_ref<ImportedSpace> space;
++  std::set<std::string> seen;
++
++  const base::DictValue* Find(const std::string& id) const {
++    const auto it = items->find(id);
++    return it == items->end() ? nullptr : it->second;
++  }
++
++  void WalkChildren(const base::DictValue& item,
++                    const std::string& folder,
++                    int depth) {
++    const base::ListValue* const children = item.FindList("childrenIds");
++    if (!children || depth > kMaxDepth) {
++      return;
++    }
++    for (const base::Value& child : *children) {
++      if (child.is_string()) {
++        Walk(child.GetString(), folder, depth);
++      }
++    }
++  }
++
++  void Walk(const std::string& id, const std::string& folder, int depth) {
++    const base::DictValue* const item = Find(id);
++    if (!item || !seen.insert(id).second || space->tabs.size() >= kMaxTabs) {
++      return;
++    }
++    const std::string* const title = item->FindString("title");
++    const base::DictValue* const data = item->FindDict("data");
++    if (const base::DictValue* const tab =
++            data ? data->FindDict("tab") : nullptr) {
++      const std::string* const address = tab->FindString("savedURL");
++      GURL url(address ? *address : std::string());
++      // Arc's own pages (arc://) don't exist here.
++      if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++        return;
++      }
++      // `title` is a name you gave it, `savedTitle` the page's own.
++      const std::string* name = title && !title->empty()
++                                    ? title
++                                    : tab->FindString("savedTitle");
++      space->tabs.push_back(
++          {std::move(url), name ? base::UTF8ToUTF16(*name) : std::u16string(),
++           folder});
++      return;
++    }
++    if (data && data->FindDict("list")) {
++      Folder made;
++      made.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++      made.name = title && !title->empty() ? base::UTF8ToUTF16(*title)
++                                           : std::u16string(u"Folder");
++      made.parent = folder;
++      made.open = false;
++      made.spot = static_cast<int>(space->tabs.size());
++      const std::string made_id = made.id;
++      space->folders.push_back(std::move(made));
++      WalkChildren(*item, made_id, depth + 1);
++      return;
++    }
++    // Anything else that holds tabs (a split): just what's in it.
++    WalkChildren(*item, folder, depth + 1);
++  }
++};
++
++std::string FindIcon(const base::DictValue& space) {
++  const base::DictValue* const icon =
++      space.FindDictByDottedPath("customInfo.iconType");
++  const std::string* const emoji =
++      icon ? icon->FindString("emoji_v2") : nullptr;
++  // An emoji, not a name of one of Arc's drawings.
++  return emoji && !emoji->empty() && emoji->size() <= 32 &&
++                 !base::IsStringASCII(*emoji)
++             ? *emoji
++             : std::string();
++}
++
++// The id that comes after `label` in ["pinned", id, "unpinned", id].
++const std::string* FindAfter(const base::ListValue* list,
++                             const std::string& label) {
++  for (size_t i = 0; list && i + 1 < list->size(); ++i) {
++    const std::string* const text = (*list)[i].GetIfString();
++    if (text && *text == label) {
++      return (*list)[i + 1].GetIfString();
++    }
++  }
++  return nullptr;
++}
++
++}  // namespace
++
++ImportedSpace::ImportedSpace() = default;
++ImportedSpace::ImportedSpace(const ImportedSpace&) = default;
++ImportedSpace::ImportedSpace(ImportedSpace&&) = default;
++ImportedSpace& ImportedSpace::operator=(const ImportedSpace&) = default;
++ImportedSpace& ImportedSpace::operator=(ImportedSpace&&) = default;
++ImportedSpace::~ImportedSpace() = default;
++
++std::vector<ImportedSpace> ParseArcSidebar(const base::DictValue& root) {
++  std::vector<ImportedSpace> spaces;
++  const base::ListValue* const containers =
++      root.FindListByDottedPath("sidebar.containers");
++  if (!containers) {
++    return spaces;
++  }
++  const base::ListValue* space_list = nullptr;
++  const base::ListValue* item_list = nullptr;
++  const base::ListValue* top_list = nullptr;
++  for (const base::Value& value : *containers) {
++    const base::DictValue* const container = value.GetIfDict();
++    if (container && container->FindList("spaces") &&
++        container->FindList("items")) {
++      space_list = container->FindList("spaces");
++      item_list = container->FindList("items");
++      top_list = container->FindList("topAppsContainerIDs");
++      break;
++    }
++  }
++  if (!space_list) {
++    return spaces;
++  }
++  // Both lists go: id, object, id, object...
++  Items items;
++  for (size_t i = 0; i + 1 < item_list->size(); ++i) {
++    const std::string* const id = (*item_list)[i].GetIfString();
++    const base::DictValue* const item = (*item_list)[i + 1].GetIfDict();
++    if (id && item) {
++      items[*id] = item;
++    }
++  }
++
++  std::vector<GURL> pins;
++  if (top_list) {
++    for (const base::Value& value : *top_list) {
++      const std::string* const id = value.GetIfString();
++      if (!id || !items.contains(*id)) {
++        continue;
++      }
++      // The first profile's.
++      ImportedSpace top;
++      Walker walker{ToRawRef(items), ToRawRef(top), {}};
++      walker.WalkChildren(*items[*id], std::string(), 0);
++      for (ImportedTab& tab : top.tabs) {
++        pins.push_back(std::move(tab.url));
++      }
++      break;
++    }
++  }
++
++  for (const base::Value& value : *space_list) {
++    const base::DictValue* const stored = value.GetIfDict();
++    if (!stored) {
++      continue;
++    }
++    ImportedSpace space;
++    const std::string* const title = stored->FindString("title");
++    space.name = title ? std::string(base::TrimWhitespaceASCII(
++                             *title, base::TRIM_ALL))
++                       : std::string();
++    if (space.name.empty()) {
++      space.name = "From Arc";
++    }
++    space.icon = FindIcon(*stored);
++    const std::string* const pinned =
++        FindAfter(stored->FindList("containerIDs"), "pinned");
++    if (pinned && items.contains(*pinned)) {
++      Walker walker{ToRawRef(items), ToRawRef(space), {}};
++      walker.WalkChildren(*items[*pinned], std::string(), 0);
++    }
++    space.pins = pins;
++    if (!space.tabs.empty() || !space.folders.empty() || !pins.empty()) {
++      spaces.push_back(std::move(space));
++    }
++  }
++  return spaces;
++}
++
++std::vector<ImportedSpace> ReadArcSidebar() {
++  base::FilePath home;
++  std::string text;
++  if (!base::PathService::Get(base::DIR_HOME, &home) ||
++      !base::ReadFileToStringWithMaxSize(
++          home.Append("Library/Application Support/Arc/StorableSidebar.json"),
++          &text, kMaxFileSize)) {
++    return {};
++  }
++  const std::optional<base::DictValue> root =
++      base::JSONReader::ReadDict(text, base::JSON_PARSE_CHROMIUM_EXTENSIONS);
++  return root ? ParseArcSidebar(*root) : std::vector<ImportedSpace>();
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/arc_import.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_ARC_IMPORT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_ARC_IMPORT_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/values.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "url/gurl.h"
++
++// brow: reads Arc's sidebar (a file on this Mac): its spaces with their
++// pinned tabs and folders, and the favourites. Those become brow's spaces,
++// saved tabs, folders and pins.
++namespace brow {
++
++struct ImportedTab {
++  GURL url;
++  std::u16string title;
++  // The id of the folder it is in, or "".
++  std::string folder;
++};
++
++struct ImportedSpace {
++  ImportedSpace();
++  ImportedSpace(const ImportedSpace&);
++  ImportedSpace(ImportedSpace&&);
++  ImportedSpace& operator=(const ImportedSpace&);
++  ImportedSpace& operator=(ImportedSpace&&);
++  ~ImportedSpace();
++
++  std::string name;
++  // An emoji, or "" for one of brow's.
++  std::string icon;
++  std::vector<Folder> folders;
++  // From top to bottom.
++  std::vector<ImportedTab> tabs;
++  // Arc shows the same favourites in every space of a profile.
++  std::vector<GURL> pins;
++};
++
++// Nothing in it that brow can use: an empty list.
++std::vector<ImportedSpace> ParseArcSidebar(const base::DictValue& root);
++
++// Reads the file, so not on the UI thread.
++std::vector<ImportedSpace> ReadArcSidebar();
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_ARC_IMPORT_H_
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/views/brow/welcome_window.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/helium_services/pref_names.h"
+@@ -94,6 +95,10 @@ SettingsSync::~SettingsSync() = default;
+ void SettingsSync::OnWindowCreated(BrowserWindowInterface* browser) {
+   Profile* const profile = browser ? browser->GetProfile() : nullptr;
+   PrefService* const local_state = g_browser_process->local_state();
++  if (profile && profile->IsRegularProfile() &&
++      browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++    WelcomeIfNew(profile);
++  }
+   if (!profile || !profile->IsRegularProfile() || !local_state ||
+       profiles_.contains(profile)) {
+     return;
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -48,6 +48,7 @@
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
++#include "chrome/browser/ui/views/brow/welcome_window.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/helium_services/pref_names.h"
+@@ -308,6 +309,17 @@ class SettingsWindow : public ProfileObs
+            }];
+   }
+ 
++  void AddWelcomeLink(BrowSettingsForm* form, NSString* title) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form addLink:title
++           symbol:@"sparkles"
++           action:^{
++             if (weak && weak->chosen_) {
++               ShowWelcomeWindow(weak->chosen_);
++             }
++           }];
++  }
++
+   void OpenPage(const std::string& page) {
+     Profile* const profile = chosen_;
+     if (!profile) {
+@@ -465,7 +477,7 @@ class SettingsWindow : public ProfileObs
+     [form label:@"Set up"];
+     AddLink(form, @"Import from Another Browser", @"square.and.arrow.down",
+             chrome::kImportDataSubPage);
+-    AddLink(form, @"Welcome Setup", @"sparkles", chrome::kHeliumSetupURL);
++    AddWelcomeLink(form, @"Welcome Setup");
+   }
+ 
+   void CheckDefaultBrowser() {
+@@ -1039,8 +1051,7 @@ class SettingsWindow : public ProfileObs
+       AddLink(form, @"Choose Which Ones", @"checklist",
+               chrome::kHeliumServicesSubPage);
+     } else {
+-      AddLink(form, @"Finish Setup to Install Extensions", @"sparkles",
+-              chrome::kHeliumSetupURL);
++      AddWelcomeLink(form, @"Finish Setup to Install Extensions");
+     }
+     [form beginSection];
+     [form label:@"Your data"];
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -696,6 +696,49 @@ void SpacesController::MoveSpace(const s
+   SaveSpaces(spaces);
+ }
+ 
++void SpacesController::AddImportedSpace(BrowserWindowInterface* from,
++                                        const ImportedSpace& imported) {
++  if (!IsSpaceWindow(from)) {
++    return;
++  }
++  const std::string id = NewSpace(ProfileDirOf(from));
++  RenameSpace(id, imported.name);
++  SetSpaceIcon(id, imported.icon);
++  SetFoldersOfNewSpace(id, imported.folders);
++  if (PrefService* const local_state = LocalState();
++      local_state && !imported.pins.empty()) {
++    // The pin service pins these when the space's window opens.
++    base::ListValue urls;
++    for (const GURL& url : imported.pins) {
++      urls.Append(url.spec());
++    }
++    ScopedDictPrefUpdate(local_state, kIncomingPinsPref)
++        ->Set(id, std::move(urls));
++  }
++  std::vector<MovedTab> tabs;
++  for (const ImportedTab& tab : imported.tabs) {
++    sessions::SerializedNavigationEntry page;
++    page.set_index(0);
++    page.set_virtual_url(tab.url);
++    page.set_original_request_url(tab.url);
++    page.set_title(tab.title);
++    page.set_timestamp(base::Time::Now());
++    MovedTab moved;
++    moved.pages.push_back(std::move(page));
++    moved.last_active = base::Time::Now();
++    moved.marks[kSavedTabKey] = "1";
++    moved.marks[kSavedUrlKey] = tab.url.spec();
++    moved.marks[kSavedTitleKey] = base::UTF16ToUTF8(tab.title);
++    if (!tab.folder.empty()) {
++      moved.marks[kFolderKey] = tab.folder;
++    }
++    moved.active = tabs.empty();
++    tabs.push_back(std::move(moved));
++  }
++  OpenWindow(id, from->GetWindow()->GetBounds(), std::move(tabs),
++             /*show=*/false, nullptr);
++}
++
+ void SpacesController::RenameSpace(const std::string& id,
+                                    const std::string& name) {
+   std::vector<Space> spaces = GetSpaces();
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -12,6 +12,7 @@
+ #include <vector>
+ 
+ #include "base/callback_list.h"
++#include "chrome/browser/ui/views/brow/arc_import.h"
+ #include "chrome/browser/ui/views/brow/window_cross_fade_mac.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+@@ -87,6 +88,10 @@ class SpacesController {
+   // The same with the profile in that folder.
+   void AddSpaceWithProfile(BrowserWindowInterface* from,
+                            const base::FilePath& profile_dir);
++  // A space from another browser, with its saved tabs, folders and pins. It
++  // uses `from`'s profile and waits in the background.
++  void AddImportedSpace(BrowserWindowInterface* from,
++                        const ImportedSpace& imported);
+   // Puts the space at `index` in the order of the spaces.
+   void MoveSpace(const std::string& id, size_t index);
+   void RenameSpace(const std::string& id, const std::string& name);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/welcome_kit.h
+@@ -0,0 +1,108 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_WELCOME_KIT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_WELCOME_KIT_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: how the welcome looks and moves, plain AppKit only. What is asked and
++// what happens with the answers is in welcome_window.mm.
++
++// What the little brow window beside the questions is doing.
++typedef NS_ENUM(NSInteger, BrowWelcomeScene) {
++  BrowWelcomeSceneLook,
++  BrowWelcomeSceneThings,
++  BrowWelcomeSceneSearch,
++  BrowWelcomeSceneServices,
++  BrowWelcomeSceneSaved,
++  BrowWelcomeSceneSpaces,
++  BrowWelcomeSceneSplit,
++  BrowWelcomeSceneLibrary,
++  BrowWelcomeSceneDone,
++};
++
++typedef NS_ENUM(NSInteger, BrowWelcomeProgress) {
++  BrowWelcomeProgressWaiting,
++  BrowWelcomeProgressBusy,
++  BrowWelcomeProgressDone,
++  BrowWelcomeProgressFailed,
++};
++
++// Moving soft colours with a little brow window in front of them.
++@interface BrowWelcomeStage : NSView
++@property(nonatomic) BrowWelcomeScene scene;
++@property(nonatomic) BOOL tabsOnTop;
++@property(nonatomic) BOOL dark;
++// Takes the website's colour.
++@property(nonatomic) BOOL tinted;
++@property(nonatomic) BOOL suggestions;
++@property(nonatomic) BOOL services;
++// Things are coming along from another browser.
++@property(nonatomic) BOOL arriving;
++@end
++
++@interface BrowWelcomeCard : NSObject
+++ (instancetype)cardWithTitle:(NSString*)title
++                       detail:(NSString*)detail
++                       symbol:(NSString*)symbol;  // SF Symbol.
++@end
++
++// Fills the left side, from top to bottom.
++@interface BrowWelcomePage : NSObject
++- (void)title:(NSString*)title text:(NSString*)text;
++- (void)heading:(NSString*)text;
++// One of these; `selected` can be -1. `across`: side by side.
++- (void)addCards:(NSArray<BrowWelcomeCard*>*)cards
++          across:(BOOL)across
++        selected:(NSInteger)selected
++          action:(void (^)(NSInteger index))action;
++// Short names in two columns, one of them chosen.
++- (void)addNames:(NSArray<NSString*>*)names
++        selected:(NSInteger)selected
++          action:(void (^)(NSInteger index))action;
++- (void)addSwitch:(NSString*)title
++           detail:(NSString*)detail
++             icon:(NSImage*)icon
++               on:(BOOL)on
++          enabled:(BOOL)enabled
++           action:(void (^)(BOOL on))action;
++// What the next switches are in: scrolls when it gets too long.
++- (void)beginBox;
++- (void)endBox;
++- (void)addButton:(NSString*)title
++           symbol:(NSString*)symbol
++           action:(void (^)(void))action;
++- (void)addLink:(NSString*)title action:(void (^)(void))action;
++- (void)addNote:(NSString*)text;
++// Any of these can be on.
++- (void)addToggles:(NSArray<NSString*>*)names
++                on:(NSIndexSet*)on
++            action:(void (^)(NSInteger index, BOOL on))action;
++// Something that takes a while, and how far it is.
++- (void)addProgress:(NSString*)text state:(BrowWelcomeProgress)state;
++@property(nonatomic, copy) NSString* continueTitle;
++@property(nonatomic) BOOL canContinue;
++@end
++
++@interface BrowWelcomeShell : NSObject <NSWindowDelegate>
++@property(nonatomic, readonly) NSWindow* window;
++@property(nonatomic, readonly) BrowWelcomeStage* stage;
++@property(nonatomic, readonly) NSInteger page;
++@property(nonatomic, copy) void (^fillPage)(NSInteger page,
++                                            BrowWelcomePage* form);
++// Continue on this page. The shell shows the next one by itself.
++@property(nonatomic, copy) void (^leavePage)(NSInteger page);
++// Continue on the last page.
++@property(nonatomic, copy) void (^finished)(void);
++@property(nonatomic, copy) void (^closed)(void);
++- (instancetype)initWithPages:(NSInteger)count;
++// Puts the window up with the opening.
++- (void)open;
++- (void)showPage:(NSInteger)page;
++// Fills the page anew soon (safe to call from a control on it).
++- (void)reloadSoon;
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_WELCOME_KIT_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -0,0 +1,2226 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/welcome_kit.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++
++namespace {
++
++constexpr CGFloat kWindowWidth = 960;
++constexpr CGFloat kWindowHeight = 620;
++constexpr CGFloat kPanelWidth = 430;
++constexpr CGFloat kMargin = 40;
++constexpr CGFloat kContentWidth = kPanelWidth - 2 * kMargin;
++
++// The little brow window.
++constexpr CGFloat kMiniWidth = 430;
++constexpr CGFloat kMiniHeight = 300;
++constexpr CGFloat kMiniSide = 116;
++constexpr CGFloat kMiniTop = 54;
++constexpr CGFloat kMiniLibrary = 236;
++constexpr CGFloat kMiniRail = 52;
++constexpr CGFloat kRow = 20;
++
++bool ReduceMotion() {
++  return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++}
++
++NSColor* Dynamic(NSColor* light, NSColor* dark) {
++  return [NSColor
++      colorWithName:nil
++    dynamicProvider:^NSColor*(NSAppearance* appearance) {
++      NSAppearanceName name = [appearance bestMatchFromAppearancesWithNames:@[
++        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++      ]];
++      return [name isEqualToString:NSAppearanceNameDarkAqua] ? dark : light;
++    }];
++}
++
++bool IsDark(NSView* view) {
++  return [[view.effectiveAppearance bestMatchFromAppearancesWithNames:@[
++    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++  ]] isEqualToString:NSAppearanceNameDarkAqua];
++}
++
++NSColor* PanelColour() {
++  return Dynamic([NSColor colorWithWhite:0.985 alpha:1],
++                 [NSColor colorWithWhite:0.125 alpha:1]);
++}
++
++NSColor* CardColour() {
++  return Dynamic([NSColor colorWithWhite:0 alpha:0.045],
++                 [NSColor colorWithWhite:1 alpha:0.07]);
++}
++
++NSColor* Rgb(int hex, CGFloat alpha = 1) {
++  return [NSColor colorWithSRGBRed:((hex >> 16) & 255) / 255.0
++                             green:((hex >> 8) & 255) / 255.0
++                              blue:(hex & 255) / 255.0
++                             alpha:alpha];
++}
++
++NSImage* Symbol(NSString* name, CGFloat size, NSFontWeight weight) {
++  NSImage* image = [NSImage imageWithSystemSymbolName:name
++                             accessibilityDescription:nil];
++  return [image
++      imageWithSymbolConfiguration:[NSImageSymbolConfiguration
++                                       configurationWithPointSize:size
++                                                           weight:weight]];
++}
++
++NSTextField* Label(NSString* text, NSFont* font, NSColor* colour) {
++  NSTextField* label = [NSTextField wrappingLabelWithString:text];
++  label.selectable = NO;
++  label.font = font;
++  label.textColor = colour;
++  label.translatesAutoresizingMaskIntoConstraints = NO;
++  return label;
++}
++
++CASpringAnimation* Spring(NSString* key, id from, id to, double damping = 1) {
++  CASpringAnimation* spring = [CASpringAnimation animationWithKeyPath:key];
++  // Settles in about half a second.
++  const double speed = 2 * M_PI / 0.5;
++  spring.mass = 1;
++  spring.stiffness = speed * speed;
++  spring.damping = 2 * damping * speed;
++  spring.fromValue = from;
++  spring.toValue = to;
++  spring.duration = spring.settlingDuration;
++  return spring;
++}
++
++// brow's logo, a raised eyebrow, or at rest: flatter and lower. Both have the
++// same points, so one turns into the other. y goes up.
++CGPathRef MakeBrow(CGFloat size, bool raised) {
++  // As in product_logo.svg.
++  const CGFloat k = size / 472;
++  auto at = [k](CGFloat x, CGFloat y) {
++    return CGPointMake((x - 524) * k, (574 - y) * k);
++  };
++  const CGFloat f = raised ? 1 : 0.38;
++  auto y = [f](CGFloat v) { return 640 + (v - 640) * f; };
++  CGMutablePathRef path = CGPathCreateMutable();
++  const CGPoint a = at(288, y(686));
++  const CGPoint b1 = at(340, y(560));
++  const CGPoint b2 = at(470, y(470));
++  const CGPoint b = at(586, y(462));
++  const CGPoint c1 = at(650, y(458));
++  const CGPoint c2 = at(715, y(485));
++  const CGPoint c = at(760, y(530));
++  CGPathMoveToPoint(path, nullptr, a.x, a.y);
++  CGPathAddCurveToPoint(path, nullptr, b1.x, b1.y, b2.x, b2.y, b.x, b.y);
++  CGPathAddCurveToPoint(path, nullptr, c1.x, c1.y, c2.x, c2.y, c.x, c.y);
++  return path;
++}
++
++CAShapeLayer* BrowLayer(CGFloat size) {
++  CAShapeLayer* layer = [CAShapeLayer layer];
++  CGPathRef path = MakeBrow(size, true);
++  layer.path = path;
++  CGPathRelease(path);
++  layer.fillColor = nil;
++  layer.lineWidth = size * 72 / 472;
++  layer.lineCap = kCALineCapRound;
++  layer.lineJoin = kCALineJoinRound;
++  return layer;
++}
++
++CALayer* Box(CGFloat radius) {
++  CALayer* layer = [CALayer layer];
++  layer.cornerRadius = radius;
++  layer.cornerCurve = kCACornerCurveContinuous;
++  return layer;
++}
++
++CATextLayer* Text(NSString* text, CGFloat size, NSFontWeight weight) {
++  CATextLayer* layer = [CATextLayer layer];
++  layer.string = text;
++  layer.font = (__bridge CFTypeRef)[NSFont systemFontOfSize:size weight:weight];
++  layer.fontSize = size;
++  layer.contentsScale = 2;
++  layer.truncationMode = kCATruncationEnd;
++  return layer;
++}
++
++// An SF symbol in a square of `box`; its colour is the layer's background.
++CALayer* Glyph(NSString* name, CGFloat points, CGFloat box) {
++  NSImage* const symbol = Symbol(name, points, NSFontWeightMedium);
++  const NSSize size = symbol.size;
++  NSImage* const picture =
++      [NSImage imageWithSize:NSMakeSize(box, box)
++                     flipped:NO
++              drawingHandler:^BOOL(NSRect rect) {
++                [symbol drawInRect:NSMakeRect((box - size.width) / 2,
++                                              (box - size.height) / 2,
++                                              size.width, size.height)];
++                return YES;
++              }];
++  CALayer* layer = [CALayer layer];
++  layer.bounds = CGRectMake(0, 0, box, box);
++  CALayer* mask = [CALayer layer];
++  mask.frame = layer.bounds;
++  mask.contentsScale = 3;
++  mask.contents = [picture layerContentsForContentsScale:3];
++  layer.mask = mask;
++  return layer;
++}
++
++enum class Art { kPhoto, kVideo, kPaper };
++
++// A little picture, as if of a file.
++CALayer* Artwork(Art art, int first, int second, CGSize size, CGFloat radius) {
++  CALayer* picture = Box(radius);
++  picture.masksToBounds = YES;
++  picture.bounds = CGRectMake(0, 0, size.width, size.height);
++  const CGFloat w = size.width;
++  const CGFloat h = size.height;
++  if (art == Art::kPaper) {
++    picture.backgroundColor = NSColor.whiteColor.CGColor;
++    picture.borderColor = Rgb(0x000000, 0.12).CGColor;
++    picture.borderWidth = 0.5;
++    CALayer* title = Box(h * 0.03);
++    title.backgroundColor = Rgb(first).CGColor;
++    title.frame = CGRectMake(w * 0.16, h * 0.16, w * 0.42, h * 0.1);
++    [picture addSublayer:title];
++    for (int i = 0; i < 4; ++i) {
++      CALayer* line = Box(h * 0.02);
++      line.backgroundColor = Rgb(0xb9bcc6).CGColor;
++      line.frame = CGRectMake(w * 0.16, h * (0.36 + 0.13 * i),
++                              w * (i == 3 ? 0.4 : 0.68), h * 0.05);
++      [picture addSublayer:line];
++    }
++    return picture;
++  }
++  CAGradientLayer* sky = [CAGradientLayer layer];
++  sky.frame = picture.bounds;
++  sky.colors =
++      @[ (__bridge id)Rgb(first).CGColor, (__bridge id)Rgb(second).CGColor ];
++  [picture addSublayer:sky];
++  const CGFloat sun = h * 0.26;
++  CALayer* light = [CALayer layer];
++  light.cornerRadius = sun / 2;
++  light.backgroundColor = Rgb(0xffffff, 0.85).CGColor;
++  light.frame = CGRectMake(w * 0.64, h * 0.18, sun, sun);
++  light.hidden = art == Art::kVideo;
++  [picture addSublayer:light];
++  auto hill = [&](CGFloat from, CGFloat top, CGFloat to, CGFloat alpha) {
++    CGMutablePathRef path = CGPathCreateMutable();
++    CGPathMoveToPoint(path, nullptr, w * from, h);
++    CGPathAddQuadCurveToPoint(path, nullptr, w * (from + to) / 2,
++                              h * (2 * top - 1), w * to, h);
++    CGPathCloseSubpath(path);
++    CAShapeLayer* shape = [CAShapeLayer layer];
++    shape.path = path;
++    shape.fillColor = Rgb(0x1d2440, alpha).CGColor;
++    CGPathRelease(path);
++    [picture addSublayer:shape];
++  };
++  hill(0.25, 0.62, 1.35, 0.28);
++  hill(-0.35, 0.52, 0.8, 0.42);
++  if (art == Art::kVideo) {
++    const CGFloat disc = std::min(w, h) * 0.46;
++    CALayer* button = [CALayer layer];
++    button.cornerRadius = disc / 2;
++    button.backgroundColor = Rgb(0x000000, 0.45).CGColor;
++    button.frame = CGRectMake((w - disc) / 2, (h - disc) / 2, disc, disc);
++    CGMutablePathRef path = CGPathCreateMutable();
++    CGPathMoveToPoint(path, nullptr, disc * 0.39, disc * 0.29);
++    CGPathAddLineToPoint(path, nullptr, disc * 0.73, disc * 0.5);
++    CGPathAddLineToPoint(path, nullptr, disc * 0.39, disc * 0.71);
++    CGPathCloseSubpath(path);
++    CAShapeLayer* play = [CAShapeLayer layer];
++    play.path = path;
++    play.fillColor = NSColor.whiteColor.CGColor;
++    CGPathRelease(path);
++    [button addSublayer:play];
++    [picture addSublayer:button];
++  }
++  return picture;
++}
++
++CGFloat WidthOf(NSString* text, CGFloat size, NSFontWeight weight) {
++  return std::ceil([text sizeWithAttributes:@{
++                     NSFontAttributeName : [NSFont systemFontOfSize:size
++                                                             weight:weight]
++                   }]
++                       .width);
++}
++
++}  // namespace
++
++// ---- Small parts.
++
++@interface BrowWelcomeFill : NSView
++@property(nonatomic) NSColor* colour;
++@end
++
++@implementation BrowWelcomeFill
++@synthesize colour = _colour;
++
++- (void)drawRect:(NSRect)rect {
++  [self.colour setFill];
++  NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
++}
++@end
++
++// A view that counts from the top.
++@interface BrowWelcomeColumn : NSStackView
++@end
++@implementation BrowWelcomeColumn
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++@interface BrowWelcomeButton : NSButton
++@property(nonatomic, copy) void (^run)(void);
++@end
++
++@implementation BrowWelcomeButton
++@synthesize run = _run;
++
+++ (instancetype)buttonWithTitle:(NSString*)title run:(void (^)(void))run {
++  BrowWelcomeButton* button = [[self alloc] initWithFrame:NSZeroRect];
++  button.title = title;
++  button.bezelStyle = NSBezelStylePush;
++  button.target = button;
++  button.action = @selector(go:);
++  button.run = run;
++  button.translatesAutoresizingMaskIntoConstraints = NO;
++  return button;
++}
++- (void)go:(id)sender {
++  // The block can take this button away.
++  void (^run)(void) = self.run;
++  if (run) {
++    run();
++  }
++}
++@end
++
++@interface BrowWelcomeSwitch : NSSwitch
++@property(nonatomic, copy) void (^run)(BOOL on);
++@end
++@implementation BrowWelcomeSwitch
++@synthesize run = _run;
++
++- (void)go:(id)sender {
++  void (^run)(BOOL) = self.run;
++  if (run) {
++    run(self.state == NSControlStateValueOn);
++  }
++}
++@end
++
++// Something to pick: a card or a short name. Click it, or Tab to it and press
++// Space.
++@interface BrowWelcomeChoice : NSView
++@property(nonatomic) BOOL chosen;
++// One of several that can be on together.
++@property(nonatomic) BOOL many;
++@property(nonatomic) CGFloat radius;
++@property(nonatomic, copy) void (^run)(void);
++@end
++
++@implementation BrowWelcomeChoice {
++  BOOL _hovered;
++  BOOL _pressed;
++}
++@synthesize chosen = _chosen;
++@synthesize many = _many;
++@synthesize radius = _radius;
++@synthesize run = _run;
++
++- (void)setChosen:(BOOL)chosen {
++  _chosen = chosen;
++  self.needsDisplay = YES;
++}
++- (void)drawRect:(NSRect)rect {
++  const NSRect box = NSInsetRect(self.bounds, 1, 1);
++  NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:box
++                                                       xRadius:self.radius
++                                                       yRadius:self.radius];
++  [CardColour() setFill];
++  [path fill];
++  if (self.chosen) {
++    [[NSColor.controlAccentColor colorWithAlphaComponent:0.12] setFill];
++    [path fill];
++    [NSColor.controlAccentColor setStroke];
++    path.lineWidth = 2;
++    [path stroke];
++  } else if (_hovered) {
++    [CardColour() setFill];
++    [path fill];
++  }
++}
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in self.trackingAreas) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:self.bounds
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveInKeyWindow
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hovered = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hovered = NO;
++  self.needsDisplay = YES;
++}
++- (NSView*)hitTest:(NSPoint)point {
++  return [super hitTest:point] ? self : nil;
++}
++- (void)mouseDown:(NSEvent*)event {
++  _pressed = YES;
++}
++- (void)mouseUp:(NSEvent*)event {
++  const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
++  if (_pressed && NSPointInRect(at, self.bounds)) {
++    [self pick];
++  }
++  _pressed = NO;
++}
++- (void)chooseOnlyThis {
++  for (NSView* view in self.superview.subviews) {
++    if ([view isKindOfClass:[BrowWelcomeChoice class]]) {
++      static_cast<BrowWelcomeChoice*>(view).chosen = view == self;
++    }
++  }
++}
++// The window can be dragged by its background, not by this.
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++- (void)pick {
++  void (^run)(void) = self.run;
++  if (run) {
++    run();
++  }
++}
++- (BOOL)acceptsFirstResponder {
++  return YES;
++}
++- (BOOL)canBecomeKeyView {
++  return YES;
++}
++- (void)keyDown:(NSEvent*)event {
++  if ([event.charactersIgnoringModifiers isEqualToString:@" "]) {
++    [self pick];
++  } else {
++    [super keyDown:event];
++  }
++}
++- (NSRect)focusRingMaskBounds {
++  return self.bounds;
++}
++- (void)drawFocusRingMask {
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:self.radius
++                                   yRadius:self.radius] fill];
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return self.many ? NSAccessibilityCheckBoxRole
++                   : NSAccessibilityRadioButtonRole;
++}
++- (id)accessibilityValue {
++  return @(self.chosen);
++}
++- (BOOL)accessibilityPerformPress {
++  [self pick];
++  return YES;
++}
++@end
++
++@interface BrowWelcomeCard ()
++@property(nonatomic, copy) NSString* title;
++@property(nonatomic, copy) NSString* detail;
++@property(nonatomic, copy) NSString* symbol;
++@end
++
++@implementation BrowWelcomeCard
++@synthesize title = _title;
++@synthesize detail = _detail;
++@synthesize symbol = _symbol;
++
+++ (instancetype)cardWithTitle:(NSString*)title
++                       detail:(NSString*)detail
++                       symbol:(NSString*)symbol {
++  BrowWelcomeCard* card = [[self alloc] init];
++  card.title = title;
++  card.detail = detail;
++  card.symbol = symbol;
++  return card;
++}
++@end
++
++// ---- The stage.
++
++@interface BrowWelcomeStage ()
++- (void)raiseMini;
++- (void)hideMini;
++- (void)stop;
++- (void)schedule;
++@end
++
++@implementation BrowWelcomeStage {
++  CALayer* _root;  // y goes down in here.
++  NSMutableArray<CAGradientLayer*>* _colours;
++  CALayer* _mini;
++  CALayer* _clip;
++  CAGradientLayer* _tint;
++  NSMutableArray<CALayer*>* _lights;
++  // Tabs in the sidebar.
++  CALayer* _side;
++  CALayer* _address;
++  CALayer* _list;
++  CALayer* _otherList;
++  NSMutableArray<CALayer*>* _pins;
++  NSMutableArray<CALayer*>* _saved;
++  NSMutableArray<CALayer*>* _session;
++  NSMutableArray<CALayer*>* _otherRows;
++  CALayer* _line;
++  CALayer* _chosen;
++  CATextLayer* _newTab;
++  CATextLayer* _emoji;
++  CALayer* _dot;
++  // Tabs on top.
++  CALayer* _top;
++  NSMutableArray<CALayer*>* _topTabs;
++  CALayer* _topAddress;
++  // Pages, as many as can be side by side.
++  CALayer* _area;
++  NSMutableArray<CALayer*>* _pages;
++  // The Library: its rail, and the pages it goes through.
++  CALayer* _box;
++  CALayer* _boxPressed;
++  CALayer* _library;
++  CALayer* _rail;
++  CALayer* _railChosen;
++  NSMutableArray<CALayer*>* _railIcons;
++  NSMutableArray<CATextLayer*>* _railNames;
++  CALayer* _find;
++  NSArray<CALayer*>* _sections;
++  NSMutableArray<CALayer*>* _columns;
++  NSInteger _section;
++  // The search pop-up.
++  CALayer* _bar;
++  CATextLayer* _typed;
++  CATextLayer* _guess;
++  NSMutableArray<CATextLayer*>* _found;
++  CALayer* _foundBox;
++  // What the services bring.
++  NSMutableArray<CALayer*>* _chips;
++  CAShapeLayer* _brow;
++  NSTimer* _timer;
++  NSInteger _phase;
++  NSInteger _letters;
++  NSSize _driftSize;
++}
++@synthesize scene = _scene;
++@synthesize tabsOnTop = _tabsOnTop;
++@synthesize dark = _dark;
++@synthesize tinted = _tinted;
++@synthesize suggestions = _suggestions;
++@synthesize services = _services;
++@synthesize arriving = _arriving;
++
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  if ((self = [super initWithFrame:frame])) {
++    _tinted = YES;
++    self.wantsLayer = YES;
++    self.layer.masksToBounds = YES;
++    _root = [CALayer layer];
++    _root.geometryFlipped = YES;
++    [self.layer addSublayer:_root];
++    [self makeColours];
++    [self makeMini];
++    self.accessibilityElement = NO;
++  }
++  return self;
++}
++
++- (void)makeColours {
++  _colours = [NSMutableArray array];
++  for (int i = 0; i < 5; ++i) {
++    CAGradientLayer* colour = [CAGradientLayer layer];
++    colour.type = kCAGradientLayerRadial;
++    colour.startPoint = CGPointMake(0.5, 0.5);
++    colour.endPoint = CGPointMake(1, 1);
++    [_root addSublayer:colour];
++    [_colours addObject:colour];
++  }
++}
++
++- (CALayer*)rowWithColour:(int)hex title:(CGFloat)width {
++  CALayer* row = Box(5);
++  CALayer* icon = Box(3);
++  icon.backgroundColor = Rgb(hex).CGColor;
++  icon.frame = CGRectMake(7, 5, 10, 10);
++  CALayer* title = Box(2.5);
++  title.name = @"text";
++  title.frame = CGRectMake(23, 7.5, width, 5);
++  [row addSublayer:icon];
++  [row addSublayer:title];
++  return row;
++}
++
++- (CALayer*)pageWithColours:(int)first and:(int)second {
++  CALayer* page = [CALayer layer];
++  page.masksToBounds = YES;
++  CAGradientLayer* hero = [CAGradientLayer layer];
++  hero.colors =
++      @[ (__bridge id)Rgb(first).CGColor, (__bridge id)Rgb(second).CGColor ];
++  hero.startPoint = CGPointMake(0, 0);
++  hero.endPoint = CGPointMake(1, 1);
++  [page addSublayer:hero];
++  for (int i = 0; i < 6; ++i) {
++    CALayer* bar = Box(i == 0 ? 5 : 3);
++    bar.name = i == 0 ? @"headline" : @"text";
++    [page addSublayer:bar];
++  }
++  return page;
++}
++
++- (void)makeMini {
++  _mini = Box(13);
++  _mini.shadowColor = NSColor.blackColor.CGColor;
++  _mini.shadowOpacity = 0.28;
++  _mini.shadowRadius = 30;
++  _mini.shadowOffset = CGSizeMake(0, 16);
++  _mini.bounds = CGRectMake(0, 0, kMiniWidth, kMiniHeight);
++  CGPathRef shadow = CGPathCreateWithRoundedRect(_mini.bounds, 13, 13, nullptr);
++  _mini.shadowPath = shadow;
++  CGPathRelease(shadow);
++  [_root addSublayer:_mini];
++
++  _clip = Box(13);
++  _clip.masksToBounds = YES;
++  _clip.frame = _mini.bounds;
++  _clip.borderWidth = 0.5;
++  [_mini addSublayer:_clip];
++  _tint = [CAGradientLayer layer];
++  _tint.frame = _clip.bounds;
++  _tint.startPoint = CGPointMake(0, 0);
++  _tint.endPoint = CGPointMake(0.4, 1);
++  [_clip addSublayer:_tint];
++
++  _side = [CALayer layer];
++  _side.masksToBounds = YES;
++  [_clip addSublayer:_side];
++  _address = Box(5);
++  CALayer* link = Box(2.5);
++  link.name = @"text";
++  link.frame = CGRectMake(23, 7.5, 44, 5);
++  CALayer* globe = Box(5);
++  globe.name = @"text";
++  globe.frame = CGRectMake(7, 5, 10, 10);
++  [_address addSublayer:globe];
++  [_address addSublayer:link];
++  [_side addSublayer:_address];
++  _list = [CALayer layer];
++  _otherList = [CALayer layer];
++  [_side addSublayer:_list];
++  [_side addSublayer:_otherList];
++
++  _chosen = Box(5);
++  [_list addSublayer:_chosen];
++  _pins = [NSMutableArray array];
++  for (int hex : {0xff5e57, 0x34a4ff, 0x35c96b}) {
++    CALayer* pin = Box(6);
++    CALayer* icon = Box(3.5);
++    icon.backgroundColor = Rgb(hex).CGColor;
++    [pin addSublayer:icon];
++    [_list addSublayer:pin];
++    [_pins addObject:pin];
++  }
++  _saved = [NSMutableArray array];
++  [_saved addObject:[self rowWithColour:0x8b5cf6 title:52]];
++  [_saved addObject:[self rowWithColour:0xf59e0b title:38]];
++  [_saved addObject:[self rowWithColour:0xec4899 title:58]];
++  _session = [NSMutableArray array];
++  [_session addObject:[self rowWithColour:0x0ea5e9 title:46]];
++  [_session addObject:[self rowWithColour:0x10b981 title:56]];
++  for (CALayer* row in [_saved arrayByAddingObjectsFromArray:_session]) {
++    [_list addSublayer:row];
++  }
++  _line = [CALayer layer];
++  [_list addSublayer:_line];
++  _newTab = Text(@"+  New Tab", 8.5, NSFontWeightMedium);
++  [_list addSublayer:_newTab];
++  _otherRows = [NSMutableArray array];
++  for (int hex : {0x64748b, 0x22c55e, 0xef4444, 0x3b82f6}) {
++    CALayer* row = [self rowWithColour:hex title:36 + (hex % 5) * 6];
++    [_otherList addSublayer:row];
++    [_otherRows addObject:row];
++  }
++  _emoji = Text(@"🏠", 10, NSFontWeightRegular);
++  _emoji.alignmentMode = kCAAlignmentCenter;
++  [_side addSublayer:_emoji];
++  _dot = Box(2);
++  [_side addSublayer:_dot];
++  _boxPressed = Box(6);
++  [_side addSublayer:_boxPressed];
++  _box = Glyph(@"archivebox", 10.5, 18);
++  [_side addSublayer:_box];
++
++  _top = [CALayer layer];
++  [_clip addSublayer:_top];
++  _topTabs = [NSMutableArray array];
++  constexpr auto widths = std::to_array<int>({40, 52, 34});
++  constexpr auto hexes = std::to_array<int>({0x8b5cf6, 0xf59e0b, 0x0ea5e9});
++  for (int i = 0; i < 3; ++i) {
++    CALayer* tab = [self rowWithColour:hexes[i] title:widths[i]];
++    [_top addSublayer:tab];
++    [_topTabs addObject:tab];
++  }
++  _topAddress = Box(5);
++  [_top addSublayer:_topAddress];
++
++  _area = [CALayer layer];
++  _area.masksToBounds = YES;
++  [_clip addSublayer:_area];
++  _pages = [NSMutableArray array];
++  [_pages addObject:[self pageWithColours:0x8ea7ff and:0xc3a2f5]];
++  [_pages addObject:[self pageWithColours:0xffb38a and:0xff8fb1]];
++  [_pages addObject:[self pageWithColours:0x7fdcc0 and:0x7cc4ff]];
++  for (CALayer* page in _pages) {
++    [_area addSublayer:page];
++  }
++
++  [self makeLibrary];
++
++  _lights = [NSMutableArray array];
++  for (int hex : {0xff5f57, 0xfebc2e, 0x28c840}) {
++    CALayer* light = Box(3.5);
++    light.backgroundColor = Rgb(hex).CGColor;
++    light.frame = CGRectMake(12 + 12 * _lights.count, 11, 7, 7);
++    [_clip addSublayer:light];
++    [_lights addObject:light];
++  }
++
++  _bar = Box(11);
++  _bar.shadowColor = NSColor.blackColor.CGColor;
++  _bar.shadowOpacity = 0.25;
++  _bar.shadowRadius = 14;
++  _bar.shadowOffset = CGSizeMake(0, 6);
++  _foundBox = Box(6);
++  [_bar addSublayer:_foundBox];
++  _typed = Text(@"", 13, NSFontWeightRegular);
++  _guess = Text(@"", 13, NSFontWeightRegular);
++  [_bar addSublayer:_typed];
++  [_bar addSublayer:_guess];
++  _found = [NSMutableArray array];
++  for (int i = 0; i < 3; ++i) {
++    CATextLayer* found = Text(@"", 10.5, NSFontWeightRegular);
++    [_bar addSublayer:found];
++    [_found addObject:found];
++  }
++  [_mini addSublayer:_bar];
++
++  _chips = [NSMutableArray array];
++  for (NSString* name in
++       @[ @"Extensions", @"Ad blocking lists", @"!bangs", @"Notifications" ]) {
++    const CGFloat width = WidthOf(name, 11.5, NSFontWeightMedium) + 26;
++    CALayer* chip = Box(14);
++    chip.bounds = CGRectMake(0, 0, width, 28);
++    chip.shadowColor = NSColor.blackColor.CGColor;
++    chip.shadowOpacity = 0.2;
++    chip.shadowRadius = 9;
++    chip.shadowOffset = CGSizeMake(0, 4);
++    CATextLayer* text = Text(name, 11.5, NSFontWeightMedium);
++    text.alignmentMode = kCAAlignmentCenter;
++    text.frame = CGRectMake(0, 6.5, width, 16);
++    [chip addSublayer:text];
++    [_root addSublayer:chip];
++    [_chips addObject:chip];
++  }
++  _brow = BrowLayer(120);
++  // Its points go up.
++  _brow.affineTransform = CGAffineTransformMakeScale(1, -1);
++  [_mini addSublayer:_brow];
++}
++
++// Looks like the real one: Downloads, Media, Spaces.
++- (void)makeLibrary {
++  _library = [CALayer layer];
++  _library.masksToBounds = YES;
++  [_clip addSublayer:_library];
++  _rail = [CALayer layer];
++  [_library addSublayer:_rail];
++  _railChosen = Box(8);
++  [_rail addSublayer:_railChosen];
++  _railIcons = [NSMutableArray array];
++  _railNames = [NSMutableArray array];
++  NSArray<NSString*>* const symbols =
++      @[ @"photo.on.rectangle", @"arrow.down.circle", @"square.stack",
++         @"archivebox" ];
++  NSArray<NSString*>* const names =
++      @[ @"Media", @"Downloads", @"Spaces", @"Archive" ];
++  for (NSUInteger i = 0; i < symbols.count; ++i) {
++    CALayer* icon = Glyph(symbols[i], 12, 22);
++    [_rail addSublayer:icon];
++    [_railIcons addObject:icon];
++    CATextLayer* name = Text(names[i], 6.5, NSFontWeightMedium);
++    name.contentsScale = 3;
++    name.alignmentMode = kCAAlignmentCenter;
++    [_rail addSublayer:name];
++    [_railNames addObject:name];
++  }
++  _find = Box(6);
++  CALayer* glass = Glyph(@"magnifyingglass", 8, 12);
++  glass.name = @"text";
++  glass.frame = CGRectMake(6, 4, 12, 12);
++  CALayer* hint = Box(2);
++  hint.name = @"text";
++  hint.frame = CGRectMake(21, 8, 46, 4);
++  [_find addSublayer:glass];
++  [_find addSublayer:hint];
++  [_library addSublayer:_find];
++
++  const CGFloat wide = kMiniLibrary - kMiniRail - 20;
++  CALayer* downloads = [CALayer layer];
++  struct File {
++    Art art;
++    int first;
++    int second;
++    CGFloat name;
++    CGFloat detail;
++  };
++  constexpr auto files = std::to_array<File>({
++      {Art::kPhoto, 0xffb27a, 0xff7fa3, 78, 52},
++      {Art::kPaper, 0xff5e57, 0, 96, 34},
++      {Art::kVideo, 0x5b7cff, 0xb58cff, 64, 60},
++      {Art::kPhoto, 0x58c7c2, 0x5a9bff, 88, 46},
++      {Art::kPaper, 0x34a4ff, 0, 58, 40},
++      {Art::kPhoto, 0xffd27a, 0xff9966, 72, 50},
++  });
++  CGFloat y = 0;
++  for (const File& file : files) {
++    CALayer* row = [CALayer layer];
++    row.frame = CGRectMake(0, y, wide, 32);
++    CALayer* picture =
++        Artwork(file.art, file.first, file.second, CGSizeMake(28, 28), 5);
++    picture.frame = CGRectMake(2, 2, 28, 28);
++    CALayer* name = Box(2.5);
++    name.name = @"strong";
++    name.frame = CGRectMake(40, 9, file.name, 5);
++    CALayer* detail = Box(2);
++    detail.name = @"text";
++    detail.frame = CGRectMake(40, 19, file.detail, 4);
++    [row addSublayer:picture];
++    [row addSublayer:name];
++    [row addSublayer:detail];
++    [downloads addSublayer:row];
++    y += 38;
++  }
++
++  CALayer* media = [CALayer layer];
++  constexpr auto shots = std::to_array<File>({
++      {Art::kPhoto, 0xffb27a, 0xff7fa3, 0, 0},
++      {Art::kVideo, 0x5b7cff, 0xb58cff, 0, 0},
++      {Art::kPhoto, 0x58c7c2, 0x5a9bff, 0, 0},
++      {Art::kPhoto, 0xffd27a, 0xff9966, 0, 0},
++      {Art::kVideo, 0x7fd9b4, 0x3f9fb5, 0, 0},
++      {Art::kPhoto, 0xf59ac0, 0x9b7bff, 0, 0},
++  });
++  const CGFloat tile = (wide - 8) / 2;
++  int at = 0;
++  for (const File& shot : shots) {
++    CALayer* picture =
++        Artwork(shot.art, shot.first, shot.second, CGSizeMake(tile, 62), 7);
++    picture.frame = CGRectMake((at % 2) * (tile + 8), (at / 2) * 70, tile, 62);
++    [media addSublayer:picture];
++    ++at;
++  }
++
++  CALayer* spaces = [CALayer layer];
++  _columns = [NSMutableArray array];
++  NSArray<NSString*>* const emoji = @[ @"🏠", @"🌿" ];
++  constexpr auto dots = std::to_array<int>(
++      {0xff5e57, 0x34a4ff, 0x35c96b, 0xf59e0b, 0xef4444, 0x8b5cf6});
++  constexpr auto rows = std::to_array<int>(
++      {0x8b5cf6, 0xf59e0b, 0xec4899, 0x0ea5e9, 0x64748b, 0x22c55e, 0xef4444,
++       0x3b82f6});
++  for (int i = 0; i < 2; ++i) {
++    CALayer* column = Box(9);
++    column.frame = CGRectMake(i * (tile + 8), 0, tile, 222);
++    CATextLayer* icon = Text(emoji[i], 9, NSFontWeightRegular);
++    icon.contentsScale = 3;
++    icon.frame = CGRectMake(8, 7, 16, 13);
++    [column addSublayer:icon];
++    CALayer* name = Box(2.5);
++    name.name = @"strong";
++    name.frame = CGRectMake(24, 12, i ? 30 : 24, 5);
++    [column addSublayer:name];
++    const CGFloat pin = (tile - 16 - 8) / 3;
++    for (int k = 0; k < 3; ++k) {
++      CALayer* box = Box(4);
++      box.name = @"soft";
++      box.frame = CGRectMake(8 + k * (pin + 4), 27, pin, 16);
++      CALayer* dot = Box(2);
++      dot.backgroundColor = Rgb(dots[i * 3 + k]).CGColor;
++      dot.frame = CGRectMake(pin / 2 - 3.5, 4.5, 7, 7);
++      [box addSublayer:dot];
++      [column addSublayer:box];
++    }
++    CGFloat top = 54;
++    for (int k = 0; k < 4; ++k) {
++      if (k == 2) {
++        CALayer* line = [CALayer layer];
++        line.name = @"text";
++        line.frame = CGRectMake(8, top + 1, tile - 16, 0.75);
++        [column addSublayer:line];
++        top += 11;
++      }
++      CALayer* dot = Box(2);
++      dot.backgroundColor = Rgb(rows[i * 4 + k]).CGColor;
++      dot.frame = CGRectMake(9, top, 7, 7);
++      CALayer* title = Box(2);
++      title.name = @"text";
++      title.frame = CGRectMake(21, top + 1.5, 26 + (k * 13 + i * 7) % 24, 4);
++      [column addSublayer:dot];
++      [column addSublayer:title];
++      top += 16;
++    }
++    // The handle to move it by, and its menu.
++    for (int k = 0; k < 2; ++k) {
++      CALayer* mark = Box(1.5);
++      mark.name = @"text";
++      mark.frame = CGRectMake(k ? tile - 18 : 9, 208, 9, 3);
++      [column addSublayer:mark];
++    }
++    [spaces addSublayer:column];
++    [_columns addObject:column];
++  }
++  _sections = @[ downloads, media, spaces ];
++  for (CALayer* section in _sections) {
++    section.frame = CGRectMake(kMiniRail + 10, 60, wide, 236);
++    section.opacity = 0;
++    [_library addSublayer:section];
++  }
++  _section = -1;
++}
++
++// Fades from one page of the Library to another; what's on it comes up one
++// after the other.
++- (void)showSection:(NSInteger)section {
++  if (section == _section) {
++    return;
++  }
++  const bool opens = _section < 0;
++  _section = section;
++  if (section < 0) {
++    return;  // It leaves together with the Library.
++  }
++  [CATransaction begin];
++  CATransaction.animationDuration = opens ? 0 : 0.16;
++  for (NSUInteger i = 0; i < _sections.count; ++i) {
++    _sections[i].opacity = static_cast<NSInteger>(i) == section ? 1 : 0;
++  }
++  [CATransaction commit];
++  if (ReduceMotion()) {
++    return;
++  }
++  double wait = CACurrentMediaTime() + (opens ? 0.14 : 0.06);
++  for (CALayer* part in _sections[section].sublayers) {
++    CASpringAnimation* rise =
++        Spring(@"transform.translation.y", @14, @0, 1);
++    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
++    fade.fromValue = @0;
++    fade.toValue = @1;
++    fade.duration = 0.2;
++    for (CAAnimation* one in @[ rise, fade ]) {
++      one.beginTime = wait;
++      one.fillMode = kCAFillModeBackwards;
++    }
++    [part addAnimation:rise forKey:@"rise"];
++    [part addAnimation:fade forKey:@"fade"];
++    wait += 0.035;
++  }
++}
++
++- (void)layout {
++  [super layout];
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  _root.frame = self.bounds;
++  [self paint];
++  [self arrange];
++  [CATransaction commit];
++  if (!NSEqualSizes(_driftSize, self.bounds.size)) {
++    _driftSize = self.bounds.size;
++    [self drift];
++  }
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self paint];
++}
++
++// The colours behind, slowly on the move.
++- (void)drift {
++  const CGFloat w = self.bounds.size.width;
++  const CGFloat h = self.bounds.size.height;
++  constexpr auto places = std::to_array<CGPoint>({{0.10, 0.12}, {0.95, 0.10}, {0.85, 0.85},
++                            {0.12, 0.95}, {0.52, 0.45}});
++  constexpr auto sizes = std::to_array<CGFloat>({1.25, 1.05, 1.3, 1.1, 0.9});
++  for (NSUInteger i = 0; i < _colours.count; ++i) {
++    CAGradientLayer* colour = _colours[i];
++    const CGFloat size = std::max(w, h) * sizes[i];
++    [CATransaction begin];
++    CATransaction.disableActions = YES;
++    colour.bounds = CGRectMake(0, 0, size, size);
++    colour.position = CGPointMake(places[i].x * w, places[i].y * h);
++    [CATransaction commit];
++    [colour removeAnimationForKey:@"drift"];
++    if (ReduceMotion()) {
++      continue;
++    }
++    CAKeyframeAnimation* drift =
++        [CAKeyframeAnimation animationWithKeyPath:@"position"];
++    const CGPoint at = colour.position;
++    const CGFloat way = 0.16 * w * (i % 2 ? -1 : 1);
++    drift.values = @[
++      [NSValue valueWithPoint:NSMakePoint(at.x, at.y)],
++      [NSValue valueWithPoint:NSMakePoint(at.x + way, at.y + 0.6 * way)],
++      [NSValue valueWithPoint:NSMakePoint(at.x + 0.3 * way, at.y - way)],
++      [NSValue valueWithPoint:NSMakePoint(at.x, at.y)],
++    ];
++    drift.calculationMode = kCAAnimationCubic;
++    drift.duration = 17 + 3 * i;
++    drift.repeatCount = HUGE_VALF;
++    // Soft and slow: needn't be drawn 120 times a second.
++    drift.preferredFrameRateRange = CAFrameRateRangeMake(15, 30, 30);
++    [colour addAnimation:drift forKey:@"drift"];
++  }
++}
++
++- (void)paint {
++  const bool night = IsDark(self);
++  self.layer.backgroundColor = Rgb(night ? 0x17171d : 0xf3efec).CGColor;
++  constexpr auto day_colours = std::to_array<int>({0xffc9a3, 0xb9c6ff, 0xf6b5d2, 0xb5e6d8, 0xfff1d8});
++  constexpr auto night_colours = std::to_array<int>({0x6b3f35, 0x33407f, 0x65345c, 0x1f5a55, 0x2c2a45});
++  for (NSUInteger i = 0; i < _colours.count; ++i) {
++    const int hex = night ? night_colours[i] : day_colours[i];
++    _colours[i].colors = @[
++      (__bridge id)Rgb(hex, 0.95).CGColor, (__bridge id)Rgb(hex, 0.45).CGColor,
++      (__bridge id)Rgb(hex, 0).CGColor
++    ];
++    _colours[i].locations = @[ @0, @0.45, @1 ];
++  }
++
++  NSColor* const ink = self.dark ? NSColor.whiteColor : NSColor.blackColor;
++  auto shade = [&](CGFloat alpha) {
++    return [ink colorWithAlphaComponent:alpha].CGColor;
++  };
++  const bool other = _scene == BrowWelcomeSceneSpaces && _phase % 2;
++  NSColor* top = Rgb(self.dark ? 0x2b2c31 : 0xe9e9ec);
++  NSColor* bottom = Rgb(self.dark ? 0x242529 : 0xdfdfe4);
++  if (self.tinted) {
++    top = Rgb(other ? (self.dark ? 0x2b4a42 : 0xc3ebdf)
++                    : (self.dark ? 0x343d63 : 0xd0d9ff));
++    bottom = Rgb(other ? (self.dark ? 0x27414f : 0xbfe0f7)
++                       : (self.dark ? 0x433962 : 0xe0d2f8));
++  }
++  _tint.colors = @[ (__bridge id)top.CGColor, (__bridge id)bottom.CGColor ];
++  _mini.backgroundColor = top.CGColor;
++  _clip.borderColor = shade(0.18);
++  for (CALayer* row in @[ _address, _topAddress ]) {
++    row.backgroundColor = shade(0.09);
++  }
++  for (CALayer* pin in _pins) {
++    pin.backgroundColor = shade(0.08);
++  }
++  _chosen.backgroundColor = shade(self.dark ? 0.14 : 0.10);
++  _line.backgroundColor = shade(0.3);
++  _dot.backgroundColor = shade(0.35);
++  _newTab.foregroundColor = shade(0.5);
++  NSMutableArray<CALayer*>* rows = [NSMutableArray arrayWithObject:_address];
++  [rows addObject:_find];
++  for (NSArray<CALayer*>* some in @[
++         _saved, _session, _otherRows, _topTabs, _pages,
++         _sections[0].sublayers, _columns
++       ]) {
++    [rows addObjectsFromArray:some];
++  }
++  for (CALayer* row in rows) {
++    for (CALayer* part in row.sublayers) {
++      if ([part.name isEqualToString:@"text"]) {
++        part.backgroundColor = shade(0.28);
++      } else if ([part.name isEqualToString:@"headline"]) {
++        part.backgroundColor = shade(0.7);
++      } else if ([part.name isEqualToString:@"strong"]) {
++        part.backgroundColor = shade(0.6);
++      } else if ([part.name isEqualToString:@"soft"]) {
++        part.backgroundColor = shade(0.09);
++      }
++    }
++  }
++  for (CALayer* page in _pages) {
++    page.backgroundColor = Rgb(self.dark ? 0x1b1c20 : 0xffffff).CGColor;
++  }
++  _library.backgroundColor = Rgb(self.dark ? 0x26272c : 0xf6f6f9).CGColor;
++  _rail.backgroundColor = Rgb(self.dark ? 0x303138 : 0xebebf0).CGColor;
++  _find.backgroundColor = shade(0.07);
++  _box.backgroundColor = shade(0.55);
++  const NSInteger chosen = [self railItem];
++  _railChosen.backgroundColor = shade(self.dark ? 0.13 : 0.08);
++  for (NSUInteger i = 0; i < _railIcons.count; ++i) {
++    const CGFloat ink_alpha = static_cast<NSInteger>(i) == chosen ? 0.85 : 0.45;
++    _railIcons[i].backgroundColor = shade(ink_alpha);
++    _railNames[i].foregroundColor = shade(ink_alpha);
++  }
++  _columns[0].backgroundColor = Rgb(self.dark ? 0x3a4268 : 0xdbe2ff).CGColor;
++  _columns[1].backgroundColor = Rgb(self.dark ? 0x2f4f48 : 0xcff0e6).CGColor;
++  _bar.backgroundColor = Rgb(self.dark ? 0x35363d : 0xfbfbfd).CGColor;
++  _typed.foregroundColor = shade(0.9);
++  _guess.foregroundColor = shade(0.35);
++  _foundBox.backgroundColor = NSColor.controlAccentColor.CGColor;
++  _found[0].foregroundColor = NSColor.whiteColor.CGColor;
++  _found[1].foregroundColor = shade(0.75);
++  _found[2].foregroundColor = shade(0.75);
++  for (CALayer* chip in _chips) {
++    chip.backgroundColor = Rgb(night ? 0x3a3b43 : 0xffffff).CGColor;
++    static_cast<CATextLayer*>(chip.sublayers.firstObject).foregroundColor =
++        [night ? NSColor.whiteColor : NSColor.blackColor
++            colorWithAlphaComponent:0.85]
++            .CGColor;
++  }
++  _brow.strokeColor = NSColor.whiteColor.CGColor;
++}
++
++// Its text keeps to `visible` points of the width.
++- (void)arrangePage:(CALayer*)page
++              frame:(CGRect)frame
++            visible:(CGFloat)visible {
++  page.frame = frame;
++  const CGFloat w = frame.size.width;
++  const CGFloat h = frame.size.height;
++  const CGFloat edge = w > 160 ? 24 : 12;
++  constexpr auto widths = std::to_array<CGFloat>({0.62, 1, 0.94, 0.7, 0.98, 0.5});
++  page.sublayers[0].frame = CGRectMake(0, 0, w, std::floor(h * 0.42));
++  CGFloat y = h * 0.42 + 20;
++  for (int i = 0; i < 6; ++i) {
++    CALayer* bar = page.sublayers[i + 1];
++    bar.frame =
++        CGRectMake(edge, y, (std::min(w, visible) - 2 * edge) * widths[i],
++                   i == 0 ? 11 : 6);
++    y += i == 0 ? 27 : 15;
++  }
++}
++
++// The Library's page for this moment: -1 while it is closed.
++- (NSInteger)librarySection {
++  return _scene == BrowWelcomeSceneLibrary ? _phase % 4 - 1 : -1;
++}
++
++// In the rail Media comes first, then Downloads and Spaces.
++- (NSInteger)railItem {
++  const NSInteger section = [self librarySection];
++  return section == 1 ? 0 : section == 2 ? 2 : 1;
++}
++
++// Puts everything where it belongs in this scene, at this moment of it.
++- (void)arrange {
++  const CGSize size = self.bounds.size;
++  const CGFloat middle = (kPanelWidth + size.width) / 2;
++  _mini.position = CGPointMake(middle, size.height / 2);
++  const bool on_top = self.tabsOnTop && (_scene == BrowWelcomeSceneLook ||
++                                         _scene == BrowWelcomeSceneThings ||
++                                         _scene == BrowWelcomeSceneSearch ||
++                                         _scene == BrowWelcomeSceneServices ||
++                                         _scene == BrowWelcomeSceneDone);
++  const bool act = _phase % 2;
++  const bool library = [self librarySection] >= 0;
++  const bool other = _scene == BrowWelcomeSceneSpaces && act;
++  const bool save = _scene == BrowWelcomeSceneSaved && act;
++
++  _side.bounds = CGRectMake(0, 0, kMiniSide, kMiniHeight);
++  _side.position =
++      CGPointMake(kMiniSide / 2 - (on_top ? kMiniSide : 0), kMiniHeight / 2);
++  // Falls back as the Library comes in over it.
++  const CGFloat far_back = library ? 0.83 : 1;
++  _side.transform = CATransform3DMakeScale(far_back, far_back, 1);
++  _side.opacity = on_top || library ? 0 : 1;
++  _address.frame = CGRectMake(8, 28, kMiniSide - 16, kRow);
++  _list.frame =
++      CGRectMake(other ? -kMiniSide : 0, 54, kMiniSide, kMiniHeight - 80);
++  _otherList.frame =
++      CGRectMake(other ? 0 : kMiniSide, 54, kMiniSide, kMiniHeight - 80);
++  const CGFloat pin = (kMiniSide - 16 - 2 * 5) / 3;
++  for (NSUInteger i = 0; i < _pins.count; ++i) {
++    _pins[i].frame = CGRectMake(8 + i * (pin + 5), 0, pin, 26);
++    _pins[i].sublayers[0].frame = CGRectMake(pin / 2 - 6, 7, 12, 12);
++  }
++  CGFloat y = 34;
++  auto place = [&](CALayer* row) {
++    row.frame = CGRectMake(8, y, kMiniSide - 16, kRow);
++    y += kRow + 2;
++  };
++  NSMutableArray<CALayer*>* saved = [_saved mutableCopy];
++  NSMutableArray<CALayer*>* session = [_session mutableCopy];
++  if (save) {
++    [saved addObject:session.firstObject];
++    [session removeObjectAtIndex:0];
++  }
++  for (CALayer* row in saved) {
++    place(row);
++  }
++  _line.frame = CGRectMake(12, y + 5, kMiniSide - 24, 1);
++  y += 11;
++  _newTab.frame = CGRectMake(15, y + 4, 80, 12);
++  y += kRow + 2;
++  for (CALayer* row in session) {
++    place(row);
++  }
++  _chosen.frame = _session.firstObject.frame;
++  y = 0;
++  for (CALayer* row in _otherRows) {
++    place(row);
++  }
++  _emoji.string = other ? @"🌿" : @"🏠";
++  _emoji.frame = CGRectMake(kMiniSide / 2 - 10, kMiniHeight - 23, 20, 15);
++  _dot.frame = CGRectMake(kMiniSide / 2 + (other ? -20 : 16), kMiniHeight - 17,
++                          4, 4);
++
++  _box.frame = CGRectMake(9, kMiniHeight - 25, 18, 18);
++  _boxPressed.frame = CGRectInset(_box.frame, -2, -2);
++  _boxPressed.backgroundColor =
++      [self.dark ? NSColor.whiteColor : NSColor.blackColor
++          colorWithAlphaComponent:_scene == BrowWelcomeSceneLibrary ? 0.12 : 0]
++          .CGColor;
++
++  _top.frame = CGRectMake(0, on_top ? 0 : -kMiniTop, kMiniWidth, kMiniTop);
++  _top.opacity = on_top ? 1 : 0;
++  CGFloat x = 58;
++  for (CALayer* tab in _topTabs) {
++    tab.frame = CGRectMake(x, 5, 84, kRow);
++    tab.backgroundColor =
++        tab == _topTabs[1] ? _chosen.backgroundColor : nil;
++    x += 88;
++  }
++  _topAddress.frame = CGRectMake(12, 29, kMiniWidth - 24, 19);
++
++  // The pages.
++  const CGFloat left = on_top ? 0 : library ? kMiniLibrary : kMiniSide;
++  const CGFloat above = on_top ? kMiniTop : 0;
++  const CGFloat wide = kMiniWidth - (on_top ? 0 : kMiniSide);
++  const CGFloat tall = kMiniHeight - above;
++  NSInteger shown = other ? 1 : 0;
++  CGFloat width = wide;
++  CGFloat scroll = 0;
++  bool split = false;
++  if (_scene == BrowWelcomeSceneSplit) {
++    split = _phase % 4 != 0;
++    width = _phase % 4 == 0 ? wide : _phase % 4 == 1 ? wide / 2 : wide * 0.44;
++    scroll = _phase % 4 == 3 ? 3 * width + 4 - wide : 0;
++    shown = 0;
++  }
++  _area.frame = CGRectMake(left, above, wide, tall);
++  for (NSUInteger i = 0; i < _pages.count; ++i) {
++    const NSInteger place_in_row =
++        split ? static_cast<NSInteger>(i)
++              : (static_cast<NSInteger>(i) == shown ? 0 : 1 + i);
++    [self arrangePage:_pages[i]
++                frame:CGRectMake(place_in_row * (width + (split ? 2 : 0)) - scroll, 0,
++                                 width, tall)
++              visible:kMiniWidth - left];
++    _pages[i].opacity = split || static_cast<NSInteger>(i) == shown ? 1 : 0;
++  }
++
++  _library.frame = CGRectMake(library ? 0 : -kMiniLibrary, 0, kMiniLibrary,
++                              kMiniHeight);
++  _rail.frame = CGRectMake(0, 0, kMiniRail, kMiniHeight);
++  const CGFloat first = kMiniHeight / 2 - 4 * 21;
++  for (NSUInteger i = 0; i < _railIcons.count; ++i) {
++    const CGFloat item = first + 42 * i;
++    _railIcons[i].frame = CGRectMake(kMiniRail / 2 - 11, item + 4, 22, 22);
++    _railNames[i].frame = CGRectMake(0, item + 26, kMiniRail, 9);
++  }
++  _railChosen.frame =
++      CGRectMake(5, first + 42 * [self railItem], kMiniRail - 10, 39);
++  _find.frame = CGRectMake(kMiniRail + 10, 28,
++                           kMiniLibrary - kMiniRail - 20, kRow);
++  [self showSection:[self librarySection]];
++  // On top of the pages that slide by under them.
++  _library.zPosition = 2;
++  _side.zPosition = 1;
++  _top.zPosition = 1;
++  for (CALayer* light in _lights) {
++    light.zPosition = 3;
++  }
++
++  // The search pop-up.
++  const bool search = _scene == BrowWelcomeSceneSearch;
++  const int rows = self.suggestions ? 3 : 1;
++  _bar.zPosition = 5;
++  _bar.opacity = search ? 1 : 0;
++  _bar.frame = CGRectMake((kMiniWidth - 290) / 2, 70, 290, 46 + 24 * rows);
++  _foundBox.frame = CGRectMake(8, 38, 274, 24);
++  for (int i = 0; i < 3; ++i) {
++    _found[i].frame = CGRectMake(18, 43 + 24 * i, 254, 15);
++    _found[i].opacity = i < rows ? 1 : 0;
++  }
++  if (search) {
++    [self showLetters];
++  }
++
++  // Around the window, and faint while they are off.
++  constexpr auto places = std::to_array<CGPoint>({{-0.40, -0.62}, {0.36, -0.66}, {-0.30, 0.64},
++                            {0.42, 0.60}});
++  for (NSUInteger i = 0; i < _chips.count; ++i) {
++    const bool shows = _scene == BrowWelcomeSceneServices;
++    const CGFloat far = shows ? (self.services ? 1 : 0.92) : 0.4;
++    _chips[i].position =
++        CGPointMake(middle + places[i].x * kMiniWidth * far,
++                    size.height / 2 + places[i].y * kMiniHeight * far);
++    _chips[i].opacity = shows ? (self.services ? 1 : 0.35) : 0;
++  }
++
++  const bool done = _scene == BrowWelcomeSceneDone;
++  _brow.position =
++      CGPointMake(on_top ? kMiniWidth / 2 : kMiniSide + wide / 2,
++                  above + tall * 0.24);
++  _brow.zPosition = 4;
++  _brow.opacity = done ? 0.95 : 0;
++}
++
++- (void)showLetters {
++  NSString* const all = @"northern lights";
++  const NSUInteger typed =
++      ReduceMotion() ? 9 : std::min<NSUInteger>(_letters, 9);
++  NSString* const text = [all substringToIndex:typed];
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  _typed.string = text;
++  _guess.string =
++      self.suggestions && typed > 2 ? [all substringFromIndex:typed] : @"";
++  const CGFloat width = WidthOf(text, 13, NSFontWeightRegular);
++  _typed.frame = CGRectMake(16, 11, 250, 18);
++  _guess.frame = CGRectMake(16 + width, 11, 160, 18);
++  _found[0].string = typed ? [@"Search for " stringByAppendingString:text] : @"";
++  _found[1].string = typed > 2 ? @"northern lights tonight" : @"";
++  _found[2].string = typed > 2 ? @"northern lights iceland" : @"";
++  [CATransaction commit];
++}
++
++- (void)move {
++  [CATransaction begin];
++  CATransaction.animationDuration = ReduceMotion() ? 0.15 : 0.6;
++  CATransaction.animationTimingFunction =
++      [CAMediaTimingFunction functionWithControlPoints:0.2:0.9:0.25:1];
++  [self paint];
++  [self arrange];
++  [CATransaction commit];
++}
++
++- (void)setScene:(BrowWelcomeScene)scene {
++  if (scene == _scene && _timer) {
++    return;
++  }
++  _scene = scene;
++  _phase = 0;
++  _letters = 0;
++  [self move];
++  if (scene == BrowWelcomeSceneDone && !ReduceMotion()) {
++    // The eyebrow goes up.
++    CGPathRef low = MakeBrow(120, false);
++    CASpringAnimation* rise =
++        Spring(@"path", (__bridge id)low, (__bridge id)_brow.path, 0.45);
++    CGPathRelease(low);
++    rise.beginTime = CACurrentMediaTime() + 0.45;
++    rise.fillMode = kCAFillModeBackwards;
++    [_brow addAnimation:rise forKey:@"rise"];
++  }
++  [self schedule];
++}
++
++- (void)schedule {
++  [_timer invalidate];
++  _timer = nil;
++  const bool acts = _scene == BrowWelcomeSceneSearch ||
++                    _scene == BrowWelcomeSceneSaved ||
++                    _scene == BrowWelcomeSceneSpaces ||
++                    _scene == BrowWelcomeSceneSplit ||
++                    _scene == BrowWelcomeSceneLibrary;
++  if (!acts || !self.window ||
++      !(self.window.occlusionState & NSWindowOcclusionStateVisible)) {
++    return;
++  }
++  __weak BrowWelcomeStage* weakSelf = self;
++  const bool types = _scene == BrowWelcomeSceneSearch;
++  _timer = [NSTimer scheduledTimerWithTimeInterval:types ? 0.13 : 1.9
++                                           repeats:YES
++                                             block:^(NSTimer* timer) {
++                                               [weakSelf step];
++                                             }];
++  // The first move comes sooner than the next ones.
++  if (!types) {
++    _timer.fireDate = [NSDate dateWithTimeIntervalSinceNow:0.9];
++  }
++}
++
++- (void)step {
++  if (_scene == BrowWelcomeSceneSearch) {
++    if (ReduceMotion()) {
++      return;
++    }
++    // Types, waits, and begins again.
++    _letters = (_letters + 1) % 34;
++    [self showLetters];
++    return;
++  }
++  ++_phase;
++  [self move];
++}
++
++- (void)viewDidMoveToWindow {
++  [super viewDidMoveToWindow];
++  [self schedule];
++}
++
++- (void)setTabsOnTop:(BOOL)on {
++  _tabsOnTop = on;
++  [self move];
++}
++- (void)setDark:(BOOL)on {
++  _dark = on;
++  [self move];
++}
++- (void)setTinted:(BOOL)on {
++  _tinted = on;
++  [self move];
++}
++- (void)setSuggestions:(BOOL)on {
++  _suggestions = on;
++  [self move];
++}
++- (void)setServices:(BOOL)on {
++  _services = on;
++  [self move];
++}
++
++- (void)setArriving:(BOOL)arriving {
++  if (arriving && !_arriving && !ReduceMotion()) {
++    // The tabs drop in one after the other.
++    double wait = 0;
++    NSMutableArray<CALayer*>* parts = [_pins mutableCopy];
++    [parts addObjectsFromArray:_saved];
++    [parts addObjectsFromArray:_topTabs];
++    for (CALayer* part in parts) {
++      CASpringAnimation* fall =
++          Spring(@"transform.translation.y", @-46, @0, 0.62);
++      CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
++      fade.fromValue = @0;
++      fade.duration = 0.18;
++      CAAnimationGroup* group = [CAAnimationGroup animation];
++      group.animations = @[ fall, fade ];
++      group.duration = fall.settlingDuration;
++      group.beginTime = CACurrentMediaTime() + wait;
++      group.fillMode = kCAFillModeBackwards;
++      [part addAnimation:group forKey:@"arrive"];
++      wait += 0.07;
++    }
++  }
++  _arriving = arriving;
++}
++
++// The little window comes up from below, once the opening is over.
++- (void)raiseMini {
++  _mini.hidden = NO;
++  if (ReduceMotion()) {
++    return;
++  }
++  [_mini addAnimation:Spring(@"transform.translation.y", @140, @0, 0.8)
++               forKey:@"raise"];
++  [_mini addAnimation:Spring(@"transform.scale", @0.9, @1) forKey:@"grow"];
++  CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
++  fade.fromValue = @0;
++  fade.duration = 0.3;
++  [_mini addAnimation:fade forKey:@"fade"];
++}
++
++- (void)hideMini {
++  _mini.hidden = YES;
++}
++
++- (void)stop {
++  [_timer invalidate];
++  _timer = nil;
++}
++
++@end
++
++// ---- A page of questions.
++
++@interface BrowWelcomePage ()
++@property(nonatomic, readonly) NSStackView* column;
++@property(nonatomic, readonly) NSScrollView* scroll;
++@end
++
++@implementation BrowWelcomePage {
++  BrowWelcomeColumn* _box;
++}
++@synthesize continueTitle = _continueTitle;
++@synthesize canContinue = _canContinue;
++@synthesize column = _column;
++@synthesize scroll = _scroll;
++
++
++- (instancetype)init {
++  if ((self = [super init])) {
++    _column = [[BrowWelcomeColumn alloc] init];
++    _column.orientation = NSUserInterfaceLayoutOrientationVertical;
++    _column.alignment = NSLayoutAttributeLeading;
++    _column.spacing = 10;
++    _column.translatesAutoresizingMaskIntoConstraints = NO;
++    _continueTitle = @"Continue";
++    _canContinue = YES;
++  }
++  return self;
++}
++
++- (void)add:(NSView*)view gap:(CGFloat)gap {
++  NSStackView* const into = _box ? _box : _column;
++  if (into.arrangedSubviews.count) {
++    [into setCustomSpacing:gap afterView:into.arrangedSubviews.lastObject];
++  }
++  view.translatesAutoresizingMaskIntoConstraints = NO;
++  [into addArrangedSubview:view];
++  [view.widthAnchor constraintEqualToAnchor:into.widthAnchor].active = YES;
++}
++
++- (void)title:(NSString*)title text:(NSString*)text {
++  [self add:Label(title, [NSFont systemFontOfSize:27 weight:NSFontWeightBold],
++                  NSColor.labelColor)
++        gap:0];
++  if (text) {
++    [self add:Label(text, [NSFont systemFontOfSize:14],
++                    NSColor.secondaryLabelColor)
++          gap:8];
++  }
++}
++
++- (void)heading:(NSString*)text {
++  [self add:Label(text, [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
++                  NSColor.labelColor)
++        gap:22];
++}
++
++- (void)addCards:(NSArray<BrowWelcomeCard*>*)cards
++          across:(BOOL)across
++        selected:(NSInteger)selected
++          action:(void (^)(NSInteger))action {
++  NSStackView* row = [[NSStackView alloc] init];
++  row.orientation = across ? NSUserInterfaceLayoutOrientationHorizontal
++                           : NSUserInterfaceLayoutOrientationVertical;
++  row.alignment = across ? NSLayoutAttributeTop : NSLayoutAttributeLeading;
++  row.spacing = 8;
++  NSMutableArray<BrowWelcomeChoice*>* all = [NSMutableArray array];
++  for (BrowWelcomeCard* card in cards) {
++    BrowWelcomeChoice* choice = [[BrowWelcomeChoice alloc] init];
++    choice.radius = 11;
++    choice.chosen = static_cast<NSInteger>(all.count) == selected;
++    choice.accessibilityLabel = card.title;
++    choice.accessibilityHelp = card.detail;
++    const NSInteger index = all.count;
++    __weak BrowWelcomeChoice* weakChoice = choice;
++    choice.run = ^{
++      [weakChoice chooseOnlyThis];
++      action(index);
++    };
++    [all addObject:choice];
++
++    NSImageView* icon = [NSImageView
++        imageViewWithImage:Symbol(card.symbol, 17, NSFontWeightMedium)];
++    icon.contentTintColor = NSColor.controlAccentColor;
++    icon.translatesAutoresizingMaskIntoConstraints = NO;
++    NSTextField* title =
++        Label(card.title,
++              [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
++              NSColor.labelColor);
++    [choice addSubview:icon];
++    [choice addSubview:title];
++    NSView* last = title;
++    if (across) {
++      title.alignment = NSTextAlignmentCenter;
++      [NSLayoutConstraint activateConstraints:@[
++        [icon.topAnchor constraintEqualToAnchor:choice.topAnchor constant:14],
++        [icon.centerXAnchor constraintEqualToAnchor:choice.centerXAnchor],
++        [icon.heightAnchor constraintEqualToConstant:22],
++        [title.topAnchor constraintEqualToAnchor:icon.bottomAnchor constant:7],
++        [title.leadingAnchor constraintEqualToAnchor:choice.leadingAnchor
++                                            constant:8],
++        [title.trailingAnchor constraintEqualToAnchor:choice.trailingAnchor
++                                             constant:-8],
++      ]];
++    } else {
++      [NSLayoutConstraint activateConstraints:@[
++        [icon.leadingAnchor constraintEqualToAnchor:choice.leadingAnchor
++                                           constant:14],
++        [icon.widthAnchor constraintEqualToConstant:24],
++        [icon.centerYAnchor constraintEqualToAnchor:choice.centerYAnchor],
++        [title.topAnchor constraintEqualToAnchor:choice.topAnchor constant:11],
++        [title.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor
++                                            constant:12],
++        [title.trailingAnchor constraintEqualToAnchor:choice.trailingAnchor
++                                             constant:-14],
++      ]];
++    }
++    if (card.detail) {
++      NSTextField* detail = Label(card.detail, [NSFont systemFontOfSize:12],
++                                  NSColor.secondaryLabelColor);
++      detail.alignment = title.alignment;
++      detail.preferredMaxLayoutWidth = kContentWidth - 66;
++      [choice addSubview:detail];
++      [NSLayoutConstraint activateConstraints:@[
++        [detail.topAnchor constraintEqualToAnchor:title.bottomAnchor
++                                         constant:2],
++        [detail.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
++        [detail.trailingAnchor constraintEqualToAnchor:title.trailingAnchor],
++      ]];
++      last = detail;
++    }
++    [last.bottomAnchor constraintEqualToAnchor:choice.bottomAnchor
++                                      constant:-11]
++        .active = YES;
++    choice.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addArrangedSubview:choice];
++    if (!across) {
++      [choice.widthAnchor constraintEqualToAnchor:row.widthAnchor].active = YES;
++    }
++  }
++  if (across) {
++    row.distribution = NSStackViewDistributionFillEqually;
++  }
++  [self add:row gap:_column.arrangedSubviews.count > 2 ? 9 : 22];
++}
++
++- (void)addNames:(NSArray<NSString*>*)names
++        selected:(NSInteger)selected
++          action:(void (^)(NSInteger))action {
++  NSGridView* grid = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
++  grid.columnSpacing = 8;
++  grid.rowSpacing = 6;
++  NSMutableArray<BrowWelcomeChoice*>* all = [NSMutableArray array];
++  for (NSString* name in names) {
++    BrowWelcomeChoice* choice = [[BrowWelcomeChoice alloc] init];
++    choice.radius = 8;
++    choice.chosen = static_cast<NSInteger>(all.count) == selected;
++    choice.accessibilityLabel = name;
++    const NSInteger index = all.count;
++    __weak BrowWelcomeChoice* weakChoice = choice;
++    choice.run = ^{
++      [weakChoice chooseOnlyThis];
++      action(index);
++    };
++    [all addObject:choice];
++    NSTextField* label = [NSTextField labelWithString:name];
++    label.font = [NSFont systemFontOfSize:13];
++    label.lineBreakMode = NSLineBreakByTruncatingTail;
++    label.translatesAutoresizingMaskIntoConstraints = NO;
++    [label setContentCompressionResistancePriority:1
++                                    forOrientation:
++                                        NSLayoutConstraintOrientationHorizontal];
++    choice.translatesAutoresizingMaskIntoConstraints = NO;
++    [choice addSubview:label];
++    [NSLayoutConstraint activateConstraints:@[
++      [choice.heightAnchor constraintEqualToConstant:32],
++      [choice.widthAnchor constraintEqualToConstant:(kContentWidth - 8) / 2],
++      [label.leadingAnchor constraintEqualToAnchor:choice.leadingAnchor
++                                          constant:12],
++      [label.trailingAnchor constraintEqualToAnchor:choice.trailingAnchor
++                                           constant:-10],
++      [label.centerYAnchor constraintEqualToAnchor:choice.centerYAnchor],
++    ]];
++  }
++  for (NSUInteger i = 0; i < all.count; i += 2) {
++    [grid addRowWithViews:i + 1 < all.count ? @[ all[i], all[i + 1] ]
++                                            : @[ all[i] ]];
++  }
++  [self add:grid gap:18];
++}
++
++- (void)addToggles:(NSArray<NSString*>*)names
++                on:(NSIndexSet*)on
++            action:(void (^)(NSInteger, BOOL))action {
++  NSStackView* row = [[NSStackView alloc] init];
++  row.spacing = 8;
++  row.distribution = NSStackViewDistributionFillEqually;
++  for (NSString* name in names) {
++    const NSInteger index = row.arrangedSubviews.count;
++    BrowWelcomeChoice* choice = [[BrowWelcomeChoice alloc] init];
++    choice.radius = 8;
++    choice.many = YES;
++    choice.chosen = [on containsIndex:index];
++    choice.accessibilityLabel = name;
++    __weak BrowWelcomeChoice* weakChoice = choice;
++    choice.run = ^{
++      weakChoice.chosen = !weakChoice.chosen;
++      action(index, weakChoice.chosen);
++    };
++    NSTextField* label = [NSTextField labelWithString:name];
++    label.font = [NSFont systemFontOfSize:13];
++    label.translatesAutoresizingMaskIntoConstraints = NO;
++    [choice addSubview:label];
++    [NSLayoutConstraint activateConstraints:@[
++      [choice.heightAnchor constraintEqualToConstant:32],
++      [label.centerXAnchor constraintEqualToAnchor:choice.centerXAnchor],
++      [label.centerYAnchor constraintEqualToAnchor:choice.centerYAnchor],
++    ]];
++    [row addArrangedSubview:choice];
++  }
++  [self add:row gap:14];
++}
++
++- (void)addSwitch:(NSString*)title
++           detail:(NSString*)detail
++             icon:(NSImage*)icon
++               on:(BOOL)on
++          enabled:(BOOL)enabled
++           action:(void (^)(BOOL))action {
++  NSView* row = [[NSView alloc] init];
++  NSTextField* name =
++      Label(title, [NSFont systemFontOfSize:13 weight:NSFontWeightMedium],
++            NSColor.labelColor);
++  BrowWelcomeSwitch* control = [[BrowWelcomeSwitch alloc] init];
++  control.controlSize = NSControlSizeSmall;
++  control.state = on ? NSControlStateValueOn : NSControlStateValueOff;
++  control.enabled = enabled;
++  control.target = control;
++  control.action = @selector(go:);
++  control.run = action;
++  control.accessibilityLabel = title;
++  control.translatesAutoresizingMaskIntoConstraints = NO;
++  [row addSubview:name];
++  [row addSubview:control];
++  CGFloat left = 0;
++  if (icon) {
++    NSImageView* image = [NSImageView imageViewWithImage:icon];
++    image.translatesAutoresizingMaskIntoConstraints = NO;
++    image.imageScaling = NSImageScaleProportionallyUpOrDown;
++    [row addSubview:image];
++    [NSLayoutConstraint activateConstraints:@[
++      [image.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
++      [image.widthAnchor constraintEqualToConstant:28],
++      [image.heightAnchor constraintEqualToConstant:28],
++      [image.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++    ]];
++    left = 38;
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [name.topAnchor constraintEqualToAnchor:row.topAnchor constant:5],
++    [name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor
++                                       constant:left],
++    [name.trailingAnchor
++        constraintLessThanOrEqualToAnchor:control.leadingAnchor
++                                 constant:-12],
++    [control.trailingAnchor constraintEqualToAnchor:row.trailingAnchor
++                                           constant:-2],
++    [control.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++  ]];
++  NSView* last = name;
++  if (detail) {
++    NSTextField* small = Label(detail, [NSFont systemFontOfSize:12],
++                               NSColor.secondaryLabelColor);
++    small.preferredMaxLayoutWidth = kContentWidth - left - 70;
++    [row addSubview:small];
++    [NSLayoutConstraint activateConstraints:@[
++      [small.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:1],
++      [small.leadingAnchor constraintEqualToAnchor:name.leadingAnchor],
++      [small.trailingAnchor
++          constraintLessThanOrEqualToAnchor:control.leadingAnchor
++                                   constant:-12],
++    ]];
++    last = small;
++  }
++  [last.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-5]
++      .active = YES;
++  [self add:row gap:_box ? 4 : 14];
++}
++
++- (void)beginBox {
++  _box = [[BrowWelcomeColumn alloc] init];
++  _box.orientation = NSUserInterfaceLayoutOrientationVertical;
++  _box.alignment = NSLayoutAttributeLeading;
++  _box.edgeInsets = NSEdgeInsetsMake(2, 0, 2, 0);
++}
++
++- (void)endBox {
++  BrowWelcomeColumn* const box = _box;
++  _box = nil;
++  box.translatesAutoresizingMaskIntoConstraints = NO;
++  NSScrollView* scroll = [[NSScrollView alloc] init];
++  scroll.drawsBackground = NO;
++  scroll.hasVerticalScroller = YES;
++  scroll.autohidesScrollers = YES;
++  scroll.scrollerStyle = NSScrollerStyleOverlay;
++  scroll.documentView = box;
++  _scroll = scroll;
++  [NSLayoutConstraint activateConstraints:@[
++    [box.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
++    [box.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
++    [box.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
++    [scroll.heightAnchor constraintLessThanOrEqualToConstant:190],
++  ]];
++  NSLayoutConstraint* whole =
++      [scroll.heightAnchor constraintEqualToAnchor:box.heightAnchor];
++  whole.priority = NSLayoutPriorityDefaultHigh;
++  whole.active = YES;
++  [self add:scroll gap:16];
++}
++
++- (void)addButton:(NSString*)title
++           symbol:(NSString*)symbol
++           action:(void (^)(void))action {
++  BrowWelcomeButton* button = [BrowWelcomeButton buttonWithTitle:title
++                                                             run:action];
++  button.controlSize = NSControlSizeLarge;
++  button.image = Symbol(symbol, 13, NSFontWeightMedium);
++  button.imagePosition = NSImageLeading;
++  button.imageHugsTitle = YES;
++  [self add:button gap:22];
++}
++
++- (void)addLink:(NSString*)title action:(void (^)(void))action {
++  BrowWelcomeButton* link = [BrowWelcomeButton buttonWithTitle:title
++                                                           run:action];
++  link.bordered = NO;
++  link.alignment = NSTextAlignmentLeft;
++  link.font = [NSFont systemFontOfSize:12];
++  link.contentTintColor = NSColor.linkColor;
++  [self add:link gap:6];
++}
++
++- (void)addNote:(NSString*)text {
++  [self add:Label(text, [NSFont systemFontOfSize:12],
++                  NSColor.secondaryLabelColor)
++        gap:14];
++}
++
++- (void)addProgress:(NSString*)text state:(BrowWelcomeProgress)state {
++  NSStackView* row = [[NSStackView alloc] init];
++  row.spacing = 9;
++  if (state == BrowWelcomeProgressBusy) {
++    NSProgressIndicator* busy = [[NSProgressIndicator alloc] init];
++    busy.style = NSProgressIndicatorStyleSpinning;
++    busy.controlSize = NSControlSizeSmall;
++    [busy startAnimation:nil];
++    [row addArrangedSubview:busy];
++  } else {
++    NSString* const name = state == BrowWelcomeProgressDone
++                               ? @"checkmark.circle.fill"
++                           : state == BrowWelcomeProgressFailed
++                               ? @"exclamationmark.circle.fill"
++                               : @"circle";
++    NSImageView* mark =
++        [NSImageView imageViewWithImage:Symbol(name, 14, NSFontWeightMedium)];
++    mark.contentTintColor =
++        state == BrowWelcomeProgressDone     ? NSColor.systemGreenColor
++        : state == BrowWelcomeProgressFailed ? NSColor.systemOrangeColor
++                                             : NSColor.tertiaryLabelColor;
++    [row addArrangedSubview:mark];
++  }
++  NSTextField* label = [NSTextField labelWithString:text];
++  label.font = [NSFont systemFontOfSize:13];
++  label.lineBreakMode = NSLineBreakByTruncatingTail;
++  [label setContentCompressionResistancePriority:1
++                                  forOrientation:
++                                      NSLayoutConstraintOrientationHorizontal];
++  [row addArrangedSubview:label];
++  [self add:row gap:_box || _column.arrangedSubviews.count > 2 ? 8 : 18];
++}
++
++@end
++
++// ---- The window.
++
++@implementation BrowWelcomeShell {
++  NSInteger _count;
++  BrowWelcomeFill* _panel;
++  NSLayoutConstraint* _panelLeft;
++  NSView* _holder;
++  NSView* _content;
++  NSScrollView* _scroll;
++  BrowWelcomeButton* _back;
++  BrowWelcomeButton* _next;
++  NSStackView* _dots;
++  // The opening, over the whole window.
++  NSView* _opening;
++  CAShapeLayer* _brow;
++  NSTextField* _name;
++  NSTextField* _line;
++  BrowWelcomeButton* _start;
++  BOOL _reloadPosted;
++}
++@synthesize window = _window;
++@synthesize stage = _stage;
++@synthesize page = _page;
++@synthesize fillPage = _fillPage;
++@synthesize leavePage = _leavePage;
++@synthesize finished = _finished;
++@synthesize closed = _closed;
++
++
++- (instancetype)initWithPages:(NSInteger)count {
++  if (!(self = [super init])) {
++    return nil;
++  }
++  _count = count;
++  _page = -1;
++  _window = [[NSWindow alloc]
++      initWithContentRect:NSMakeRect(0, 0, kWindowWidth, kWindowHeight)
++                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
++                          NSWindowStyleMaskFullSizeContentView
++                  backing:NSBackingStoreBuffered
++                    defer:YES];
++  _window.title = @"Welcome to brow";
++  _window.releasedWhenClosed = NO;
++  _window.restorable = NO;
++  _window.tabbingMode = NSWindowTabbingModeDisallowed;
++  _window.collectionBehavior = NSWindowCollectionBehaviorFullScreenNone;
++  _window.titlebarAppearsTransparent = YES;
++  _window.titleVisibility = NSWindowTitleHidden;
++  _window.movableByWindowBackground = YES;
++  _window.delegate = self;
++  NSView* const content = _window.contentView;
++  content.wantsLayer = YES;
++
++  _stage = [[BrowWelcomeStage alloc] init];
++  _stage.translatesAutoresizingMaskIntoConstraints = NO;
++  [_stage hideMini];
++  [content addSubview:_stage];
++
++  _panel = [[BrowWelcomeFill alloc] init];
++  _panel.colour = PanelColour();
++  _panel.translatesAutoresizingMaskIntoConstraints = NO;
++  _panel.hidden = YES;
++  [content addSubview:_panel];
++  _panelLeft = [_panel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor
++                                                    constant:-kPanelWidth];
++  [NSLayoutConstraint activateConstraints:@[
++    _panelLeft,
++    [_panel.widthAnchor constraintEqualToConstant:kPanelWidth],
++    [_panel.topAnchor constraintEqualToAnchor:content.topAnchor],
++    [_panel.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
++    [_stage.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
++    [_stage.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
++    [_stage.topAnchor constraintEqualToAnchor:content.topAnchor],
++    [_stage.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
++    [content.widthAnchor constraintEqualToConstant:kWindowWidth],
++    [content.heightAnchor constraintEqualToConstant:kWindowHeight],
++  ]];
++
++  _holder = [[NSView alloc] init];
++  _holder.translatesAutoresizingMaskIntoConstraints = NO;
++  _holder.wantsLayer = YES;
++  [_panel addSubview:_holder];
++  __weak BrowWelcomeShell* weakSelf = self;
++  _next = [BrowWelcomeButton buttonWithTitle:@"Continue"
++                                         run:^{
++                                           [weakSelf goOn];
++                                         }];
++  _next.controlSize = NSControlSizeLarge;
++  _next.keyEquivalent = @"\r";
++  _back = [BrowWelcomeButton buttonWithTitle:@"Back"
++                                         run:^{
++                                           [weakSelf goBack];
++                                         }];
++  _back.controlSize = NSControlSizeLarge;
++  _dots = [[NSStackView alloc] init];
++  _dots.spacing = 6;
++  _dots.translatesAutoresizingMaskIntoConstraints = NO;
++  for (NSInteger i = 0; i < count; ++i) {
++    NSView* dot = [[NSView alloc] init];
++    dot.wantsLayer = YES;
++    dot.layer.cornerRadius = 3;
++    [dot.widthAnchor constraintEqualToConstant:6].active = YES;
++    [dot.heightAnchor constraintEqualToConstant:6].active = YES;
++    [_dots addArrangedSubview:dot];
++  }
++  for (NSView* view in @[ _next, _back, _dots ]) {
++    [_panel addSubview:view];
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [_holder.topAnchor constraintEqualToAnchor:_panel.topAnchor constant:64],
++    [_holder.leadingAnchor constraintEqualToAnchor:_panel.leadingAnchor
++                                          constant:kMargin],
++    [_holder.trailingAnchor constraintEqualToAnchor:_panel.trailingAnchor
++                                           constant:-kMargin],
++    [_holder.bottomAnchor constraintEqualToAnchor:_next.topAnchor
++                                         constant:-16],
++    [_next.trailingAnchor constraintEqualToAnchor:_holder.trailingAnchor],
++    [_next.bottomAnchor constraintEqualToAnchor:_panel.bottomAnchor
++                                       constant:-32],
++    [_next.widthAnchor constraintGreaterThanOrEqualToConstant:104],
++    [_back.trailingAnchor constraintEqualToAnchor:_next.leadingAnchor
++                                         constant:-8],
++    [_back.centerYAnchor constraintEqualToAnchor:_next.centerYAnchor],
++    [_dots.leadingAnchor constraintEqualToAnchor:_holder.leadingAnchor],
++    [_dots.centerYAnchor constraintEqualToAnchor:_next.centerYAnchor],
++  ]];
++  [self makeOpening];
++  return self;
++}
++
++- (void)makeOpening {
++  NSView* const content = _window.contentView;
++  _opening = [[NSView alloc]
++      initWithFrame:NSMakeRect(0, 0, kWindowWidth, kWindowHeight)];
++  _opening.wantsLayer = YES;
++  [content addSubview:_opening];
++  _brow = BrowLayer(210);
++  _brow.position = CGPointMake(kWindowWidth / 2, kWindowHeight / 2 + 108);
++  [_opening.layer addSublayer:_brow];
++  _name = [NSTextField labelWithString:@"brow"];
++  _name.font = [NSFont systemFontOfSize:64 weight:NSFontWeightBold];
++  _line = [NSTextField labelWithString:@"A browser with a raised eyebrow."];
++  _line.font = [NSFont systemFontOfSize:17];
++  _line.textColor = NSColor.secondaryLabelColor;
++  __weak BrowWelcomeShell* weakSelf = self;
++  _start = [BrowWelcomeButton buttonWithTitle:@"Let's Go"
++                                          run:^{
++                                            [weakSelf leaveOpening];
++                                          }];
++  _start.controlSize = NSControlSizeLarge;
++  if (@available(macOS 26.0, *)) {
++    _start.controlSize = NSControlSizeExtraLarge;
++  }
++  _start.keyEquivalent = @"\r";
++  CGFloat below = 14;
++  for (NSView* view in @[ _name, _line, _start ]) {
++    view.wantsLayer = YES;
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    [_opening addSubview:view];
++    [view.centerXAnchor constraintEqualToAnchor:_opening.centerXAnchor].active =
++        YES;
++    [view.centerYAnchor constraintEqualToAnchor:_opening.centerYAnchor
++                                       constant:below]
++        .active = YES;
++    below += view == _name ? 52 : 74;
++  }
++  [_start.widthAnchor constraintEqualToConstant:150].active = YES;
++}
++
++- (void)open {
++  [self paintBrow];
++  [_window center];
++  [_window makeKeyAndOrderFront:nil];
++  [NSApp activateIgnoringOtherApps:YES];
++  if (ReduceMotion()) {
++    return;
++  }
++  [_opening layoutSubtreeIfNeeded];
++  const CFTimeInterval now = CACurrentMediaTime();
++  // The eyebrow is drawn in one stroke, lies there for a moment...
++  CGPathRef low = MakeBrow(210, false);
++  CABasicAnimation* draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
++  draw.fromValue = @0;
++  draw.toValue = @1;
++  draw.duration = 0.85;
++  draw.beginTime = now + 0.45;
++  draw.fillMode = kCAFillModeBackwards;
++  draw.timingFunction =
++      [CAMediaTimingFunction functionWithControlPoints:0.5:0:0.15:1];
++  [_brow addAnimation:draw forKey:@"draw"];
++  CABasicAnimation* appear = [CABasicAnimation animationWithKeyPath:@"opacity"];
++  appear.fromValue = @0;
++  appear.duration = 0.08;
++  appear.beginTime = now + 0.45;
++  appear.fillMode = kCAFillModeBackwards;
++  [_brow addAnimation:appear forKey:@"appear"];
++  // ...and goes up, a little too far at first.
++  CASpringAnimation* rise =
++      Spring(@"path", (__bridge id)low, (__bridge id)_brow.path, 0.42);
++  CGPathRelease(low);
++  rise.beginTime = now + 1.55;
++  rise.fillMode = kCAFillModeBackwards;
++  [_brow addAnimation:rise forKey:@"rise"];
++  CASpringAnimation* lift = Spring(@"transform.translation.y", @-44, @0, 0.5);
++  lift.beginTime = now + 1.55;
++  lift.fillMode = kCAFillModeBackwards;
++  [_brow addAnimation:lift forKey:@"lift"];
++  double wait = 1.8;
++  for (NSView* view in @[ _name, _line, _start ]) {
++    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
++    fade.fromValue = @0;
++    fade.duration = 0.4;
++    CASpringAnimation* up = Spring(@"transform.translation.y", @-18, @0, 0.8);
++    for (CAAnimation* animation in @[ fade, up ]) {
++      animation.beginTime = now + wait;
++      animation.fillMode = kCAFillModeBackwards;
++      [view.layer addAnimation:animation forKey:nil];
++    }
++    wait += view == _name ? 0.28 : 0.35;
++  }
++}
++
++- (void)paintBrow {
++  [_window.effectiveAppearance performAsCurrentDrawingAppearance:^{
++    self->_brow.strokeColor = NSColor.labelColor.CGColor;
++  }];
++}
++
++// The opening parts: the questions come in from the left, the little window
++// from below.
++- (void)leaveOpening {
++  if (_page >= 0) {
++    return;
++  }
++  _start.keyEquivalent = @"";
++  _start.enabled = NO;
++  _panel.hidden = NO;
++  [self showPage:0];
++  NSView* const opening = _opening;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = ReduceMotion() ? 0.15 : 0.22;
++        opening.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        [opening removeFromSuperview];
++      }];
++  if (!ReduceMotion()) {
++    CASpringAnimation* rise =
++        Spring(@"transform.translation.y", @0, @60);
++    rise.fillMode = kCAFillModeForwards;
++    rise.removedOnCompletion = NO;
++    [_brow addAnimation:rise forKey:@"leave"];
++  }
++  [_window.contentView layoutSubtreeIfNeeded];
++  if (ReduceMotion()) {
++    _panelLeft.constant = 0;
++  } else {
++    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++      context.duration = 0.55;
++      context.timingFunction =
++          [CAMediaTimingFunction functionWithControlPoints:0.2:0.9:0.25:1];
++      self->_panelLeft.animator.constant = 0;
++    }];
++  }
++  [_stage raiseMini];
++}
++
++- (void)goOn {
++  const NSInteger page = _page;
++  if (self.leavePage) {
++    self.leavePage(page);
++  }
++  if (page + 1 < _count) {
++    [self showPage:page + 1];
++  } else if (self.finished) {
++    self.finished();
++  }
++}
++
++- (void)goBack {
++  if (_page > 0) {
++    [self showPage:_page - 1];
++  }
++}
++
++- (void)showPage:(NSInteger)page {
++  const NSInteger before = _page;
++  _page = page;
++  if (_opening.superview && _panel.hidden) {
++    _panel.hidden = NO;
++  }
++  BrowWelcomePage* const form = [[BrowWelcomePage alloc] init];
++  if (self.fillPage) {
++    self.fillPage(page, form);
++  }
++  NSView* const old = _content;
++  _content = form.column;
++  _content.wantsLayer = YES;
++  [_holder addSubview:_content];
++  [NSLayoutConstraint activateConstraints:@[
++    [_content.topAnchor constraintEqualToAnchor:_holder.topAnchor],
++    [_content.leadingAnchor constraintEqualToAnchor:_holder.leadingAnchor],
++    [_content.widthAnchor constraintEqualToAnchor:_holder.widthAnchor],
++    [_content.bottomAnchor
++        constraintLessThanOrEqualToAnchor:_holder.bottomAnchor],
++  ]];
++  if (before == page && _scroll && form.scroll) {
++    // A list stays where it was scrolled to.
++    [_holder layoutSubtreeIfNeeded];
++    const NSPoint at = _scroll.contentView.bounds.origin;
++    [form.scroll.contentView scrollToPoint:at];
++    [form.scroll reflectScrolledClipView:form.scroll.contentView];
++  }
++  _scroll = form.scroll;
++  [old removeFromSuperview];
++  _next.title = form.continueTitle;
++  _next.enabled = form.canContinue;
++  _back.hidden = page == 0;
++  for (NSInteger i = 0; i < _count; ++i) {
++    NSView* const dot = _dots.arrangedSubviews[i];
++    [_window.effectiveAppearance performAsCurrentDrawingAppearance:^{
++      dot.layer.backgroundColor =
++          (i == page ? NSColor.controlAccentColor
++                     : NSColor.quaternaryLabelColor)
++              .CGColor;
++    }];
++  }
++  if (before == page) {
++    return;
++  }
++  [_window makeFirstResponder:nil];
++  if (before >= 0 && !ReduceMotion()) {
++    [_holder layoutSubtreeIfNeeded];
++    const CGFloat way = page > before ? 26 : -26;
++    [_content.layer addAnimation:Spring(@"transform.translation.x", @(way), @0)
++                          forKey:@"slide"];
++    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
++    fade.fromValue = @0;
++    fade.duration = 0.16;
++    [_content.layer addAnimation:fade forKey:@"fade"];
++  }
++}
++
++- (void)reloadSoon {
++  if (_reloadPosted || _page < 0) {
++    return;
++  }
++  _reloadPosted = YES;
++  __weak BrowWelcomeShell* weakSelf = self;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    BrowWelcomeShell* const strongSelf = weakSelf;
++    if (strongSelf) {
++      strongSelf->_reloadPosted = NO;
++      [strongSelf showPage:strongSelf->_page];
++    }
++  });
++}
++
++- (void)windowDidChangeOcclusionState:(NSNotification*)notification {
++  [_stage schedule];
++}
++
++- (void)windowWillClose:(NSNotification*)notification {
++  [_stage stop];
++  void (^closed)(void) = self.closed;
++  self.closed = nil;
++  if (closed) {
++    dispatch_async(dispatch_get_main_queue(), closed);
++  }
++}
++
++@end
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/welcome_window.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_WELCOME_WINDOW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_WELCOME_WINDOW_H_
++
++class Profile;
++
++// brow: the welcome, in place of Helium's setup page: how brow looks, whether
++// Helium's services may be used, bringing things from other browsers (Arc's
++// spaces too), search, and what is different here.
++namespace brow {
++
++void ShowWelcomeWindow(Profile* profile);
++
++// A window of `profile` opened. The first time ever: shows the welcome. In a
++// profile added later (for a space): the answers given then count there too.
++void WelcomeIfNew(Profile* profile);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_WELCOME_WINDOW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -0,0 +1,1057 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/welcome_window.h"
++
++#import <AppKit/AppKit.h>
++
++#include <array>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/apple/foundation_util.h"
++#include "base/callback_list.h"
++#include "base/command_line.h"
++#include "base/files/file.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/importer/brave_external_process_importer_host.h"
++#include "chrome/browser/importer/importer_list.h"
++#include "chrome/browser/importer/importer_progress_observer.h"
++#include "chrome/browser/importer/profile_writer.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_observer.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/shell_integration.h"
++#include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/views/brow/arc_import.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#import "chrome/browser/ui/views/brow/welcome_kit.h"
++#include "chrome/common/chrome_switches.h"
++#include "chrome/common/pref_names.h"
++#include "components/bookmarks/common/bookmark_pref_names.h"
++#include "components/helium_services/pref_names.h"
++#include "components/helium_services/schema.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++#include "components/user_data_importer/common/importer_data_types.h"
++#include "components/user_data_importer/common/importer_type.h"
++#include "ui/base/base_window.h"
++
++namespace brow {
++
++namespace {
++
++// Local State: what was answered, for profiles added later.
++constexpr char kAnswersPref[] = "brow.welcome.answers";
++constexpr char kServicesAnswer[] = "services";
++constexpr char kSuggestAnswer[] = "suggest";
++// Profile pref: the welcome opened by itself once.
++constexpr char kShownPref[] = "brow.setup.shown";
++constexpr char kPageColourPref[] = "brow.window.page_colour";
++
++// HeliumLayoutType::kVertical and kClassic.
++constexpr int kInSidebar = 2;
++constexpr int kOnTop = 0;
++
++constexpr size_t kMaxEngines = 8;
++
++enum Page { kLook, kServices, kThings, kSearch, kTour, kDone, kPages };
++
++constexpr auto kKinds = std::to_array<uint16_t>({user_data_importer::FAVORITES,
++                               user_data_importer::HISTORY,
++                               user_data_importer::EXTENSIONS});
++
++void Remember(const char* question, bool answer) {
++  ScopedDictPrefUpdate(g_browser_process->local_state(), kAnswersPref)
++      ->Set(question, answer);
++}
++
++void ApplyServices(PrefService* prefs, bool use) {
++  prefs->SetBoolean(prefs::kHeliumServicesConsented, use);
++  prefs->SetBoolean(prefs::kHeliumServicesEnabled, use);
++  if (use) {
++    helium::AcceptCurrentSchema(*prefs);
++  }
++  prefs->SetBoolean(prefs::kHeliumDidOnboarding, true);
++}
++
++BrowserWindowInterface* FindWindow(Profile* profile) {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++            browser->GetProfile() == profile) {
++          found = browser;
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
++NSImage* IconOf(user_data_importer::ImporterType type) {
++  NSString* app = nil;
++  switch (type) {
++    case user_data_importer::TYPE_SAFARI:
++      app = @"com.apple.Safari";
++      break;
++    case user_data_importer::TYPE_FIREFOX:
++      app = @"org.mozilla.firefox";
++      break;
++    case user_data_importer::TYPE_ZEN:
++      app = @"app.zen-browser.zen";
++      break;
++    case user_data_importer::TYPE_CHROME:
++      app = @"com.google.Chrome";
++      break;
++    case user_data_importer::TYPE_EDGE_CHROMIUM:
++      app = @"com.microsoft.edgemac";
++      break;
++    case user_data_importer::TYPE_VIVALDI:
++      app = @"com.vivaldi.Vivaldi";
++      break;
++    case user_data_importer::TYPE_OPERA:
++      app = @"com.operasoftware.Opera";
++      break;
++    case user_data_importer::TYPE_YANDEX:
++      app = @"ru.yandex.desktop.yandex-browser";
++      break;
++    case user_data_importer::TYPE_WHALE:
++      app = @"com.naver.Whale";
++      break;
++    case user_data_importer::TYPE_ARC:
++      app = @"company.thebrowser.Browser";
++      break;
++    case user_data_importer::TYPE_BRAVE:
++      app = @"com.brave.Browser";
++      break;
++    case user_data_importer::TYPE_DIA:
++      app = @"company.thebrowser.dia";
++      break;
++    case user_data_importer::TYPE_PERPLEXITY_COMET:
++      app = @"ai.perplexity.comet";
++      break;
++    default:
++      break;
++  }
++  NSURL* const place =
++      app ? [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:
++                                             app]
++          : nil;
++  return place ? [NSWorkspace.sharedWorkspace iconForFile:place.path]
++               : [NSImage imageWithSystemSymbolName:@"globe"
++                           accessibilityDescription:nil];
++}
++
++// macOS keeps Safari's files closed unless you allow it.
++bool CanReadSafari() {
++  return base::File(base::apple::GetUserLibraryPath().Append(
++                        "Safari/Bookmarks.plist"),
++                    base::File::FLAG_OPEN | base::File::FLAG_READ)
++      .IsValid();
++}
++
++// Lives as long as its window, or until everything has been brought over.
++class WelcomeWindow : public ProfileObserver,
++                      public importer::ImporterProgressObserver {
++ public:
++  explicit WelcomeWindow(Profile* profile) : profile_(profile) {
++    observation_.Observe(profile);
++    const PrefService* const prefs = profile->GetPrefs();
++    if (prefs->GetBoolean(prefs::kHeliumDidOnboarding) ||
++        prefs->GetBoolean(prefs::kHeliumServicesConsented)) {
++      services_ = prefs->GetBoolean(prefs::kHeliumServicesConsented) &&
++                          prefs->GetBoolean(prefs::kHeliumServicesEnabled)
++                      ? 0
++                      : 1;
++    }
++    if (const PrefService::Preference* const suggest =
++            prefs->FindPreference(prefs::kSearchSuggestEnabled);
++        suggest && suggest->HasUserSetting()) {
++      suggest_ = prefs->GetBoolean(prefs::kSearchSuggestEnabled) ? 0 : 1;
++    }
++    shell_ = [[BrowWelcomeShell alloc] initWithPages:kPages];
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    shell_.fillPage = ^(NSInteger page, BrowWelcomePage* form) {
++      if (weak && weak->profile_) {
++        weak->Fill(page, form);
++      }
++    };
++    shell_.leavePage = ^(NSInteger page) {
++      if (weak && weak->profile_) {
++        weak->Leave(page);
++      }
++    };
++    shell_.finished = ^{
++      if (weak) {
++        weak->Finish();
++      }
++    };
++    shell_.closed = ^{
++      if (weak) {
++        weak->OnClosed();
++      }
++    };
++    UpdateLook();
++    shell_.stage.services = services_ == 0;
++    shell_.stage.suggestions = suggest_ == 0;
++    base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
++        ->StartCheckIsDefault(base::BindOnce(&WelcomeWindow::OnDefaultBrowser,
++                                             weak_factory_.GetWeakPtr()));
++    [shell_ open];
++  }
++  WelcomeWindow(const WelcomeWindow&) = delete;
++  WelcomeWindow& operator=(const WelcomeWindow&) = delete;
++  ~WelcomeWindow() override = default;
++
++  static WelcomeWindow*& Instance() {
++    static WelcomeWindow* instance = nullptr;
++    return instance;
++  }
++
++  void BringForward() {
++    [shell_.window makeKeyAndOrderFront:nil];
++    [NSApp activateIgnoringOtherApps:YES];
++  }
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override {
++    observation_.Reset();
++    jobs_.clear();
++    profile_ = nullptr;
++    if (BraveExternalProcessImporterHost* const host =
++            std::exchange(host_, nullptr)) {
++      host->set_observer(nullptr);
++      host->Cancel();  // Deletes itself.
++    }
++    if (window_closed_) {
++      delete this;
++      return;
++    }
++    [shell_.window close];
++  }
++
++  // importer::ImporterProgressObserver:
++  void ImportStarted() override {}
++  void ImportItemStarted(user_data_importer::ImportItem item) override {}
++  void ImportItemEnded(user_data_importer::ImportItem item) override {
++    got_something_ = true;
++  }
++  void ImportEnded() override {
++    host_ = nullptr;  // It deletes itself now.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&WelcomeWindow::OnJobDone, weak_factory_.GetWeakPtr(),
++                       got_something_));
++  }
++
++ private:
++  struct Source {
++    user_data_importer::SourceProfile profile;
++    bool chosen = false;
++  };
++  struct Job {
++    user_data_importer::SourceProfile source;
++    uint16_t items = 0;
++    NSString* __strong name = nil;
++    BrowWelcomeProgress state = BrowWelcomeProgressWaiting;
++  };
++  enum class Things { kAsk, kLooking, kPick, kRunning };
++
++  PrefService* prefs() { return profile_->GetPrefs(); }
++
++  void OnClosed() {
++    if (Instance() == this) {
++      Instance() = nullptr;
++    }
++    window_closed_ = true;
++    // What was started is brought over to the end.
++    if (!busy_) {
++      delete this;
++    }
++  }
++
++  void Finish() {
++    BrowserWindowInterface* const window =
++        profile_ ? FindWindow(profile_) : nullptr;
++    [shell_.window close];
++    if (window) {
++      window->GetWindow()->Activate();
++    }
++  }
++
++  void Reload() {
++    if (!window_closed_) {
++      [shell_ reloadSoon];
++    }
++  }
++
++  void UpdateLook() {
++    const int scheme = prefs()->GetInteger(prefs::kBrowserColorScheme);
++    NSAppearanceName name = nil;
++    if (scheme == static_cast<int>(ThemeService::BrowserColorScheme::kLight)) {
++      name = NSAppearanceNameAqua;
++    } else if (scheme ==
++               static_cast<int>(ThemeService::BrowserColorScheme::kDark)) {
++      name = NSAppearanceNameDarkAqua;
++    }
++    shell_.window.appearance = name ? [NSAppearance appearanceNamed:name] : nil;
++    BrowWelcomeStage* const stage = shell_.stage;
++    stage.dark = [[shell_.window.effectiveAppearance
++        bestMatchFromAppearancesWithNames:@[
++          NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++        ]] isEqualToString:NSAppearanceNameDarkAqua];
++    stage.tabsOnTop = prefs()->GetInteger(prefs::kHeliumLayout) != kInSidebar;
++    stage.tinted = prefs()->GetBoolean(kPageColourPref);
++  }
++
++  void Fill(NSInteger page, BrowWelcomePage* form) {
++    switch (page) {
++      case kLook:
++        FillLook(form);
++        break;
++      case kServices:
++        FillServices(form);
++        break;
++      case kThings:
++        FillThings(form);
++        break;
++      case kSearch:
++        FillSearch(form);
++        break;
++      case kTour:
++        FillTour(form);
++        break;
++      case kDone:
++        FillDone(form);
++        break;
++    }
++  }
++
++  void Leave(NSInteger page) {
++    if (page == kServices && services_ >= 0) {
++      ApplyServices(prefs(), services_ == 0);
++      Remember(kServicesAnswer, services_ == 0);
++    } else if (page == kSearch && suggest_ >= 0) {
++      prefs()->SetBoolean(prefs::kSearchSuggestEnabled, suggest_ == 0);
++      Remember(kSuggestAnswer, suggest_ == 0);
++    }
++  }
++
++  // ---- Look.
++
++  void FillLook(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneLook;
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form title:@"Make it yours"
++           text:@"You can change all of this later in Settings."];
++    [form heading:@"Where your tabs go"];
++    [form addCards:@[
++      [BrowWelcomeCard cardWithTitle:@"In a sidebar"
++                              detail:nil
++                              symbol:@"sidebar.left"],
++      [BrowWelcomeCard cardWithTitle:@"On top"
++                              detail:nil
++                              symbol:@"menubar.rectangle"]
++    ]
++              across:YES
++            selected:prefs()->GetInteger(prefs::kHeliumLayout) == kInSidebar
++                         ? 0
++                         : 1
++              action:^(NSInteger index) {
++                if (weak && weak->profile_) {
++                  weak->prefs()->SetInteger(prefs::kHeliumLayout,
++                                            index == 0 ? kInSidebar : kOnTop);
++                  weak->UpdateLook();
++                }
++              }];
++    [form heading:@"Light or dark"];
++    [form addCards:@[
++      [BrowWelcomeCard cardWithTitle:@"Like my Mac"
++                              detail:nil
++                              symbol:@"circle.lefthalf.filled"],
++      [BrowWelcomeCard cardWithTitle:@"Light" detail:nil symbol:@"sun.max"],
++      [BrowWelcomeCard cardWithTitle:@"Dark" detail:nil symbol:@"moon"]
++    ]
++              across:YES
++            selected:prefs()->GetInteger(prefs::kBrowserColorScheme)
++              action:^(NSInteger index) {
++                static_assert(
++                    static_cast<int>(
++                        ThemeService::BrowserColorScheme::kSystem) == 0 &&
++                    static_cast<int>(
++                        ThemeService::BrowserColorScheme::kLight) == 1 &&
++                    static_cast<int>(ThemeService::BrowserColorScheme::kDark) ==
++                        2);
++                if (weak && weak->profile_) {
++                  weak->prefs()->SetInteger(prefs::kBrowserColorScheme,
++                                            static_cast<int>(index));
++                  weak->UpdateLook();
++                  weak->Reload();
++                }
++              }];
++    [form addSwitch:@"Take the website's colour"
++             detail:@"The window softly matches the page you're on."
++               icon:nil
++                 on:prefs()->GetBoolean(kPageColourPref)
++            enabled:YES
++             action:^(BOOL on) {
++               if (weak && weak->profile_) {
++                 weak->prefs()->SetBoolean(kPageColourPref, on);
++                 weak->UpdateLook();
++               }
++             }];
++  }
++
++  // ---- Services.
++
++  void FillServices(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneServices;
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form title:@"A hand from Helium"
++           text:@"brow is built on Helium. A few things can be fetched through "
++                @"Helium's servers, instead of straight from Google and "
++                @"others."];
++    [form addCards:@[
++      [BrowWelcomeCard
++          cardWithTitle:@"Use Helium's services"
++                 detail:@"Install extensions, keep ad blocking up to date, "
++                        @"jump to sites with bangs like !w, and get website "
++                        @"notifications."
++                 symbol:@"checkmark.shield"],
++      [BrowWelcomeCard
++          cardWithTitle:@"Do without"
++                 detail:@"None of these connections are made. Extensions can't "
++                        @"be installed."
++                 symbol:@"xmark.shield"]
++    ]
++              across:NO
++            selected:services_
++              action:^(NSInteger index) {
++                if (weak) {
++                  const bool first = weak->services_ < 0;
++                  weak->services_ = static_cast<int>(index);
++                  weak->shell_.stage.services = index == 0;
++                  if (first) {
++                    weak->Reload();  // Continue works now.
++                  }
++                }
++              }];
++    [form addNote:@"brow itself collects nothing. Your answer also counts for "
++                  @"profiles you add later, and you can pick services one by "
++                  @"one in Settings › Privacy."];
++    form.canContinue = services_ >= 0;
++  }
++
++  // ---- Things from other browsers.
++
++  void FillThings(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneThings;
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    if (things_ == Things::kRunning) {
++      [form title:busy_ ? @"On their way" : @"Moved in"
++             text:busy_ ? @"You can go on, this finishes by itself."
++                        : @"Here is what came along."];
++      [form beginBox];
++      if (spaces_state_ != BrowWelcomeProgressWaiting) {
++        [form addProgress:@"Spaces and folders from Arc" state:spaces_state_];
++      }
++      for (const Job& job : jobs_) {
++        [form addProgress:job.name state:job.state];
++      }
++      [form endBox];
++      if (safari_closed_) {
++        [form addNote:@"macOS keeps Safari's files closed. Allow brow under "
++                      @"Full Disk Access, open brow again, then try once "
++                      @"more from Settings › Welcome Setup."];
++        [form addLink:@"Open System Settings"
++               action:^{
++                 [NSWorkspace.sharedWorkspace
++                     openURL:[NSURL URLWithString:
++                                        @"x-apple.systempreferences:com.apple."
++                                        @"preference.security?Privacy_"
++                                        @"AllFiles"]];
++               }];
++      } else if (!busy_ && Failed()) {
++        [form addNote:@"Something didn't come along. The other browser may "
++                      @"have to be quit first."];
++      }
++      if (!busy_) {
++        [form addLink:@"Bring More"
++               action:^{
++                 if (weak) {
++                   weak->things_ = Things::kPick;
++                   weak->Reload();
++                 }
++               }];
++      }
++      return;
++    }
++
++    [form title:@"Bring your things"
++           text:things_ == Things::kPick && !sources_.empty()
++                    ? @"Choose what comes along. Nothing changes in the other "
++                      @"browser."
++                    : @"Bookmarks, history and extensions can come along from "
++                      @"your other browsers, and from Arc your spaces and "
++                      @"folders too."];
++    form.continueTitle = @"Skip";
++    if (things_ == Things::kAsk) {
++      [form addButton:@"Look for My Browsers"
++               symbol:@"magnifyingglass"
++               action:^{
++                 if (weak) {
++                   weak->Look();
++                 }
++               }];
++      [form addNote:@"brow only looks on this Mac, and nothing leaves it."];
++      return;
++    }
++    if (things_ == Things::kLooking) {
++      [form addProgress:@"Looking…" state:BrowWelcomeProgressBusy];
++      return;
++    }
++    if (sources_.empty() && arc_spaces_.empty()) {
++      [form addNote:@"There is nothing to bring over from another browser on "
++                    @"this Mac."];
++      return;
++    }
++    [form beginBox];
++    if (!arc_spaces_.empty()) {
++      [form addSwitch:@"Arc's sidebar"
++               detail:[NSString
++                          stringWithFormat:@"%zu %@, with pinned tabs, "
++                                           @"folders and favourites",
++                                           arc_spaces_.size(),
++                                           arc_spaces_.size() == 1 ? @"space"
++                                                                   : @"spaces"]
++                 icon:IconOf(user_data_importer::TYPE_ARC)
++                   on:arc_chosen_
++              enabled:YES
++               action:^(BOOL on) {
++                 if (weak) {
++                   weak->arc_chosen_ = on;
++                   weak->OnChoice();
++                 }
++               }];
++    }
++    for (size_t i = 0; i < sources_.size(); ++i) {
++      const user_data_importer::SourceProfile& source = sources_[i].profile;
++      [form addSwitch:base::SysUTF16ToNSString(source.importer_name)
++               detail:source.profile.empty()
++                          ? nil
++                          : base::SysUTF16ToNSString(source.profile)
++                 icon:IconOf(source.importer_type)
++                   on:sources_[i].chosen
++              enabled:YES
++               action:^(BOOL on) {
++                 if (weak && i < weak->sources_.size()) {
++                   weak->sources_[i].chosen = on;
++                   weak->OnChoice();
++                 }
++               }];
++    }
++    [form endBox];
++    const bool can_extend =
++        prefs()->GetBoolean(prefs::kHeliumServicesConsented) &&
++        prefs()->GetBoolean(prefs::kHeliumServicesEnabled);
++    NSMutableIndexSet* const on = [NSMutableIndexSet indexSet];
++    for (size_t i = 0; i < std::size(kKinds); ++i) {
++      if (kinds_ & kKinds[i]) {
++        [on addIndex:i];
++      }
++    }
++    NSArray<NSString*>* const names = @[ @"Bookmarks", @"History", @"Extensions" ];
++    [form addToggles:can_extend ? names : [names subarrayWithRange:{0, 2}]
++                  on:on
++              action:^(NSInteger index, BOOL chosen) {
++                if (weak && index < static_cast<NSInteger>(std::size(kKinds))) {
++                  const uint16_t kind = kKinds[static_cast<size_t>(index)];
++                  weak->kinds_ = chosen ? weak->kinds_ | kind
++                                        : weak->kinds_ & ~kind;
++                  weak->OnChoice();
++                }
++              }];
++    can_bring_ = CanBring();
++    if (can_bring_) {
++      [form addButton:@"Bring Them Over"
++               symbol:@"arrow.down.circle"
++               action:^{
++                 if (weak) {
++                   weak->Bring();
++                 }
++               }];
++    }
++    [form addNote:@"Passwords stay behind: brow leaves those to a password "
++                  @"manager. You sign in to websites again."];
++  }
++
++  void Look() {
++    things_ = Things::kLooking;
++    list_ = std::make_unique<ImporterList>();
++    list_->DetectSourceProfiles(
++        g_browser_process->GetApplicationLocale(),
++        /*include_interactive_profiles=*/false,
++        base::BindOnce(&WelcomeWindow::OnFound, weak_factory_.GetWeakPtr()));
++    Reload();
++  }
++
++  void OnFound() {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&ReadArcSidebar),
++        base::BindOnce(&WelcomeWindow::OnArcRead,
++                       weak_factory_.GetWeakPtr()));
++  }
++
++  void OnArcRead(std::vector<ImportedSpace> spaces) {
++    arc_spaces_ = std::move(spaces);
++    arc_chosen_ = !arc_spaces_.empty();
++    sources_.clear();
++    for (size_t i = 0; list_ && i < list_->count(); ++i) {
++      sources_.push_back({list_->GetSourceProfileAt(i), false});
++    }
++    list_.reset();
++    things_ = Things::kPick;
++    Reload();
++  }
++
++  // What can come from `source`, of the kinds that are on.
++  uint16_t ItemsOf(const user_data_importer::SourceProfile& source) {
++    uint16_t items = source.services_supported & kinds_;
++    if (!prefs()->GetBoolean(prefs::kHeliumServicesConsented) ||
++        !prefs()->GetBoolean(prefs::kHeliumServicesEnabled)) {
++      items &= ~user_data_importer::EXTENSIONS;
++    }
++    // Its sidebar, as spaces instead of bookmarks.
++    if (source.importer_type == user_data_importer::TYPE_ARC && arc_chosen_) {
++      items &= ~user_data_importer::FAVORITES;
++    }
++    return items;
++  }
++
++  bool CanBring() {
++    if (arc_chosen_) {
++      return true;
++    }
++    for (const Source& source : sources_) {
++      if (source.chosen && ItemsOf(source.profile)) {
++        return true;
++      }
++    }
++    return false;
++  }
++
++  void OnChoice() {
++    if (CanBring() != can_bring_) {
++      Reload();  // The button comes or goes.
++    }
++  }
++
++  bool Failed() const {
++    for (const Job& job : jobs_) {
++      if (job.state == BrowWelcomeProgressFailed) {
++        return true;
++      }
++    }
++    return spaces_state_ == BrowWelcomeProgressFailed;
++  }
++
++  void Bring() {
++    if (busy_ || !profile_) {
++      return;
++    }
++    jobs_.clear();
++    safari_closed_ = false;
++    for (Source& source : sources_) {
++      const uint16_t items = source.chosen ? ItemsOf(source.profile) : 0;
++      source.chosen = false;
++      if (!items) {
++        continue;
++      }
++      NSMutableArray<NSString*>* const what = [NSMutableArray array];
++      if (items & user_data_importer::FAVORITES) {
++        [what addObject:@"bookmarks"];
++      }
++      if (items & user_data_importer::HISTORY) {
++        [what addObject:@"history"];
++      }
++      if (items & user_data_importer::EXTENSIONS) {
++        [what addObject:@"extensions"];
++      }
++      Job job;
++      job.source = source.profile;
++      job.items = items;
++      job.name = [NSString
++          stringWithFormat:@"%@: %@",
++                           base::SysUTF16ToNSString(
++                               source.profile.importer_name),
++                           [what componentsJoinedByString:@", "]];
++      jobs_.push_back(std::move(job));
++    }
++    spaces_state_ = BrowWelcomeProgressWaiting;
++    if (arc_chosen_) {
++      BrowserWindowInterface* const window = FindWindow(profile_);
++      for (const ImportedSpace& space : arc_spaces_) {
++        if (window) {
++          SpacesController::Get()->AddImportedSpace(window, space);
++        }
++      }
++      spaces_state_ =
++          window ? BrowWelcomeProgressDone : BrowWelcomeProgressFailed;
++      arc_chosen_ = false;
++    }
++    busy_ = !jobs_.empty();
++    things_ = Things::kRunning;
++    shell_.stage.arriving = NO;
++    shell_.stage.arriving = YES;
++    next_job_ = 0;
++    // Importing bookmarks also turns on the bookmarks bar: not asked for.
++    bookmark_bar_ = prefs()->GetBoolean(bookmarks::prefs::kShowBookmarkBar);
++    Reload();
++    StartNextJob();
++  }
++
++  void StartNextJob() {
++    if (!profile_) {
++      return;
++    }
++    if (next_job_ >= jobs_.size()) {
++      if (busy_) {
++        busy_ = false;
++        prefs()->SetBoolean(bookmarks::prefs::kShowBookmarkBar, bookmark_bar_);
++      }
++      if (window_closed_) {
++        delete this;
++        return;
++      }
++      Reload();
++      return;
++    }
++    Job& job = jobs_[next_job_];
++    job.state = BrowWelcomeProgressBusy;
++    Reload();
++    if (job.source.importer_type == user_data_importer::TYPE_SAFARI) {
++      base::ThreadPool::PostTaskAndReplyWithResult(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++          base::BindOnce(&CanReadSafari),
++          base::BindOnce(&WelcomeWindow::OnSafariChecked,
++                         weak_factory_.GetWeakPtr()));
++      return;
++    }
++    RunJob();
++  }
++
++  void OnSafariChecked(bool readable) {
++    if (!profile_) {
++      return;
++    }
++    if (readable) {
++      RunJob();
++      return;
++    }
++    safari_closed_ = true;
++    OnJobDone(false);
++  }
++
++  void RunJob() {
++    const Job& job = jobs_[next_job_];
++    got_something_ = false;
++    host_ = new BraveExternalProcessImporterHost();  // Deletes itself.
++    host_->set_observer(this);
++    // No question about a running Firefox: the job fails and the page says so.
++    host_->set_headless();
++    host_->StartImportSettings(job.source, profile_, job.items,
++                               new ProfileWriter(profile_));
++  }
++
++  void OnJobDone(bool worked) {
++    if (next_job_ >= jobs_.size()) {
++      return;
++    }
++    jobs_[next_job_].state =
++        worked ? BrowWelcomeProgressDone : BrowWelcomeProgressFailed;
++    ++next_job_;
++    StartNextJob();  // Can delete this.
++  }
++
++  // ---- Search.
++
++  void FillSearch(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneSearch;
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form title:@"How do you search?"
++           text:@"Whatever you type that isn't an address goes here."];
++    TemplateURLService* const engines =
++        TemplateURLServiceFactory::GetForProfile(profile_);
++    if (engines && !engines->loaded()) {
++      engines_loaded_ = engines->RegisterOnLoadedCallback(
++          base::BindOnce(&WelcomeWindow::Reload, weak_factory_.GetWeakPtr()));
++      engines->Load();
++    }
++    std::vector<std::string> guids;
++    NSMutableArray<NSString*>* const names = [NSMutableArray array];
++    NSInteger selected = -1;
++    if (engines) {
++      const TemplateURL* const current = engines->GetDefaultSearchProvider();
++      std::vector<const TemplateURL*> list;
++      for (const TemplateURL* engine : engines->GetTemplateURLs()) {
++        if (engines->ShowInDefaultList(engine) && engine->bang_id() <= 0 &&
++            engine != current && list.size() + 1 < kMaxEngines) {
++          list.push_back(engine);
++        }
++      }
++      if (current) {
++        list.insert(list.begin(), current);
++        selected = 0;
++      }
++      for (const TemplateURL* engine : list) {
++        guids.push_back(engine->sync_guid());
++        [names addObject:base::SysUTF16ToNSString(engine->short_name())];
++      }
++    }
++    [form addNames:names
++          selected:selected
++            action:^(NSInteger index) {
++              if (weak && weak->profile_ && index >= 0) {
++                weak->UseEngine(guids.at(static_cast<size_t>(index)));
++              }
++            }];
++    [form heading:@"Suggestions while you type"];
++    [form addCards:@[
++      [BrowWelcomeCard
++          cardWithTitle:@"Show them"
++                 detail:@"What you type goes to your search engine letter by "
++                        @"letter, before you press Return."
++                 symbol:@"text.magnifyingglass"],
++      [BrowWelcomeCard
++          cardWithTitle:@"Keep my typing to myself"
++                 detail:@"Only what's on this Mac is suggested: your tabs, "
++                        @"bookmarks and history."
++                 symbol:@"lock"]
++    ]
++              across:NO
++            selected:suggest_
++              action:^(NSInteger index) {
++                if (weak) {
++                  const bool first = weak->suggest_ < 0;
++                  weak->suggest_ = static_cast<int>(index);
++                  weak->shell_.stage.suggestions = index == 0;
++                  if (first) {
++                    weak->Reload();  // Continue works now.
++                  }
++                }
++              }];
++    form.canContinue = suggest_ >= 0;
++  }
++
++  void UseEngine(const std::string& guid) {
++    TemplateURLService* const engines =
++        TemplateURLServiceFactory::GetForProfile(profile_);
++    TemplateURL* const engine =
++        engines ? engines->GetTemplateURLForGUID(guid) : nullptr;
++    if (engine && engines->CanMakeDefault(engine)) {
++      engines->SetUserSelectedDefaultSearchProvider(engine);
++    }
++  }
++
++  // ---- What's different here.
++
++  void ShowTourScene() {
++    static constexpr auto kScenes = std::to_array<BrowWelcomeScene>({
++        BrowWelcomeSceneSaved, BrowWelcomeSceneSpaces, BrowWelcomeSceneSplit,
++        BrowWelcomeSceneLibrary});
++    shell_.stage.scene = kScenes[tour_];
++  }
++
++  void FillTour(BrowWelcomePage* form) {
++    ShowTourScene();
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form title:@"What's different here" text:@"Click one to see it."];
++    [form addCards:@[
++      [BrowWelcomeCard
++          cardWithTitle:@"Saved tabs"
++                 detail:@"Drag a tab above the line and it stays. The ones "
++                        @"below tidy themselves away."
++                 symbol:@"bookmark"],
++      [BrowWelcomeCard
++          cardWithTitle:@"Spaces"
++                 detail:@"Work in one, home in another. Swipe the sidebar with "
++                        @"two fingers to change."
++                 symbol:@"square.stack.3d.up"],
++      [BrowWelcomeCard
++          cardWithTitle:@"Side by side"
++                 detail:@"Drop a tab onto another. With three or more it "
++                        @"becomes a strip you scroll."
++                 symbol:@"rectangle.split.3x1"],
++      [BrowWelcomeCard
++          cardWithTitle:@"The Library"
++                 detail:@"Downloads, pictures, old tabs and all your spaces, in "
++                        @"the box at the bottom."
++                 symbol:@"archivebox"]
++    ]
++              across:NO
++            selected:tour_
++              action:^(NSInteger index) {
++                if (weak) {
++                  weak->tour_ = static_cast<size_t>(index);
++                  weak->ShowTourScene();
++                }
++              }];
++    if (prefs()->GetInteger(prefs::kHeliumLayout) != kInSidebar) {
++      [form addNote:@"The Library and strips need the sidebar. You can move "
++                    @"your tabs there any time, in Settings › Appearance."];
++    }
++  }
++
++  // ---- Done.
++
++  void FillDone(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneDone;
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form title:@"You're all set"
++           text:prefs()->GetInteger(prefs::kHeliumLayout) == kInSidebar
++                    ? @"⌘T searches and goes anywhere. ⌘S tucks the sidebar "
++                      @"away. ⌘, opens Settings."
++                    : @"⌘T opens a new tab, and ⌘, opens Settings."];
++    if (default_browser_ == shell_integration::IS_DEFAULT) {
++      [form addProgress:@"brow is your default browser"
++                  state:BrowWelcomeProgressDone];
++    } else {
++      [form addButton:@"Make brow My Default Browser"
++               symbol:@"star"
++               action:^{
++                 if (weak) {
++                   weak->MakeDefault();
++                 }
++               }];
++      [form addNote:@"Links from Mail, Messages and other apps then open "
++                    @"here. macOS asks once more."];
++    }
++    form.continueTitle = @"Start Browsing";
++  }
++
++  void MakeDefault() {
++    base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
++        ->StartSetAsDefault(base::BindOnce(&WelcomeWindow::OnDefaultBrowser,
++                                           weak_factory_.GetWeakPtr()));
++  }
++
++  void OnDefaultBrowser(shell_integration::DefaultWebClientState state) {
++    default_browser_ = state;
++    if (shell_.page == kDone) {
++      Reload();
++    }
++  }
++
++  BrowWelcomeShell* __strong shell_;
++  raw_ptr<Profile> profile_;
++  bool window_closed_ = false;
++
++  // The chosen card, or -1: not answered yet.
++  int services_ = -1;
++  int suggest_ = -1;
++  size_t tour_ = 0;
++  shell_integration::DefaultWebClientState default_browser_ =
++      shell_integration::UNKNOWN_DEFAULT;
++  base::CallbackListSubscription engines_loaded_;
++
++  Things things_ = Things::kAsk;
++  std::unique_ptr<ImporterList> list_;
++  std::vector<Source> sources_;
++  std::vector<ImportedSpace> arc_spaces_;
++  bool arc_chosen_ = false;
++  uint16_t kinds_ = user_data_importer::FAVORITES |
++                    user_data_importer::HISTORY |
++                    user_data_importer::EXTENSIONS;
++  std::vector<Job> jobs_;
++  size_t next_job_ = 0;
++  bool can_bring_ = false;
++  bool busy_ = false;
++  bool got_something_ = false;
++  bool safari_closed_ = false;
++  bool bookmark_bar_ = false;
++  BrowWelcomeProgress spaces_state_ = BrowWelcomeProgressWaiting;
++  // Deletes itself after ImportEnded().
++  raw_ptr<BraveExternalProcessImporterHost> host_ = nullptr;
++
++  base::ScopedObservation<Profile, ProfileObserver> observation_{this};
++  base::WeakPtrFactory<WelcomeWindow> weak_factory_{this};
++};
++
++}  // namespace
++
++void ShowWelcomeWindow(Profile* profile) {
++  if (!profile || !profile->IsRegularProfile()) {
++    return;
++  }
++  if (WelcomeWindow* const open = WelcomeWindow::Instance()) {
++    open->BringForward();
++    return;
++  }
++  WelcomeWindow::Instance() = new WelcomeWindow(profile);
++}
++
++void WelcomeIfNew(Profile* profile) {
++  PrefService* const prefs = profile->GetPrefs();
++  PrefService* const local_state = g_browser_process->local_state();
++  if (!local_state) {
++    return;
++  }
++  const base::DictValue& answers = local_state->GetDict(kAnswersPref);
++  const std::optional<bool> services = answers.FindBool(kServicesAnswer);
++  if (prefs->GetBoolean(prefs::kHeliumServicesConsented)) {
++    // Set up before brow remembered answers.
++    if (!services) {
++      Remember(kServicesAnswer, true);
++    }
++    return;
++  }
++  if (prefs->GetBoolean(prefs::kHeliumDidOnboarding) ||
++      prefs->GetBoolean(kShownPref)) {
++    return;
++  }
++  if (services) {
++    if (const std::optional<bool> suggest = answers.FindBool(kSuggestAnswer)) {
++      prefs->SetBoolean(prefs::kSearchSuggestEnabled, *suggest);
++    }
++    ApplyServices(prefs, *services);
++    return;
++  }
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          switches::kNoFirstRun)) {
++    return;
++  }
++  prefs->SetBoolean(kShownPref, true);
++  // After the browser window is there.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<Profile> profile) {
++            if (profile) {
++              ShowWelcomeWindow(profile.get());
++            }
++          },
++          profile->GetWeakPtr()),
++      base::Milliseconds(700));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -582,6 +582,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/archive_panel.mm",
+       "../brow/downloads_corner_button.h",
+       "../brow/downloads_corner_button.mm",
++      "../brow/arc_import.cc",
++      "../brow/arc_import.h",
+       "../brow/film_notice.cc",
+       "../brow/film_notice.h",
+       "../brow/library_icons.cc",
+@@ -602,6 +604,10 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/sidebar_now_playing_view.mm",
+       "../brow/space_swipe_mac.h",
+       "../brow/space_swipe_mac.mm",
++      "../brow/welcome_kit.h",
++      "../brow/welcome_kit.mm",
++      "../brow/welcome_window.h",
++      "../brow/welcome_window.mm",
+       "../brow/window_cross_fade_mac.h",
+       "../brow/window_cross_fade_mac.mm",
+       "../brow/spaces.cc",
+@@ -623,6 +629,8 @@ source_set("vertical_tab_strip_region_vi
+       "//chrome/browser/ui/tabs:utils",
+       "//components/global_media_controls",
+       "//components/media_message_center",
++      "//chrome/browser/importer",
++      "//components/user_data_importer/common",
+       "//services/media_session/public/cpp",
+       "//services/media_session/public/mojom",
+       "//chrome/browser/ui/profiles",

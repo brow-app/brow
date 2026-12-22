@@ -2,7 +2,10 @@
 # brow: an optimised release build, for daily use.
 #
 # Builds into build/src/out/Release, next to the developer build
-# (out/Default), and never touches the sources or the developer build.
+# (out/Default), and never touches the developer build. While it builds, the
+# leftover Google addresses in the sources are dead ones (brow-domains.py);
+# they're put back when it ends or is stopped. Don't edit sources, use quilt or
+# make a developer build meanwhile.
 # (Helium's own build.sh starts by deleting build/src/out: don't use it.)
 #
 #   ./brow-release.sh configure   write the settings (gn gen)
@@ -26,9 +29,27 @@ brow_configure() {
 }
 
 brow_build() {
+  trap 'python3 "$_root_dir/brow-domains.py" unsub' EXIT
+  trap 'exit 130' INT TERM HUP
+  python3 "$_root_dir/brow-domains.py" sub || return 1
   cd "$_src_dir"
   SISO_PATH="${SISO_PATH:-$_siso_path}" \
-    python3 "$_depot_tools_dir/autoninja.py" -C "$_out_dir" chrome "$@"
+    python3 "$_depot_tools_dir/autoninja.py" -C "$_out_dir" chrome "$@" \
+    || return 1
+  brow_check_addresses
+}
+
+# Stops if the addresses in the finished app are still alive.
+brow_check_addresses() {
+  local framework dead alive
+  framework="$(find "$_app/Contents/Frameworks" -type f -name 'brow Framework' | head -1)"
+  dead="$(strings -a "$framework" | grep -c 'qjz9zk' || true)"
+  alive="$(strings -a "$framework" | grep -c 'googleapis\.com' || true)"
+  echo "brow: $dead dead addresses in the app, $alive googleapis.com ones left"
+  if [ "$dead" -lt 100 ]; then
+    echo "brow: the Google addresses weren't replaced" >&2
+    return 1
+  fi
 }
 
 brow_package() {
@@ -59,5 +80,5 @@ case "${1:-all}" in
   build) shift; brow_build "$@" ;;
   package) brow_package ;;
   all) brow_configure && brow_build && brow_package ;;
-  *) sed -n 2,12p "$0" >&2; exit 2 ;;
+  *) sed -n 2,15p "$0" >&2; exit 2 ;;
 esac
