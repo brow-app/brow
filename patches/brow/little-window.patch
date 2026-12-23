@@ -1,0 +1,1506 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -74,6 +74,7 @@
+ #include "chrome/browser/shortcuts/chrome_webloc_file.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/task_manager/task_manager_metrics_recorder.h"
++#include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -717,6 +718,8 @@ class AppControllerProfileObserver : pub
+   // Launch Services) before we've launched the browser, we queue them up in
+   // |_startupTabs| so that they can go in the first browser window/tab.
+   StartupTabs _startupTabs;
++  // brow: which of them were passed over with Handoff.
++  std::vector<GURL> _browHandoffUrls;
+   BOOL _startupComplete;
+ 
+   // Outlets for testing close tab/window menu items.
+@@ -1268,6 +1271,26 @@ class AppControllerProfileObserver : pub
+     return;
+   }
+ 
++  // brow: links from other apps open in little windows, unless that's switched
++  // off. (A whole pile at once goes to the main window.)
++  constexpr size_t kMostLittleWindows = 5;
++  if (brow::g_open_little_window_hook && tabs.size() <= kMostLittleWindows) {
++    StartupTabs others;
++    for (auto& tab : tabs) {
++      const bool handoff = std::erase(_browHandoffUrls, tab.url) > 0;
++      if (!brow::g_open_little_window_hook(
++              tab.url, handoff,
++              base::BindOnce(&OpenStartupTabsInBrowser, StartupTabs{tab}))) {
++        others.push_back(std::move(tab));
++      }
++    }
++    tabs = std::move(others);
++  }
++  _browHandoffUrls.clear();
++  if (tabs.empty()) {
++    return;
++  }
++
+   OpenStartupTabsInBrowser(std::move(tabs));
+ }
+ 
+@@ -2503,6 +2526,7 @@ class AppControllerProfileObserver : pub
+   GURL gurl(base::SysNSStringToUTF8([url absoluteString]));
+   StartupTabs tabs;
+   tabs.emplace_back(gurl, /*is_untrusted_launch=*/true);
++  _browHandoffUrls.push_back(gurl);
+ 
+   [self openStartupTabsReplacingNTP:std::move(tabs)];
+   return YES;
+--- /dev/null
++++ b/chrome/browser/ui/brow_little_window_hook.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_LITTLE_WINDOW_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_LITTLE_WINDOW_HOOK_H_
++
++#include "base/functional/callback_forward.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace brow {
++
++// brow: a link clicked in another app opens in a little window. Returns false
++// if this one doesn't (switched off, not a web page). `handoff`: it was passed
++// over from another device, which has a setting of its own. `otherwise` runs if
++// it turns out later that the window can't open. Set by the browser window
++// code; defined in browser_command_controller.cc.
++using OpenLittleWindowHook = bool (*)(const GURL& url,
++                                      bool handoff,
++                                      base::OnceClosure otherwise);
++extern OpenLittleWindowHook g_open_little_window_hook;
++
++// ⌘O in a little window puts its page in the current space. False in any
++// other window.
++using LittleWindowToSpaceHook = bool (*)(BrowserWindowInterface* browser);
++extern LittleWindowToSpaceHook g_little_window_to_space_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_LITTLE_WINDOW_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -7,6 +7,7 @@
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
++#include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+@@ -14,6 +15,8 @@
+ // brow: see brow_archive_hook.h.
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
+ brow::NewTabHook brow::g_new_tab_hook = nullptr;
++brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
++brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::ShowPasswordsHook brow::g_show_passwords_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+@@ -1239,6 +1242,10 @@ void BrowserCommandController::HandleCom
+ 
+     // Show various bits of UI
+     case IDC_OPEN_FILE:
++      if (brow::g_little_window_to_space_hook &&
++          brow::g_little_window_to_space_hook(browser_)) {
++        break;
++      }
+       BrowserSelectFileDialogController::From(browser_)->OpenFile();
+       break;
+     case IDC_CREATE_SHORTCUT:
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -47,6 +47,9 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterStringPref("brow.spaces.current", std::string());
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
++  // brow: the size the last little window had (0: brow's own).
++  registry->RegisterIntegerPref("brow.little_window.width", 0);
++  registry->RegisterIntegerPref("brow.little_window.height", 0);
+   // brow: settings that are the same in every profile (settings_sync.h).
+   registry->RegisterDictionaryPref("brow.settings.shared");
+   // brow: what was answered in the welcome setup (welcome_window.h).
+@@ -157,6 +160,11 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterIntegerPref("brow.film.default_percent", 50);
+   registry->RegisterBooleanPref("brow.saved.close_removes", false);
+   registry->RegisterBooleanPref("brow.now_playing.enabled", true);
++  // Links from other apps open in a little window (little_window.h); what
++  // Handoff passes over goes to the main window unless asked for.
++  registry->RegisterBooleanPref("brow.little_window.enabled", true);
++  registry->RegisterBooleanPref("brow.little_window.handoff", false);
++  registry->RegisterIntegerPref("brow.little_window.place", 0);
+   // Off: no saving, no filling, no key in the address bar.
+   registry->RegisterBooleanPref("brow.passwords.enabled", true);
+   // Your own bangs, and which search engines of this profile stand for them.
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/little_window.h
+@@ -0,0 +1,132 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LITTLE_WINDOW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LITTLE_WINDOW_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace gfx {
++class Size;
++}
++
++namespace views {
++class ImageButton;
++class MenuRunner;
++}  // namespace views
++
++namespace brow {
++
++// A link clicked in another app opens in a little window at the top right of
++// the screen: the page and one slim bar. It uses the profile of the space you
++// were last in. The button in the bar puts the page in a space; if that space
++// has another profile, the page loads again there, signed in as that profile.
++
++// See brow_little_window_hook.h.
++bool OpenLittleWindow(const GURL& url,
++                      bool handoff,
++                      base::OnceClosure otherwise);
++bool PutLittleWindowInCurrentSpace(BrowserWindowInterface* browser);
++
++bool IsLittleWindow(const BrowserWindowInterface* browser);
++
++// Settings, the same in every profile. The place is one of LittleWindowPlace.
++inline constexpr char kLittleWindowPref[] = "brow.little_window.enabled";
++inline constexpr char kLittleWindowHandoffPref[] = "brow.little_window.handoff";
++inline constexpr char kLittleWindowPlacePref[] = "brow.little_window.place";
++enum class LittleWindowPlace { kTopRight = 0, kTopLeft = 1, kCentre = 2 };
++
++// The next one opens at this size. Empty: brow's own size again.
++void RememberLittleWindowSize(const gfx::Size& size);
++
++class LittleWindowBar : public views::View,
++                        public content::WebContentsObserver,
++                        public TabStripModelObserver,
++                        public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(LittleWindowBar, views::View)
++
++ public:
++  // The traffic lights are as far from the top as from the left.
++  static constexpr int kHeight = 40;
++  static constexpr int kLightsInset = 13;
++  static constexpr int kFieldHeight = 28;
++
++  explicit LittleWindowBar(BrowserWindowInterface* browser);
++  LittleWindowBar(const LittleWindowBar&) = delete;
++  LittleWindowBar& operator=(const LittleWindowBar&) = delete;
++  ~LittleWindowBar() override;
++
++  // The window's real address bar.
++  void HostToolbar(std::unique_ptr<views::View> toolbar);
++
++  // Everything but the buttons moves the window.
++  bool IsPositionInWindowCaption(const gfx::Point& point) const;
++
++  // views::View:
++  void Layout(PassKey) override;
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++  gfx::Size GetMinimumSize() const override;
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override;
++  void DidStartLoading() override;
++  void DidStopLoading() override;
++  void NavigationEntriesDeleted() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++ private:
++  class PillHalf;
++  class SpacePill;
++
++  void Refresh();
++  void RefreshSpace();
++  void GoBack();
++  void GoForward();
++  void ReloadOrStop();
++  void OpenInCurrentSpace();
++  void ShowSpaces();
++  // After the click that asked for it: this window goes away.
++  void PutInSpaceSoon(const std::string& id);
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<views::ImageButton> back_button_ = nullptr;
++  raw_ptr<views::ImageButton> forward_button_ = nullptr;
++  raw_ptr<views::ImageButton> reload_button_ = nullptr;
++  bool showing_stop_ = false;
++  raw_ptr<views::View> toolbar_ = nullptr;
++  raw_ptr<SpacePill> pill_ = nullptr;
++  std::vector<std::string> menu_ids_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++  base::CallbackListSubscription spaces_changed_;
++  base::WeakPtrFactory<LittleWindowBar> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LITTLE_WINDOW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/little_window.mm
+@@ -0,0 +1,570 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/little_window.h"
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/brow_nav_icons.h"
++#include "chrome/browser/ui/browser_init_state.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/fullscreen_util_mac.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "components/prefs/pref_service.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/base_window.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/color/color_provider.h"
++#include "ui/display/display.h"
++#include "ui/display/screen.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/background.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/vector_icons.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++constexpr char kSharedPref[] = "brow.settings.shared";
++constexpr char kWidthPref[] = "brow.little_window.width";
++constexpr char kHeightPref[] = "brow.little_window.height";
++
++constexpr gfx::Size kDefaultSize(760, 760);
++constexpr gfx::Size kSmallest(600, 360);
++// From the top right corner of the screen, and between two of them.
++constexpr int kScreenMargin = 16;
++constexpr int kStep = 26;
++
++// As in the sidebar's top row: 32 pt from middle to middle, the green traffic
++// light included.
++constexpr int kButtonSize = 26;
++constexpr int kButtonStep = 32;
++constexpr int kBackX = 85;
++constexpr int kSide = 8;
++constexpr int kPillHeight = 24;
++constexpr int kPillRadius = 7;
++constexpr int kMaxNameWidth = 150;
++
++// What SettingsSync keeps for all profiles. Only call it once Local State is
++// there.
++const base::DictValue& SharedSettings() {
++  return g_browser_process->local_state()->GetDict(kSharedPref);
++}
++
++PrefService* LocalState() {
++  return g_browser_process ? g_browser_process->local_state() : nullptr;
++}
++
++gfx::Rect BoundsForNewWindow() {
++  // On the screen where the link was clicked.
++  display::Screen* const screen = display::Screen::Get();
++  const gfx::Rect area =
++      screen->GetDisplayNearestPoint(screen->GetCursorScreenPoint())
++          .work_area();
++  gfx::Size size = kDefaultSize;
++  if (PrefService* const prefs = LocalState()) {
++    if (prefs->GetInteger(kWidthPref) > 0 &&
++        prefs->GetInteger(kHeightPref) > 0) {
++      size.SetSize(prefs->GetInteger(kWidthPref),
++                   prefs->GetInteger(kHeightPref));
++    }
++  }
++  size.SetToMax(kSmallest);
++  size.SetToMin(gfx::Size(area.width() - 2 * kScreenMargin,
++                          area.height() - 2 * kScreenMargin));
++  int open = 0;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        open += IsLittleWindow(browser) ? 1 : 0;
++        return true;
++      });
++  const int step = (open % 6) * kStep;
++  gfx::Rect bounds(size);
++  switch (static_cast<LittleWindowPlace>(
++      SharedSettings().FindInt(kLittleWindowPlacePref).value_or(0))) {
++    case LittleWindowPlace::kTopLeft:
++      bounds.set_origin(gfx::Point(area.x() + kScreenMargin + step,
++                                   area.y() + kScreenMargin + step));
++      break;
++    case LittleWindowPlace::kCentre:
++      bounds = area;
++      bounds.ClampToCenteredSize(size);
++      bounds.Offset(step, step);
++      break;
++    case LittleWindowPlace::kTopRight:
++    default:
++      bounds.set_origin(
++          gfx::Point(area.right() - kScreenMargin - size.width() - step,
++                     area.y() + kScreenMargin + step));
++  }
++  bounds.AdjustToFit(area);
++  return bounds;
++}
++
++void CreateLittleWindow(const GURL& url,
++                        base::OnceClosure otherwise,
++                        Profile* profile) {
++  if (!profile || GetBrowserWindowCreationStatusForProfile(*profile) !=
++                      BrowserWindowInterface::CreationStatus::kOk) {
++    std::move(otherwise).Run();
++    return;
++  }
++  const gfx::Rect bounds = BoundsForNewWindow();
++  BrowserWindowCreateParams params(BrowserWindowInterface::TYPE_POPUP, *profile,
++                                   /*from_user_gesture=*/true);
++  params.initial_workspace = kLittleWindowWorkspace;
++  params.initial_bounds = bounds;
++  params.initial_origin_specified =
++      BrowserWindowCreateParams::ValueSpecified::kSpecified;
++  // It doesn't come back after a restart, and doesn't bring the last session
++  // back.
++  params.omit_from_session_restore = true;
++  params.should_trigger_session_restore = false;
++  BrowserWindowInterface* const browser =
++      CreateBrowserWindow(std::move(params));
++  if (!browser) {
++    std::move(otherwise).Run();
++    return;
++  }
++  NavigateParams navigate(browser, url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
++  navigate.disposition = WindowOpenDisposition::kNewForegroundTab;
++  Navigate(&navigate);
++  browser->GetWindow()->Show();
++  browser->GetWindow()->Activate();
++  if (content::WebContents* const contents =
++          browser->GetTabStripModel()->GetActiveWebContents()) {
++    contents->Focus();
++  }
++}
++
++}  // namespace
++
++bool OpenLittleWindow(const GURL& url,
++                      bool handoff,
++                      base::OnceClosure otherwise) {
++  PrefService* const prefs = LocalState();
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!prefs || !manager || !url.SchemeIsHTTPOrHTTPS() ||
++      !SharedSettings().FindBool(kLittleWindowPref).value_or(true)) {
++    return false;
++  }
++  if (handoff &&
++      !SharedSettings().FindBool(kLittleWindowHandoffPref).value_or(false)) {
++    return false;
++  }
++  const std::optional<Space> space = SpacesController::Get()->GetCurrentSpace();
++  if (!space) {
++    return false;
++  }
++  const base::FilePath path =
++      manager->user_data_dir().Append(space->profile_dir);
++  if (!manager->GetProfileAttributesStorage().GetProfileAttributesWithPath(
++          path)) {
++    return false;
++  }
++  manager->LoadProfileByPath(
++      path, /*incognito=*/false,
++      base::BindOnce(&CreateLittleWindow, url, std::move(otherwise)));
++  return true;
++}
++
++bool PutLittleWindowInCurrentSpace(BrowserWindowInterface* browser) {
++  if (!IsLittleWindow(browser)) {
++    return false;
++  }
++  if (const std::optional<Space> space =
++          SpacesController::Get()->GetCurrentSpace()) {
++    SpacesController::Get()->PutInSpace(browser, space->id);
++  }
++  return true;
++}
++
++bool IsLittleWindow(const BrowserWindowInterface* browser) {
++  const BrowserInitState* const state =
++      browser ? BrowserInitState::From(browser) : nullptr;
++  return state && state->initial_workspace() == kLittleWindowWorkspace;
++}
++
++void RememberLittleWindowSize(const gfx::Size& size) {
++  if (PrefService* const prefs = LocalState()) {
++    prefs->SetInteger(kWidthPref, size.width());
++    prefs->SetInteger(kHeightPref, size.height());
++  }
++}
++
++// One of the two halves of the pill: lights up under the pointer.
++class LittleWindowBar::PillHalf : public views::Button {
++  METADATA_HEADER(PillHalf, views::Button)
++
++ public:
++  explicit PillHalf(PressedCallback callback)
++      : views::Button(std::move(callback)) {}
++
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (GetState() != STATE_HOVERED && GetState() != STATE_PRESSED) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(
++        SkColorSetA(GetColorProvider()->GetColor(kColorToolbarButtonIcon),
++                    GetState() == STATE_PRESSED ? 0x24 : 0x12));
++    gfx::Rect bounds = GetLocalBounds();
++    bounds.Inset(2);
++    canvas->DrawRoundRect(bounds, kPillRadius - 2, flags);
++  }
++};
++
++// "Open in 🏠 Personal ⌘O", and an arrow for the other spaces.
++class LittleWindowBar::SpacePill : public views::View {
++  METADATA_HEADER(SpacePill, views::View)
++
++ public:
++  SpacePill(base::RepeatingClosure open, base::RepeatingClosure choose) {
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal));
++    open_ = AddChildView(std::make_unique<PillHalf>(std::move(open)));
++    auto* layout = open_->SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 9), 4));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    auto add_label = [this](const std::u16string& text, int size_delta,
++                            gfx::Font::Weight weight) {
++      auto* label = open_->AddChildView(std::make_unique<views::Label>(text));
++      label->SetFontList(views::Label::GetDefaultFontList().Derive(
++          size_delta, gfx::Font::NORMAL, weight));
++      label->SetAutoColorReadabilityEnabled(false);
++      label->SetCanProcessEventsWithinSubtree(false);
++      return label;
++    };
++    open_in_ = add_label(u"Open in", -1, gfx::Font::Weight::NORMAL);
++    name_ = add_label(std::u16string(), -1, gfx::Font::Weight::SEMIBOLD);
++    name_->SetElideBehavior(gfx::ELIDE_TAIL);
++    name_->SetMaximumWidthSingleLine(kMaxNameWidth);
++    keys_ = add_label(u"⌘O", -2, gfx::Font::Weight::MEDIUM);
++    keys_->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(1, 4)));
++    keys_->SetProperty(views::kMarginsKey, gfx::Insets::TLBR(0, 3, 0, 0));
++
++    choose_ = AddChildView(std::make_unique<PillHalf>(std::move(choose)));
++    choose_->SetPreferredSize(gfx::Size(kPillHeight, kPillHeight));
++    choose_->SetLayoutManager(std::make_unique<views::BoxLayout>())
++        ->set_main_axis_alignment(views::BoxLayout::MainAxisAlignment::kCenter);
++    arrow_ = choose_->AddChildView(std::make_unique<views::ImageView>());
++    arrow_->SetImage(ui::ImageModel::FromVectorIcon(
++        vector_icons::kKeyboardArrowDownIcon, kColorToolbarButtonIcon, 12));
++    arrow_->SetCanProcessEventsWithinSubtree(false);
++    choose_->GetViewAccessibility().SetRole(ax::mojom::Role::kPopUpButton);
++    choose_->GetViewAccessibility().SetName(u"Open in another space");
++    choose_->SetTooltipText(u"Open in another space");
++  }
++
++  void SetSpace(const Space& space) {
++    name_->SetText(base::UTF8ToUTF16(space.icon + " " + space.name));
++    open_->GetViewAccessibility().SetName(u"Open in " +
++                                          base::UTF8ToUTF16(space.name));
++    PreferredSizeChanged();
++  }
++
++  views::View* choose() { return choose_; }
++
++  void OnThemeChanged() override {
++    views::View::OnThemeChanged();
++    const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++    open_in_->SetEnabledColor(SkColorSetA(ink, 0x99));
++    name_->SetEnabledColor(ink);
++    keys_->SetEnabledColor(SkColorSetA(ink, 0x99));
++    keys_->SetBackground(
++        views::CreateRoundedRectBackground(SkColorSetA(ink, 0x16), 4));
++    SchedulePaint();
++  }
++
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    return gfx::Size(open_->GetPreferredSize().width() + kPillHeight,
++                     kPillHeight);
++  }
++
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    // White like Arc's; on a dark bar just enough to stand out.
++    const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(
++        SkColorSetA(SK_ColorWHITE, color_utils::IsDark(ink) ? 0xD9 : 0x24));
++    canvas->DrawRoundRect(GetLocalBounds(), kPillRadius, flags);
++    canvas->FillRect(gfx::Rect(choose_->x(), 5, 1, height() - 10),
++                     SkColorSetA(ink, 0x1F));
++  }
++
++ private:
++  raw_ptr<PillHalf> open_;
++  raw_ptr<PillHalf> choose_;
++  raw_ptr<views::Label> open_in_;
++  raw_ptr<views::Label> name_;
++  raw_ptr<views::Label> keys_;
++  raw_ptr<views::ImageView> arrow_;
++};
++
++BEGIN_METADATA(LittleWindowBar, PillHalf)
++END_METADATA
++
++BEGIN_METADATA(LittleWindowBar, SpacePill)
++END_METADATA
++
++LittleWindowBar::LittleWindowBar(BrowserWindowInterface* browser)
++    : browser_(browser) {
++  auto add_button = [this](void (LittleWindowBar::*action)(),
++                           const gfx::VectorIcon& icon,
++                           const std::u16string& name) {
++    auto button = std::make_unique<views::ImageButton>(
++        base::BindRepeating(action, base::Unretained(this)));
++    views::ConfigureVectorImageButton(button.get());
++    views::SetImageFromVectorIconWithColor(
++        button.get(), icon, 15,
++        views::IconColors(kColorToolbarButtonIcon,
++                          kColorToolbarButtonIconInactive));
++    button->SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
++    button->GetViewAccessibility().SetName(name);
++    button->SetTooltipText(name);
++    views::EnableBrowPressHighlight(button.get());
++    views::EnableBrowPressSpring(button.get());
++    return AddChildView(std::move(button));
++  };
++  back_button_ = add_button(&LittleWindowBar::GoBack, NavBackIcon(), u"Back");
++  forward_button_ =
++      add_button(&LittleWindowBar::GoForward, NavForwardIcon(), u"Forward");
++  reload_button_ =
++      add_button(&LittleWindowBar::ReloadOrStop, NavReloadIcon(), u"Reload");
++  pill_ = AddChildView(std::make_unique<SpacePill>(
++      base::BindRepeating(&LittleWindowBar::OpenInCurrentSpace,
++                          base::Unretained(this)),
++      base::BindRepeating(&LittleWindowBar::ShowSpaces,
++                          base::Unretained(this))));
++
++  browser_->GetTabStripModel()->AddObserver(this);
++  spaces_changed_ =
++      SpacesController::Get()->AddChangedCallback(base::BindRepeating(
++          &LittleWindowBar::RefreshSpace, base::Unretained(this)));
++  RefreshSpace();
++}
++
++LittleWindowBar::~LittleWindowBar() = default;
++
++bool LittleWindowBar::IsPositionInWindowCaption(const gfx::Point& point) const {
++  return std::ranges::none_of(children(), [&](const views::View* child) {
++    return child->GetVisible() && child->bounds().Contains(point);
++  });
++}
++
++void LittleWindowBar::HostToolbar(std::unique_ptr<views::View> toolbar) {
++  toolbar_ = AddChildView(std::move(toolbar));
++}
++
++void LittleWindowBar::Layout(PassKey) {
++  auto place = [this](views::View* view, int x, gfx::Size size) {
++    view->SetBounds(x, (height() - size.height()) / 2, size.width(),
++                    size.height());
++  };
++  int left = kBackX;
++  for (views::ImageButton* button :
++       {back_button_.get(), forward_button_.get(), reload_button_.get()}) {
++    place(button, left, gfx::Size(kButtonSize, kButtonSize));
++    left += kButtonStep;
++  }
++  const gfx::Size pill = pill_->GetPreferredSize();
++  const int right = width() - kSide - pill.width();
++  place(pill_, right, pill);
++  if (toolbar_) {
++    place(toolbar_, left,
++          gfx::Size(std::max(0, right - kSide - left), kFieldHeight));
++  }
++}
++
++gfx::Size LittleWindowBar::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  // A video in full screen has the window to itself.
++  return gfx::Size(
++      0, fullscreen_utils::IsInContentFullscreen(browser_) ? 0 : kHeight);
++}
++
++gfx::Size LittleWindowBar::GetMinimumSize() const {
++  return gfx::Size(kSmallest.width(), kHeight);
++}
++
++void LittleWindowBar::DidFinishNavigation(content::NavigationHandle* handle) {
++  Refresh();
++}
++void LittleWindowBar::DidStartLoading() {
++  Refresh();
++}
++void LittleWindowBar::DidStopLoading() {
++  Refresh();
++}
++void LittleWindowBar::NavigationEntriesDeleted() {
++  Refresh();
++}
++
++void LittleWindowBar::OnTabStripModelChanged(
++    TabStripModel* model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (selection.active_tab_changed()) {
++    Observe(selection.new_contents);
++    Refresh();
++  }
++}
++
++void LittleWindowBar::Refresh() {
++  content::WebContents* const contents = web_contents();
++  back_button_->SetEnabled(contents && contents->GetController().CanGoBack());
++  forward_button_->SetEnabled(contents &&
++                              contents->GetController().CanGoForward());
++  reload_button_->SetEnabled(contents);
++  // Reload turns into Stop while the page loads.
++  const bool stop = contents && contents->IsLoading();
++  if (stop != showing_stop_) {
++    showing_stop_ = stop;
++    views::SetImageFromVectorIconWithColor(
++        reload_button_, stop ? NavStopIcon() : NavReloadIcon(), 15,
++        views::IconColors(kColorToolbarButtonIcon,
++                          kColorToolbarButtonIconInactive));
++    const std::u16string name = stop ? u"Stop" : u"Reload";
++    reload_button_->GetViewAccessibility().SetName(name);
++    reload_button_->SetTooltipText(name);
++  }
++}
++
++void LittleWindowBar::RefreshSpace() {
++  if (const std::optional<Space> space =
++          SpacesController::Get()->GetCurrentSpace()) {
++    pill_->SetSpace(*space);
++    InvalidateLayout();
++  }
++}
++
++void LittleWindowBar::GoBack() {
++  if (web_contents() && web_contents()->GetController().CanGoBack()) {
++    web_contents()->GetController().GoBack();
++  }
++}
++
++void LittleWindowBar::GoForward() {
++  if (web_contents() && web_contents()->GetController().CanGoForward()) {
++    web_contents()->GetController().GoForward();
++  }
++}
++
++void LittleWindowBar::ReloadOrStop() {
++  if (!web_contents()) {
++    return;
++  }
++  if (web_contents()->IsLoading()) {
++    web_contents()->Stop();
++  } else {
++    web_contents()->GetController().Reload(content::ReloadType::NORMAL,
++                                           /*check_for_repost=*/true);
++  }
++  Refresh();
++}
++
++void LittleWindowBar::OpenInCurrentSpace() {
++  if (const std::optional<Space> space =
++          SpacesController::Get()->GetCurrentSpace()) {
++    PutInSpaceSoon(space->id);
++  }
++}
++
++void LittleWindowBar::ShowSpaces() {
++  if (menu_runner_ && menu_runner_->IsRunning()) {
++    return;
++  }
++  const std::vector<Space> spaces = SpacesController::Get()->GetSpaces();
++  const base::FilePath here = browser_->GetProfile()->GetPath().BaseName();
++  menu_ids_.clear();
++  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++  for (const Space& space : spaces) {
++    std::string title = space.icon + "  " + space.name;
++    // Says so when you'll be signed in as someone else there.
++    if (space.profile_dir != here) {
++      ProfileManager* const manager = g_browser_process->profile_manager();
++      if (ProfileAttributesEntry* const entry =
++              manager->GetProfileAttributesStorage()
++                  .GetProfileAttributesWithPath(
++                      manager->user_data_dir().Append(space.profile_dir))) {
++        title += " (" + base::UTF16ToUTF8(entry->GetName()) + ")";
++      }
++    }
++    menu_model_->AddItem(static_cast<int>(menu_ids_.size()),
++                         base::UTF8ToUTF16(title));
++    menu_ids_.push_back(space.id);
++  }
++  menu_runner_ = std::make_unique<views::MenuRunner>(
++      menu_model_.get(), views::MenuRunner::HAS_MNEMONICS |
++                             views::MenuRunner::BROW_NATIVE_DROPDOWN);
++  menu_runner_->RunMenuAt(
++      GetWidget(), /*button_controller=*/nullptr, pill_->GetBoundsInScreen(),
++      views::MenuAnchorPosition::kTopRight, ui::mojom::MenuSourceType::kMouse);
++}
++
++void LittleWindowBar::ExecuteCommand(int command_id, int event_flags) {
++  if (command_id >= 0 && static_cast<size_t>(command_id) < menu_ids_.size()) {
++    PutInSpaceSoon(menu_ids_[command_id]);
++  }
++}
++
++void LittleWindowBar::PutInSpaceSoon(const std::string& id) {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<LittleWindowBar> self, std::string id) {
++                       if (self) {
++                         SpacesController::Get()->PutInSpace(self->browser_,
++                                                             id);
++                       }
++                     },
++                     weak_factory_.GetWeakPtr(), id));
++}
++
++BEGIN_METADATA(LittleWindowBar)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -47,6 +47,9 @@ constexpr const char* kSharedNames[] = {
+     "brow.command_bar.open_tabs",
+     "brow.film.default_percent",
+     "brow.film.enabled",
++    "brow.little_window.enabled",
++    "brow.little_window.handoff",
++    "brow.little_window.place",
+     "brow.now_playing.enabled",
+     "brow.passwords.enabled",
+     "brow.saved.close_removes",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ 
++#include "chrome/browser/ui/views/brow/little_window.h"
++
+ #import <AppKit/AppKit.h>
+ 
+ #include <algorithm>
+@@ -93,6 +95,7 @@ NSArray<BrowSettingsPage*>* MakePages()
+          @[ @"tabs", @"Tabs", @"rectangle.on.rectangle" ],
+          @[ @"spaces", @"Spaces", @"square.stack.3d.up" ],
+          @[ @"split", @"Split View", @"rectangle.split.3x1" ],
++         @[ @"little", @"Little Windows", @"macwindow.on.rectangle" ],
+          @[ @"search", @"Search", @"magnifyingglass" ],
+          @[ @"passwords", @"Passwords", @"key" ],
+          @[ @"media", @"Media", @"play.rectangle" ],
+@@ -246,6 +249,8 @@ class SettingsWindow : public ProfileObs
+       FillSpaces(form);
+     } else if (page == "split") {
+       FillSplit(form);
++    } else if (page == "little") {
++      FillLittleWindows(form);
+     } else if (page == "search") {
+       FillSearch(form);
+     } else if (page == "passwords") {
+@@ -946,6 +951,55 @@ class SettingsWindow : public ProfileObs
+               @"Show Again", &SettingsWindow::BringBackTips);
+   }
+ 
++  // ---- Little Windows.
++
++  void FillLittleWindows(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const bool on = main_prefs()->GetBoolean(kLittleWindowPref);
++    [form beginGroup:nil];
++    [form addSwitch:@"Open links from other apps in a little window"
++             detail:on ? @"A link you click in Mail, for example. The button at "
++                         @"the top right puts the page in a space."
++                       : @"Off: they open as a tab in your main window, and so "
++                         @"does everything from Handoff."
++                 on:on
++             action:^(BOOL now_on) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetBoolean(kLittleWindowPref, now_on);
++                 weak->ReloadAfterSwitch();
++               }
++             }];
++    if (!on) {
++      return;
++    }
++    [form addChoice:@"Pages from Handoff"
++             detail:@"What you were reading on your iPhone or iPad."
++              items:@[ @"Open as a main tab", @"Open in a little window" ]
++           selected:main_prefs()->GetBoolean(kLittleWindowHandoffPref) ? 1 : 0
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetBoolean(kLittleWindowHandoffPref,
++                                                index == 1);
++               }
++             }];
++    [form beginGroup:@"The window"];
++    AddNumbers(form, @"Opens at", nil, kLittleWindowPlacePref,
++               @[ @"Top right", @"Top left", @"Middle of the screen" ],
++               {static_cast<int>(LittleWindowPlace::kTopRight),
++                static_cast<int>(LittleWindowPlace::kTopLeft),
++                static_cast<int>(LittleWindowPlace::kCentre)});
++    AddButton(form, @"Size", @"A new one is as big as you made the last one.",
++              @"Reset", &SettingsWindow::ResetLittleWindowSize);
++    [form addNote:@"It uses the profile of the space you're in. Put the page "
++                  @"in a space with another profile, and it loads again with "
++                  @"that profile's sign-ins."];
++  }
++
++  void ResetLittleWindowSize() {
++    RememberLittleWindowSize(gfx::Size());
++    Say(@"The next little window opens at its normal size.", nil);
++  }
++
+   // In every open profile.
+   template <typename F>
+   void ForEachProfile(F&& change) {
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -238,6 +238,11 @@ std::string SpacesController::GetSpaceOf
+ 
+ std::string SpacesController::GetWorkspaceTag(
+     BrowserWindowInterface* browser) const {
++  // ⇧⌘T brings a little window back as one.
++  if (const BrowserInitState* const state = BrowserInitState::From(browser);
++      state && state->initial_workspace() == kLittleWindowWorkspace) {
++    return kLittleWindowWorkspace;
++  }
+   const std::string id = GetSpaceOf(browser);
+   return id.empty() ? std::string() : kWorkspacePrefix + id;
+ }
+@@ -645,6 +650,98 @@ BrowserWindowInterface* SpacesController
+   return FindWindow(id, nullptr);
+ }
+ 
++std::optional<Space> SpacesController::GetCurrentSpace() const {
++  PrefService* const prefs = LocalState();
++  if (!prefs) {
++    return std::nullopt;
++  }
++  if (std::optional<Space> current =
++          FindSpace(prefs->GetString(kCurrentSpacePref))) {
++    return current;
++  }
++  const std::vector<Space> spaces = GetSpaces();
++  return spaces.empty() ? std::nullopt : std::make_optional(spaces.front());
++}
++
++void SpacesController::PutInSpace(BrowserWindowInterface* little,
++                                  const std::string& id) {
++  const std::optional<Space> space = FindSpace(id);
++  if (!space || !little || !IsOpen(little)) {
++    return;
++  }
++  TabStripModel* const little_model = little->GetTabStripModel();
++  content::WebContents* const contents = little_model->GetActiveWebContents();
++  if (!contents) {
++    return;
++  }
++  // The window on show now, which gives way if it is another space's.
++  const std::optional<Space> current = GetCurrentSpace();
++  BrowserWindowInterface* const shown =
++      current ? FindWindow(current->id, nullptr) : nullptr;
++  BrowserWindowInterface* target = FindWindow(id, nullptr);
++  const gfx::Rect bounds =
++      shown ? shown->GetWindow()->GetBounds() : gfx::Rect();
++  const bool same_profile = ProfileDirOf(little) == space->profile_dir;
++
++  std::vector<MovedTab> packed;
++  if (!same_profile) {
++    packed = PackTabs(little, /*with_pins=*/true);
++    if (packed.empty()) {
++      // Nothing has loaded yet.
++      sessions::SerializedNavigationEntry page;
++      page.set_index(0);
++      page.set_virtual_url(contents->GetVisibleURL());
++      page.set_original_request_url(contents->GetVisibleURL());
++      page.set_timestamp(base::Time::Now());
++      MovedTab moved;
++      moved.pages.push_back(std::move(page));
++      moved.last_active = base::Time::Now();
++      moved.active = true;
++      packed.push_back(std::move(moved));
++    }
++    if (!target) {
++      OpenWindow(id, bounds, std::move(packed), /*show=*/true, shown);
++      little->GetWindow()->Close();
++      return;
++    }
++  }
++
++  const bool opened = !target;
++  if (opened) {
++    BrowserWindowCreateParams params(*little->GetProfile(),
++                                     /*user_gesture=*/true);
++    params.initial_bounds = bounds;
++    params.initial_workspace = kWorkspacePrefix + id;
++    params.should_trigger_session_restore = false;
++    target = CreateBrowserWindow(std::move(params));
++    if (!target) {
++      return;
++    }
++  }
++  if (same_profile) {
++    // The page itself moves: it doesn't load again. Its empty window closes.
++    chrome::MoveTabsToExistingWindow(little, target,
++                                     {little_model->active_index()});
++  } else {
++    UnpackTabs(target, std::move(packed));
++    little->GetWindow()->Close();
++  }
++  if (opened) {
++    fade_.Finish();
++    FadeOver(shown, target);
++    target->GetWindow()->Show();
++    SetCurrent(id);
++    NotifyChanged();
++  } else if (shown && shown != target) {
++    SwitchTo(shown, id);
++  } else {
++    target->GetWindow()->Show();
++    target->GetWindow()->Activate();
++    SetCurrent(id);
++    NotifyChanged();
++  }
++}
++
+ void SpacesController::SwitchTo(BrowserWindowInterface* from,
+                                 const std::string& id,
+                                 bool list_in_place) {
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -43,6 +43,9 @@ struct Space {
+   base::FilePath profile_dir;
+ };
+ 
++// The "workspace" of a little window; see little_window.h.
++inline constexpr char kLittleWindowWorkspace[] = "brow-little";
++
+ // Set by the browser window code: plays the arrival of a space in `browser`
+ // (+1: it comes in from the right, -1: from the left, 0: the tab list is in
+ // place already).
+@@ -65,6 +68,8 @@ class SpacesController {
+ 
+   std::vector<Space> GetSpaces() const;
+   std::optional<Space> FindSpace(const std::string& id) const;
++  // The space you're in, or were in last.
++  std::optional<Space> GetCurrentSpace() const;
+   // The space shown in this window, or "" (private windows, popups, apps).
+   std::string GetSpaceOf(BrowserWindowInterface* browser) const;
+   // "brow-space:<id>" for the session file, or "".
+@@ -81,6 +86,10 @@ class SpacesController {
+   void SwitchTo(BrowserWindowInterface* from,
+                 const std::string& id,
+                 bool list_in_place = false);
++  // Moves the page of a little window (little_window.h) to that space and goes
++  // there. In a space with another profile it loads again, signed in as that
++  // profile. The little window closes.
++  void PutInSpace(BrowserWindowInterface* little, const std::string& id);
+   // The space's open window (it may be hidden), if any.
+   BrowserWindowInterface* GetWindowOf(const std::string& id) const;
+   // A new space with `from`'s profile, switched to at once.
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -584,6 +584,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/downloads_corner_button.mm",
+       "../brow/arc_import.cc",
+       "../brow/arc_import.h",
++      "../brow/little_window.h",
++      "../brow/little_window.mm",
+       "../brow/passwords_import.h",
+       "../brow/passwords_import.mm",
+       "../brow/passwords_panel.cc",
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -49,6 +49,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/brow/liquid_glass_mac.h"
++#include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -57,6 +58,7 @@
+ #include "components/lens/lens_features.h"
+ #include "components/omnibox/browser/omnibox_prefs.h"
+ #import "components/omnibox/common/omnibox_feature_configs.h"
++#import "components/remote_cocoa/app_shim/browser_native_widget_window_mac.h"
+ #import "components/remote_cocoa/app_shim/native_widget_mac_nswindow.h"
+ #import "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+ #import "components/remote_cocoa/app_shim/window_touch_bar_delegate.h"
+@@ -246,6 +248,8 @@ void BrowserNativeWidgetMac::GetWindowFr
+     if (browser_view_->IsBrowToolbarInSidebar()) {
+       // The lights end up as far from the top as from the left.
+       *titlebar_height = 50;
++    } else if (brow::IsLittleWindow(browser_view_->browser())) {
++      *titlebar_height = brow::LittleWindowBar::kHeight;
+     }
+   } else {
+     *override_titlebar_height = false;
+@@ -632,7 +636,8 @@ void BrowserNativeWidgetMac::PopulateCre
+                          NSWindowStyleMaskTitled | NSWindowStyleMaskResizable;
+     params->window_title_hidden = true;
+   } else if (browser_view_->GetIsNormalType() ||
+-             browser_view_->GetIsWebAppType()) {
++             browser_view_->GetIsWebAppType() ||
++             brow::IsLittleWindow(browser_view_->browser())) {
+     params->window_class = remote_cocoa::mojom::WindowClass::kBrowser;
+     params->style_mask |= NSWindowStyleMaskFullSizeContentView;
+ 
+@@ -640,7 +645,8 @@ void BrowserNativeWidgetMac::PopulateCre
+     params->titlebar_appears_transparent = true;
+ 
+     // Hosted apps draw their own window title.
+-    if (browser_view_->GetIsWebAppType()) {
++    if (browser_view_->GetIsWebAppType() ||
++        brow::IsLittleWindow(browser_view_->browser())) {
+       params->window_title_hidden = true;
+     }
+   } else {
+@@ -655,6 +661,10 @@ NativeWidgetMacNSWindow* BrowserNativeWi
+   NativeWidgetMacNSWindow* ns_window = NativeWidgetMac::CreateNSWindow(params);
+   SetNativeFrameMaterialWindowState(
+       ns_window, helium::ShouldUseNativeFrameMaterials(browser_view_));
++  if (brow::IsLittleWindow(browser_view_->browser())) {
++    base::apple::ObjCCast<BrowserNativeWidgetWindow>(ns_window)
++        .browLightsInset = brow::LittleWindowBar::kLightsInset;
++  }
+   touch_bar_delegate_ = [[BrowserWindowTouchBarViewsDelegate alloc]
+       initWithBrowser:browser_view_->browser()
+                window:ns_window];
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -194,7 +194,9 @@
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
++#include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/views/brow/command_bar.h"
++#include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "ui/gfx/animation/animation.h"
+@@ -1078,6 +1080,9 @@ BrowserView::BrowserView(BrowserWindowIn
+ #if BUILDFLAG(IS_MAC)
+   // brow: New Tab opens the search pop-up.
+   brow::g_new_tab_hook = &brow::ShowCommandBar;
++  // brow: a link from another app opens in a little window.
++  brow::g_open_little_window_hook = &brow::OpenLittleWindow;
++  brow::g_little_window_to_space_hook = &brow::PutLittleWindowInCurrentSpace;
+   // brow: Settings opens brow's own window.
+   brow::g_show_settings_hook = &brow::ShowSettingsWindow;
+   // brow: the key in the address bar opens the passwords pop-up.
+@@ -1154,6 +1159,15 @@ BrowserView::BrowserView(BrowserWindowIn
+   toolbar_ = top_container_->AddChildView(
+       std::make_unique<ToolbarView>(browser_.get(), this));
+ 
++#if BUILDFLAG(IS_MAC)
++  if (brow::IsLittleWindow(browser_.get())) {
++    auto little_bar =
++        std::make_unique<brow::LittleWindowBar>(browser_.get());
++    little_bar->HostToolbar(top_container_->RemoveChildViewT(toolbar_.get()));
++    brow_little_bar_ = top_container_->AddChildView(std::move(little_bar));
++  }
++#endif
++
+   top_container_separator_ = top_container_->AddChildView(
+       ContentsSeparator::CreateContentsSeparator());
+   top_container_separator_->SetProperty(views::kElementIdentifierKey,
+@@ -1353,6 +1367,7 @@ BrowserView::~BrowserView() {
+   horizontal_tab_strip_region_view_ = nullptr;
+ 
+   toolbar_ = nullptr;
++  brow_little_bar_ = nullptr;
+   top_container_separator_ = nullptr;
+   find_bar_host_view_ = nullptr;
+   infobar_container_ = nullptr;
+@@ -2134,7 +2149,7 @@ bool BrowserView::IsBrowToolbarInSidebar
+ 
+ bool BrowserView::IsBrowAddressBarLook() const {
+ #if BUILDFLAG(IS_MAC)
+-  return IsBrowToolbarInSidebar() &&
++  return (IsBrowToolbarInSidebar() || IsBrowLittleWindow()) &&
+          !browser_->GetProfile()->GetPrefs()->GetBoolean(
+              "brow.address_bar.original");
+ #else
+@@ -2144,6 +2159,11 @@ bool BrowserView::IsBrowAddressBarLook()
+ 
+ int BrowserView::GetBrowAddressFieldHeight() const {
+   constexpr int kPaneFieldHeight = 32;
++#if BUILDFLAG(IS_MAC)
++  if (IsBrowLittleWindow()) {
++    return brow::LittleWindowBar::kFieldHeight;
++  }
++#endif
+   return vertical_tab_strip_region_view_ &&
+                  vertical_tab_strip_region_view_->IsBrowToolbarLent()
+              ? kPaneFieldHeight
+@@ -4131,6 +4151,9 @@ void BrowserView::DisableTabStripEditing
+ 
+ bool BrowserView::IsToolbarVisible() const {
+ #if BUILDFLAG(IS_MAC)
++  if (brow_little_bar_) {
++    return brow_little_bar_->GetVisible();
++  }
+   // Immersive full screen makes it possible to display the toolbar when
+   // kShowFullscreenToolbar is not set.
+   if (!WindowFeatureController::From(browser())
+@@ -5123,11 +5146,17 @@ void BrowserView::SaveWindowPlacement(co
+   CHECK(ShouldSaveWindowPlacement(), base::NotFatalUntil::M162);
+ 
+   WidgetDelegate::SaveWindowPlacement(bounds, show_state);
++#if BUILDFLAG(IS_MAC)
++  if (brow_little_bar_ &&
++      show_state == ui::mojom::WindowShowState::kNormal) {
++    brow::RememberLittleWindowSize(bounds.size());
++  }
++#endif
+   gfx::Rect saved_bounds = bounds;
+   if (chrome::SavedBoundsAreContentBounds(browser_.get())) {
+     // Invert the transformation done in GetSavedWindowPlacement().
+     gfx::Size client_size = GetFrameView()->GetBoundsForClientView().size();
+-    if (IsToolbarVisible()) {
++    if (IsToolbarVisible() && !IsBrowLittleWindow()) {
+       client_size.Enlarge(0, -toolbar_->GetPreferredSize().height());
+     }
+     saved_bounds.set_size(client_size);
+@@ -5149,7 +5178,7 @@ bool BrowserView::GetSavedWindowPlacemen
+     // - the size of the content area (inner size).
+     // We need to use these values to determine the appropriate size and
+     // position of the resulting window.
+-    if (IsToolbarVisible()) {
++    if (IsToolbarVisible() && !IsBrowLittleWindow()) {
+       // If we're showing the toolbar, we need to adjust |*bounds| to include
+       // its desired height, since the toolbar is considered part of the
+       // window's client area as far as GetWindowBoundsForClientBounds is
+@@ -5835,6 +5864,17 @@ int BrowserView::NonClientHitTest(const
+     }
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (brow_little_bar_) {
++    gfx::Point bar_point(point);
++    if (ConvertedHitTest(parent(), brow_little_bar_, &bar_point)) {
++      return views::AsViewClass<brow::LittleWindowBar>(brow_little_bar_)
++                     ->IsPositionInWindowCaption(bar_point)
++                 ? HTCAPTION
++                 : HTCLIENT;
++    }
++  } else
++#endif
+   // The empty spaces in toolbar should allow mouse events to fall
+   // through to the caption area.
+   if (toolbar_) {
+@@ -6385,6 +6425,7 @@ void BrowserView::AddedToWidget() {
+       vertical_tab_strip_background_blur_backdrop_;
+   layout_views.organizer_tray = organizer_tray_;
+   layout_views.toolbar = toolbar_;
++  layout_views.brow_little_bar = brow_little_bar_;
+   layout_views.infobar_container = infobar_container_;
+   layout_views.multi_contents_view = multi_contents_view_;
+   layout_views.side_panel = side_panel_;
+@@ -6786,7 +6827,8 @@ int BrowserView::GetClientAreaTop() {
+   // brow: with the toolbar in the sidebar there is no top bar: the page area
+   // starts at the very top. (Measuring from the toolbar would turn the top of
+   // the page into a window-drag strip that swallows clicks.)
+-  if (!IsToolbarVisible() || IsBrowToolbarInSidebar()) {
++  if (!IsToolbarVisible() || IsBrowToolbarInSidebar() ||
++      IsBrowLittleWindow()) {
+     return 0;
+   }
+   views::View* top_view = toolbar_;
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -975,6 +975,8 @@ class BrowserView : public BrowserWindow
+   // not switched to "Original"): one field as tall as a tab row, just the
+   // site's name, icons on hover, and a click opens the search pop-up.
+   bool IsBrowAddressBarLook() const;
++  // brow: see little_window.h.
++  bool IsBrowLittleWindow() const { return brow_little_bar_ != nullptr; }
+   void OnBrowAddressBarPrefChanged() { UpdateBrowSplitBars(); }
+   // brow: that field's height: a tab row's, or a little less in a pane bar.
+   int GetBrowAddressFieldHeight() const;
+@@ -1545,6 +1547,8 @@ class BrowserView : public BrowserWindow
+   ZenModeController zen_mode_{*this};
+ 
+ #if BUILDFLAG(IS_MAC)
++  // The bar of a little window (little_window.h); null in any other.
++  raw_ptr<views::View> brow_little_bar_ = nullptr;
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
+   bool brow_library_hold_ = false;
+   std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout.h
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout.h
+@@ -73,6 +73,8 @@ struct BrowserViewLayoutViews {
+       vertical_tab_strip_background_blur_backdrop = nullptr;
+   raw_ptr<OrganizerTrayView> organizer_tray = nullptr;
+   raw_ptr<views::View> toolbar = nullptr;
++  // brow: the bar of a little window (little_window.h), in place of a toolbar.
++  raw_ptr<views::View> brow_little_bar = nullptr;
+   raw_ptr<InfoBarContainerView> infobar_container = nullptr;
+   raw_ptr<MultiContentsView> multi_contents_view = nullptr;
+   raw_ptr<SidePanel> side_panel = nullptr;
+--- a/chrome/browser/ui/views/frame/layout/browser_view_popup_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_popup_layout_impl.cc
+@@ -32,7 +32,8 @@ gfx::Size BrowserViewPopupLayoutImpl::Ge
+       base::ClampCeil(std::max(leading.height(), trailing.height())));
+ 
+   const gfx::Size toolbar_size =
+-      views().toolbar && views().toolbar->GetVisible()
++      views().brow_little_bar ? views().brow_little_bar->GetMinimumSize()
++      : views().toolbar && views().toolbar->GetVisible()
+           ? views().toolbar->GetMinimumSize()
+           : gfx::Size();
+ 
+@@ -119,6 +120,22 @@ gfx::Rect BrowserViewPopupLayoutImpl::Ca
+       std::max(params.leading_exclusion.ContentWithPadding().height(),
+                params.trailing_exclusion.ContentWithPadding().height())));
+ 
++  // brow: a little window has a slim bar of its own, with the toolbar in it.
++  if (views().brow_little_bar &&
++      IsParentedTo(views().brow_little_bar, views().top_container)) {
++    const gfx::Rect bar_bounds(
++        params.visual_client_area.origin(),
++        gfx::Size(params.visual_client_area.width(),
++                  views().brow_little_bar->GetPreferredSize().height()));
++    layout.AddChild(views().brow_little_bar, bar_bounds,
++                    !bar_bounds.IsEmpty());
++    layout.AddChild(views().top_container_separator, gfx::Rect(), false);
++    params.SetTop(bar_bounds.bottom());
++    return gfx::Rect(params.visual_client_area.x(), original_top,
++                     params.visual_client_area.width(),
++                     params.visual_client_area.y() - original_top);
++  }
++
+   // Lay out the standard toolbar if present. This is used in tab fullscreen
+   // when custom tabs are present.
+   const bool show_toolbar = delegate().IsToolbarVisible();
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_impl.cc
+@@ -395,6 +395,12 @@ int BrowserViewLayoutImpl::GetDialogTop(
+           layout.GetBoundsFor(views().toolbar, browser_view)) {
+     return toolbar_rect->bottom() - kConstrainedWindowOverlap;
+   }
++  if (views().brow_little_bar) {
++    if (const auto bar_rect =
++            layout.GetBoundsFor(views().brow_little_bar, browser_view)) {
++      return bar_rect->bottom() - kConstrainedWindowOverlap;
++    }
++  }
+   return kConstrainedWindowOverlap;
+ }
+ 
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -1697,7 +1697,8 @@ void LocationBarView::RefreshBackground(
+     if (auto* browser_view =
+                    browser_ ? BrowserView::GetBrowserViewForBrowser(browser_)
+                             : nullptr;
+-               browser_view && browser_view->IsBrowToolbarInSidebar()) {
++               browser_view && (browser_view->IsBrowToolbarInSidebar() ||
++                                browser_view->IsBrowLittleWindow())) {
+       const SkColor text = color_provider->GetColor(kColorOmniboxText);
+       background_color_ = gfx::Tween::ColorValueBetween(
+           opacity, SkColorSetA(text, 0x14), SkColorSetA(text, 0x1F));
+--- a/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_popup_view_views.cc
+@@ -110,7 +110,8 @@ std::optional<gfx::Rect> GetBrowFieldBou
+   if (location_bar_view && location_bar_view->browser()) {
+     BrowserView* const view =
+         BrowserView::GetBrowserViewForBrowser(location_bar_view->browser());
+-    if (view && view->IsBrowToolbarInSidebar()) {
++    if (view &&
++        (view->IsBrowToolbarInSidebar() || view->IsBrowLittleWindow())) {
+       return location_bar_view->IsBrowLook() && view->toolbar()
+                  ? view->toolbar()->GetBoundsInScreen()
+                  : location_bar_view->GetBoundsInScreen();
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -217,6 +217,15 @@ class DynamicNewTabToolbarButton : publi
+   int GetIconSize() const override { return kDynamicNewTabButtonIconSize; }
+ };
+ 
++// Whether you can type in the address bar: in normal windows, and in brow's
++// little ones. Other pop-up windows only show where they are.
++bool HasFieldToType(const BrowserView* browser_view,
++                    ToolbarView::DisplayMode display_mode) {
++  return display_mode == ToolbarView::DisplayMode::kNormal ||
++         (display_mode == ToolbarView::DisplayMode::kLocation &&
++          browser_view->IsBrowLittleWindow());
++}
++
+ // Gets the display mode for a given browser.
+ ToolbarView::DisplayMode GetDisplayMode(BrowserWindowInterface* browser) {
+   // Checked in this order because even tabbed PWAs use the CUSTOM_TAB
+@@ -457,7 +466,7 @@ void ToolbarView::Init() {
+     location_bar_view = std::make_unique<LocationBarView>(
+         browser_, browser_->GetProfile(),
+         chrome::BrowserCommandController::From(browser_), this,
+-        display_mode_ != DisplayMode::kNormal);
++        !HasFieldToType(browser_view_, display_mode_));
+   }
+ 
+   // Make sure the toolbar shows by default.
+@@ -488,7 +497,14 @@ void ToolbarView::Init() {
+     pinned_toolbar_actions_container_ = AddChildView(
+         std::make_unique<PinnedToolbarActionsContainer>(browser_view_, this));
+     pinned_toolbar_actions_ = pinned_toolbar_actions_container_;
+-    SetBackground(views::CreateSolidBackground(kColorLocationBarBackground));
++    if (browser_view_->IsBrowLittleWindow()) {
++      // brow: OnPaintBackground() draws the field.
++      brow_hover_.SetSlideDuration(base::Milliseconds(160));
++      SetNotifyEnterExitOnChild(true);
++    } else {
++      SetBackground(
++          views::CreateSolidBackground(kColorLocationBarBackground));
++    }
+     SetLayoutManager(std::make_unique<views::FlexLayout>())
+         ->SetOrientation(views::LayoutOrientation::kHorizontal)
+         .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
+@@ -505,6 +521,7 @@ void ToolbarView::Init() {
+                                    views::MaximumFlexSizeRule::kUnbounded));
+     }
+     initialized_ = true;
++    UpdateBrowAddressLook();
+     return;
+   }
+ 
+@@ -1920,7 +1937,7 @@ void ToolbarView::SetBrowEditing(bool ed
+ }
+ 
+ void ToolbarView::ApplyBrowHover() {
+-  if (!initialized_ || display_mode_ != DisplayMode::kNormal) {
++  if (!initialized_ || !HasFieldToType(browser_view_, display_mode_)) {
+     return;
+   }
+   const double amount = brow_hover_.GetCurrentValue();
+@@ -1948,7 +1965,7 @@ void ToolbarView::ApplyBrowHover() {
+ }
+ 
+ void ToolbarView::UpdateBrowAddressLook() {
+-  if (!initialized_ || display_mode_ != DisplayMode::kNormal) {
++  if (!initialized_ || !HasFieldToType(browser_view_, display_mode_)) {
+     return;
+   }
+   const bool look = browser_view_->IsBrowAddressBarLook();
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.h
+@@ -32,6 +32,8 @@ REMOTE_COCOA_APP_SHIM_EXPORT
+ // brow: the traffic lights sit in the sidebar, above the address bar, lined
+ // up with its icon and the tabs' favicons.
+ @property(nonatomic) BOOL browLightsInSidebar;
++// How far they are from the left edge otherwise. 0: the usual place.
++@property(nonatomic) CGFloat browLightsInset;
+ @end
+ 
+ #endif  // COMPONENTS_REMOTE_COCOA_APP_SHIM_BROWSER_NATIVE_WIDGET_WINDOW_MAC_H_
+--- a/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
++++ b/components/remote_cocoa/app_shim/browser_native_widget_window_mac.mm
+@@ -86,6 +86,8 @@ WEAK_IMPORT_ATTRIBUTE
+           base::apple::ObjCCast<BrowserNativeWidgetWindow>(self.window);
+       window && window.browLightsInSidebar) {
+     return 18.0;
++  } else if (window && window.browLightsInset > 0) {
++    return window.browLightsInset;
+   }
+   return 10.0;
+ }
+@@ -175,6 +177,7 @@ WEAK_IMPORT_ATTRIBUTE
+ 
+ @synthesize thinTitlebarViewController = _thinTitlebarViewController;
+ @synthesize browLightsInSidebar = _browLightsInSidebar;
++@synthesize browLightsInset = _browLightsInset;
+ 
+ - (void)setBrowLightsInSidebar:(BOOL)inSidebar {
+   if (_browLightsInSidebar == inSidebar) {

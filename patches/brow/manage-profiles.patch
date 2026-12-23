@@ -1,0 +1,1118 @@
+--- a/chrome/browser/ui/brow_new_profile_hook.h
++++ b/chrome/browser/ui/brow_new_profile_hook.h
+@@ -13,6 +13,9 @@ namespace brow {
+ using NewProfileHook = void (*)();
+ extern NewProfileHook g_new_profile_hook;
+ 
++// The same for "Manage Profiles": brow's own list of them.
++extern NewProfileHook g_manage_profiles_hook;
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_BROW_NEW_PROFILE_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -21,6 +21,7 @@ brow::LittleWindowToSpaceHook brow::g_li
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::ShowPasswordsHook brow::g_show_passwords_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
++brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+ base::TimeTicks brow::g_bar_for_next_window;
+ 
+--- a/chrome/browser/ui/profiles/profile_picker.cc
++++ b/chrome/browser/ui/profiles/profile_picker.cc
+@@ -206,8 +206,14 @@ StartupProfileMode ProfilePicker::GetSta
+     return StartupProfileMode::kBrowserWindow;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: starts in the space you were in last. The switch for this was in
++  // Chromium's window, which manage_profiles.mm replaces.
++  bool pref_enabled = false;
++#else
+   bool pref_enabled = g_browser_process->local_state()->GetBoolean(
+       prefs::kBrowserShowProfilePickerOnStartup);
++#endif
+   if (pref_enabled) {
+     return StartupProfileMode::kProfilePicker;
+   }
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/manage_profiles.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MANAGE_PROFILES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MANAGE_PROFILES_H_
++
++namespace brow {
++
++// The list of profiles (profiles_panel.h): go to one, rename, delete, add.
++void ShowManageProfiles();
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MANAGE_PROFILES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/manage_profiles.mm
+@@ -0,0 +1,234 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/manage_profiles.h"
++
++#import <AppKit/AppKit.h>
++
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/apple/foundation_util.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/delete_profile_helper.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_avatar_icon_util.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/profiles/profile_metrics.h"
++#include "chrome/browser/profiles/profile_window.h"
++#include "chrome/browser/profiles/profiles_state.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/views/brow/new_profile.h"
++#import "chrome/browser/ui/views/brow/profiles_panel.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "ui/base/base_window.h"
++#include "ui/gfx/image/image.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kPictureSize = 34;
++
++// A window of a space, the front one first. `other_than`: not of that profile,
++// if there is a choice.
++BrowserWindowInterface* SpaceWindow(const base::FilePath& other_than = {}) {
++  BrowserWindowInterface* found = nullptr;
++  BrowserWindowInterface* second_best = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (SpacesController::Get()->GetSpaceOf(browser).empty() ||
++            !browser->GetWindow() || !browser->GetWindow()->IsVisible()) {
++          return true;
++        }
++        if (!other_than.empty() &&
++            browser->GetProfile()->GetPath().BaseName() == other_than) {
++          second_best = second_best ? second_best : browser;
++          return true;
++        }
++        found = browser;
++        return false;
++      });
++  return found ? found : second_best;
++}
++
++base::FilePath PathOf(const base::FilePath& folder) {
++  return g_browser_process->profile_manager()->user_data_dir().Append(folder);
++}
++
++ProfileAttributesStorage& Storage() {
++  return g_browser_process->profile_manager()->GetProfileAttributesStorage();
++}
++
++NSArray<BrowProfileItem*>* Items() {
++  BrowserWindowInterface* const front = SpaceWindow();
++  const std::vector<Space> spaces = SpacesController::Get()->GetSpaces();
++  NSMutableArray<BrowProfileItem*>* const items = [NSMutableArray array];
++  for (ProfileAttributesEntry* entry :
++       Storage().GetAllProfilesAttributesSortedForDisplay()) {
++    if (entry->IsOmitted()) {
++      continue;
++    }
++    const base::FilePath folder = entry->GetPath().BaseName();
++    BrowProfileItem* const item = [[BrowProfileItem alloc] init];
++    item.key = base::apple::FilePathToNSString(folder);
++    item.name = base::SysUTF16ToNSString(entry->GetName());
++    item.picture = profiles::GetSizedAvatarIcon(
++                       entry->GetAvatarIcon(kPictureSize), kPictureSize,
++                       kPictureSize, profiles::SHAPE_CIRCLE)
++                       .AsNSImage();
++    item.current = front && front->GetProfile()->GetPath() == entry->GetPath();
++    NSMutableArray<NSString*>* const names = [NSMutableArray array];
++    for (const Space& space : spaces) {
++      if (space.profile_dir == folder) {
++        [names
++            addObject:base::SysUTF8ToNSString(space.icon + " " + space.name)];
++      }
++    }
++    item.spaces = names;
++    [items addObject:item];
++  }
++  return items;
++}
++
++void OpenInNewSpace(const base::FilePath& folder) {
++  if (BrowserWindowInterface* const from = SpaceWindow()) {
++    SpacesController::Get()->AddSpaceWithProfile(from, folder);
++    return;
++  }
++  // A new window gets a space by itself.
++  profiles::SwitchToProfile(PathOf(folder), /*always_create=*/true);
++}
++
++void Open(const base::FilePath& folder) {
++  SpacesController* const controller = SpacesController::Get();
++  BrowserWindowInterface* const from = SpaceWindow();
++  std::string target;
++  for (const Space& space : controller->GetSpaces()) {
++    if (space.profile_dir != folder) {
++      continue;
++    }
++    if (from && controller->GetSpaceOf(from) == space.id) {
++      // Already there.
++      from->GetWindow()->Activate();
++      return;
++    }
++    // The first one with its tabs open, else the first.
++    if (target.empty() || (!controller->GetWindowOf(target) &&
++                           controller->GetWindowOf(space.id))) {
++      target = space.id;
++    }
++  }
++  if (from && !target.empty()) {
++    controller->SwitchTo(from, target);
++  } else {
++    OpenInNewSpace(folder);
++  }
++}
++
++void DeleteNow(const base::FilePath& folder) {
++  // Windows it still has (little ones, private ones) are closed by this.
++  g_browser_process->profile_manager()
++      ->GetDeleteProfileHelper()
++      .MaybeScheduleProfileForDeletion(
++          PathOf(folder), base::DoNothing(),
++          ProfileMetrics::DELETE_PROFILE_USER_MANAGER);
++}
++
++// Its spaces first go to `heir`, with their tabs; then the profile goes.
++void Remove(const base::FilePath& folder, const base::FilePath& heir) {
++  if (folder == heir || !Storage().GetProfileAttributesWithPath(PathOf(heir)) ||
++      !Storage().GetProfileAttributesWithPath(PathOf(folder))) {
++    return;
++  }
++  // Loaded, so that the pins of its spaces can be read.
++  g_browser_process->profile_manager()->LoadProfileByPath(
++      PathOf(folder), /*incognito=*/false,
++      base::BindOnce(
++          [](const base::FilePath& folder, const base::FilePath& heir,
++             Profile* profile) {
++            SpacesController* const controller = SpacesController::Get();
++            BrowserWindowInterface* const from = SpaceWindow(folder);
++            bool moved = false;
++            for (const Space& space : controller->GetSpaces()) {
++              if (space.profile_dir != folder) {
++                continue;
++              }
++              BrowserWindowInterface* const window =
++                  from ? from : controller->GetWindowOf(space.id);
++              // (Without any window there are no tabs to move, and spaces.cc
++              // gives the space another profile once this one is gone.)
++              if (window) {
++                controller->SetSpaceProfile(window, space.id, heir);
++                moved = true;
++              }
++            }
++            // The new windows are up by then.
++            base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++                FROM_HERE, base::BindOnce(&DeleteNow, folder),
++                moved ? base::Seconds(2) : base::TimeDelta());
++          },
++          folder, heir));
++}
++
++}  // namespace
++
++void ShowManageProfiles() {
++  if (!g_browser_process || !g_browser_process->profile_manager()) {
++    return;
++  }
++  BrowProfilesActions* const actions = [[BrowProfilesActions alloc] init];
++  actions.items = ^{
++    return Items();
++  };
++  actions.open = ^(NSString* key) {
++    Open(base::apple::NSStringToFilePath(key));
++  };
++  actions.openInNewSpace = ^(NSString* key) {
++    OpenInNewSpace(base::apple::NSStringToFilePath(key));
++  };
++  actions.rename = ^(NSString* key, NSString* name) {
++    if (ProfileAttributesEntry* const entry =
++            Storage().GetProfileAttributesWithPath(
++                PathOf(base::apple::NSStringToFilePath(key)))) {
++      entry->SetLocalProfileName(base::SysNSStringToUTF16(name),
++                                 /*is_default_name=*/false);
++    }
++  };
++  actions.remove = ^(NSString* key, NSString* heir) {
++    Remove(base::apple::NSStringToFilePath(key),
++           base::apple::NSStringToFilePath(heir));
++  };
++  actions.create = ^{
++    ShowNewProfileInNewSpace();
++  };
++  if (profiles::IsGuestModeEnabled()) {
++    actions.guest = ^{
++      profiles::SwitchToGuestProfile();
++    };
++  }
++  // With every window closed, brow may be in the background.
++  [NSApp activateIgnoringOtherApps:YES];
++  // Over the window you asked from: brow Settings has this too.
++  NSWindow* parent = NSApp.mainWindow;
++  if (!parent.visible) {
++    BrowserWindowInterface* const front = SpaceWindow();
++    parent =
++        front ? front->GetWindow()->GetNativeWindow().GetNativeNSWindow() : nil;
++  }
++  BrowShowProfilesPanel(parent, actions);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/profiles_panel.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PROFILES_PANEL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PROFILES_PANEL_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: the list of profiles on glass, in place of Chromium's "Who's using
++// brow?" window. Only what it looks like; manage_profiles.mm does the work.
++
++@interface BrowProfileItem : NSObject
++// Its folder.
++@property(nonatomic, copy) NSString* key;
++@property(nonatomic, copy) NSString* name;
++@property(nonatomic, strong) NSImage* picture;
++// The profile of the window in front.
++@property(nonatomic) BOOL current;
++// "🏠 Personal", in the order of the spaces.
++@property(nonatomic, copy) NSArray<NSString*>* spaces;
++@end
++
++@interface BrowProfilesActions : NSObject
++// Asked again after every change.
++@property(nonatomic, copy) NSArray<BrowProfileItem*>* (^items)(void);
++// Goes to a space of the profile, or makes one.
++@property(nonatomic, copy) void (^open)(NSString* key);
++@property(nonatomic, copy) void (^openInNewSpace)(NSString* key);
++@property(nonatomic, copy) void (^rename)(NSString* key, NSString* name);
++// Its spaces go on with the profile `heir`.
++@property(nonatomic, copy) void (^remove)(NSString* key, NSString* heir);
++@property(nonatomic, copy) void (^create)(void);
++// Nil: guest windows are not allowed.
++@property(nonatomic, copy) void (^guest)(void);
++@end
++
++// In the middle of `parent`, or of the screen without one.
++void BrowShowProfilesPanel(NSWindow* parent, BrowProfilesActions* actions);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PROFILES_PANEL_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/profiles_panel.mm
+@@ -0,0 +1,522 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/profiles_panel.h"
++
++#include <algorithm>
++
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
++
++namespace {
++
++constexpr CGFloat kWidth = 380;
++constexpr CGFloat kEdge = 20;
++constexpr CGFloat kListTop = 90;
++constexpr CGFloat kRow = 56;
++constexpr CGFloat kFooter = 72;
++constexpr CGFloat kShownRows = 5;
++constexpr CGFloat kPicture = 34;
++// Room for the page that asks before deleting.
++constexpr CGFloat kLeastHeight = 250;
++
++NSTextField* Label(NSString* text, CGFloat size, NSFontWeight weight) {
++  NSTextField* const label = [NSTextField labelWithString:text];
++  label.font = [NSFont systemFontOfSize:size weight:weight];
++  label.lineBreakMode = NSLineBreakByTruncatingTail;
++  return label;
++}
++
++NSTextField* Paragraph(NSString* text, NSRect frame) {
++  NSTextField* const label = [NSTextField wrappingLabelWithString:text];
++  label.font = [NSFont systemFontOfSize:12];
++  label.textColor = NSColor.secondaryLabelColor;
++  label.alignment = NSTextAlignmentCenter;
++  label.selectable = NO;
++  label.frame = frame;
++  return label;
++}
++
++// "“Personal” and “Work”"
++NSString* Listed(NSArray<NSString*>* spaces) {
++  NSMutableArray<NSString*>* const names = [NSMutableArray array];
++  for (NSString* space in spaces) {
++    // Without the emoji.
++    const NSRange gap = [space rangeOfString:@" "];
++    [names addObject:[NSString
++                         stringWithFormat:@"\u201c%@\u201d",
++                                          gap.location == NSNotFound
++                                              ? space
++                                              : [space substringFromIndex:
++                                                           gap.location + 1]]];
++  }
++  if (names.count > 3) {
++    return [NSString stringWithFormat:@"Its %lu spaces", names.count];
++  }
++  if (names.count < 2) {
++    return names.firstObject ?: @"";
++  }
++  NSArray<NSString*>* const first =
++      [names subarrayWithRange:NSMakeRange(0, names.count - 1)];
++  return [NSString stringWithFormat:@"%@ and %@",
++                                    [first componentsJoinedByString:@", "],
++                                    names.lastObject];
++}
++
++}  // namespace
++
++@implementation BrowProfileItem
++@synthesize key = _key;
++@synthesize name = _name;
++@synthesize picture = _picture;
++@synthesize current = _current;
++@synthesize spaces = _spaces;
++@end
++
++@implementation BrowProfilesActions
++@synthesize items = _items;
++@synthesize open = _open;
++@synthesize openInNewSpace = _openInNewSpace;
++@synthesize rename = _rename;
++@synthesize remove = _remove;
++@synthesize create = _create;
++@synthesize guest = _guest;
++@end
++
++@interface BrowTopDownView : NSView
++@end
++@implementation BrowTopDownView
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++// ---- One profile.
++
++@interface BrowProfileRow : NSView
++@property(nonatomic, strong, readonly) BrowProfileItem* item;
++@property(nonatomic, strong, readonly) NSTextField* name;
++@property(nonatomic, copy) void (^clicked)(void);
++@property(nonatomic, copy) NSMenu* (^menuFor)(void);
++@end
++
++@implementation BrowProfileRow {
++  NSButton* _more;
++  BOOL _hot;
++  BOOL _down;
++}
++@synthesize item = _item;
++@synthesize name = _name;
++@synthesize clicked = _clicked;
++@synthesize menuFor = _menuFor;
++
++- (instancetype)initWithItem:(BrowProfileItem*)item width:(CGFloat)width {
++  if ((self = [super initWithFrame:NSMakeRect(0, 0, width, kRow)])) {
++    _item = item;
++    NSImageView* const picture =
++        [NSImageView imageViewWithImage:item.picture ?: [[NSImage alloc] init]];
++    picture.imageScaling = NSImageScaleProportionallyUpOrDown;
++    picture.frame = NSMakeRect(10, (kRow - kPicture) / 2, kPicture, kPicture);
++    [picture unregisterDraggedTypes];
++    [self addSubview:picture];
++
++    const CGFloat left = 10 + kPicture + 12;
++    const CGFloat right = item.current ? 64 : 42;
++    _name = Label(item.name, 13, NSFontWeightSemibold);
++    _name.frame = NSMakeRect(left, 11, width - left - right, 17);
++    [self addSubview:_name];
++    NSTextField* const detail =
++        Label(item.spaces.count ? [item.spaces componentsJoinedByString:@"   "]
++                                : @"No space yet",
++              11, NSFontWeightRegular);
++    detail.textColor = NSColor.secondaryLabelColor;
++    detail.frame = NSMakeRect(left, 30, width - left - right, 15);
++    [self addSubview:detail];
++
++    if (item.current) {
++      NSImageView* const check = [NSImageView
++          imageViewWithImage:[NSImage imageWithSystemSymbolName:@"checkmark"
++                                       accessibilityDescription:@"In use now"]];
++      check.symbolConfiguration = [NSImageSymbolConfiguration
++          configurationWithPointSize:12
++                              weight:NSFontWeightSemibold];
++      check.contentTintColor = NSColor.secondaryLabelColor;
++      check.frame = NSMakeRect(width - 62, (kRow - 18) / 2, 18, 18);
++      [self addSubview:check];
++    }
++    _more =
++        [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"ellipsis"
++                                            accessibilityDescription:@"More"]
++                           target:self
++                           action:@selector(openMenu:)];
++    _more.bordered = NO;
++    _more.contentTintColor = NSColor.secondaryLabelColor;
++    _more.toolTip = @"Rename, delete and more";
++    _more.accessibilityLabel =
++        [NSString stringWithFormat:@"More for %@", item.name];
++    _more.frame = NSMakeRect(width - 38, (kRow - 28) / 2, 28, 28);
++    [self addSubview:_more];
++    self.toolTip =
++        item.spaces.count
++            ? [NSString stringWithFormat:@"Go to %@", item.spaces.firstObject]
++            : @"Open it in a new space";
++    [self addTrackingArea:[[NSTrackingArea alloc]
++                              initWithRect:NSZeroRect
++                                   options:NSTrackingMouseEnteredAndExited |
++                                           NSTrackingActiveAlways |
++                                           NSTrackingInVisibleRect
++                                     owner:self
++                                  userInfo:nil]];
++  }
++  return self;
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hot = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hot = NO;
++  self.needsDisplay = YES;
++}
++// The labels are part of the row, except while you type in the name.
++- (NSView*)hitTest:(NSPoint)point {
++  NSView* const hit = [super hitTest:point];
++  if (!hit || [hit isDescendantOf:_more] ||
++      (_name.editable && [hit isDescendantOf:_name])) {
++    return hit;
++  }
++  return self;
++}
++- (void)mouseDown:(NSEvent*)event {
++  if (_name.editable) {
++    // Done typing.
++    [self.window makeFirstResponder:nil];
++    return;
++  }
++  _down = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseUp:(NSEvent*)event {
++  const BOOL pressed = _down;
++  _down = NO;
++  self.needsDisplay = YES;
++  if (pressed && NSPointInRect([self convertPoint:event.locationInWindow
++                                         fromView:nil],
++                               self.bounds)) {
++    [self accessibilityPerformPress];
++  }
++}
++- (NSMenu*)menuForEvent:(NSEvent*)event {
++  return self.menuFor ? self.menuFor() : nil;
++}
++- (void)openMenu:(id)sender {
++  if (NSMenu* const menu = self.menuFor ? self.menuFor() : nil) {
++    [menu popUpMenuPositioningItem:nil
++                        atLocation:NSMakePoint(0, NSHeight(_more.bounds) + 4)
++                            inView:_more];
++  }
++}
++- (void)drawRect:(NSRect)dirty {
++  if (!_hot && !_down) {
++    return;
++  }
++  [[NSColor.labelColor colorWithAlphaComponent:_down ? 0.13 : 0.07] setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0, 2)
++                                   xRadius:11
++                                   yRadius:11] fill];
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityButtonRole;
++}
++- (NSString*)accessibilityLabel {
++  return self.item.name;
++}
++- (BOOL)accessibilityPerformPress {
++  if (self.clicked) {
++    self.clicked();
++  }
++  return YES;
++}
++@end
++
++// ---- The panel.
++
++@interface BrowProfiles : NSView
++@property(nonatomic, copy) void (^dismiss)(void);
++@end
++
++@implementation BrowProfiles {
++  BrowProfilesActions* _actions;
++  NSArray<BrowProfileItem*>* _items;
++  // What "delete" is about.
++  BrowProfileItem* _doomed;
++  NSPopUpButton* _heir;
++}
++@synthesize dismiss = _dismiss;
++
++- (instancetype)initWithActions:(BrowProfilesActions*)actions {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _actions = actions;
++    _items = actions.items();
++    const CGFloat rows =
++        std::min<CGFloat>(std::max<CGFloat>(_items.count, 1), kShownRows);
++    // The sixth looks in, so you see that there is more.
++    const CGFloat list =
++        rows * kRow + (_items.count > kShownRows ? kRow / 2 : 0);
++    self.frame = NSMakeRect(0, 0, kWidth,
++                            std::max(kLeastHeight, kListTop + list + kFooter));
++    [self showList];
++  }
++  return self;
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++
++- (void)clear {
++  for (NSView* view in [self.subviews copy]) {
++    [view removeFromSuperview];
++  }
++}
++
++- (void)addTitle:(NSString*)text {
++  NSTextField* const title = Label(text, 15, NSFontWeightSemibold);
++  title.alignment = NSTextAlignmentCenter;
++  title.frame = NSMakeRect(kEdge, 20, kWidth - 2 * kEdge, 20);
++  [self addSubview:title];
++}
++
++// The two buttons at the bottom; the same as in New Profile.
++- (NSButton*)addButton:(NSString*)title
++                action:(SEL)action
++                  left:(CGFloat)left
++                 width:(CGFloat)width {
++  NSButton* const button = [NSButton buttonWithTitle:title
++                                              target:self
++                                              action:action];
++  button.controlSize = NSControlSizeLarge;
++  button.frame = NSMakeRect(left, NSHeight(self.bounds) - 20 - 32, width, 32);
++  [self addSubview:button];
++  return button;
++}
++
++- (void)showList {
++  [self clear];
++  _doomed = nil;
++  [self addTitle:@"Profiles"];
++  [self addSubview:Paragraph(@"Each has its own sign-ins, cookies, passwords "
++                             @"and extensions.",
++                             NSMakeRect(kEdge, 43, kWidth - 2 * kEdge, 32))];
++
++  const CGFloat height = NSHeight(self.bounds);
++  const CGFloat width = kWidth - 2 * 12;
++  NSScrollView* const scroll = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(12, kListTop - 8, width,
++                               height - kListTop - kFooter + 8)];
++  scroll.drawsBackground = NO;
++  scroll.hasVerticalScroller = _items.count > kShownRows;
++  scroll.scrollerStyle = NSScrollerStyleOverlay;
++  scroll.autohidesScrollers = YES;
++  scroll.verticalScrollElasticity = _items.count > kShownRows
++                                        ? NSScrollElasticityAllowed
++                                        : NSScrollElasticityNone;
++  BrowTopDownView* const list = [[BrowTopDownView alloc]
++      initWithFrame:NSMakeRect(0, 0, width, _items.count * kRow)];
++  __weak BrowProfiles* weakSelf = self;
++  for (NSUInteger i = 0; i < _items.count; ++i) {
++    BrowProfileRow* const row = [[BrowProfileRow alloc] initWithItem:_items[i]
++                                                               width:width];
++    [row setFrameOrigin:NSMakePoint(0, i * kRow)];
++    __weak BrowProfileRow* weakRow = row;
++    NSString* const key = _items[i].key;
++    row.clicked = ^{
++      [weakSelf leaveAndRun:^(BrowProfilesActions* actions) {
++        actions.open(key);
++      }];
++    };
++    row.menuFor = ^NSMenu*() {
++      return [weakSelf menuForRow:weakRow];
++    };
++    [list addSubview:row];
++  }
++  scroll.documentView = list;
++  [self addSubview:scroll];
++
++  const CGFloat half = (kWidth - 2 * kEdge - 10) / 2;
++  if (_actions.guest) {
++    [self addButton:@"Guest Window"
++             action:@selector(openGuest:)
++               left:kEdge
++              width:half];
++    [self addButton:@"New Profile"
++             action:@selector(createProfile:)
++               left:kEdge + half + 10
++              width:half];
++  } else {
++    [self addButton:@"New Profile"
++             action:@selector(createProfile:)
++               left:kEdge
++              width:kWidth - 2 * kEdge];
++  }
++}
++
++- (NSMenu*)menuForRow:(BrowProfileRow*)row {
++  if (!row) {
++    return nil;
++  }
++  NSMenu* const menu = [[NSMenu alloc] init];
++  menu.autoenablesItems = NO;
++  NSMenuItem* const rename = [menu addItemWithTitle:@"Rename"
++                                             action:@selector(renameRow:)
++                                      keyEquivalent:@""];
++  NSMenuItem* const space = [menu addItemWithTitle:@"Open in New Space"
++                                            action:@selector(openInNewSpace:)
++                                     keyEquivalent:@""];
++  [menu addItem:[NSMenuItem separatorItem]];
++  NSMenuItem* const remove = [menu addItemWithTitle:@"Delete Profile…"
++                                             action:@selector(askToRemove:)
++                                      keyEquivalent:@""];
++  for (NSMenuItem* item in @[ rename, space, remove ]) {
++    item.target = self;
++    item.representedObject = row;
++  }
++  // brow always needs one.
++  remove.enabled = _items.count > 1;
++  return menu;
++}
++
++- (void)leaveAndRun:(void (^)(BrowProfilesActions* actions))run {
++  // Closing drops this view.
++  BrowProfilesActions* const actions = _actions;
++  if (self.dismiss) {
++    self.dismiss();
++  }
++  run(actions);
++}
++
++- (void)openGuest:(id)sender {
++  [self leaveAndRun:^(BrowProfilesActions* actions) {
++    actions.guest();
++  }];
++}
++
++- (void)createProfile:(id)sender {
++  [self leaveAndRun:^(BrowProfilesActions* actions) {
++    actions.create();
++  }];
++}
++
++- (void)openInNewSpace:(NSMenuItem*)sender {
++  NSString* const key = ((BrowProfileRow*)sender.representedObject).item.key;
++  [self leaveAndRun:^(BrowProfilesActions* actions) {
++    actions.openInNewSpace(key);
++  }];
++}
++
++- (void)renameRow:(NSMenuItem*)sender {
++  BrowProfileRow* const row = sender.representedObject;
++  __weak BrowProfiles* weakSelf = self;
++  __weak BrowProfileRow* weakRow = row;
++  BrowEditLabel(row.name, ^(NSString* name) {
++    BrowProfiles* const page = weakSelf;
++    BrowProfileItem* const item = weakRow.item;
++    if (page && item && name && ![name isEqualToString:item.name]) {
++      item.name = name;
++      page->_actions.rename(item.key, name);
++    }
++  });
++}
++
++// ---- Deleting.
++
++- (void)askToRemove:(NSMenuItem*)sender {
++  _doomed = ((BrowProfileRow*)sender.representedObject).item;
++  [self clear];
++  [self addTitle:[NSString
++                     stringWithFormat:@"Delete \u201c%@\u201d?", _doomed.name]];
++  NSString* text =
++      @"Its sign-ins, cookies, passwords, bookmarks, history and extensions "
++      @"are deleted for good.";
++  if (_doomed.spaces.count > 0) {
++    text = [text
++        stringByAppendingFormat:
++            @"\n\n%@ stay%@ with the open tabs, but the pages load again, "
++            @"signed in as the profile you choose here.",
++            Listed(_doomed.spaces), _doomed.spaces.count == 1 ? @"s" : @""];
++  }
++  [self addSubview:Paragraph(text, NSMakeRect(kEdge + 10, 47,
++                                              kWidth - 2 * kEdge - 20, 96))];
++
++  _heir = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
++  for (BrowProfileItem* item in _items) {
++    if (item != _doomed) {
++      // Not addItemWithTitle: two profiles may have the same name.
++      NSMenuItem* const choice = [[NSMenuItem alloc] initWithTitle:item.name
++                                                            action:nil
++                                                     keyEquivalent:@""];
++      choice.representedObject = item.key;
++      [_heir.menu addItem:choice];
++    }
++  }
++  if (_doomed.spaces.count > 0) {
++    _heir.controlSize = NSControlSizeLarge;
++    _heir.accessibilityLabel = @"Profile for its spaces";
++    _heir.frame = NSMakeRect((kWidth - 200) / 2, 150, 200, 28);
++    [self addSubview:_heir];
++  }
++
++  const CGFloat half = (kWidth - 2 * kEdge - 10) / 2;
++  NSButton* const back = [self addButton:@"Cancel"
++                                  action:@selector(keep:)
++                                    left:kEdge
++                                   width:half];
++  back.keyEquivalent = @"\x1b";
++  NSButton* const remove = [self addButton:@"Delete"
++                                    action:@selector(removeProfile:)
++                                      left:kEdge + half + 10
++                                     width:half];
++  remove.hasDestructiveAction = YES;
++}
++
++- (void)keep:(id)sender {
++  [self showList];
++}
++
++- (void)removeProfile:(id)sender {
++  NSString* const key = _doomed.key;
++  NSString* const heir = _heir.selectedItem.representedObject;
++  if (!key || !heir) {
++    return;
++  }
++  [self leaveAndRun:^(BrowProfilesActions* actions) {
++    actions.remove(key, heir);
++  }];
++}
++@end
++
++void BrowShowProfilesPanel(NSWindow* parent, BrowProfilesActions* actions) {
++  BrowProfiles* const page = [[BrowProfiles alloc] initWithActions:actions];
++  BrowDropDown* const panel =
++      [[BrowDropDown alloc] initWithContent:page size:page.frame.size];
++  __weak BrowDropDown* weakPanel = panel;
++  page.dismiss = ^{
++    [weakPanel dismiss:YES];
++  };
++  // Once the menu that asked for it is gone.
++  const BOOL had_parent = parent != nil;
++  __weak NSWindow* weakParent = parent;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    NSWindow* const owner = weakParent;
++    if (!had_parent || owner) {
++      [panel showInMiddleOf:owner];
++    }
++  });
++}
+--- a/chrome/browser/ui/views/brow/space_drop_down.h
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -11,6 +11,20 @@
+ // screen) the thing you clicked, like a menu. A click elsewhere or Esc closes
+ // them. Plain AppKit, so every window can use them.
+ 
++// The glass itself. There is never more than one open.
++@interface BrowDropDown : NSPanel <NSWindowDelegate>
++@property(nonatomic, copy) void (^closed)(void);
++// Before closing because of a click elsewhere.
++@property(nonatomic, copy) void (^leaving)(void);
++// macOS's own emoji list is open next to it.
++@property(nonatomic) BOOL browStaysOpen;
++@property(nonatomic, weak) NSWindow* browOwner;
++- (instancetype)initWithContent:(NSView*)content size:(NSSize)size;
++- (void)showInMiddleOf:(NSWindow*)parent;
++// `goBack`: the window it belongs to takes the keyboard again.
++- (void)dismiss:(BOOL)goBack;
++@end
++
+ // Emoji to choose from, with a search field. `done` gets the one you picked;
+ // `closed` runs in any case. `anchor` is in screen coordinates.
+ void BrowShowEmojiDropDown(NSWindow* parent,
+--- a/chrome/browser/ui/views/brow/space_drop_down.mm
++++ b/chrome/browser/ui/views/brow/space_drop_down.mm
+@@ -118,15 +118,6 @@ NSTextField* BareField(NSString* text) {
+ 
+ // ---- The panel.
+ 
+-@interface BrowDropDown : NSPanel <NSWindowDelegate>
+-@property(nonatomic, copy) void (^closed)(void);
+-// Before closing because of a click elsewhere.
+-@property(nonatomic, copy) void (^leaving)(void);
+-// macOS's own emoji list is open next to it.
+-@property(nonatomic) BOOL browStaysOpen;
+-@property(nonatomic, weak) NSWindow* browOwner;
+-@end
+-
+ namespace {
+ // The one that is open. There is never more than one.
+ BrowDropDown* __strong g_open = nil;
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -15,11 +15,13 @@
+ #include <algorithm>
+ #include <utility>
+ 
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+ #include "base/uuid.h"
+ #include "base/values.h"
+@@ -27,6 +29,9 @@
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_attributes_storage_observer.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
+@@ -142,6 +147,94 @@ bool SetProfileOfWindowSpace(BrowserWind
+ }
+ }  // namespace
+ 
++class SpacesController::ProfileWatcher
++    : public ProfileAttributesStorageObserver {
++ public:
++  explicit ProfileWatcher(ProfileAttributesStorage* storage) {
++    // For good: the spaces are never destroyed.
++    storage->AddObserver(this);
++  }
++
++  // ProfileAttributesStorageObserver:
++  void OnProfileWasRemoved(const base::FilePath& profile_path,
++                           const std::u16string& profile_name) override {
++    SpacesController::Get()->LeaveProfile(profile_path.BaseName());
++  }
++  void OnProfileNameChanged(const base::FilePath& profile_path,
++                            const std::u16string& old_name) override {
++    SpacesController::Get()->NotifyChanged();
++  }
++  void OnProfileAvatarChanged(const base::FilePath& profile_path) override {
++    SpacesController::Get()->NotifyChanged();
++  }
++};
++
++void SpacesController::LeaveProfile(const base::FilePath& profile_dir) {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  std::vector<Space> spaces = GetSpaces();
++  if (!manager ||
++      std::ranges::none_of(spaces, [&](const Space& space) {
++        return space.profile_dir == profile_dir;
++      })) {
++    return;
++  }
++  // The profile of the space you're in, if that one is still there.
++  ProfileAttributesStorage& storage = manager->GetProfileAttributesStorage();
++  base::FilePath heir;
++  if (const std::optional<Space> current = GetCurrentSpace();
++      current && current->profile_dir != profile_dir &&
++      storage.GetProfileAttributesWithPath(
++          manager->user_data_dir().Append(current->profile_dir))) {
++    heir = current->profile_dir;
++  } else {
++    for (ProfileAttributesEntry* entry : storage.GetAllProfilesAttributes()) {
++      if (!entry->IsOmitted() && entry->GetPath().BaseName() != profile_dir) {
++        heir = entry->GetPath().BaseName();
++        break;
++      }
++    }
++  }
++  if (heir.empty()) {
++    return;
++  }
++  for (Space& space : spaces) {
++    if (space.profile_dir == profile_dir) {
++      space.profile_dir = heir;
++    }
++  }
++  SaveSpaces(spaces);
++}
++
++void SpacesController::FindLostProfiles() {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!manager) {
++    return;
++  }
++  std::set<base::FilePath> folders;
++  for (const Space& space : GetSpaces()) {
++    if (!manager->GetProfileAttributesStorage().GetProfileAttributesWithPath(
++            manager->user_data_dir().Append(space.profile_dir))) {
++      folders.insert(space.profile_dir);
++    }
++  }
++  for (const base::FilePath& folder : folders) {
++    // Only if its folder is gone too: never on the word of the list alone.
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock()},
++        base::BindOnce(&base::PathExists,
++                       manager->user_data_dir().Append(folder)),
++        base::BindOnce(
++            [](const base::FilePath& folder, bool exists) {
++              if (!exists) {
++                SpacesController::Get()->LeaveProfile(folder);
++              }
++            },
++            folder));
++  }
++}
++
+ SpacesController::SpacesController() {
+   g_space_profile_hook = &SetProfileOfWindowSpace;
+   g_window_space_hook = [](BrowserWindowInterface* browser) {
+@@ -263,6 +356,11 @@ void SpacesController::OnWindowCreated(B
+     return;
+   }
+   const base::FilePath profile_dir = ProfileDirOf(browser);
++  if (!watcher_ && g_browser_process->profile_manager()) {
++    watcher_ = std::make_unique<ProfileWatcher>(
++        &g_browser_process->profile_manager()->GetProfileAttributesStorage());
++    FindLostProfiles();
++  }
+   if (!merge_posted_ &&
+       BrowserInitState::From(browser)->create_params().creation_source ==
+           BrowserWindowCreateParams::CreationSource::kSessionRestore) {
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_UI_VIEWS_BROW_SPACES_H_
+ 
+ #include <map>
++#include <memory>
+ #include <optional>
+ #include <set>
+ #include <string>
+@@ -139,6 +140,13 @@ class SpacesController {
+   static void UnpackTabs(BrowserWindowInterface* browser,
+                          std::vector<MovedTab> tabs);
+ 
++  // Watches for profiles that go away or get another name.
++  class ProfileWatcher;
++  // Spaces of a profile that is gone get another one.
++  void LeaveProfile(const base::FilePath& profile_dir);
++  // The same after a start, for profiles deleted earlier.
++  void FindLostProfiles();
++
+   int pending_direction_ = 1;
+   friend class base::NoDestructor<SpacesController>;
+   SpacesController();
+@@ -177,6 +185,7 @@ class SpacesController {
+   bool merge_posted_ = false;
+   std::set<raw_ptr<BrowserWindowInterface>> away_;
+   WindowCrossFade fade_;
++  std::unique_ptr<ProfileWatcher> watcher_;
+   base::RepeatingClosureList callbacks_;
+ };
+ 
+--- a/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
++++ b/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/ui/infobars/browser_infobar_registry.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
++#include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #endif
+ #include "chrome/browser/ui/views/bookmarks/bookmark_account_storage_move_dialog.h"
+@@ -125,6 +126,7 @@ void ChromeBrowserMainExtraPartsViews::P
+   // Here, not with the first window: Chromium's list of profiles can come
+   // before any window.
+   brow::g_new_profile_hook = &brow::ShowNewProfileInNewSpace;
++  brow::g_manage_profiles_hook = &brow::ShowManageProfiles;
+ #endif
+   if (ui_devtools::UiDevToolsServer::IsUiDevToolsEnabled(
+           ui_devtools::switches::kEnableUiDevTools)) {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -586,8 +586,12 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/arc_import.h",
+       "../brow/little_window.h",
+       "../brow/little_window.mm",
++      "../brow/manage_profiles.h",
++      "../brow/manage_profiles.mm",
+       "../brow/new_profile.h",
+       "../brow/new_profile.mm",
++      "../brow/profiles_panel.h",
++      "../brow/profiles_panel.mm",
+       "../brow/passwords_import.h",
+       "../brow/passwords_import.mm",
+       "../brow/passwords_panel.cc",
+--- a/chrome/browser/ui/views/profiles/profile_picker_view.cc
++++ b/chrome/browser/ui/views/profiles/profile_picker_view.cc
+@@ -171,6 +171,13 @@ void ProfilePicker::Show(Params&& params
+     brow::g_new_profile_hook();
+     return;
+   }
++  if (brow::g_manage_profiles_hook &&
++      (params.entry_point() == EntryPoint::kProfileMenuManageProfiles ||
++       params.entry_point() ==
++           EntryPoint::kAppMenuProfileSubMenuManageProfiles)) {
++    brow::g_manage_profiles_hook();
++    return;
++  }
+ #endif
+   // Re-open with new params if necessary.
+   if (g_profile_picker_view && g_profile_picker_view->MaybeReopen(params)) {
