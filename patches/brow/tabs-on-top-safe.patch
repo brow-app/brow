@@ -1,0 +1,555 @@
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -7,6 +7,7 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
+@@ -257,7 +258,7 @@ void SwitchBrowSpace(BrowserWindowInterf
+   const int count = static_cast<int>(all.size());
+   for (int i = 0; i < count; ++i) {
+     if (all[i].id == current && count > 1) {
+-      spaces->SwitchTo(browser, all[(i + step + count) % count].id);
++      brow::SwitchSpaceWithWarning(browser, all[(i + step + count) % count].id);
+       return;
+     }
+   }
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -47,6 +47,9 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterStringPref("brow.spaces.current", std::string());
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
++  // brow: notes about what only the sidebar has (film_notice.h).
++  registry->RegisterBooleanPref("brow.sidebar_only.notice_shown", false);
++  registry->RegisterBooleanPref("brow.sidebar_only.warning_hidden", false);
+   // brow: the size the last little window had (0: brow's own).
+   registry->RegisterIntegerPref("brow.little_window.width", 0);
+   registry->RegisterIntegerPref("brow.little_window.height", 0);
+@@ -142,7 +145,6 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.window.page_colour", true);
+   // brow: the film strip's first-time note was turned off.
+   registry->RegisterBooleanPref("brow.film.notice_hidden", false);
+-  registry->RegisterBooleanPref("brow.film.layout_notice_shown", false);
+   // brow: the address bar in the sidebar: brow's own look (false) or
+   // Chromium's (true).
+   registry->RegisterBooleanPref("brow.address_bar.original", false);
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -36,6 +36,11 @@ namespace brow {
+ 
+ std::string GetFilmId(content::WebContents* contents);
+ 
++// 2 = HeliumLayoutType::kVertical.
++bool IsSidebarLayout(const Profile* profile) {
++  return profile && profile->GetPrefs()->GetInteger(prefs::kHeliumLayout) == 2;
++}
++
+ bool g_new_film_created = false;
+ bool g_film_tab_dragging = false;
+ 
+@@ -165,7 +170,14 @@ std::string IdAt(const TabStripModel& mo
+ std::string GetFilmId(content::WebContents* contents) {
+   const FilmTabData* data =
+       contents ? FilmTabData::FromWebContents(contents) : nullptr;
+-  return data ? data->id : std::string();
++  return data && IsSidebarLayout(
++                     Profile::FromBrowserContext(contents->GetBrowserContext()))
++             ? data->id
++             : std::string();
++}
++
++bool HasFilmMark(content::WebContents* contents) {
++  return contents && FilmTabData::FromWebContents(contents);
+ }
+ 
+ std::vector<tabs::TabInterface*> GetFilmTabs(const TabStripModel& model,
+@@ -218,10 +230,7 @@ void SetFilmWidth(content::WebContents*
+ }
+ 
+ bool IsFilmAllowed(const BrowserWindowInterface* browser) {
+-  // 2 = HeliumLayoutType::kVertical.
+-  return browser && browser->GetProfile() &&
+-         browser->GetProfile()->GetPrefs()->GetInteger(prefs::kHeliumLayout) ==
+-             2;
++  return browser && IsSidebarLayout(browser->GetProfile());
+ }
+ 
+ bool IsFilmOn(const BrowserWindowInterface* browser) {
+@@ -533,7 +542,7 @@ void FilmController::OnTabStripModelChan
+   switch (change.type()) {
+     case TabStripModelChange::kInserted:
+       for (const auto& inserted : change.GetInsert()->contents) {
+-        if (!GetFilmId(inserted.contents).empty()) {
++        if (HasFilmMark(inserted.contents)) {
+           // A restored or moved-in film tab: write its marks again.
+           base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+               FROM_HERE,
+@@ -604,7 +613,7 @@ void FilmController::OnTabStripModelChan
+ 
+ void FilmController::OnTabPinnedStateChanged(tabs::TabInterface* tab,
+                                              int index) {
+-  if (tab->IsPinned() && !GetFilmId(tab->GetContents()).empty()) {
++  if (tab->IsPinned() && HasFilmMark(tab->GetContents())) {
+     SetFilm(tab->GetContents(), std::string());
+     PostNormalize();
+   }
+@@ -623,6 +632,38 @@ void FilmController::OnSplitTabChanged(c
+   PostNormalize();
+ }
+ 
++void FilmController::RejoinFilms() {
++  base::AutoReset<bool> reset(&normalizing_, true);
++  TabStripModel* const model = browser_->GetTabStripModel();
++  std::map<std::string, std::vector<tabs::TabInterface*>> films;
++  for (int index = 0; index < model->count(); ++index) {
++    if (const std::string id = IdAt(*model, index); !id.empty()) {
++      films[id].push_back(model->GetTabAtIndex(index));
++    }
++  }
++  for (const auto& [id, members] : films) {
++    tabs::TabInterface* const first = members.front();
++    tabs::TabInterface* last = first;
++    for (size_t i = 1; i < members.size(); ++i) {
++      tabs::TabInterface* const tab = members[i];
++      // It was saved, taken out of the saved tabs or put into a group
++      // meanwhile: it stays where it was put.
++      if (IsSavedTab(tab) != IsSavedTab(first) ||
++          tab->GetGroup() != first->GetGroup()) {
++        SetFilm(tab->GetContents(), std::string());
++        continue;
++      }
++      // (The members come in the order of the list, so it only moves up.)
++      const int from = model->GetIndexOfTab(tab);
++      const int to = model->GetIndexOfTab(last) + 1;
++      if (from > to) {
++        model->MoveWebContentsAt(from, to, /*select_after_move=*/false);
++      }
++      last = tab;
++    }
++  }
++}
++
+ void FilmController::PostNormalize() {
+   if (normalize_posted_) {
+     return;
+@@ -639,10 +680,30 @@ void FilmController::Normalize() {
+   if (!model || model->closing_all() || g_film_tab_dragging) {
+     return;
+   }
++  // Tabs on top (in every space): the strips show as normal tabs, but nothing
++  // is forgotten.
++  const bool rest = !IsFilmAllowed(browser_);
++  if (rest != resting_) {
++    resting_ = rest;
++    for (int index = 0; index < model->count(); ++index) {
++      if (content::WebContents* const contents =
++              model->GetTabAtIndex(index)->GetContents();
++          HasFilmMark(contents)) {
++        ApplyAutoDiscardable(contents);
++      }
++    }
++    if (!rest) {
++      RejoinFilms();
++    }
++    NotifyFilmChanged();
++  }
++  if (rest) {
++    return;
++  }
+   base::AutoReset<bool> reset(&normalizing_, true);
+   bool changed = false;
+ 
+-  // Not the Vertical layout, or turned off in Settings: every strip comes apart into normal tabs.
++  // Turned off in Settings: every strip comes apart into normal tabs.
+   if (!IsFilmOn(browser_)) {
+     for (int index = 0; index < model->count(); ++index) {
+       content::WebContents* contents =
+--- a/chrome/browser/ui/tabs/brow_film.h
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -40,8 +40,10 @@ inline constexpr double kDefaultFilmWidt
+ inline constexpr double kMinFilmWidth = 0.2;
+ inline constexpr double kMaxFilmWidth = 1.0;
+ 
+-// "" when the tab is in no film.
++// "" when the tab is in no film. With tabs on top no tab is, but the marks stay
++// (HasFilmMark), so that the films are back with the sidebar.
+ std::string GetFilmId(content::WebContents* contents);
++bool HasFilmMark(content::WebContents* contents);
+ 
+ // The film the tab is in, left to right; empty if it is in none.
+ std::vector<tabs::TabInterface*> GetFilmTabs(const TabStripModel& model,
+@@ -131,12 +133,16 @@ class FilmController : public TabStripMo
+  private:
+   void PostNormalize();
+   void Normalize();
++  // Back in the sidebar: brings the tabs of each film together again.
++  void RejoinFilms();
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   bool normalize_posted_ = false;
+   bool normalizing_ = false;
++  // Tabs are on top: the films are only marks for now.
++  bool resting_ = false;
+   base::CallbackListSubscription film_changed_subscription_;
+-  // Leaving the Vertical layout takes strips apart.
++  // Films rest while tabs are on top.
+   PrefChangeRegistrar layout_prefs_;
+   base::WeakPtrFactory<FilmController> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/tabs/brow_folders.cc
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -803,6 +803,11 @@ void AddFoldersToSpace(const std::string
+   Callbacks().Notify();
+ }
+ 
++bool HasFolders(const std::string& space) {
++  const FolderList* const list = GetList(space);
++  return list && !list->empty();
++}
++
+ void ForgetFolders(const std::string& space) {
+   AllFolders().erase(space);
+   if (LocalState()) {
+--- a/chrome/browser/ui/tabs/brow_folders.h
++++ b/chrome/browser/ui/tabs/brow_folders.h
+@@ -134,6 +134,7 @@ void AddFoldersToSpace(const std::string
+                        const std::vector<Folder>& folders);
+ // The space is gone.
+ void ForgetFolders(const std::string& space);
++bool HasFolders(const std::string& space);
+ 
+ base::CallbackListSubscription AddFoldersChangedCallback(
+     base::RepeatingClosure callback);
+--- a/chrome/browser/ui/views/brow/film_notice.cc
++++ b/chrome/browser/ui/views/brow/film_notice.cc
+@@ -2,13 +2,28 @@
+ 
+ #include "chrome/browser/ui/views/brow/film_notice.h"
+ 
++#include <algorithm>
+ #include <memory>
++#include <optional>
++#include <string>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/location.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "components/prefs/pref_service.h"
+ #include "ui/base/interaction/element_identifier.h"
+@@ -23,6 +38,7 @@ namespace brow {
+ namespace {
+ 
+ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kFilmNoticeDontShowId);
++DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSidebarOnlyDontShowId);
+ 
+ struct NoticeState {
+   raw_ptr<ui::DialogModel> model = nullptr;
+@@ -88,39 +104,160 @@ void MaybeShowFilmNotice(BrowserView* br
+   widget->Show();
+ }
+ 
+-void MaybeShowFilmLayoutNotice(BrowserView* browser_view) {
+-  if (!browser_view || !browser_view->GetWidget()) {
++namespace {
++
++// The warning that is up now.
++base::WeakPtr<views::Widget>& OpenWarning() {
++  static base::NoDestructor<base::WeakPtr<views::Widget>> widget;
++  return *widget;
++}
++
++// Whether the space has something that only the sidebar shows.
++bool UsesSidebarOnly(const std::string& space) {
++  if (HasFolders(space)) {
++    return true;
++  }
++  BrowserWindowInterface* const window =
++      SpacesController::Get()->GetWindowOf(space);
++  TabStripModel* const model = window ? window->GetTabStripModel() : nullptr;
++  for (int i = 0; model && i < model->count(); ++i) {
++    if (HasFilmMark(model->GetWebContentsAt(i))) {
++      return true;
++    }
++  }
++  return false;
++}
++
++views::Widget* ShowGlassNote(std::unique_ptr<ui::DialogModel> model,
++                             views::View* anchor) {
++  auto host = std::make_unique<views::BubbleDialogModelHost>(
++      std::move(model), anchor, views::BubbleBorder::FLOAT);
++  // Stays until it is answered, even if you click the page.
++  host->set_close_on_deactivate(false);
++  views::Widget* const widget =
++      views::BubbleDialogDelegate::CreateBubbleDeprecated(
++          std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
++  widget->Show();
++  return widget;
++}
++
++struct WarningState {
++  base::WeakPtr<BrowserWindowInterface> browser;
++  std::string space;
++  raw_ptr<ui::DialogModel> model = nullptr;
++};
++
++void OnWarningAccepted(WarningState* state) {
++  if (ui::DialogModelCheckbox* const checkbox =
++          state->model->GetCheckboxByUniqueId(kSidebarOnlyDontShowId);
++      checkbox && checkbox->is_checked()) {
++    g_browser_process->local_state()->SetBoolean(kSidebarOnlyWarningHiddenPref,
++                                                 true);
++  }
++  // Once the note is gone: this window is hidden then.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<BrowserWindowInterface> browser,
++             const std::string& space) {
++            if (browser) {
++              SpacesController::Get()->SwitchTo(browser.get(), space);
++            }
++          },
++          state->browser, state->space));
++}
++
++}  // namespace
++
++void SwitchSpaceWithWarning(BrowserWindowInterface* browser,
++                            const std::string& id) {
++  SpacesController* const spaces = SpacesController::Get();
++  if (!browser) {
+     return;
+   }
+-  PrefService* const prefs = browser_view->browser()->GetProfile()->GetPrefs();
+-  if (prefs->GetBoolean(kFilmLayoutNoticeShownPref)) {
++  if (OpenWarning()) {
++    // Asked already; it hasn't been answered yet.
++    OpenWarning()->Activate();
++    return;
++  }
++  const std::string current = spaces->GetSpaceOf(browser);
++  const std::optional<Space> from = spaces->FindSpace(current);
++  const std::optional<Space> to = spaces->FindSpace(id);
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  views::View* const anchor = view ? view->contents_container() : nullptr;
++  const bool from_uses = from && UsesSidebarOnly(current);
++  const bool to_uses = to && UsesSidebarOnly(id);
++  if (current == id || !from || !to || IsFilmAllowed(browser) ||
++      (!from_uses && !to_uses) || !anchor || !anchor->GetWidget() ||
++      g_browser_process->local_state()->GetBoolean(
++          kSidebarOnlyWarningHiddenPref)) {
++    spaces->SwitchTo(browser, id);
+     return;
+   }
++
++  std::string names = from_uses ? from->name : to->name;
++  if (from_uses && to_uses) {
++    names = base::StrCat({from->name, " and ", to->name});
++  }
++  const std::u16string what = base::UTF8ToUTF16(base::StrCat(
++      {names, from_uses && to_uses ? " have" : " has",
++       " folders or pages side by side that only the sidebar can show. With "
++       "tabs on top you'll see them as normal tabs."}));
++  auto state = std::make_unique<WarningState>();
++  WarningState* const state_ptr = state.get();
++  state->browser = browser->GetWeakPtr();
++  state->space = id;
++  std::unique_ptr<ui::DialogModel> model =
++      ui::DialogModel::Builder()
++          .SetTitle(base::UTF8ToUTF16(
++              base::StrCat({"Change to \u201C", to->name, "\u201D?"})))
++          .AddParagraph(ui::DialogModelLabel(what))
++          .AddParagraph(ui::DialogModelLabel(
++              u"They come back when your tabs are in the sidebar again. But if "
++              u"you move, group or unsave those tabs while they are on top, "
++              u"they can lose their place in a folder or a split."))
++          .AddCheckbox(kSidebarOnlyDontShowId,
++                       ui::DialogModelLabel(u"Don't show this again"))
++          .AddOkButton(
++              base::BindOnce(&OnWarningAccepted, base::Unretained(state_ptr)),
++              ui::DialogModel::Button::Params().SetLabel(u"Change Space"))
++          .AddCancelButton(
++              base::DoNothing(),
++              ui::DialogModel::Button::Params().SetLabel(u"Cancel"))
++          .SetDialogDestroyingCallback(base::BindOnce(
++              [](std::unique_ptr<WarningState> state) {}, std::move(state)))
++          .Build();
++  state_ptr->model = model.get();
++  OpenWarning() = ShowGlassNote(std::move(model), anchor)->GetWeakPtr();
++}
++
++void MaybeShowFilmLayoutNotice(BrowserView* browser_view) {
++  if (!browser_view || !browser_view->GetWidget()) {
++    return;
++  }
++  PrefService* const prefs = g_browser_process->local_state();
+   views::View* const anchor = browser_view->contents_container();
+-  if (!anchor || !anchor->GetWidget()) {
++  if (prefs->GetBoolean(kSidebarOnlyNoticeShownPref) || !anchor ||
++      !anchor->GetWidget() ||
++      std::ranges::none_of(
++          SpacesController::Get()->GetSpaces(),
++          [](const Space& space) { return UsesSidebarOnly(space.id); })) {
+     return;
+   }
+-  prefs->SetBoolean(kFilmLayoutNoticeShownPref, true);
+-  auto model =
++  prefs->SetBoolean(kSidebarOnlyNoticeShownPref, true);
++  ShowGlassNote(
+       ui::DialogModel::Builder()
+-          .SetTitle(u"Scrolling Split View Is Off")
++          .SetTitle(u"Folders and Strips Need the Sidebar")
+           .AddParagraph(ui::DialogModelLabel(
+-              u"Scrolling Split View (three or more tabs side by side) only "
+-              u"works when your tabs are in the sidebar. Any you had are now "
+-              u"normal tabs again. Splitting two tabs still works."))
++              u"With tabs on top, your folders and three or more pages side by "
++              u"side show as normal tabs. Splitting two tabs still works."))
+           .AddParagraph(ui::DialogModelLabel(
+-              u"To use it again, switch back to the Vertical layout in "
+-              u"Settings whenever you like."))
++              u"brow keeps them, in all your spaces. They come back when you "
++              u"move your tabs to the sidebar again."))
+           .AddOkButton(base::DoNothing(),
+                        ui::DialogModel::Button::Params().SetLabel(u"OK"))
+-          .Build();
+-  auto host = std::make_unique<views::BubbleDialogModelHost>(
+-      std::move(model), anchor, views::BubbleBorder::FLOAT);
+-  host->set_close_on_deactivate(false);
+-  views::Widget* const widget =
+-      views::BubbleDialogDelegate::CreateBubbleDeprecated(
+-          std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+-  widget->Show();
++          .Build(),
++      anchor);
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/film_notice.h
++++ b/chrome/browser/ui/views/brow/film_notice.h
+@@ -3,7 +3,10 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_FILM_NOTICE_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_FILM_NOTICE_H_
+ 
++#include <string>
++
+ class BrowserView;
++class BrowserWindowInterface;
+ 
+ namespace brow {
+ 
+@@ -15,13 +18,20 @@ inline constexpr char kFilmNoticeHiddenP
+ // can be hibernated. Not shown once the user asked not to see it again.
+ void MaybeShowFilmNotice(BrowserView* browser_view);
+ 
+-// Profile pref: the "not in this layout" note was shown once.
+-inline constexpr char kFilmLayoutNoticeShownPref[] =
+-    "brow.film.layout_notice_shown";
+-
+-// Once, when the user leaves the Vertical layout: Scrolling Split View only
+-// works with tabs in the sidebar, strips became normal tabs, and switching
+-// back brings it back.
++// Local State: the note below was shown once.
++inline constexpr char kSidebarOnlyNoticeShownPref[] =
++    "brow.sidebar_only.notice_shown";
++// Local State: "Don't show this again" in the warning below.
++inline constexpr char kSidebarOnlyWarningHiddenPref[] =
++    "brow.sidebar_only.warning_hidden";
++
++// Changes to the space `id`. With tabs on top it warns first if this space or
++// that one has folders or strips of pages, which only the sidebar shows.
++void SwitchSpaceWithWarning(BrowserWindowInterface* browser,
++                            const std::string& id);
++
++// Once, when the user leaves the Vertical layout: folders and Scrolling Split
++// View only show in the sidebar, are kept, and come back with it.
+ void MaybeShowFilmLayoutNotice(BrowserView* browser_view);
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/manage_profiles.mm
++++ b/chrome/browser/ui/views/brow/manage_profiles.mm
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/profiles/profiles_state.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #import "chrome/browser/ui/views/brow/profiles_panel.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -132,7 +133,7 @@ void Open(const base::FilePath& folder)
+     }
+   }
+   if (from && !target.empty()) {
+-    controller->SwitchTo(from, target);
++    SwitchSpaceWithWarning(from, target);
+   } else {
+     OpenInNewSpace(folder);
+   }
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1130,9 +1130,11 @@ class SettingsWindow : public ProfileObs
+   void BringBackTips() {
+     ForEachProfile([](PrefService* prefs) {
+       prefs->ClearPref("brow.film.notice_hidden");
+-      prefs->ClearPref("brow.film.layout_notice_shown");
+       prefs->ClearPref("brow.pin_hint.closed");
+     });
++    PrefService* const state = g_browser_process->local_state();
++    state->ClearPref("brow.sidebar_only.notice_shown");
++    state->ClearPref("brow.sidebar_only.warning_hidden");
+     Say(@"The tips will show again.", nil);
+   }
+ 
+--- a/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
++++ b/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
+@@ -13,6 +13,7 @@
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+@@ -170,7 +171,7 @@ void SpacesToolbarButton::ExecuteCommand
+                        if (id.empty()) {
+                          SpacesController::Get()->AddSpace(self->browser_);
+                        } else {
+-                         SpacesController::Get()->SwitchTo(self->browser_, id);
++                         SwitchSpaceWithWarning(self->browser_, id);
+                        }
+                      },
+                      weak_factory_.GetWeakPtr(), target));
+--- a/chrome/browser/ui/views/brow/tab_archive.cc
++++ b/chrome/browser/ui/views/brow/tab_archive.cc
+@@ -181,9 +181,9 @@ void TabArchiver::Run() {
+     }
+     tabs::TabInterface* tab = model->GetTabAtIndex(i);
+     // Saved tabs stay (only session tabs are archived, as in Arc).
+-    // So do film strip tabs (they stay loaded until the user says so).
++    // So do film strip tabs, also while tabs are on top.
+     if (!tab || tab->IsSplit() || brow::IsSavedTab(tab) ||
+-        !brow::GetFilmId(tab->GetContents()).empty()) {
++        brow::HasFilmMark(tab->GetContents())) {
+       continue;
+     }
+     content::WebContents* contents = model->GetWebContentsAt(i);
