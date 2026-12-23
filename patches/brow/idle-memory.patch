@@ -1,0 +1,179 @@
+--- a/chrome/browser/ui/views/brow/site_previews.mm
++++ b/chrome/browser/ui/views/brow/site_previews.mm
+@@ -81,8 +81,8 @@ constexpr base::TimeDelta kPatience = ba
+ constexpr base::TimeDelta kWatch = base::Milliseconds(50);
+ constexpr base::TimeDelta kFresh = base::Minutes(1);
+ // For the countdown: how often the calendar is read while you're there.
+-constexpr base::TimeDelta kPoll = base::Minutes(5);
+-constexpr base::TimeDelta kPollOnBattery = base::Minutes(10);
++constexpr base::TimeDelta kPoll = base::Minutes(10);
++constexpr base::TimeDelta kPollOnBattery = base::Minutes(20);
+ constexpr base::TimeDelta kTick = base::Seconds(20);
+ constexpr double kAwaySeconds = 5 * 60;
+ // A call can be joined from this long before it starts.
+--- a/components/viz/common/features.cc
++++ b/components/viz/common/features.cc
+@@ -61,7 +61,12 @@ BASE_FEATURE(kBufferQueuePerRenderPass,
+ // in the various BufferQueues associated with it. This saves memory, at the
+ // cost of recreating the buffers when becoming visible again.
+ BASE_FEATURE(kVizBufferQueueDiscardOnVisibilityChange,
+-             base::FEATURE_DISABLED_BY_DEFAULT);
++#if BUILDFLAG(IS_MAC)
++             base::FEATURE_ENABLED_BY_DEFAULT  // brow: with hidden spaces.
++#else
++             base::FEATURE_DISABLED_BY_DEFAULT
++#endif
++);
+ 
+ BASE_FEATURE(kUseDrmBlackFullscreenOptimization,
+ #if BUILDFLAG(IS_CHROMEOS)
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/memory_purge_manager.cc
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/memory_purge_manager.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "third_party/blink/renderer/platform/scheduler/main_thread/memory_purge_manager.h"
+ 
++#include <algorithm>
++
+ #include "build/build_config.h"
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -14,6 +16,9 @@
+ #include "base/memory/memory_pressure_listener_registry.h"
+ #include "base/metrics/field_trial_params.h"
+ #include "base/metrics/histogram_functions.h"
++#if BUILDFLAG(IS_MAC)
++#include "base/process/process_metrics.h"
++#endif
+ #include "base/rand_util.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+@@ -40,11 +45,22 @@ const base::FeatureParam<base::TimeDelta
+     &kMemoryPurgeInBackground, "memory_purge_background_max_delay",
+     MemoryPurgeManager::kDefaultMaxTimeToPurgeAfterBackgrounded};
+ 
++#if BUILDFLAG(IS_MAC)
++// How often a background renderer looks at its memory, and by how much it must
++// have grown to purge again: going through memory that didn't change would only
++// cost battery.
++constexpr base::TimeDelta kGrowthInterval = base::Minutes(15);
++constexpr uint64_t kMinGrowth = 48 * 1024 * 1024;
++#endif
++
+ }  // namespace
+ 
+ MemoryPurgeManager::MemoryPurgeManager(
+     scoped_refptr<base::SingleThreadTaskRunner> task_runner) {
+   purge_timer_.SetTaskRunner(task_runner);
++#if BUILDFLAG(IS_MAC)
++  growth_timer_.SetTaskRunner(task_runner);
++#endif
+ }
+ 
+ MemoryPurgeManager::~MemoryPurgeManager() = default;
+@@ -149,6 +165,11 @@ void MemoryPurgeManager::OnRendererBackg
+   if (base::FeatureList::IsEnabled(kMemoryPurgeInBackground)) {
+     backgrounded_purge_pending_ = true;
+     RequestMemoryPurgeWithDelay(GetTimeToPurgeAfterBackgrounded());
++#if BUILDFLAG(IS_MAC)
++    settled_footprint_ = 0;
++    growth_timer_.Start(FROM_HERE, kGrowthInterval, this,
++                        &MemoryPurgeManager::PurgeIfGrown);
++#endif
+   }
+ }
+ 
+@@ -156,7 +177,36 @@ void MemoryPurgeManager::OnRendererForeg
+   backgrounded_purge_pending_ = false;
+   did_purge_with_page_frozen_since_backgrounded_ = false;
+   purge_timer_.Stop();
++#if BUILDFLAG(IS_MAC)
++  growth_timer_.Stop();
++#endif
++}
++
++#if BUILDFLAG(IS_MAC)
++void MemoryPurgeManager::PurgeIfGrown() {
++  if (!CanPurge() || purge_timer_.IsRunning()) {
++    return;
++  }
++  const auto memory =
++      base::ProcessMetrics::CreateCurrentProcessMetrics()->GetMemoryInfo();
++  if (!memory.has_value()) {
++    return;
++  }
++  const uint64_t footprint = memory->physical_footprint_bytes;
++  if (!settled_footprint_ || footprint < settled_footprint_) {
++    settled_footprint_ = footprint;
++    return;
++  }
++  if (footprint - settled_footprint_ <
++      std::max(kMinGrowth, settled_footprint_ / 5)) {
++    return;
++  }
++  // The same as the purge shortly after backgrounding.
++  base::MemoryPressureListenerRegistry::NotifyMemoryPressureFromAnyThread(
++      base::MEMORY_PRESSURE_LEVEL_CRITICAL);
++  settled_footprint_ = 0;
+ }
++#endif
+ 
+ void MemoryPurgeManager::RecordAreAllPagesFrozenMetric(std::string_view name) {
+   const bool are_all_pages_frozen = AreAllPagesFrozen();
+--- a/third_party/blink/renderer/platform/scheduler/main_thread/memory_purge_manager.h
++++ b/third_party/blink/renderer/platform/scheduler/main_thread/memory_purge_manager.h
+@@ -5,6 +5,7 @@
+ #ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_MAIN_THREAD_MEMORY_PURGE_MANAGER_H_
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_SCHEDULER_MAIN_THREAD_MEMORY_PURGE_MANAGER_H_
+ 
++#include <cstdint>
+ #include <optional>
+ 
+ #include "base/memory/post_delayed_memory_reduction_task.h"
+@@ -12,6 +13,7 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "build/build_config.h"
+ #include "third_party/blink/public/common/page/launching_process_state.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
+ 
+@@ -129,6 +131,12 @@ class PLATFORM_EXPORT MemoryPurgeManager
+   // backgrounded.
+   base::TimeDelta GetTimeToPurgeAfterBackgrounded() const;
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: a page left in the background for hours collects memory again after
++  // its one purge. Looks now and then, and purges again if it did.
++  void PurgeIfGrown();
++#endif
++
+   bool purge_disabled_for_testing_ = false;
+   bool renderer_backgrounded_ = kLaunchingProcessIsBackgrounded;
+ 
+@@ -147,6 +155,12 @@ class PLATFORM_EXPORT MemoryPurgeManager
+ 
+   base::OneShotTimer purge_timer_;
+ 
++#if BUILDFLAG(IS_MAC)
++  // The process's memory in bytes once it had settled after a purge; 0 before.
++  uint64_t settled_footprint_ = 0;
++  base::RepeatingTimer growth_timer_;
++#endif
++
+   // Suppresses memory pressure notifications when engaged.
+   std::optional<base::MemoryPressureSuppressionToken>
+       memory_pressure_suppression_token_;
+--- a/ui/views/views_features.cc
++++ b/ui/views/views_features.cc
+@@ -87,8 +87,9 @@ BASE_FEATURE(kNotifyCompositorOfWindowOc
+ 
+ // When enabled, tell the browser compositor when the window is hidden, to allow
+ // it to reclaim resources.
++// brow: every space you're not in is a hidden window.
+ BASE_FEATURE(kNotifyCompositorOfWindowVisibilityOnMacOs,
+-             base::FEATURE_DISABLED_BY_DEFAULT);
++             base::FEATURE_ENABLED_BY_DEFAULT);
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)

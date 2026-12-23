@@ -1,0 +1,1145 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -76,6 +76,7 @@
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/task_manager/task_manager_metrics_recorder.h"
+ #include "chrome/browser/ui/brow_little_window_hook.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -1508,7 +1509,22 @@ class AppControllerProfileObserver : pub
+       [](Profile* profile) { return profile->GetWeakPtr(); });
+ 
+   // Pop the question, and return if the user chooses to quit.
+-  if (![self userWillWaitForInProgressDownloads:totalBlockingDownloadCount]) {
++  if (brow::g_keep_downloading_hook) {
++    // brow: with its own notice. Asking to quit again meanwhile changes
++    // nothing.
++    static BOOL asking = NO;
++    if (asking) {
++      return NO;
++    }
++    asking = YES;
++    const bool keep =
++        brow::g_keep_downloading_hook(totalBlockingDownloadCount, profiles);
++    asking = NO;
++    if (!keep) {
++      return YES;
++    }
++  } else if (![self userWillWaitForInProgressDownloads:
++                        totalBlockingDownloadCount]) {
+     return YES;
+   }
+ 
+--- a/chrome/browser/mac/install_from_dmg.mm
++++ b/chrome/browser/mac/install_from_dmg.mm
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/mac/relauncher.h"
+ #include "chrome/common/chrome_constants.h"
+ #include "chrome/common/chrome_switches.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/grit/branded_strings.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/strings/grit/components_strings.h"
+@@ -232,6 +233,19 @@ RunningFromDiskImageResult IsPathOnReadO
+ // Shows a dialog asking the user whether or not to install from the disk
+ // image.  Returns true if the user approves installation.
+ bool ShouldInstallDialog() {
++  // brow: its own notice instead of macOS's alert box.
++  if (brow::g_ask_now_hook) {
++    [NSApp activateIgnoringOtherApps:YES];
++    brow::Notice notice;
++    notice.icon = "sign.download";
++    notice.title = "Install brow?";
++    notice.text =
++        "You opened brow from its disk image. Installing it puts it in your "
++        "Applications folder, where it stays when the disk image is gone.";
++    notice.buttons = {"Install", "Not Now"};
++    return brow::g_ask_now_hook(gfx::NativeWindow(), notice).button == 0;
++  }
++
+   NSString* title = l10n_util::GetNSStringFWithFixup(
+       IDS_INSTALL_FROM_DMG_TITLE, l10n_util::GetStringUTF16(IDS_PRODUCT_NAME));
+   NSString* prompt = l10n_util::GetNSStringFWithFixup(
+@@ -356,6 +370,18 @@ bool LaunchInstalledApp(NSString* instal
+ }
+ 
+ void ShowErrorDialog() {
++  if (brow::g_ask_now_hook) {
++    brow::Notice notice;
++    notice.icon = "sign.bang";
++    notice.title = "brow couldn't be installed";
++    notice.text =
++        "It keeps running from the disk image for now. You can also drag it "
++        "into your Applications folder yourself.";
++    notice.buttons = {"OK"};
++    brow::g_ask_now_hook(gfx::NativeWindow(), notice);
++    return;
++  }
++
+   NSString* title =
+       l10n_util::GetNSStringWithFixup(IDS_INSTALL_FROM_DMG_ERROR_TITLE);
+   NSString* error = l10n_util::GetNSStringFWithFixup(
+--- /dev/null
++++ b/chrome/browser/ui/brow_notice_hook.h
+@@ -0,0 +1,71 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_NOTICE_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_NOTICE_HOOK_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback_forward.h"
++#include "ui/gfx/native_ui_types.h"
++
++class Profile;
++
++namespace brow {
++
++// What a notice says: the glass card of views/brow/brow_notice.h.
++struct Notice {
++  Notice();
++  Notice(const Notice&);
++  Notice& operator=(const Notice&);
++  ~Notice();
++
++  // A key from views/brow/space_icons.h, or an emoji.
++  std::string icon;
++  std::string title;
++  // Two newlines start a new paragraph.
++  std::string text;
++  // "Don't show this again", or nothing.
++  std::string checkbox;
++  // What a field to type in starts with; none: there is no field.
++  std::optional<std::string> field;
++  // The first one is the main one.
++  std::vector<std::string> buttons;
++  bool destructive = false;
++};
++
++struct NoticeAnswer {
++  // Which button, or -1 for Escape and when the window goes away.
++  int button = -1;
++  bool checked = false;
++  std::string typed;
++};
++
++// brow: Chromium's code that asked with macOS's alert boxes asks with brow's
++// own notices through these. Set before the first question can come up (see
++// views/brow/chromium_notices.h), defined in browser_command_controller.cc.
++
++// Waits for the answer.
++using AskNowHook = NoticeAnswer (*)(gfx::NativeWindow window,
++                                    const Notice& notice);
++extern AskNowHook g_ask_now_hook;
++
++// Doesn't wait. Running what it returns closes the notice without an answer.
++using AskHook = base::OnceClosure (*)(
++    gfx::NativeWindow window,
++    const Notice& notice,
++    base::OnceCallback<void(const NoticeAnswer&)> answered);
++extern AskHook g_ask_hook;
++
++// Quitting would stop `count` downloads of these profiles. Waits for the
++// answer; true: brow stays open for them.
++using KeepDownloadingHook = bool (*)(int count,
++                                     const std::vector<Profile*>& profiles);
++extern KeepDownloadingHook g_keep_downloading_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_NOTICE_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
+@@ -32,6 +33,13 @@ brow::LinkCopiedHook brow::g_link_copied
+ base::TimeTicks brow::g_bar_for_next_window;
+ brow::SitePreviewHook brow::g_site_preview_hook = nullptr;
+ brow::TileCountdownHook brow::g_tile_countdown_hook = nullptr;
++brow::AskNowHook brow::g_ask_now_hook = nullptr;
++brow::AskHook brow::g_ask_hook = nullptr;
++brow::KeepDownloadingHook brow::g_keep_downloading_hook = nullptr;
++brow::Notice::Notice() = default;
++brow::Notice::Notice(const Notice&) = default;
++brow::Notice& brow::Notice::operator=(const Notice&) = default;
++brow::Notice::~Notice() = default;
+ 
+ 
+ #include <stddef.h>
+--- a/chrome/browser/ui/cocoa/javascript_app_modal_dialog_cocoa.h
++++ b/chrome/browser/ui/cocoa/javascript_app_modal_dialog_cocoa.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "components/javascript_dialogs/app_modal_dialog_view.h"
+@@ -67,6 +68,11 @@ class JavaScriptAppModalDialogCocoa
+   std::unique_ptr<javascript_dialogs::AppModalDialogController> controller_;
+   std::unique_ptr<PopunderPreventer> popunder_preventer_;
+ 
++  // brow: takes brow's own notice away, which is shown instead of macOS's
++  // alert box.
++  base::OnceClosure close_brow_notice_;
++  void ShowBrowNotice();
++
+   int num_buttons_ = 0;
+   bool is_showing_ = false;
+ 
+--- a/chrome/browser/ui/cocoa/javascript_app_modal_dialog_cocoa.mm
++++ b/chrome/browser/ui/cocoa/javascript_app_modal_dialog_cocoa.mm
+@@ -11,8 +11,10 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/memory/ptr_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #import "chrome/browser/chrome_browser_application_mac.h"
+ #include "chrome/browser/ui/blocked_content/popunder_preventer.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/javascript_dialogs/chrome_javascript_app_modal_dialog_view_factory.h"
+ #include "components/javascript_dialogs/app_modal_dialog_controller.h"
+ #include "components/javascript_dialogs/app_modal_dialog_manager.h"
+@@ -146,6 +148,9 @@ void JavaScriptAppModalDialogCocoa::Show
+                        weak_factory_.GetWeakPtr()));
+     application_host->GetApplication()->CreateAlert(std::move(bridge_receiver));
+     alert_bridge_ = alert_bridge_remote_.get();
++  } else if (brow::g_ask_hook) {
++    ShowBrowNotice();
++    return;
+   } else {
+     // Otherwise create an remote_cocoa::AlertBridge directly in-process. Note
+     // that `alert_bridge` will delete itself.
+@@ -159,12 +164,57 @@ void JavaScriptAppModalDialogCocoa::Show
+                      weak_factory_.GetWeakPtr()));
+ }
+ 
++void JavaScriptAppModalDialogCocoa::ShowBrowNotice() {
++  const remote_cocoa::mojom::AlertBridgeInitParamsPtr params = GetAlertParams();
++  brow::Notice notice;
++  notice.icon = controller_->is_before_unload_dialog() ? "sign.bang"
++                                                       : "sign.says";
++  notice.title = base::UTF16ToUTF8(params->title);
++  notice.text = base::UTF16ToUTF8(params->message_text);
++  notice.buttons = {base::UTF16ToUTF8(params->primary_button_text)};
++  if (params->secondary_button_text) {
++    notice.buttons.push_back(
++        base::UTF16ToUTF8(*params->secondary_button_text));
++  }
++  if (params->text_field_text) {
++    notice.field = base::UTF16ToUTF8(*params->text_field_text);
++  }
++  if (params->check_box_text) {
++    notice.checkbox = base::UTF16ToUTF8(*params->check_box_text);
++  }
++  close_brow_notice_ = brow::g_ask_hook(
++      controller_->web_contents()->GetTopLevelNativeWindow(), notice,
++      base::BindOnce(
++          [](base::WeakPtr<JavaScriptAppModalDialogCocoa> dialog,
++             const brow::NoticeAnswer& answer) {
++            if (!dialog) {
++              return;
++            }
++            // Nothing left to close.
++            dialog->close_brow_notice_.Reset();
++            // Escape and a window that goes away mean no.
++            AlertDisposition disposition = AlertDisposition::PRIMARY_BUTTON;
++            if (answer.button != 0) {
++              disposition = dialog->num_buttons_ > 1
++                                ? AlertDisposition::SECONDARY_BUTTON
++                                : AlertDisposition::CLOSE;
++            }
++            dialog->OnAlertFinished(disposition,
++                                    base::UTF8ToUTF16(answer.typed),
++                                    answer.checked);
++          },
++          weak_factory_.GetWeakPtr()));
++}
++
+ void JavaScriptAppModalDialogCocoa::ActivateAppModalDialog() {}
+ 
+ void JavaScriptAppModalDialogCocoa::CloseAppModalDialog() {
+   if (alert_bridge_) {
+     alert_bridge_->Dismiss();
+   }
++  if (close_brow_notice_) {
++    std::move(close_brow_notice_).Run();
++  }
+   // This function expects that controller_->OnClose will be called before this
+   // function completes.
+   OnAlertFinished(AlertDisposition::CLOSE, std::u16string(),
+@@ -175,6 +225,9 @@ void JavaScriptAppModalDialogCocoa::Acce
+   if (alert_bridge_) {
+     alert_bridge_->Dismiss();
+   }
++  if (close_brow_notice_) {
++    std::move(close_brow_notice_).Run();
++  }
+   // Note that for out-of-process dialogs, we cannot find out the actual
+   // prompt text or suppression checkbox state in time (because the caller
+   // expects that OnAlertFinished be called before the function ends), so just
+@@ -188,6 +241,9 @@ void JavaScriptAppModalDialogCocoa::Canc
+   if (alert_bridge_) {
+     alert_bridge_->Dismiss();
+   }
++  if (close_brow_notice_) {
++    std::move(close_brow_notice_).Run();
++  }
+   OnAlertFinished(AlertDisposition::SECONDARY_BUTTON, std::u16string(), false
+                   /* check_box_value */);
+ }
+--- a/chrome/browser/ui/views/brow/brow_notice.h
++++ b/chrome/browser/ui/views/brow/brow_notice.h
+@@ -40,6 +40,9 @@
+ // `answered` gets the button's index, or -1 for Escape or when the window goes
+ // away. Without a `parent`: by itself, in the middle of the screen.
+ - (void)showFor:(NSWindow*)parent answered:(void (^)(NSInteger button))answered;
++// The same, but waits for the answer, with all of brow standing still.
++- (NSInteger)runFor:(NSWindow*)parent;
++// No answer comes then.
+ - (void)close;
+ // The card by itself, for pictures of it.
+ @property(nonatomic, readonly) NSView* card;
+--- a/chrome/browser/ui/views/brow/brow_notice.mm
++++ b/chrome/browser/ui/views/brow/brow_notice.mm
+@@ -281,6 +281,7 @@ NSMutableSet<BrowNotice*>* Shown() {
+   NSTextField* _problem;
+   NSButton* _check;
+   void (^_answered)(NSInteger);
++  BOOL _waiting;
+ }
+ @synthesize picture = _picture;
+ @synthesize accessory = _accessory;
+@@ -358,6 +359,37 @@ NSMutableSet<BrowNotice*>* Shown() {
+   return _card;
+ }
+ 
++// Websites can say as much as they want: that scrolls. Nil if it fits.
++- (NSView*)scrollForLongText:(CGFloat)width {
++  constexpr CGFloat kTallest = 230;
++  constexpr NSUInteger kMost = 4000;
++  NSString* text = _text;
++  if (text.length > kMost) {
++    const NSRange whole =
++        [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, kMost)];
++    text = [[text substringWithRange:whole] stringByAppendingString:@"…"];
++  }
++  NSTextField* const field = [NSTextField wrappingLabelWithString:text];
++  field.font = [NSFont systemFontOfSize:13];
++  field.textColor = Ink(0.74, 0.62);
++  // Room for the scroll bar.
++  const CGFloat inside = width - 14;
++  const CGFloat height = std::ceil(
++      [field.cell cellSizeForBounds:NSMakeRect(0, 0, inside, 100000)].height);
++  if (height <= kTallest) {
++    return nil;
++  }
++  field.frame = NSMakeRect(0, 0, inside, height);
++  NSScrollView* const scroll = [[NSScrollView alloc] init];
++  scroll.drawsBackground = NO;
++  scroll.hasVerticalScroller = YES;
++  scroll.documentView = field;
++  [scroll.widthAnchor constraintEqualToConstant:width].active = YES;
++  [scroll.heightAnchor constraintEqualToConstant:kTallest].active = YES;
++  [field scrollPoint:NSMakePoint(0, field.flipped ? 0 : height)];
++  return scroll;
++}
++
+ - (void)makeCard {
+   NSStackView* const column = [[NSStackView alloc] init];
+   column.orientation = NSUserInterfaceLayoutOrientationVertical;
+@@ -409,7 +441,15 @@ NSMutableSet<BrowNotice*>* Shown() {
+       label(_title, [NSFont systemFontOfSize:17 weight:NSFontWeightBold],
+             NSColor.labelColor);
+   [column setCustomSpacing:6 afterView:last];
+-  for (NSString* part in [_text componentsSeparatedByString:@"\n\n"]) {
++  NSArray<NSString*>* parts = [_text componentsSeparatedByString:@"\n\n"];
++  NSView* const long_text = [self scrollForLongText:kInside];
++  if (long_text) {
++    parts = @[];
++    [column addArrangedSubview:long_text];
++    last = long_text;
++    [column setCustomSpacing:8 afterView:last];
++  }
++  for (NSString* part in parts) {
+     if (part.length == 0) {
+       continue;
+     }
+@@ -658,6 +698,30 @@ NSMutableSet<BrowNotice*>* Shown() {
+   }
+ }
+ 
++- (NSInteger)runFor:(NSWindow*)parent {
++  __block NSInteger result = -1;
++  _waiting = YES;
++  [self showFor:parent
++       answered:^(NSInteger button) {
++         result = button;
++         [NSApp stopModal];
++         // It stops with the next event; the answer needn't have come from one.
++         [NSApp
++             postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined
++                                          location:NSZeroPoint
++                                     modifierFlags:0
++                                         timestamp:0
++                                      windowNumber:0
++                                           context:nil
++                                           subtype:0
++                                             data1:0
++                                             data2:0]
++               atStart:NO];
++       }];
++  [NSApp runModalForWindow:_window];
++  return result;
++}
++
+ - (void)parentChanged:(NSNotification*)notification {
+   [_window setFrame:_parent.frame display:YES];
+ }
+@@ -679,6 +743,12 @@ NSMutableSet<BrowNotice*>* Shown() {
+   if (key) {
+     [_parent makeKeyWindow];
+   }
++  if (_waiting) {
++    // What comes next may keep brow busy, so not bit by bit.
++    [window close];
++    [Shown() removeObject:self];
++    return;
++  }
+   [NSAnimationContext
+       runAnimationGroup:^(NSAnimationContext* context) {
+         context.duration = 0.12;
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/chromium_notices.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_CHROMIUM_NOTICES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_CHROMIUM_NOTICES_H_
++
++#include "base/functional/callback.h"
++#include "ui/gfx/native_ui_types.h"
++
++class Profile;
++
++namespace brow {
++
++// Chromium's questions that used to come up as macOS's alert boxes come up as
++// brow's own notices from now on (see chrome/browser/ui/brow_notice_hook.h).
++void InstallChromiumNotices();
++
++enum class DownloadsStopWhen { kQuit, kClosePrivate, kCloseGuest };
++
++// Closing `window` would stop `count` downloads of `profile`. `answered` gets
++// true if it may close.
++void AskToStopDownloads(gfx::NativeWindow window,
++                        int count,
++                        Profile* profile,
++                        DownloadsStopWhen when,
++                        base::OnceCallback<void(bool)> answered);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_CHROMIUM_NOTICES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/chromium_notices.mm
+@@ -0,0 +1,111 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/chromium_notices.h"
++
++#import <AppKit/AppKit.h>
++
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
++#include "chrome/browser/ui/views/brow/notice.h"
++#include "components/download/public/common/download_item.h"
++#include "content/public/browser/download_manager.h"
++#include "ui/gfx/text_elider.h"
++
++namespace brow {
++
++namespace {
++
++// The name of the one download that is still running, or nothing.
++std::string GetRunningDownload(const std::vector<Profile*>& profiles) {
++  for (Profile* const profile : profiles) {
++    std::vector<raw_ptr<download::DownloadItem, VectorExperimental>> items;
++    profile->GetDownloadManager()->GetAllDownloads(&items);
++    for (const auto& item : items) {
++      if (item->GetState() != download::DownloadItem::IN_PROGRESS) {
++        continue;
++      }
++      constexpr size_t kLongest = 40;
++      std::u16string name = item->GetFileNameToReportUser().LossyDisplayName();
++      if (name.length() > kLongest) {
++        // The end says what kind of file it is.
++        name = base::StrCat({name.substr(0, kLongest - 13), u"…",
++                             name.substr(name.length() - 12)});
++      }
++      return base::UTF16ToUTF8(name);
++    }
++  }
++  return std::string();
++}
++
++Notice MakeDownloadsNotice(int count,
++                           const std::vector<Profile*>& profiles,
++                           DownloadsStopWhen when) {
++  Notice notice;
++  notice.icon = "sign.download";
++  notice.title = count > 1 ? base::StrCat({base::NumberToString(count),
++                                           " downloads aren't finished"})
++                           : "A download isn't finished";
++  std::string what = "They stop";
++  if (count < 2) {
++    const std::string name = GetRunningDownload(profiles);
++    what = name.empty() ? "It stops" : base::StrCat({"“", name, "” stops"});
++  }
++  switch (when) {
++    case DownloadsStopWhen::kQuit:
++      notice.text = base::StrCat({what, " if you quit brow now."});
++      notice.buttons = {"Keep Downloading", "Quit Anyway"};
++      break;
++    case DownloadsStopWhen::kClosePrivate:
++      notice.text =
++          base::StrCat({what, " if you close your last Incognito window now."});
++      notice.buttons = {"Keep Downloading", "Close Anyway"};
++      break;
++    case DownloadsStopWhen::kCloseGuest:
++      notice.text =
++          base::StrCat({what, " if you close the last guest window now."});
++      notice.buttons = {"Keep Downloading", "Close Anyway"};
++      break;
++  }
++  return notice;
++}
++
++bool KeepDownloading(int count, const std::vector<Profile*>& profiles) {
++  // Quit from the Dock, say: brow isn't in front then.
++  [NSApp activateIgnoringOtherApps:YES];
++  return AskNow(gfx::NativeWindow(),
++                MakeDownloadsNotice(count, profiles, DownloadsStopWhen::kQuit))
++             .button != 1;
++}
++
++}  // namespace
++
++void InstallChromiumNotices() {
++  g_ask_now_hook = &AskNow;
++  g_ask_hook = &Ask;
++  g_keep_downloading_hook = &KeepDownloading;
++}
++
++void AskToStopDownloads(gfx::NativeWindow window,
++                        int count,
++                        Profile* profile,
++                        DownloadsStopWhen when,
++                        base::OnceCallback<void(bool)> answered) {
++  ShowNotice(
++      window, MakeDownloadsNotice(count, {profile}, when),
++      base::BindOnce([](base::OnceCallback<void(bool)> run, int button,
++                        bool checked) { std::move(run).Run(button == 1); },
++                     std::move(answered)));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/notice.h
++++ b/chrome/browser/ui/views/brow/notice.h
+@@ -5,31 +5,13 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_NOTICE_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_NOTICE_H_
+ 
+-#include <string>
+-#include <vector>
+-
+ #include "base/functional/callback.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+ namespace brow {
+ 
+ // The glass card of brow_notice.h, for code that isn't Objective-C.
+-struct Notice {
+-  Notice();
+-  Notice(const Notice&);
+-  ~Notice();
+-
+-  // A key from space_icons.h, or an emoji.
+-  std::string icon;
+-  std::string title;
+-  // Two newlines start a new paragraph.
+-  std::string text;
+-  // "Don't show this again", or nothing.
+-  std::string checkbox;
+-  // The first one is the main one.
+-  std::vector<std::string> buttons;
+-  bool destructive = false;
+-};
+ 
+ // `answered` gets the button's index, or -1 for Escape and when the window goes
+ // away, and whether the box is checked.
+@@ -37,6 +19,12 @@ void ShowNotice(gfx::NativeWindow window
+                 const Notice& notice,
+                 base::OnceCallback<void(int button, bool checked)> answered);
+ 
++// The same with all there is to answer; see AskHook and AskNowHook.
++base::OnceClosure Ask(gfx::NativeWindow window,
++                      const Notice& notice,
++                      base::OnceCallback<void(const NoticeAnswer&)> answered);
++NoticeAnswer AskNow(gfx::NativeWindow window, const Notice& notice);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_NOTICE_H_
+--- a/chrome/browser/ui/views/brow/notice.mm
++++ b/chrome/browser/ui/views/brow/notice.mm
+@@ -8,18 +8,15 @@
+ 
+ #include <utility>
+ 
++#include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+ 
+ namespace brow {
+ 
+-Notice::Notice() = default;
+-Notice::Notice(const Notice&) = default;
+-Notice::~Notice() = default;
++namespace {
+ 
+-void ShowNotice(gfx::NativeWindow window,
+-                const Notice& notice,
+-                base::OnceCallback<void(int button, bool checked)> answered) {
++BrowNotice* MakeCard(const Notice& notice) {
+   BrowNotice* const card =
+       [[BrowNotice alloc] initWithIcon:base::SysUTF8ToNSString(notice.icon)
+                                  title:base::SysUTF8ToNSString(notice.title)
+@@ -31,14 +28,62 @@ void ShowNotice(gfx::NativeWindow window
+     [card addButton:base::SysUTF8ToNSString(button)];
+   }
+   card.destructive = notice.destructive;
+-  __block base::OnceCallback<void(int, bool)> run = std::move(answered);
++  if (notice.field) {
++    NSTextField* const field = [[NSTextField alloc] init];
++    field.stringValue = base::SysUTF8ToNSString(*notice.field);
++    card.accessory = [BrowNotice stackFields:@[ field ]];
++    card.firstField = field;
++  }
++  return card;
++}
++
++NoticeAnswer GetAnswer(NSInteger button, BrowNotice* card) {
++  NoticeAnswer answer;
++  answer.button = static_cast<int>(button);
++  answer.checked = card.checked;
++  if (card.firstField) {
++    answer.typed = base::SysNSStringToUTF8(
++        static_cast<NSTextField*>(card.firstField).stringValue);
++  }
++  return answer;
++}
++
++}  // namespace
++
++void ShowNotice(gfx::NativeWindow window,
++                const Notice& notice,
++                base::OnceCallback<void(int button, bool checked)> answered) {
++  Ask(window, notice,
++      base::BindOnce(
++          [](base::OnceCallback<void(int, bool)> run,
++             const NoticeAnswer& answer) {
++            std::move(run).Run(answer.button, answer.checked);
++          },
++          std::move(answered)));
++}
++
++base::OnceClosure Ask(gfx::NativeWindow window,
++                      const Notice& notice,
++                      base::OnceCallback<void(const NoticeAnswer&)> answered) {
++  BrowNotice* const card = MakeCard(notice);
++  __block base::OnceCallback<void(const NoticeAnswer&)> run =
++      std::move(answered);
+   __weak BrowNotice* weak_card = card;
+   [card showFor:window.GetNativeNSWindow()
+        answered:^(NSInteger button) {
+          if (run) {
+-           std::move(run).Run(static_cast<int>(button), weak_card.checked);
++           std::move(run).Run(GetAnswer(button, weak_card));
+          }
+        }];
++  return base::BindOnce(^{
++    [weak_card close];
++  });
++}
++
++NoticeAnswer AskNow(gfx::NativeWindow window, const Notice& notice) {
++  BrowNotice* const card = MakeCard(notice);
++  NSWindow* const parent = window.GetNativeNSWindow();
++  return GetAnswer([card runFor:[BrowNotice windowInUseOr:parent]], card);
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/space_icons.mm
++++ b/chrome/browser/ui/views/brow/space_icons.mm
+@@ -223,6 +223,13 @@ constexpr auto kSigns = std::to_array<Ic
+      "+M7.4 10.6 H16.6 Q18.6 10.6 18.6 12.6 V17.8 Q18.6 19.8 16.6 19.8 "
+      "H7.4 Q5.4 19.8 5.4 17.8 V12.6 Q5.4 10.6 7.4 10.6 Z; =2.3 M8 10 V8 "
+      "C8 2.6 16 2.6 16 8 V10; -O 12 14.4 1.6; ~1.7 M12 14.6 V16.8"},
++    {@"sign.download", @"", @"",
++     "=2.8 M12 4.2 V13.6 M7.4 9.8 L12 14.4 L16.6 9.8; =2.6 M4.6 16.4 V17.2 "
++     "Q4.6 19.8 7.2 19.8 H16.8 Q19.4 19.8 19.4 17.2 V16.4"},
++    {@"sign.says", @"", @"",
++     "+M7 4.4 H17 Q20.6 4.4 20.6 8 V12.8 Q20.6 16.4 17 16.4 H12.4 L8.2 "
++     "20.2 V16.4 H7 Q3.4 16.4 3.4 12.8 V8 Q3.4 4.4 7 4.4 Z; ~1.8 M7.8 8.9 "
++     "H16.2 M7.8 12.2 H13.4"},
+     {@"sign.bang", @"", @"", "=3.2 M12 4.4 V13.4; O 12 19 2"},
+     {@"menu.tab", @"", @"",
+      "=2 R 3.4 5 17.2 14 3.6; =2 M3.6 9.6 H20.4 M6.6 7.3 H6.8"},
+--- a/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
++++ b/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/ui/infobars/browser_infobar_registry.h"
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
++#include "chrome/browser/ui/views/brow/chromium_notices.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #endif
+@@ -78,6 +79,10 @@ ChromeBrowserMainExtraPartsViews* g_main
+ ChromeBrowserMainExtraPartsViews::ChromeBrowserMainExtraPartsViews() {
+   CHECK(!g_main_parts_views, base::NotFatalUntil::M162);
+   g_main_parts_views = this;
++#if BUILDFLAG(IS_MAC)
++  // This early: brow asks whether to install itself before anything is set up.
++  brow::InstallChromiumNotices();
++#endif
+ }
+ 
+ ChromeBrowserMainExtraPartsViews::~ChromeBrowserMainExtraPartsViews() {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -674,6 +674,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/brow_notice.mm",
+       "../brow/menu_drop_down.h",
+       "../brow/menu_drop_down.mm",
++      "../brow/chromium_notices.h",
++      "../brow/chromium_notices.mm",
+       "../brow/notice.h",
+       "../brow/notice.mm",
+       "../brow/space_drop_down.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ 
+ #include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/views/brow/chromium_notices.h"
+ #include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ 
+@@ -4318,6 +4319,21 @@ void BrowserView::ConfirmBrowserCloseWit
+   // getting stuck in the hover state. Reset the window controls to
+   // prevent this.
+   browser_widget()->non_client_view()->ResetWindowControls();
++#if BUILDFLAG(IS_MAC)
++  // brow: the same notice as when quitting.
++  if (dialog_type != UnloadController::DownloadCloseType::kOk) {
++    using CloseType = UnloadController::DownloadCloseType;
++    const auto when =
++        dialog_type == CloseType::kLastWindowInIncognitoProfile
++            ? brow::DownloadsStopWhen::kClosePrivate
++        : dialog_type == CloseType::kLastWindowInGuestSession
++            ? brow::DownloadsStopWhen::kCloseGuest
++            : brow::DownloadsStopWhen::kQuit;
++    brow::AskToStopDownloads(GetNativeWindow(), download_count,
++                             browser_->GetProfile(), when, std::move(callback));
++    return;
++  }
++#endif
+   DownloadInProgressDialogView::Show(GetNativeWindow(), download_count,
+                                      dialog_type, std::move(callback));
+ }
+--- a/chrome/browser/ui/views/frame/tab_modal_dialog_host.cc
++++ b/chrome/browser/ui/views/frame/tab_modal_dialog_host.cc
+@@ -4,8 +4,11 @@
+ 
+ #include "chrome/browser/ui/views/frame/tab_modal_dialog_host.h"
+ 
++#include <algorithm>
++
+ #include "base/feature_list.h"
+ #include "base/scoped_observation.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -52,6 +55,19 @@ gfx::Point TabModalDialogHost::GetDialog
+       contents_container_view_->ConvertRectToWidget(
+           contents_container_view_->GetLocalBounds());
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: in the middle of its page, like brow's own notices. Chromium hangs
++  // them from the address bar, which can be in the sidebar.
++  if (!dialog_size.IsEmpty()) {
++    const gfx::Rect page = contents_container_view_coordinates_in_browser;
++    const int x = page.CenterPoint().x() - dialog_size.width() / 2;
++    const int y = page.CenterPoint().y() - dialog_size.height() / 2 - 24;
++    return gfx::Point(
++        std::max(0, std::min(x, browser_view_->width() - dialog_size.width())),
++        std::max(0, std::max(page.y(), y)));
++  }
++#endif
++
+   const int leading_x = contents_container_view_coordinates_in_browser.x();
+   const int middle_x = leading_x + contents_container_view_->width() / 2;
+   const int dialog_starting_x = std::max(middle_x - dialog_size.width() / 2, 0);
+--- a/chrome/browser/ui/views/message_box_dialog.cc
++++ b/chrome/browser/ui/views/message_box_dialog.cc
+@@ -44,7 +44,12 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/cocoa/simple_message_box_cocoa.h"
++#include "chrome/grit/generated_resources.h"
++#include "components/strings/grit/components_strings.h"
++#include "ui/base/l10n/l10n_util.h"
+ #endif
+ 
+ namespace {
+@@ -148,6 +153,31 @@ void ShowNativeMessageBox(gfx::NativeWin
+                               ? chrome::MESSAGE_BOX_RESULT_YES
+                               : chrome::MESSAGE_BOX_RESULT_NO);
+ #elif BUILDFLAG(IS_MAC)
++  // brow: its own notice instead of macOS's alert box.
++  if (brow::g_ask_now_hook) {
++    const auto pick = [](std::u16string_view text, int message_id) {
++      return text.empty() ? l10n_util::GetStringUTF8(message_id)
++                          : base::UTF16ToUTF8(text);
++    };
++    brow::Notice notice;
++    notice.icon = "sign.bang";
++    notice.title = base::UTF16ToUTF8(title.empty() ? message : title);
++    notice.text = title.empty() ? std::string() : base::UTF16ToUTF8(message);
++    notice.checkbox = base::UTF16ToUTF8(checkbox_text);
++    if (type == chrome::MESSAGE_BOX_TYPE_QUESTION) {
++      notice.buttons = {pick(yes_text, IDS_CONFIRM_MESSAGEBOX_YES_BUTTON_LABEL),
++                        pick(no_text, IDS_CONFIRM_MESSAGEBOX_NO_BUTTON_LABEL)};
++    } else {
++      notice.buttons = {l10n_util::GetStringUTF8(IDS_OK)};
++    }
++    const brow::NoticeAnswer answer = brow::g_ask_now_hook(parent, notice);
++    std::move(callback).Run(answer.button == 0 &&
++                                    (!has_checkbox || answer.checked)
++                                ? chrome::MESSAGE_BOX_RESULT_YES
++                                : chrome::MESSAGE_BOX_RESULT_NO);
++    return;
++  }
++
+   // Even though this function could return a value synchronously here in
+   // principle, in practice call sites do not expect any behavior other than a
+   // return of DEFERRED and an invocation of the callback.
+--- a/ui/views/bubble/bubble_dialog_delegate_view.cc
++++ b/ui/views/bubble/bubble_dialog_delegate_view.cc
+@@ -653,6 +653,9 @@ std::unique_ptr<FrameView> BubbleDialogD
+     Widget* widget) {
+   const FrameMargins& margin = frame_margins();
+   auto frame = std::make_unique<BubbleDialogFrameView>(margin.title);
++  if (brow_card()) {
++    frame->SetBrowCard();
++  }
+ 
+   frame->SetFootnoteMargins(margin.footnote);
+   frame->SetFootnoteView(DisownFootnoteView());
+--- a/ui/views/bubble/bubble_frame_view.cc
++++ b/ui/views/bubble/bubble_frame_view.cc
+@@ -54,6 +54,7 @@
+ #include "ui/views/resources/grit/views_resources.h"
+ #include "ui/views/style/typography.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_delegate.h"
+ #include "ui/views/window/client_view.h"
+@@ -438,6 +439,30 @@ void BubbleFrameView::SetTitleView(std::
+     title_container_->RemoveChildViewT(custom_title_.ExtractAsDangling());
+   }
+   custom_title_ = title_container_->AddChildViewAt(std::move(title_view), 0);
++  UpdateBrowTitle();
++}
++
++void BubbleFrameView::SetBrowCard() {
++  brow_card_ = true;
++  UpdateBrowTitle();
++}
++
++void BubbleFrameView::SetBrowCardGlass() {
++  brow_card_glass_ = true;
++  SetBackgroundColor(ui::kColorDialogBackground);
++}
++
++void BubbleFrameView::UpdateBrowTitle() {
++  if (!brow_card_) {
++    return;
++  }
++  View* const title_view = title();
++  if (Label* const label = AsViewClass<Label>(title_view)) {
++    const gfx::FontList& font = label->font_list();
++    label->SetFontList(font.Derive(17 - font.GetFontSize(), gfx::Font::NORMAL,
++                                   gfx::Font::Weight::BOLD));
++    label->SetLineHeight(22);
++  }
+ }
+ 
+ void BubbleFrameView::UpdateSubtitle() {
+@@ -717,6 +742,9 @@ void BubbleFrameView::OnThemeChanged() {
+   ResetWindowControls();
+   UpdateWindowIcon();
+   UpdateMainImage();
++  if (brow_card_glass_) {
++    SetBackgroundColor(ui::kColorDialogBackground);
++  }
+   UpdateClientViewBackground();
+   SchedulePaint();
+ }
+@@ -894,6 +922,10 @@ void BubbleFrameView::SetBackgroundColor
+   if (brow_glass_background_) {
+     color = ui::ColorVariant(SK_ColorTRANSPARENT);
+   }
++  if (brow_card_glass_ && GetColorProvider()) {
++    color = ui::ColorVariant(SkColorSetA(
++        GetColorProvider()->GetColor(ui::kColorDialogBackground), 0xC4));
++  }
+   bubble_border_->set_background_color(color);
+   if (!GetWidget()) {
+     return;
+--- a/ui/views/bubble/bubble_frame_view.h
++++ b/ui/views/bubble/bubble_frame_view.h
+@@ -245,6 +245,11 @@ class VIEWS_EXPORT BubbleFrameView : pub
+   // brow: real glass is drawn behind this popup's window (see
+   // bubble_glass_mac.h), so the frame's own background stays clear.
+   void set_brow_glass_background(bool glass) { brow_glass_background_ = glass; }
++  // brow: the title of brow's own notices, for Chromium's dialogs.
++  void SetBrowCard();
++  // brow: the same for a dialog on glass, which keeps enough of its own colour
++  // that every page behind it can be read over.
++  void SetBrowCardGlass();
+ 
+   // Returns the client_view insets from the frame view.
+   gfx::Insets GetClientViewInsets() const;
+@@ -269,7 +274,12 @@ class VIEWS_EXPORT BubbleFrameView : pub
+   gfx::RoundedCornersF GetClientCornerRadii() const;
+ 
+  private:
++  // brow: see SetBrowCard().
++  void UpdateBrowTitle();
++
+   bool brow_glass_background_ = false;
++  bool brow_card_ = false;
++  bool brow_card_glass_ = false;
+   FRIEND_TEST_ALL_PREFIXES(BubbleFrameViewTest, RemoveFootnoteView);
+   FRIEND_TEST_ALL_PREFIXES(BubbleFrameViewTest, LayoutWithIcon);
+   FRIEND_TEST_ALL_PREFIXES(BubbleFrameViewTest, LayoutWithProgressIndicator);
+--- a/ui/views/layout/layout_provider.cc
++++ b/ui/views/layout/layout_provider.cc
+@@ -136,7 +136,11 @@ int LayoutProvider::GetDistanceMetric(in
+     case DISTANCE_DROPDOWN_BUTTON_LEFT_MARGIN:
+       return 16;
+     case DISTANCE_MODAL_DIALOG_PREFERRED_WIDTH:
++#if BUILDFLAG(IS_MAC)
++      return 400;  // brow: about as wide as brow's own notices.
++#else
+       return kMediumDialogWidth;
++#endif
+     case DISTANCE_LARGE_MODAL_DIALOG_PREFERRED_WIDTH:
+       return kLargeDialogWidth;
+     case DISTANCE_RELATED_BUTTON_HORIZONTAL:
+--- a/ui/views/window/dialog_client_view.cc
++++ b/ui/views/window/dialog_client_view.cc
+@@ -397,6 +397,7 @@ void DialogClientView::UpdateDialogButto
+     button->SetIsDefault(is_default);
+     button->SetText(title);
+     button->SetStyle(style);
++    StyleBrowButton(button);
+     return;
+   }
+ 
+@@ -417,6 +418,31 @@ void DialogClientView::UpdateDialogButto
+               .SetMinSize(gfx::Size(minimum_width, 0))
+               .SetGroup(kButtonGroup))
+       .BuildChildren();
++  StyleBrowButton(*member);
++}
++
++void DialogClientView::StyleBrowButton(MdTextButton* button) {
++  const DialogDelegate* const delegate = GetDialogDelegate();
++  if (!delegate || !delegate->brow_card()) {
++    return;
++  }
++  constexpr int kHeight = 32;
++  button->SetCornerRadius(kHeight / 2);
++  button->SetCustomPadding(gfx::Insets::VH(0, 16));
++  button->SetMinSize(gfx::Size(84, kHeight));
++  const bool main = button->GetStyle() == ui::ButtonStyle::kProminent;
++  if (!button->GetEnabled()) {
++    // Chromium's own colours for a button that can't be pressed.
++    button->SetBgColorOverride(std::nullopt);
++    button->SetEnabledTextColors(std::nullopt);
++    return;
++  }
++  // The Mac's accent colour, as everywhere in brow; the others stay quiet.
++  button->SetBgColorOverride(ui::ColorVariant(
++      main ? ui::kColorAccent : ui::kColorSysStateHoverOnSubtle));
++  button->SetStrokeColorOverride(ui::ColorVariant(SK_ColorTRANSPARENT));
++  button->SetEnabledTextColors(main ? ui::ColorVariant(SK_ColorWHITE)
++                                    : ui::ColorVariant(ui::kColorSysOnSurface));
+ }
+ 
+ void DialogClientView::ButtonPressed(ui::mojom::DialogButton type,
+@@ -488,6 +514,9 @@ void DialogClientView::UpdateExtraViewFr
+   if (IsViewClass<Button>(extra_view_)) {
+     extra_view_->SetGroup(kButtonGroup);
+   }
++  if (MdTextButton* const button = AsViewClass<MdTextButton>(extra_view_)) {
++    StyleBrowButton(button);
++  }
+ }
+ 
+ void DialogClientView::SetupLayout() {
+--- a/ui/views/window/dialog_client_view.h
++++ b/ui/views/window/dialog_client_view.h
+@@ -139,6 +139,9 @@ class VIEWS_EXPORT DialogClientView : pu
+   // DialogObserver:
+   void OnDialogChanged() override;
+ 
++  // brow: capsules, like the buttons of brow's own notices.
++  void StyleBrowButton(MdTextButton* button);
++
+   // Update the dialog buttons to match the dialog's delegate.
+   void UpdateDialogButtons();
+   void OnButtonVisibilityChanged(View* view);
+--- a/ui/views/window/dialog_delegate.cc
++++ b/ui/views/window/dialog_delegate.cc
+@@ -38,6 +38,10 @@
+ #include "ui/views/window/dialog_client_view.h"
+ #include "ui/views/window/dialog_observer.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "ui/views/bubble/bubble_glass_mac.h"
++#endif
++
+ namespace views {
+ 
+ namespace {
+@@ -112,10 +116,35 @@ Widget* DialogDelegate::CreateDialogWidg
+   views::Widget* widget = new DialogWidget;
+   views::Widget::InitParams params =
+       GetDialogWidgetInitParams(delegate, context, parent, gfx::Rect());
++#if BUILDFLAG(IS_MAC)
++  // brow: Chromium's dialogs look like brow's own notices.
++  DialogDelegate* const dialog = delegate->AsDialogDelegate();
++  if (dialog && dialog->use_custom_frame()) {
++    dialog->MakeBrowCard();
++  }
++#endif
+   widget->Init(std::move(params));
++#if BUILDFLAG(IS_MAC)
++  // Dialogs of a whole window are macOS sheets, which bring their own shape
++  // and can't be see-through.
++  if (dialog && dialog->brow_card() &&
++      dialog->GetModalType() != ui::mojom::ModalType::kWindow) {
++    BubbleFrameView* const frame = dialog->GetBubbleFrameView();
++    if (frame && InstallBubbleGlass(widget, dialog->GetCornerRadius())) {
++      frame->SetBrowCardGlass();
++    }
++  }
++#endif
+   return widget;
+ }
+ 
++void DialogDelegate::MakeBrowCard() {
++  brow_card_ = true;
++  if (margins_.title.top() > 0) {
++    margins_.title.set_top(margins_.title.top() + 4);
++  }
++}
++
+ // static
+ Widget* DialogDelegate::CreateDialogWidget(
+     std::unique_ptr<WidgetDelegate> delegate,
+@@ -380,6 +409,9 @@ std::unique_ptr<FrameView> DialogDelegat
+   if (delegate) {
+     const FrameMargins& margins = delegate->frame_margins();
+     frame = std::make_unique<BubbleFrameView>(margins.title, gfx::Insets());
++    if (delegate->brow_card()) {
++      frame->SetBrowCard();
++    }
+     if (delegate->GetParams().round_corners) {
+       border->set_rounded_corners(
+           gfx::RoundedCornersF(delegate->GetCornerRadius()));
+@@ -635,6 +667,9 @@ int DialogDelegate::GetCornerRadius() co
+   if (params_.corner_radius) {
+     return *params_.corner_radius;
+   }
++  if (brow_card_) {
++    return 24;
++  }
+   return LayoutProvider::Get()->GetCornerRadiusMetric(
+       views::ShapeContextTokens::kDialogRadius);
+ }
+--- a/ui/views/window/dialog_delegate.h
++++ b/ui/views/window/dialog_delegate.h
+@@ -437,6 +437,11 @@ class VIEWS_EXPORT DialogDelegate : publ
+   // delegate's Window. This function can return nullptr if the |client_view| is
+   // a DialogClientView subclass which also has metadata or overrides
+   // GetClassName().
++  // brow: this dialog has the look of brow's own notices (see brow_notice.h):
++  // a bold title, roomy margins and capsules for buttons, on glass if it
++  // belongs to a tab. True for everything Chromium frames itself on Mac.
++  bool brow_card() const { return brow_card_; }
++
+   const DialogClientView* GetDialogClientView() const;
+   DialogClientView* GetDialogClientView();
+ 
+@@ -635,6 +640,11 @@ class VIEWS_EXPORT DialogDelegate : publ
+       std::variant<base::OnceClosure, base::RepeatingCallback<bool()>>&
+           callback);
+ 
++  // brow: see brow_card(). Called before the dialog's window is made.
++  void MakeBrowCard();
++
++  bool brow_card_ = false;
++
+   FrameMargins margins_ = {.contents = gfx::Insets(),
+                            .title = gfx::Insets(),
+                            .footnote = gfx::Insets()};

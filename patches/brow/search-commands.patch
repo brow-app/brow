@@ -1,0 +1,2209 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -176,6 +176,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterListPref("brow.bangs");
+   registry->RegisterListPref("brow.bangs.installed");
+   registry->RegisterIntegerPref("brow.command_bar.offset_y", 0);
++  // How often each command was run from the search (search_commands.h).
++  registry->RegisterDictionaryPref("brow.command_bar.used");
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -4,6 +4,7 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ #include <vector>
+ 
+@@ -30,6 +31,8 @@
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/brow/search_commands.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/omnibox/brow_guess.h"
+@@ -50,6 +53,7 @@
+ #include "third_party/metrics_proto/omnibox_event.pb.h"
+ #include "third_party/metrics_proto/omnibox_focus_type.pb.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/display/screen.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/mojom/dialog_button.mojom.h"
+@@ -64,6 +68,9 @@
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/geometry/transform_util.h"
++#include "ui/gfx/favicon_size.h"
++#include "ui/gfx/geometry/outsets.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/text_elider.h"
+@@ -74,6 +81,7 @@
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
+ #include "ui/views/controls/textfield/textfield.h"
+ #include "ui/views/controls/textfield/textfield_controller.h"
+ #include "ui/views/layout/box_layout.h"
+@@ -83,11 +91,26 @@
+ namespace brow {
+ namespace {
+ 
+-constexpr int kWidth = 640;
+-constexpr int kFieldHeight = 48;
+-constexpr int kRowHeight = 40;
++// Arc's measures: the field, a line, and rows of 46 pt every 50, of which five
++// show; the rest scrolls.
++constexpr int kFieldHeight = 64;
++constexpr int kRowHeight = 46;
++constexpr int kRowGap = 4;
++constexpr int kSideInset = 10;
++constexpr int kRowsTop = 6;
++constexpr int kRowsBottom = 10;
++constexpr int kRowsShown = 5;
+ constexpr int kMaxRows = 8;
+-constexpr int kIconSize = 16;
++// All that brow can do, for the list with only commands.
++constexpr size_t kAllCommands = 500;
++// Icons are centred 32 pt from the panel's edge, in a box as big as the arrow
++// tiles; text starts at 52.
++constexpr int kTileSize = 24;
++constexpr int kTileRadius = 5;
++constexpr int kGlyphSize = 18;
++constexpr int kTextSize = 14;
++// How many commands may stand between the other suggestions.
++constexpr size_t kMaxCommandsAmongOthers = 3;
+ constexpr int kCornerRadius = 16;
+ 
+ // Which page-type the omnibox engine is told it's on: the New Tab page, so it
+@@ -107,48 +130,149 @@ bool IsOpenTab(const AutocompleteMatch&
+          match.has_tab_match.value_or(false);
+ }
+ 
+-// One suggestion: icon, the main text, a dimmer second text, and "Switch to
+-// Tab" on the right for pages that are already open. The chosen row is
+-// filled with the system accent colour, like Spotlight.
++gfx::FontList MakeFont(int size, gfx::Font::Weight weight) {
++  const gfx::FontList base;
++  return base.Derive(size - base.GetFontSize(), gfx::Font::NORMAL, weight);
++}
++
++// Black or white, whichever reads better on the accent colour.
++SkColor GetOnAccent(const ui::ColorProvider& colours) {
++  return color_utils::GetColorWithMaxContrast(
++      colours.GetColor(ui::kColorAccent));
++}
++
++// The icon at the start of a row or of the field, in the middle of its box;
++// for some a small tile with an arrow.
++class Glyph : public views::ImageView {
++  METADATA_HEADER(Glyph, views::ImageView)
++
++ public:
++  Glyph() {
++    SetPreferredSize(gfx::Size(kTileSize, kTileSize));
++    SetCanProcessEventsWithinSubtree(false);
++  }
++
++  void SetSymbol(const gfx::VectorIcon& icon, SkColor colour) {
++    SetImage(ui::ImageModel::FromVectorIcon(icon, colour, kGlyphSize));
++  }
++  void SetTile(std::optional<SkColor> tile) {
++    tile_ = tile;
++    SchedulePaint();
++  }
++
++  // views::View:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (tile_) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(*tile_);
++      canvas->DrawRoundRect(GetLocalBounds(), kTileRadius, flags);
++    }
++  }
++
++ private:
++  std::optional<SkColor> tile_;
++};
++
++BEGIN_METADATA(Glyph)
++END_METADATA
++
++// A space: its emoji and name on a soft plate.
++class SpacePill : public views::View {
++  METADATA_HEADER(SpacePill, views::View)
++
++ public:
++  SpacePill(const std::u16string& icon, const std::u16string& name) {
++    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal,
++        gfx::Insets::TLBR(0, 7, 0, 9), 7));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    layout->set_minimum_cross_axis_size(kTileSize);
++    AddChildView(std::make_unique<views::ImageView>(
++        ui::ImageModel::FromImageSkia(RenderSpaceIcon(icon))));
++    label_ = AddChildView(std::make_unique<views::Label>(name));
++    label_->SetFontList(MakeFont(kTextSize, gfx::Font::Weight::SEMIBOLD));
++    label_->SetAutoColorReadabilityEnabled(false);
++    label_->SetMaximumWidthSingleLine(220);
++    SetCanProcessEventsWithinSubtree(false);
++  }
++
++  void SetColours(SkColor text, SkColor plate) {
++    label_->SetEnabledColor(text);
++    plate_ = plate;
++    SchedulePaint();
++  }
++
++  // views::View:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(plate_);
++    canvas->DrawRoundRect(GetLocalBounds(), kTileRadius, flags);
++  }
++
++ private:
++  raw_ptr<views::Label> label_;
++  SkColor plate_ = SK_ColorTRANSPARENT;
++};
++
++BEGIN_METADATA(SpacePill)
++END_METADATA
++
++// One suggestion: icon, the main text, a dimmer second text, and at the end
++// the keys of a command, or "Switch to Tab" with an arrow for pages that are
++// already open. The chosen row is filled with the system accent colour.
+ class Row : public views::Button {
+   METADATA_HEADER(Row, views::Button)
+ 
+  public:
++  // `command`: null for a page or a search.
+   Row(const AutocompleteMatch& match,
++      const SearchCommand* command,
+       PressedCallback on_press,
+       base::RepeatingClosure on_hover)
+       : views::Button(std::move(on_press)), on_hover_(std::move(on_hover)) {
+     SetPreferredSize(gfx::Size(0, kRowHeight));
+-    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+-        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 12),
+-        10));
+-    layout->set_cross_axis_alignment(
+-        views::BoxLayout::CrossAxisAlignment::kCenter);
+-    icon_ = AddChildView(std::make_unique<views::ImageView>());
+-    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
+-    vector_icon_ = &match.GetVectorIcon(/*is_bookmark=*/false);
+-    contents_ = AddChildView(std::make_unique<views::Label>(match.contents));
+-    contents_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-    contents_->SetElideBehavior(gfx::ELIDE_TAIL);
++    glyph_ = AddChildView(std::make_unique<Glyph>());
++    const bool is_space = command && !command->space_name.empty();
++    symbol_ = command ? command->icon.get()
++              : AutocompleteMatch::IsSearchType(match.type)
++                  ? &GetSymbolIcon("magnifyingglass")
++                  : &match.GetVectorIcon(/*is_bookmark=*/false);
++    has_tile_ = is_space;
++    title_ = AddText(is_space ? command->name : match.contents,
++                     gfx::Font::Weight::SEMIBOLD);
++    if (is_space) {
++      pill_ = AddChildView(std::make_unique<SpacePill>(command->space_icon,
++                                                       command->space_name));
++    }
+     std::u16string second = match.description;
+     if (second == match.contents) {
+       second.clear();
+     }
+-    description_ = AddChildView(std::make_unique<views::Label>(
+-        second.empty() ? std::u16string() : u"\u2014 " + second));
+-    description_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-    description_->SetElideBehavior(gfx::ELIDE_TAIL);
+-    layout->SetFlexForView(description_, 1);
+-    if (IsOpenTab(match)) {
+-      hint_ = AddChildView(std::make_unique<views::Label>(u"Switch to Tab"));
++    if (!second.empty()) {
++      description_ =
++          AddText(u"\u2014 " + second, gfx::Font::Weight::NORMAL);
++    }
++    std::u16string end;
++    if (command) {
++      end = command->keys.empty() ? command->note : command->keys;
++    } else if (IsOpenTab(match)) {
++      end = u"Switch to Tab";
++      arrow_ = AddChildView(std::make_unique<Glyph>());
+     }
+-    GetViewAccessibility().SetName(match.contents + u" " + second);
++    if (!end.empty()) {
++      end_ = AddText(end, gfx::Font::Weight::SEMIBOLD);
++    }
++    GetViewAccessibility().SetName(
++        base::JoinString({match.contents, second, end}, u" "));
+     SetFocusBehavior(FocusBehavior::NEVER);
+   }
+ 
+   void SetFavicon(const gfx::Image& image) {
+-    has_favicon_ = true;
+-    icon_->SetImage(ui::ImageModel::FromImage(image));
++    favicon_ = image;
++    glyph_->SetImage(ui::ImageModel::FromImage(image));
+   }
+ 
+   void SetChosen(bool chosen) {
+@@ -160,7 +284,56 @@ class Row : public views::Button {
+     SchedulePaint();
+   }
+ 
++  // The same icon in front of the field.
++  void ShowIconIn(Glyph* glyph, SkColor colour) const {
++    if (favicon_) {
++      glyph->SetImage(ui::ImageModel::FromImage(*favicon_));
++    } else {
++      glyph->SetSymbol(*symbol_, colour);
++    }
++  }
++
+   // views::Button:
++  void Layout(PassKey) override {
++    // Long texts give way to what is at the end.
++    constexpr int kLeastTitle = 72;
++    constexpr int kEnd = 12;
++    constexpr int kGap = 10;
++    const auto place = [this](views::View* view, int x, int width) {
++      const int height = view->GetPreferredSize().height();
++      view->SetBounds(x, (this->height() - height) / 2, std::max(0, width),
++                      height);
++    };
++    place(glyph_, kGap, kTileSize);
++    int left = kGap + kTileSize + 8;
++    int right = width() - kEnd;
++    if (arrow_) {
++      place(arrow_, right - kTileSize, kTileSize);
++      right -= kTileSize + kGap;
++    }
++    if (end_) {
++      const int wanted = end_->GetPreferredSize().width();
++      const bool fits = right - wanted - left > kLeastTitle;
++      end_->SetVisible(fits);
++      if (fits) {
++        place(end_, right - wanted, wanted);
++        right -= wanted + 2 * kGap;
++      }
++    }
++    const int pill = pill_ ? pill_->GetPreferredSize().width() + kGap : 0;
++    const int title = std::min(title_->GetPreferredSize().width(),
++                               std::max(0, right - left - pill));
++    place(title_, left, title);
++    left += title;
++    if (pill_) {
++      place(pill_, left + kGap, std::min(pill - kGap, right - left - kGap));
++    }
++    if (description_) {
++      place(description_, left + 8,
++            std::min(description_->GetPreferredSize().width(),
++                     right - left - 8));
++    }
++  }
+   void OnThemeChanged() override {
+     views::Button::OnThemeChanged();
+     UpdateColours();
+@@ -169,6 +342,12 @@ class Row : public views::Button {
+     views::Button::OnMouseEntered(event);
+     on_hover_.Run();
+   }
++  void OnMouseMoved(const ui::MouseEvent& event) override {
++    views::Button::OnMouseMoved(event);
++    if (!chosen_) {
++      on_hover_.Run();
++    }
++  }
+   void OnPaintBackground(gfx::Canvas* canvas) override {
+     if (!chosen_) {
+       return;
+@@ -180,44 +359,63 @@ class Row : public views::Button {
+   }
+ 
+  private:
++  views::Label* AddText(const std::u16string& text, gfx::Font::Weight weight) {
++    auto* label = AddChildView(std::make_unique<views::Label>(text));
++    label->SetFontList(MakeFont(kTextSize, weight));
++    label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    label->SetElideBehavior(gfx::ELIDE_TAIL);
++    // Exact colours: Label would otherwise "fix" white on the accent.
++    label->SetAutoColorReadabilityEnabled(false);
++    return label;
++  }
++
+   void UpdateColours() {
+     if (!GetColorProvider()) {
+       return;
+     }
+-    const ui::ColorProvider* colours = GetColorProvider();
+-    // Black or white, whichever reads better on the accent colour.
+-    const SkColor on_accent = color_utils::GetColorWithMaxContrast(
+-        colours->GetColor(ui::kColorAccent));
+-    const SkColor main = chosen_ ? on_accent
+-                                 : colours->GetColor(ui::kColorLabelForeground);
++    const ui::ColorProvider& colours = *GetColorProvider();
++    const SkColor accent = colours.GetColor(ui::kColorAccent);
++    const SkColor on_accent = GetOnAccent(colours);
++    const SkColor text = colours.GetColor(ui::kColorLabelForeground);
++    const SkColor main = chosen_ ? on_accent : text;
+     const SkColor dim =
+-        chosen_ ? SkColorSetA(on_accent, 0xC0)
+-                : colours->GetColor(ui::kColorLabelForegroundSecondary);
+-    // Exact colours: Label would otherwise "fix" white on the accent.
+-    for (views::Label* label : {contents_.get(), description_.get(),
+-                                hint_.get()}) {
+-      if (label) {
+-        label->SetAutoColorReadabilityEnabled(false);
+-      }
++        chosen_ ? SkColorSetA(on_accent, 0xCC)
++                : colours.GetColor(ui::kColorLabelForegroundSecondary);
++    // An arrow on its tile: turned inside out on the chosen row.
++    const SkColor tile = chosen_ ? on_accent : SkColorSetA(text, 0x12);
++    const SkColor on_tile = chosen_ ? accent : SkColorSetA(text, 0xB3);
++    title_->SetEnabledColor(main);
++    if (description_) {
++      description_->SetEnabledColor(dim);
++    }
++    if (end_) {
++      end_->SetEnabledColor(dim);
++    }
++    if (pill_) {
++      pill_->SetColours(main, chosen_ ? SkColorSetA(on_accent, 0x29) : tile);
++    }
++    if (arrow_) {
++      arrow_->SetTile(tile);
++      arrow_->SetSymbol(GetSymbolIcon("arrow.right"), on_tile);
++    }
++    if (has_tile_) {
++      glyph_->SetTile(tile);
+     }
+-    contents_->SetEnabledColor(main);
+-    description_->SetEnabledColor(dim);
+-    if (hint_) {
+-      hint_->SetEnabledColor(dim);
+-    }
+-    if (!has_favicon_) {
+-      icon_->SetImage(ui::ImageModel::FromVectorIcon(*vector_icon_, main,
+-                                                     kIconSize));
++    if (!favicon_) {
++      glyph_->SetSymbol(*symbol_, has_tile_ ? on_tile : main);
+     }
+   }
+ 
+   base::RepeatingClosure on_hover_;
+-  raw_ptr<views::ImageView> icon_ = nullptr;
+-  raw_ptr<views::Label> contents_ = nullptr;
++  raw_ptr<Glyph> glyph_ = nullptr;
++  raw_ptr<views::Label> title_ = nullptr;
++  raw_ptr<SpacePill> pill_ = nullptr;
+   raw_ptr<views::Label> description_ = nullptr;
+-  raw_ptr<views::Label> hint_ = nullptr;
+-  raw_ptr<const gfx::VectorIcon> vector_icon_ = nullptr;
+-  bool has_favicon_ = false;
++  raw_ptr<views::Label> end_ = nullptr;
++  raw_ptr<Glyph> arrow_ = nullptr;
++  raw_ptr<const gfx::VectorIcon> symbol_ = nullptr;
++  std::optional<gfx::Image> favicon_;
++  bool has_tile_ = false;
+   bool chosen_ = false;
+ };
+ 
+@@ -240,6 +438,12 @@ class Field : public views::Textfield {
+            GetCursorPosition() == GetText().size();
+   }
+ 
++  // Whether Tab does something here (besides taking the guess), and Escape.
++  void SetTakesKeys(bool tab, bool escape) {
++    takes_tab_ = tab;
++    takes_escape_ = escape;
++  }
++
+   void set_on_focused(base::RepeatingClosure on_focused) {
+     on_focused_ = std::move(on_focused);
+   }
+@@ -260,63 +464,93 @@ class Field : public views::Textfield {
+   }
+   bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
+     // Tab takes the guess instead of moving on.
+-    return (event.key_code() == ui::VKEY_TAB && ShowsGuess()) ||
++    return (event.key_code() == ui::VKEY_TAB && !event.IsShiftDown() &&
++            (ShowsGuess() || takes_tab_)) ||
++           (event.key_code() == ui::VKEY_ESCAPE && takes_escape_) ||
+            views::Textfield::SkipDefaultKeyEventProcessing(event);
+   }
+ 
+  private:
+   std::u16string guess_;
++  bool takes_tab_ = false;
++  bool takes_escape_ = false;
+   base::RepeatingClosure on_focused_;
+ };
+ 
+ BEGIN_METADATA(Field)
+ END_METADATA
+ 
+-// The site a bang searches, at the start of the field: its logo and name.
++// What the text is about, at the start of the field: the site a bang searches,
++// or "Actions".
+ class Chip : public views::View {
+   METADATA_HEADER(Chip, views::View)
+ 
+  public:
+   Chip() {
+     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+-        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(5, 9), 6));
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 9)));
+     layout->set_cross_axis_alignment(
+         views::BoxLayout::CrossAxisAlignment::kCenter);
+-    icon_ = AddChildView(std::make_unique<views::ImageView>());
+-    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
++    layout->set_minimum_cross_axis_size(26);
+     label_ = AddChildView(std::make_unique<views::Label>());
+-    label_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
++    label_->SetFontList(MakeFont(13, gfx::Font::Weight::SEMIBOLD));
++    label_->SetAutoColorReadabilityEnabled(false);
++    label_->SetMaximumWidthSingleLine(240);
++    SetProperty(views::kMarginsKey, gfx::Insets::TLBR(0, 0, 0, 2));
+     SetVisible(false);
+   }
+ 
+-  void SetSite(const std::u16string& name) {
+-    label_->SetText(name);
+-    icon_->SetImage(ui::ImageModel::FromVectorIcon(
+-        vector_icons::kSearchIcon, ui::kColorLabelForegroundSecondary,
+-        kIconSize));
+-  }
+-  void SetLogo(const gfx::Image& image) {
+-    icon_->SetImage(ui::ImageModel::FromImage(image));
+-  }
++  void SetText(const std::u16string& text) { label_->SetText(text); }
+ 
+   // views::View:
++  void OnThemeChanged() override {
++    views::View::OnThemeChanged();
++    label_->SetEnabledColor(GetOnAccent(*GetColorProvider()));
++  }
+   void OnPaintBackground(gfx::Canvas* canvas) override {
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    flags.setColor(SkColorSetA(
+-        GetColorProvider()->GetColor(ui::kColorLabelForeground), 0x1C));
+-    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), height() / 2.0f,
+-                          flags);
++    flags.setColor(GetColorProvider()->GetColor(ui::kColorAccent));
++    canvas->DrawRoundRect(GetLocalBounds(), 6, flags);
+   }
+ 
+  private:
+-  raw_ptr<views::ImageView> icon_;
+   raw_ptr<views::Label> label_;
+ };
+ 
+ BEGIN_METADATA(Chip)
+ END_METADATA
+ 
++// The top of the panel: the field, with a line under it while there is a list.
++class FieldRow : public views::View {
++  METADATA_HEADER(FieldRow, views::View)
++
++ public:
++  void ShowLine(bool show) {
++    if (line_ != show) {
++      line_ = show;
++      SchedulePaint();
++    }
++  }
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override {
++    views::View::OnPaint(canvas);
++    if (line_) {
++      canvas->FillRect(
++          gfx::Rect(16, height() - 1, width() - 32, 1),
++          SkColorSetA(GetColorProvider()->GetColor(ui::kColorLabelForeground),
++                      0x1A));
++    }
++  }
++
++ private:
++  bool line_ = false;
++};
++
++BEGIN_METADATA(FieldRow)
++END_METADATA
++
+ }  // namespace
+ 
+ // Profile prefs: how far the panel was dragged from its usual spot.
+@@ -350,31 +584,40 @@ class SearchPanel : public SearchView,
+     SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
+ 
+-    // The field: a magnifying glass and big, borderless text.
+-    auto* field_row = AddChildView(std::make_unique<views::View>());
++    // The field: the chosen row's icon and big, borderless text.
++    field_row_ = AddChildView(std::make_unique<FieldRow>());
++    FieldRow* const field_row = field_row_;
+     auto* field_layout =
+         field_row->SetLayoutManager(std::make_unique<views::BoxLayout>(
+             views::BoxLayout::Orientation::kHorizontal,
+-            gfx::Insets::VH(0, 12), 10));
++            gfx::Insets::TLBR(0, 20, 0, 16), 8));
+     field_layout->set_cross_axis_alignment(
+         views::BoxLayout::CrossAxisAlignment::kCenter);
+     field_row->SetPreferredSize(gfx::Size(0, kFieldHeight));
+-    search_icon_ =
+-        field_row->AddChildView(std::make_unique<views::ImageView>());
++    glyph_ = field_row->AddChildView(std::make_unique<Glyph>());
+     chip_ = field_row->AddChildView(std::make_unique<Chip>());
+     field_ = field_row->AddChildView(std::make_unique<Field>());
+     field_layout->SetFlexForView(field_, 1);
+     field_->set_controller(this);
+     field_->SetBorder(nullptr);
+     field_->SetBackgroundEnabled(false);
+-    field_->SetFontList(gfx::FontList().DeriveWithSizeDelta(6));
++    field_->SetFontList(MakeFont(18, gfx::Font::Weight::MEDIUM));
+     field_->SetPlaceholderText(u"Search or Enter URL\u2026");
+     field_->GetViewAccessibility().SetName(u"Search or Enter URL");
+ 
+-    rows_ = AddChildView(std::make_unique<views::View>());
++    scroll_ = AddChildView(std::make_unique<views::ScrollView>());
++    scroll_->SetHorizontalScrollBarMode(
++        views::ScrollView::ScrollBarMode::kDisabled);
++    scroll_->ClipHeightTo(0, kRowsTop + kRowsShown * (kRowHeight + kRowGap) -
++                                 kRowGap + kRowsBottom);
++    scroll_->SetBackgroundColor(std::nullopt);
++    scroll_->SetDrawOverflowIndicator(false);
++    scroll_->SetVisible(false);
++    rows_ = scroll_->SetContents(std::make_unique<views::View>());
+     rows_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+-        views::BoxLayout::Orientation::kVertical, gfx::Insets::TLBR(6, 0, 0, 0),
+-        2));
++        views::BoxLayout::Orientation::kVertical,
++        gfx::Insets::TLBR(kRowsTop, kSideInset, kRowsBottom, kSideInset),
++        kRowGap));
+ 
+     Profile* profile = browser_->GetProfile();
+     AutocompleteControllerConfig config;
+@@ -394,12 +637,17 @@ class SearchPanel : public SearchView,
+   }
+ 
+   Field* field() { return field_; }
++  // Runs when the list turns to only commands, or back.
++  void set_on_turned(base::RepeatingClosure on_turned) {
++    on_turned_ = std::move(on_turned);
++  }
+ 
+   // The empty field of the pop-up already offers recent sites, like Arc.
+   void Start() { Query(std::u16string()); }
+ 
+   // SearchView:
+   void Reset() override {
++    SetActions(false);
+     SetBang(std::u16string());
+     accepted_text_.clear();
+     accepted_page_ = GURL();
+@@ -411,10 +659,7 @@ class SearchPanel : public SearchView,
+ 
+   void OnThemeChanged() override {
+     SearchView::OnThemeChanged();
+-    search_icon_->SetImage(ui::ImageModel::FromVectorIcon(
+-        vector_icons::kSearchIcon,
+-        GetColorProvider()->GetColor(ui::kColorLabelForegroundSecondary),
+-        18));
++    UpdateGlyph();
+   }
+ 
+   // views::TextfieldController:
+@@ -424,6 +669,13 @@ class SearchPanel : public SearchView,
+   }
+ 
+   void OnAfterUserAction(views::Textfield* sender) override {
++    // ">" at the start: only commands, like Tab in the empty field.
++    const std::u16string text(field_->GetText());
++    if (!actions_ && bang_.empty() && text.starts_with(u'>')) {
++      SetActions(true);
++      SetFieldText(text.substr(1), text.size() - 1);
++      return;
++    }
+     TakeBangFromText();
+   }
+ 
+@@ -434,10 +686,10 @@ class SearchPanel : public SearchView,
+     }
+     switch (event.key_code()) {
+       case ui::VKEY_UP:
+-        Choose(chosen_ - 1);
++        ChooseByKey(chosen_ - 1);
+         return true;
+       case ui::VKEY_DOWN:
+-        Choose(chosen_ + 1);
++        ChooseByKey(chosen_ + 1);
+         return true;
+       case ui::VKEY_RETURN:
+         OpenChosen();
+@@ -447,11 +699,24 @@ class SearchPanel : public SearchView,
+           AcceptGuess();
+           return true;
+         }
++        if (!event.IsShiftDown() && CanTurnToActions()) {
++          SetActions(true);
++          Query(std::u16string());
++          return true;
++        }
++        return false;
++      case ui::VKEY_ESCAPE:
++        // Back to how it was; the next one closes the pop-up.
++        if (actions_) {
++          Reset();
++          return true;
++        }
+         return false;
+       case ui::VKEY_BACK:
+         // At the very start: takes the bang's chip away.
+-        if (!bang_.empty() && !field_->HasSelection() &&
++        if ((actions_ || !bang_.empty()) && !field_->HasSelection() &&
+             field_->GetCursorPosition() == 0) {
++          SetActions(false);
+           SetBang(std::u16string());
+           Query(std::u16string(field_->GetText()));
+           return true;
+@@ -479,6 +744,27 @@ class SearchPanel : public SearchView,
+     return bang_.empty() ? text : bang_ + u" " + text;
+   }
+ 
++  bool CanTurnToActions() const {
++    return !actions_ && bang_.empty() && field_->GetText().empty();
++  }
++
++  // Only commands, with a chip that says so (Arc's "Actions").
++  void SetActions(bool actions) {
++    if (actions_ == actions) {
++      return;
++    }
++    actions_ = actions;
++    if (actions_) {
++      chip_->SetText(u"Actions");
++    }
++    chip_->SetVisible(actions_);
++    if (on_turned_) {
++      on_turned_.Run();
++    }
++    field_->SetPlaceholderText(actions_ ? u"Search\u2026"
++                                        : u"Search or Enter URL\u2026");
++  }
++
+   // The chip: from now on the text is a search on that bang's site. Empty
+   // takes it away.
+   void SetBang(const std::u16string& bang) {
+@@ -486,21 +772,23 @@ class SearchPanel : public SearchView,
+     const TemplateURL* const engine =
+         bang_.empty() ? nullptr : GetEngines()->GetTemplateURLForKeyword(bang_);
+     chip_->SetVisible(engine != nullptr);
+-    search_icon_->SetVisible(engine == nullptr);
++    bang_logo_.reset();
++    UpdateGlyph();
+     field_->SetPlaceholderText(engine ? u"Search " + engine->short_name() +
+                                             u"\u2026"
+                                       : u"Search or Enter URL\u2026");
+     chip_tracker_.TryCancelAll();
+     if (engine) {
+-      chip_->SetSite(engine->short_name());
++      chip_->SetText(engine->short_name());
+       LoadSiteLogo(*engine, &chip_tracker_,
+-                   base::BindOnce(&Chip::SetLogo, base::Unretained(chip_)));
++                   base::BindOnce(&SearchPanel::SetBangLogo,
++                                  weak_factory_.GetWeakPtr()));
+     }
+   }
+ 
+   // "!w " anywhere in the text becomes the chip.
+   void TakeBangFromText() {
+-    if (!bang_.empty()) {
++    if (actions_ || !bang_.empty()) {
+       return;
+     }
+     const std::u16string text(field_->GetText());
+@@ -557,7 +845,7 @@ class SearchPanel : public SearchView,
+       return;
+     }
+     favicons->GetRawFaviconForPageURL(
+-        site, {favicon_base::IconType::kFavicon}, 2 * kIconSize,
++        site, {favicon_base::IconType::kFavicon}, 2 * gfx::kFaviconSize,
+         /*fallback_to_host=*/true,
+         base::BindOnce(
+             [](base::OnceCallback<void(const gfx::Image&)> done,
+@@ -576,12 +864,12 @@ class SearchPanel : public SearchView,
+ 
+   // The New Tab page stays empty until you type.
+   bool StaysEmpty(const std::u16string& text) const {
+-    return get_contents_ && bang_.empty() &&
++    return get_contents_ && !actions_ && bang_.empty() &&
+            base::ContainsOnlyChars(text, base::kWhitespaceUTF16);
+   }
+ 
+   void Query(const std::u16string& text) {
+-    if (StaysEmpty(text) ||
++    if (StaysEmpty(text) || actions_ ||
+         (!bang_.empty() &&
+          base::ContainsOnlyChars(text, base::kWhitespaceUTF16))) {
+       controller_->Stop(AutocompleteStopReason::kClobbered);
+@@ -611,6 +899,13 @@ class SearchPanel : public SearchView,
+     const bool empty = base::ContainsOnlyChars(text, base::kWhitespaceUTF16);
+     std::vector<AutocompleteMatch> matches;
+     row_bangs_.clear();
++    row_commands_.clear();
++    field_->SetTakesKeys(/*tab=*/CanTurnToActions(), /*escape=*/actions_);
++    if (actions_) {
++      AddCommands(text, /*strict=*/false, kAllCommands, &matches);
++      ShowMatches(std::move(matches), Guess());
++      return;
++    }
+     if (StaysEmpty(text)) {
+       ShowMatches({}, Guess());
+       return;
+@@ -681,6 +976,9 @@ class SearchPanel : public SearchView,
+         row_bangs_.push_back(engine->keyword());
+       }
+     } else {
++      if (bang_.empty() && !empty) {
++        AddCommands(text, /*strict=*/true, kMaxCommandsAmongOthers, &matches);
++      }
+       for (const AutocompleteMatch& match : controller_->result()) {
+         if (matches.size() >= static_cast<size_t>(kMaxRows)) {
+           break;
+@@ -702,6 +1000,32 @@ class SearchPanel : public SearchView,
+                     : Guess());
+   }
+ 
++  // The commands that `text` names, as the next rows.
++  void AddCommands(const std::u16string& text,
++                   bool strict,
++                   size_t limit,
++                   std::vector<AutocompleteMatch>* matches) {
++    content::WebContents* const page =
++        get_contents_ ? get_contents_.Run()
++                      : browser_->GetTabStripModel()->GetActiveWebContents();
++    row_commands_.resize(matches->size());
++    for (SearchCommand& command : FindSearchCommands(
++             browser_, text, page && !IsEmptyPage(page->GetVisibleURL()),
++             strict, limit)) {
++      AutocompleteMatch match;
++      match.type = omnibox::AutocompleteMatchType::kHistoryKeyword;
++      match.contents = command.GetTitle();
++      matches->push_back(std::move(match));
++      row_commands_.push_back(std::move(command));
++    }
++  }
++
++  const SearchCommand* GetCommand(size_t row) const {
++    return row < row_commands_.size() && row_commands_[row]
++               ? &*row_commands_[row]
++               : nullptr;
++  }
++
+   void ShowMatches(std::vector<AutocompleteMatch> matches, Guess guess) {
+     best_guess_ = std::move(guess);
+     matches_ = std::move(matches);
+@@ -718,10 +1042,10 @@ class SearchPanel : public SearchView,
+     for (size_t i = 0; i < matches_.size(); ++i) {
+       const AutocompleteMatch& match = matches_[i];
+       auto* row = rows_->AddChildView(std::make_unique<Row>(
+-          match,
++          match, GetCommand(i),
+           base::BindRepeating(&SearchPanel::Open, base::Unretained(this), i),
+-          base::BindRepeating(&SearchPanel::Choose, base::Unretained(this),
+-                              static_cast<int>(i))));
++          base::BindRepeating(&SearchPanel::ChooseByPointer,
++                              base::Unretained(this), static_cast<int>(i))));
+       row_views_.push_back(row);
+       if (i < row_bangs_.size() && !row_bangs_[i].empty()) {
+         if (const TemplateURL* engine =
+@@ -732,6 +1056,9 @@ class SearchPanel : public SearchView,
+         }
+         continue;
+       }
++      if (GetCommand(i)) {
++        continue;
++      }
+       // Sites get their own icon (searches keep the magnifying glass).
+       if (favicons && !AutocompleteMatch::IsSearchType(match.type) &&
+           match.destination_url.is_valid()) {
+@@ -742,22 +1069,46 @@ class SearchPanel : public SearchView,
+                    const favicon_base::FaviconImageResult& result) {
+                   if (bar && !result.image.IsEmpty() &&
+                       index < bar->row_views_.size()) {
+-                    bar->row_views_[index]->SetFavicon(result.image);
++                    bar->SetRowLogo(index, result.image);
+                   }
+                 },
+                 weak_factory_.GetWeakPtr(), i),
+             &favicon_tracker_);
+       }
+     }
+-    chosen_ = 0;
++    // A list that comes up under the pointer doesn't choose what it lies on.
++    pointer_ = display::Screen::Get()->GetCursorScreenPoint();
+     Choose(0);
++    field_row_->ShowLine(!row_views_.empty());
++    scroll_->SetVisible(!row_views_.empty());
++    scroll_->ScrollToOffset(gfx::PointF());
+     InvalidateLayout();
+     on_resized_.Run();
+   }
+ 
++  void ChooseByKey(int index) {
++    // Rows that scroll by under a resting pointer aren't chosen by it.
++    pointer_ = display::Screen::Get()->GetCursorScreenPoint();
++    Choose(index);
++    if (!row_views_.empty()) {
++      // With the space around it, so the first and last rows sit as before.
++      views::View* const row = row_views_[chosen_];
++      gfx::Rect bounds = row->GetLocalBounds();
++      bounds.Outset(gfx::Outsets::TLBR(kRowsTop, 0, kRowsBottom, 0));
++      row->ScrollRectToVisible(bounds);
++    }
++  }
++
++  void ChooseByPointer(int index) {
++    if (display::Screen::Get()->GetCursorScreenPoint() != pointer_) {
++      Choose(index);
++    }
++  }
++
+   void Choose(int index) {
+     if (row_views_.empty()) {
+       chosen_ = 0;
++      UpdateGlyph();
+       UpdateGuess();
+       return;
+     }
+@@ -765,9 +1116,31 @@ class SearchPanel : public SearchView,
+     for (size_t i = 0; i < row_views_.size(); ++i) {
+       row_views_[i]->SetChosen(static_cast<int>(i) == chosen_);
+     }
++    UpdateGlyph();
+     UpdateGuess();
+   }
+ 
++  // In front of the field: the bang's site, else the chosen row's icon.
++  void UpdateGlyph() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const SkColor colour =
++        GetColorProvider()->GetColor(ui::kColorLabelForegroundSecondary);
++    if (bang_logo_) {
++      glyph_->SetImage(ui::ImageModel::FromImage(*bang_logo_));
++    } else if (static_cast<size_t>(chosen_) < row_views_.size()) {
++      row_views_[chosen_]->ShowIconIn(glyph_, colour);
++    } else {
++      glyph_->SetSymbol(GetSymbolIcon("magnifyingglass"), colour);
++    }
++  }
++
++  void SetBangLogo(const gfx::Image& image) {
++    bang_logo_ = image;
++    UpdateGlyph();
++  }
++
+   // The grey text belongs to the chosen row: the first one (what you typed)
+   // shows the best guess, any other the rest of its own text, if it starts
+   // with what you typed.
+@@ -775,6 +1148,8 @@ class SearchPanel : public SearchView,
+     const std::u16string text(field_->GetText());
+     if (chosen_ == 0) {
+       guess_ = best_guess_;
++    } else if (GetCommand(chosen_)) {
++      guess_ = Guess();
+     } else if (const size_t row = static_cast<size_t>(chosen_);
+                row < row_bangs_.size() && !row_bangs_[row].empty()) {
+       guess_ = Guess();
+@@ -790,6 +1165,7 @@ class SearchPanel : public SearchView,
+   void SetRowLogo(size_t index, const gfx::Image& image) {
+     if (index < row_views_.size()) {
+       row_views_[index]->SetFavicon(image);
++      UpdateGlyph();
+     }
+   }
+ 
+@@ -811,6 +1187,16 @@ class SearchPanel : public SearchView,
+                          row_bangs_[index]));
+       return;
+     }
++    if (const SearchCommand* const command = GetCommand(index)) {
++      RunSearchCommand(browser_, *command);
++      // Empty again for next time (in a New Tab page; the pop-up closes).
++      // Not while the clicked row is still handling its click.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(&SearchPanel::Reset, weak_factory_.GetWeakPtr()));
++      on_open_.Run();
++      return;
++    }
+     OpenMatch(matches_[index]);
+   }
+ 
+@@ -885,16 +1271,26 @@ class SearchPanel : public SearchView,
+   const ContentsGetter get_contents_;
+   const base::RepeatingClosure on_resized_;
+   const base::RepeatingClosure on_open_;
+-  raw_ptr<views::ImageView> search_icon_ = nullptr;
++  base::RepeatingClosure on_turned_;
++  raw_ptr<FieldRow> field_row_ = nullptr;
++  raw_ptr<Glyph> glyph_ = nullptr;
+   raw_ptr<Chip> chip_ = nullptr;
+   raw_ptr<Field> field_ = nullptr;
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::View> rows_ = nullptr;
+   std::vector<raw_ptr<Row>> row_views_;
+   std::vector<AutocompleteMatch> matches_;
+   // For the rows that are bangs: which one (else empty, or no entry).
+   std::vector<std::u16string> row_bangs_;
++  // For the rows that are commands: which one (else empty, or no entry).
++  std::vector<std::optional<SearchCommand>> row_commands_;
++  // Only commands are listed.
++  bool actions_ = false;
+   // The chip's bang ("!w"), or empty.
+   std::u16string bang_;
++  std::optional<gfx::Image> bang_logo_;
++  // Where the pointer was when the list last moved by itself.
++  gfx::Point pointer_;
+   Guess guess_;
+   Guess best_guess_;
+   // The text and page of a guess that was a page's title.
+@@ -924,9 +1320,10 @@ class CommandBar : public views::BubbleD
+     SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+     SetShowCloseButton(false);
+     SetShowTitle(false);
+-    set_margins(gfx::Insets::VH(6, 8));
++    set_margins(gfx::Insets());
+     set_corner_radius(kCornerRadius);
+-    set_fixed_width(kWidth);
++    set_fixed_width(
++        std::clamp(anchor->width() - 40, 400, kSearchPanelWidth));
+     SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
+     panel_ = AddChildView(std::make_unique<SearchPanel>(
+@@ -934,6 +1331,8 @@ class CommandBar : public views::BubbleD
+         base::BindRepeating(&CommandBar::OnPanelResized,
+                             base::Unretained(this)),
+         base::BindRepeating(&CommandBar::OnOpen, base::Unretained(this))));
++    panel_->set_on_turned(
++        base::BindRepeating(&CommandBar::Dip, base::Unretained(this)));
+     SetInitiallyFocusedView(panel_->field());
+   }
+ 
+@@ -999,6 +1398,22 @@ class CommandBar : public views::BubbleD
+ 
+  private:
+   void OnPanelResized() { SizeToContents(); }
++
++  // The list turns to something else: it gives a little, as in Arc.
++  void Dip() {
++    if (!layer() || !gfx::Animation::ShouldRenderRichAnimation() ||
++        gfx::Animation::PrefersReducedMotion()) {
++      return;
++    }
++    const gfx::Point centre = GetLocalBounds().CenterPoint();
++    layer()->SetTransform(gfx::GetScaleTransform(centre, 0.985f));
++    ui::ScopedLayerAnimationSettings settings(layer()->GetAnimator());
++    settings.SetTransitionDuration(base::Milliseconds(200));
++    settings.SetTweenType(gfx::Tween::LINEAR_OUT_SLOW_IN);
++    settings.SetPreemptionStrategy(
++        ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET);
++    layer()->SetTransform(gfx::Transform());
++  }
+   void OnOpen() { GetWidget()->Close(); }
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+@@ -1020,8 +1435,6 @@ std::unique_ptr<SearchView> CreateSearch
+   auto panel = std::make_unique<SearchPanel>(browser, std::move(get_contents),
+                                              std::move(on_resized),
+                                              base::DoNothing());
+-  // As much room around it as in the pop-up.
+-  panel->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(6, 8)));
+   panel->field()->set_on_focused(std::move(on_focused));
+   return panel;
+ }
+--- a/chrome/browser/ui/views/brow/new_tab_view.cc
++++ b/chrome/browser/ui/views/brow/new_tab_view.cc
+@@ -38,7 +38,7 @@ namespace brow {
+ 
+ namespace {
+ 
+-constexpr int kSearchWidth = 640;
++constexpr int kSearchWidth = kSearchPanelWidth;
+ constexpr int kSideMargin = 24;
+ constexpr float kCornerRadius = 16;
+ // The list under the field at its longest, which should still fit.
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/search_commands.h
+@@ -0,0 +1,73 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SEARCH_COMMANDS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SEARCH_COMMANDS_H_
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++
++class BrowserWindowInterface;
++
++namespace gfx {
++struct VectorIcon;
++}  // namespace gfx
++
++namespace brow {
++
++// Profile pref: how often each command was run from the search (id -> count).
++// Stays on this Mac; the ones you use most come first.
++inline constexpr char kCommandsUsedPref[] = "brow.command_bar.used";
++
++// Something brow can do, found by name in the search (command_bar.h), like
++// Arc's actions: "Clear Session Tabs", "Focus on Work".
++struct SearchCommand {
++  SearchCommand();
++  SearchCommand(const SearchCommand&);
++  SearchCommand& operator=(const SearchCommand&);
++  ~SearchCommand();
++
++  // Stays the same between runs; for counting.
++  std::string id;
++  // Says what will happen now ("Mute Site" or "Unmute Site").
++  std::u16string name;
++  // Other words that find it.
++  std::vector<std::u16string> words;
++  raw_ptr<const gfx::VectorIcon> icon = nullptr;
++  // Its keys as they are set now ("⇧⌘K"), or empty.
++  std::u16string keys;
++  // Dimmer, at the end of the row instead of keys: the profile a tab goes to.
++  std::u16string note;
++  // Commands about a space: its emoji and name, which come after `name`.
++  std::u16string space_icon;
++  std::u16string space_name;
++  base::RepeatingClosure run;
++
++  // `name`, with the space's name.
++  std::u16string GetTitle() const;
++};
++
++// The commands that `text` names, best first, at most `limit`. Empty text: all
++// of them. `strict`: only what the text clearly means, for rows between other
++// suggestions. `has_page` is false over an empty New Tab page: then there are
++// none about the page or its tab.
++std::vector<SearchCommand> FindSearchCommands(BrowserWindowInterface* browser,
++                                              const std::u16string& text,
++                                              bool has_page,
++                                              bool strict,
++                                              size_t limit);
++
++// Runs it, once the search is gone, and counts it.
++void RunSearchCommand(BrowserWindowInterface* browser,
++                      const SearchCommand& command);
++
++// macOS's own symbol by its name ("moon"), for views that draw vector icons.
++const gfx::VectorIcon& GetSymbolIcon(const char* symbol);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SEARCH_COMMANDS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -0,0 +1,663 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/search_commands.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/i18n/case_conversion.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/values.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/ui/brow_new_profile_hook.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/ui/views/brow/film_notice.h"
++#include "chrome/browser/ui/views/brow/settings_window.h"
++#include "chrome/browser/ui/views/brow/shortcuts_page.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/common/extension_urls.h"
++#include "ui/base/base_window.h"
++#include "ui/gfx/vector_icon_types.h"
++
++namespace brow {
++
++SearchCommand::SearchCommand() = default;
++SearchCommand::SearchCommand(const SearchCommand&) = default;
++SearchCommand& SearchCommand::operator=(const SearchCommand&) = default;
++SearchCommand::~SearchCommand() = default;
++
++std::u16string SearchCommand::GetTitle() const {
++  return space_name.empty() ? name : base::StrCat({name, u" ", space_name});
++}
++
++const gfx::VectorIcon& GetSymbolIcon(const char* symbol) {
++  // Icons are kept by reference all over the place, so these stay for good.
++  struct Icon {
++    explicit Icon(const std::string& symbol)
++        : name("symbol:" + symbol),
++          icon(vector_icons::kSearchIcon.reps.data(),
++               vector_icons::kSearchIcon.reps.size(),
++               name.c_str()) {}
++    const std::string name;
++    const gfx::VectorIcon icon;
++  };
++  static base::NoDestructor<std::map<std::string, std::unique_ptr<Icon>>> icons;
++  std::unique_ptr<Icon>& icon = (*icons)[symbol];
++  if (!icon) {
++    icon = std::make_unique<Icon>(symbol);
++  }
++  return icon->icon;
++}
++
++namespace {
++
++using Browser = BrowserWindowInterface;
++
++// A command that is one of Chromium's (or brow's) numbered ones.
++struct Numbered {
++  int command = 0;
++  const char16_t* name;
++  const char* symbol;
++  std::vector<std::u16string> words;
++  // It is about the page in front, or its tab.
++  bool needs_page = false;
++  // The command that has the keys, if another one.
++  int keys_of = 0;
++};
++
++const std::vector<Numbered>& GetNumbered() {
++  static const base::NoDestructor<std::vector<Numbered>> commands({
++      // Tabs.
++      {IDC_COPY_URL,
++       u"Copy Current URL",
++       "link",
++       {u"copy link", u"address"},
++       true,
++       IDC_COPY_OR_INSPECT_SHORTCUT},
++      {IDC_DUPLICATE_TAB,
++       u"Duplicate Current Tab",
++       "plus.square.on.square",
++       {u"copy tab"},
++       true},
++      {IDC_CLOSE_TAB, u"Close Tab", "xmark", {u"archive tab"}, true},
++      {IDC_RESTORE_TAB,
++       u"Reopen Last Closed Tab",
++       "arrow.uturn.backward",
++       {u"restore tab", u"undo close"}},
++      {IDC_MOVE_TAB_TO_NEW_WINDOW,
++       u"Move Tab to New Window",
++       "macwindow",
++       {},
++       true},
++      {IDC_SELECT_NEXT_TAB, u"Next Tab", "arrow.down", {}},
++      {IDC_SELECT_PREVIOUS_TAB, u"Previous Tab", "arrow.up", {}},
++      {IDC_NEW_SPLIT_TAB,
++       u"Add Split View",
++       "rectangle.split.2x1",
++       {u"new split", u"split"},
++       true},
++      // The sidebar.
++      {IDC_BROW_NEW_FOLDER, u"New Folder\u2026", "folder.badge.plus", {}},
++      {IDC_BROW_NEXT_SPACE,
++       u"Select Next Space",
++       "arrow.right",
++       {u"next space"}},
++      {IDC_BROW_PREVIOUS_SPACE,
++       u"Select Previous Space",
++       "arrow.left",
++       {u"previous space"}},
++      {IDC_SHOW_HISTORY,
++       u"View Archive and History",
++       "clock.arrow.circlepath",
++       {u"history", u"archive", u"library"}},
++      {IDC_SHOW_DOWNLOADS, u"Downloads", "arrow.down.circle", {}},
++      // The page.
++      {IDC_RELOAD, u"Reload Page", "arrow.clockwise", {u"refresh"}, true},
++      {IDC_RELOAD_BYPASSING_CACHE,
++       u"Reload Everything",
++       "arrow.clockwise.circle",
++       {u"hard reload", u"force refresh", u"clear cache"},
++       true},
++      {IDC_BACK, u"Go Back", "arrow.left", {u"back"}, true},
++      {IDC_FORWARD, u"Go Forward", "arrow.right", {u"forward"}, true},
++      {IDC_FIND,
++       u"Find\u2026",
++       "doc.text.magnifyingglass",
++       {u"search in page"},
++       true},
++      {IDC_SAVE_PAGE, u"Save Page As\u2026", "square.and.arrow.down", {}, true},
++      {IDC_PRINT, u"Print\u2026", "printer", {u"pdf"}, true},
++      {IDC_ZOOM_PLUS, u"Zoom In", "plus.magnifyingglass", {u"bigger"}, true},
++      {IDC_ZOOM_MINUS,
++       u"Zoom Out",
++       "minus.magnifyingglass",
++       {u"smaller"},
++       true},
++      {IDC_ZOOM_NORMAL,
++       u"Zoom to Actual Size",
++       "1.magnifyingglass",
++       {u"actual size", u"reset zoom"},
++       true},
++      {IDC_VIEW_SOURCE,
++       u"View Source",
++       "chevron.left.forwardslash.chevron.right",
++       {},
++       true},
++      {IDC_DEV_TOOLS,
++       u"Developer Tools",
++       "hammer",
++       {u"inspect", u"console"},
++       true},
++      // Windows.
++      {IDC_NEW_WINDOW, u"New Window", "macwindow.badge.plus", {}},
++      {IDC_NEW_INCOGNITO_WINDOW,
++       u"New Incognito Window",
++       "hand.raised",
++       {u"incognito", u"private window"}},
++      {IDC_CLOSE_WINDOW, u"Close Window", "xmark.square", {}},
++      // brow.
++      {IDC_CLEAR_BROWSING_DATA,
++       u"Clear Browsing Data\u2026",
++       "trash",
++       {u"clear cookies", u"clear history", u"delete history"}},
++      {IDC_MANAGE_EXTENSIONS,
++       u"Manage Extensions\u2026",
++       "puzzlepiece.extension",
++       {u"extensions"}},
++      {IDC_TASK_MANAGER,
++       u"Task Manager",
++       "gauge.with.dots.needle.33percent",
++       {u"memory"},
++       false,
++       IDC_TASK_MANAGER_SHORTCUT},
++      {IDC_OPTIONS, u"Settings\u2026", "gearshape", {u"preferences"}},
++  });
++  return *commands;
++}
++
++// brow Settings' pages (settings_window.mm). The first word finds them too.
++struct SettingsPage {
++  const char* id;
++  const char16_t* name;
++  std::vector<std::u16string> words;
++};
++
++const std::vector<SettingsPage>& GetSettingsPages() {
++  static const base::NoDestructor<std::vector<SettingsPage>> pages({
++      {"appearance", u"Appearance", {u"theme"}},
++      {"shortcuts", u"Shortcuts", {u"keyboard"}},
++      {"tabs", u"Tabs", {}},
++      {"profiles", u"Profiles & Spaces", {u"profiles", u"cookies"}},
++      {"split", u"Split View", {}},
++      {"little", u"Little Windows", {}},
++      {"search", u"Search", {u"search engine", u"bangs"}},
++      {"passwords", u"Passwords", {}},
++      {"media", u"Media", {u"picture in picture"}},
++      {"privacy", u"Privacy", {}},
++      {"about", u"About", {u"version"}},
++  });
++  return *pages;
++}
++
++// How the list is made: each command says what it is and what it does.
++class Collector {
++ public:
++  Collector(Browser* browser, bool has_page)
++      : browser_(browser), has_page_(has_page) {}
++
++  std::vector<SearchCommand> Collect() {
++    AddTabCommands();
++    AddNumbered();
++    AddSpaces();
++    AddFolders();
++    AddLook();
++    AddExtensions();
++    AddSettings();
++    return std::move(commands_);
++  }
++
++ private:
++  SearchCommand& Add(std::string id,
++                     std::u16string name,
++                     const char* symbol,
++                     std::vector<std::u16string> words,
++                     base::RepeatingCallback<void(Browser*)> run) {
++    SearchCommand& command = commands_.emplace_back();
++    command.id = std::move(id);
++    command.name = std::move(name);
++    command.words = std::move(words);
++    command.icon = &GetSymbolIcon(symbol);
++    command.run = base::BindRepeating(
++        [](base::WeakPtr<Browser> browser,
++           const base::RepeatingCallback<void(Browser*)>& run) {
++          if (browser) {
++            run.Run(browser.get());
++          }
++        },
++        browser_->GetWeakPtr(), std::move(run));
++    return command;
++  }
++
++  SearchCommand& AddNumberedOne(int command,
++                                std::u16string name,
++                                const char* symbol,
++                                std::vector<std::u16string> words,
++                                int keys_of = 0) {
++    SearchCommand& added = Add(base::NumberToString(command), std::move(name),
++                               symbol, std::move(words),
++                               base::BindRepeating(
++                                   [](int command, Browser* browser) {
++                                     chrome::ExecuteCommand(browser, command);
++                                   },
++                                   command));
++    added.keys =
++        GetShortcutText(browser_->GetProfile(), keys_of ? keys_of : command);
++    return added;
++  }
++
++  bool IsEnabled(int command) {
++    return chrome::IsCommandEnabled(browser_, command);
++  }
++
++  bool IsRegular() {
++    return browser_->GetProfile()->IsRegularProfile() &&
++           browser_->GetType() == Browser::TYPE_NORMAL;
++  }
++
++  // The tab in front, unless it is an empty New Tab page.
++  tabs::TabInterface* GetTab() {
++    return has_page_ ? browser_->GetTabStripModel()->GetActiveTab() : nullptr;
++  }
++
++  // Commands whose name depends on how things are now.
++  void AddTabCommands() {
++    TabStripModel* const model = browser_->GetTabStripModel();
++    tabs::TabInterface* const tab = GetTab();
++    content::WebContents* const contents = tab ? tab->GetContents() : nullptr;
++    if (IsRegular() && tab && !tab->IsPinned()) {
++      const bool saved = IsSavedTab(tab);
++      AddNumberedOne(IDC_BROW_SAVE_TAB,
++                     saved ? u"Move to Session Tabs" : u"Save Tab",
++                     saved ? "bookmark.slash" : "bookmark",
++                     saved ? std::vector<std::u16string>{u"unsave tab"}
++                           : std::vector<std::u16string>{u"keep tab"});
++    }
++    if (tab && IsAwayFromSavedPage(contents)) {
++      Add("back_to_saved", u"Back to Saved Page", "arrow.uturn.left",
++          {u"reset tab"}, base::BindRepeating([](Browser* browser) {
++            ReturnToSavedPage(browser->GetTabStripModel()->GetActiveTab());
++          }));
++      Add("use_as_saved", u"Use This Page as Saved Page", "bookmark.fill",
++          {u"replace saved page"}, base::BindRepeating([](Browser* browser) {
++            UseAsSavedPage(browser->GetTabStripModel()->GetActiveTab());
++          }));
++    }
++    if (tab && CanHibernateTab(*model, tab)) {
++      AddNumberedOne(IDC_BROW_HIBERNATE_TAB, u"Hibernate Tab", "moon.zzz",
++                     {u"sleep", u"unload tab"});
++    }
++    if (contents && IsEnabled(IDC_WINDOW_MUTE_SITE)) {
++      const bool muted = contents->IsAudioMuted();
++      AddNumberedOne(
++          IDC_WINDOW_MUTE_SITE, muted ? u"Unmute Site" : u"Mute Site",
++          muted ? "speaker.wave.2" : "speaker.slash", {u"sound", u"mute tab"});
++    }
++    if (IsRegular() && !GetClearableTabs(*model).empty()) {
++      AddNumberedOne(IDC_BROW_CLEAR_TABS, u"Clear Session Tabs",
++                     "arrow.down.to.line", {u"close tabs"});
++    }
++    BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser_);
++    if (view && IsFilmAllowed(browser_)) {
++      AddNumberedOne(IDC_CTRL_S_SHORTCUT,
++                     view->zen_mode().IsSideChromePinned() ? u"Hide Sidebar"
++                                                           : u"Show Sidebar",
++                     "sidebar.left", {u"toggle sidebar"});
++    }
++    if (IsEnabled(IDC_FULLSCREEN)) {
++      const bool full = browser_->GetWindow()->IsFullscreen();
++      AddNumberedOne(IDC_FULLSCREEN,
++                     full ? u"Exit Full Screen" : u"Enter Full Screen",
++                     full ? "arrow.down.right.and.arrow.up.left"
++                          : "arrow.up.left.and.arrow.down.right",
++                     {u"full screen"});
++    }
++  }
++
++  void AddNumbered() {
++    for (const Numbered& one : GetNumbered()) {
++      if ((one.needs_page && !has_page_) || !IsEnabled(one.command) ||
++          (one.command == IDC_BROW_NEW_FOLDER &&
++           !AreFoldersAllowed(browser_))) {
++        continue;
++      }
++      if ((one.command == IDC_BROW_NEXT_SPACE ||
++           one.command == IDC_BROW_PREVIOUS_SPACE) &&
++          (!IsRegular() || SpacesController::Get()->GetSpaces().size() < 2)) {
++        continue;
++      }
++      AddNumberedOne(one.command, one.name, one.symbol, one.words, one.keys_of);
++    }
++  }
++
++  void AddSpaces() {
++    if (!IsRegular()) {
++      return;
++    }
++    SpacesController* const spaces = SpacesController::Get();
++    const std::string here = spaces->GetSpaceOf(browser_);
++    const base::FilePath profile_dir =
++        browser_->GetProfile()->GetPath().BaseName();
++    tabs::TabInterface* const tab = GetTab();
++    for (const Space& space : spaces->GetSpaces()) {
++      if (space.id == here) {
++        continue;
++      }
++      const std::u16string name = base::UTF8ToUTF16(space.name);
++      SearchCommand& focus =
++          Add("space:" + space.id, u"Focus on", "arrow.right",
++              {name, u"go to " + name, u"switch to " + name},
++              base::BindRepeating(
++                  [](const std::string& id, Browser* browser) {
++                    SwitchSpaceWithWarning(browser, id);
++                  },
++                  space.id));
++      focus.space_icon = base::UTF8ToUTF16(space.icon);
++      focus.space_name = name;
++      // Pins have a list of their own in every space.
++      if (!tab || tab->IsPinned()) {
++        continue;
++      }
++      SearchCommand& move =
++          Add("move:" + space.id, u"Move Tab to", "arrow.right", {name},
++              base::BindRepeating(
++                  [](const std::string& id, Browser* browser) {
++                    SpacesController::Get()->MoveTabTo(browser, id);
++                  },
++                  space.id));
++      move.space_icon = base::UTF8ToUTF16(space.icon);
++      move.space_name = name;
++      if (space.profile_dir != profile_dir) {
++        // It loads again there, with that profile's sign-ins.
++        move.note = GetProfileName(space.profile_dir);
++      }
++    }
++    Add("new_space", u"New Space\u2026", "plus.square.on.square",
++        {u"create space"}, base::BindRepeating([](Browser* browser) {
++          SpacesController::Get()->AddSpace(browser);
++        }));
++  }
++
++  // "Save to Trips / Japan": the tab in front goes into that folder.
++  void AddFolders() {
++    tabs::TabInterface* const tab = GetTab();
++    if (!IsRegular() || !AreFoldersAllowed(browser_) || !tab ||
++        tab->IsPinned()) {
++      return;
++    }
++    const std::string now_in = GetFolderOf(tab);
++    std::vector<std::u16string> path;
++    for (const auto& [folder, depth] : GetFolders(browser_)) {
++      path.resize(std::min(path.size(), static_cast<size_t>(depth)));
++      path.push_back(folder.name);
++      if (folder.id == now_in) {
++        continue;
++      }
++      Add("folder:" + folder.id, u"Save to " + base::JoinString(path, u" / "),
++          "folder", {folder.name},
++          base::BindRepeating(
++              [](const std::string& id, Browser* browser) {
++                tabs::TabInterface* const tab =
++                    browser->GetTabStripModel()->GetActiveTab();
++                if (tab && FindFolder(browser, id)) {
++                  MoveTabToFolder(tab, id);
++                }
++              },
++              folder.id));
++    }
++  }
++
++  void AddLook() {
++    using Scheme = ThemeService::BrowserColorScheme;
++    PrefService* const prefs =
++        browser_->GetProfile()->GetOriginalProfile()->GetPrefs();
++    const int now = prefs->GetInteger(prefs::kBrowserColorScheme);
++    const auto add = [&](Scheme scheme, const char* id, std::u16string name,
++                         const char* symbol,
++                         std::vector<std::u16string> words) {
++      if (now == static_cast<int>(scheme)) {
++        return;
++      }
++      Add(id, std::move(name), symbol, std::move(words),
++          base::BindRepeating(
++              [](int scheme, Browser* browser) {
++                browser->GetProfile()
++                    ->GetOriginalProfile()
++                    ->GetPrefs()
++                    ->SetInteger(prefs::kBrowserColorScheme, scheme);
++              },
++              static_cast<int>(scheme)));
++    };
++    add(Scheme::kLight, "light", u"Switch to Light Mode", "sun.max",
++        {u"light mode"});
++    add(Scheme::kDark, "dark", u"Switch to Dark Mode", "moon", {u"dark mode"});
++    add(Scheme::kSystem, "automatic", u"Switch to Automatic Appearance",
++        "circle.lefthalf.filled",
++        {u"automatic", u"light like macos", u"dark like macos"});
++  }
++
++  void AddExtensions() {
++    ToolbarActionsModel* const model =
++        ToolbarActionsModel::Get(browser_->GetProfile());
++    ExtensionsContainer* const container = ExtensionsContainer::From(*browser_);
++    if (model && container && has_page_) {
++      for (const auto& id : model->action_ids()) {
++        ToolbarActionViewModel* const action = container->GetActionForId(id);
++        if (!action) {
++          continue;
++        }
++        const std::u16string name(action->GetActionName());
++        Add("extension:" + id, u"Extension: " + name, "puzzlepiece.extension",
++            {name},
++            base::BindRepeating(
++                [](const std::string& id, Browser* browser) {
++                  ExtensionsContainer* const container =
++                      ExtensionsContainer::From(*browser);
++                  if (ToolbarActionViewModel* const action =
++                          container ? container->GetActionForId(id) : nullptr) {
++                    action->ExecuteUserAction(
++                        ToolbarActionViewModel::InvocationSource::kMenuEntry);
++                  }
++                },
++                id));
++      }
++    }
++    if (IsRegular()) {
++      Add("add_extension", u"Add Extension\u2026", "plus.circle",
++          {u"install extension", u"web store"},
++          base::BindRepeating([](Browser* browser) {
++            chrome::AddSelectedTabWithURL(
++                browser, extension_urls::GetNewWebstoreLaunchURL(),
++                ui::PAGE_TRANSITION_LINK);
++          }));
++    }
++  }
++
++  void AddSettings() {
++    if (!IsRegular()) {
++      return;
++    }
++    for (const SettingsPage& page : GetSettingsPages()) {
++      std::vector<std::u16string> words = page.words;
++      words.push_back(page.name);
++      Add(base::StrCat({"settings:", page.id}),
++          base::StrCat({u"Settings: ", page.name}), "gearshape",
++          std::move(words),
++          base::BindRepeating(
++              [](const std::string& id, Browser* browser) {
++                ShowSettingsPage(browser->GetProfile(), id);
++              },
++              std::string(page.id)));
++    }
++    Add("all_passwords", u"All Passwords", "key", {u"logins"},
++        base::BindRepeating([](Browser* browser) {
++          ShowPasswordSettings(browser->GetProfile(),
++                               browser->GetProfile()->GetPath(), std::string(),
++                               std::u16string());
++        }));
++    if (g_manage_profiles_hook) {
++      Add("manage_profiles", u"Manage Profiles\u2026", "person.crop.circle",
++          {u"profiles"}, base::BindRepeating([](Browser* browser) {
++            g_manage_profiles_hook();
++          }));
++    }
++    if (g_new_profile_hook) {
++      Add("new_profile", u"New Profile\u2026", "person.badge.plus",
++          {u"add profile"},
++          base::BindRepeating([](Browser* browser) { g_new_profile_hook(); }));
++    }
++  }
++
++  const raw_ptr<Browser> browser_;
++  const bool has_page_;
++  std::vector<SearchCommand> commands_;
++};
++
++std::vector<std::u16string> SplitWords(const std::u16string& text) {
++  return base::SplitString(text, u" :/&\u2026", base::TRIM_WHITESPACE,
++                           base::SPLIT_WANT_NONEMPTY);
++}
++
++// Whether each typed word starts a word of `name`, in the same order
++// ("cl ses": Clear Session Tabs).
++bool StartsWordsOf(const std::vector<std::u16string>& typed,
++                   const std::u16string& name) {
++  size_t next = 0;
++  for (const std::u16string& word : SplitWords(name)) {
++    if (next < typed.size() && word.starts_with(typed[next])) {
++      ++next;
++    }
++  }
++  return next == typed.size();
++}
++
++// How well `text` (lower case) names the command; 0: not at all.
++int Score(const SearchCommand& command,
++          const std::u16string& text,
++          bool strict) {
++  const std::u16string title = base::i18n::ToLower(command.GetTitle());
++  if (title.starts_with(text)) {
++    return 80;
++  }
++  if (std::ranges::any_of(command.words, [&](const std::u16string& words) {
++        return base::i18n::ToLower(words).starts_with(text);
++      })) {
++    return 70;
++  }
++  const std::vector<std::u16string> typed = SplitWords(text);
++  if (typed.empty()) {
++    return 0;
++  }
++  // Between other suggestions one word from the middle of a name isn't enough.
++  if (strict && typed.size() < 2) {
++    return 0;
++  }
++  if (StartsWordsOf(typed, title)) {
++    return 60;
++  }
++  return !strict && title.find(text) != std::u16string::npos ? 40 : 0;
++}
++
++}  // namespace
++
++std::vector<SearchCommand> FindSearchCommands(Browser* browser,
++                                              const std::u16string& text,
++                                              bool has_page,
++                                              bool strict,
++                                              size_t limit) {
++  std::vector<SearchCommand> found;
++  const std::u16string typed = base::i18n::ToLower(
++      std::u16string(base::TrimWhitespace(text, base::TRIM_LEADING)));
++  // One letter could mean anything.
++  if (!browser || (strict && typed.size() < 2)) {
++    return found;
++  }
++  struct Ranked {
++    int score;
++    int used;
++    size_t index;
++  };
++  std::vector<SearchCommand> all = Collector(browser, has_page).Collect();
++  const base::DictValue& used =
++      browser->GetProfile()->GetPrefs()->GetDict(kCommandsUsedPref);
++  std::vector<Ranked> ranked;
++  for (size_t i = 0; i < all.size(); ++i) {
++    const int score = typed.empty() ? 1 : Score(all[i], typed, strict);
++    if (score > 0) {
++      ranked.push_back({score, used.FindInt(all[i].id).value_or(0), i});
++    }
++  }
++  std::ranges::stable_sort(ranked, [](const Ranked& a, const Ranked& b) {
++    return std::pair(a.score, a.used) > std::pair(b.score, b.used);
++  });
++  for (const Ranked& one : ranked) {
++    if (found.size() >= limit) {
++      break;
++    }
++    found.push_back(all[one.index]);
++  }
++  return found;
++}
++
++void RunSearchCommand(Browser* browser, const SearchCommand& command) {
++  if (!browser->GetProfile()->IsOffTheRecord()) {
++    ScopedDictPrefUpdate used(browser->GetProfile()->GetPrefs(),
++                              kCommandsUsedPref);
++    used->Set(command.id, used->FindInt(command.id).value_or(0) + 1);
++  }
++  // The search closes first, and the window gets the keys back: Find and the
++  // like need it in front.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<Browser> browser, base::RepeatingClosure run) {
++            if (browser) {
++              browser->GetWindow()->Activate();
++              run.Run();
++            }
++          },
++          browser->GetWeakPtr(), command.run));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/settings_window.h
++++ b/chrome/browser/ui/views/brow/settings_window.h
+@@ -23,6 +23,9 @@ void ShowSettingsWindow(Profile* profile
+ // The same, on the page about this profile.
+ void ShowProfileSettings(Profile* profile);
+ 
++// The same, on the page `page` ("appearance", see MakePages()).
++void ShowSettingsPage(Profile* profile, const std::string& page);
++
+ // The same, on the page with all passwords of `profile`, or of every profile
+ // if it is empty. `realm` and `username`: the login to start with, if any.
+ void ShowPasswordSettings(Profile* window_profile,
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -227,6 +227,10 @@ class SettingsWindow : public ProfileObs
+     [NSApp activateIgnoringOtherApps:YES];
+   }
+ 
++  void ShowPage(const std::string& page) {
++    [shell_ showPage:base::SysUTF8ToNSString(page)];
++  }
++
+   void ShowProfile(Profile* profile) {
+     Show(profile);
+     if (chosen_ != profile) {
+@@ -1893,6 +1897,13 @@ void ShowProfileSettings(Profile* profil
+   }
+ }
+ 
++void ShowSettingsPage(Profile* profile, const std::string& page) {
++  ShowSettingsWindow(profile);
++  if (SettingsWindow* const window = SettingsWindow::Instance()) {
++    window->ShowPage(page);
++  }
++}
++
+ void ShowPasswordSettings(Profile* window_profile,
+                           const base::FilePath& profile,
+                           const std::string& realm,
+--- a/chrome/browser/ui/views/brow/shortcuts_page.h
++++ b/chrome/browser/ui/views/brow/shortcuts_page.h
+@@ -19,6 +19,10 @@ class Profile;
+ 
+ namespace brow {
+ 
++// The keys of a command as they are set now, the way macOS writes them
++// ("⇧⌘K"); empty if it has none.
++std::u16string GetShortcutText(Profile* profile, int command_id);
++
+ // The Shortcuts page of brow's Settings: every command with its keys. Click
+ // the keys and press other ones to change them. The work (clashes, saving,
+ // the menu bar) is Helium's shortcut engine, browser_shortcuts.
+--- a/chrome/browser/ui/views/brow/shortcuts_page.mm
++++ b/chrome/browser/ui/views/brow/shortcuts_page.mm
+@@ -324,6 +324,25 @@ const CommandInfo* FindCommand(const Bro
+ 
+ }  // namespace
+ 
++std::u16string GetShortcutText(Profile* profile, int command_id) {
++  BrowserShortcutService* const service =
++      BrowserShortcutServiceFactory::GetForProfile(profile);
++  if (!service) {
++    return std::u16string();
++  }
++  for (const CommandInfo& command : service->GetCommands()) {
++    if (command.command_id != command_id) {
++      continue;
++    }
++    for (const ShortcutInfo& keys : command.accelerators) {
++      if (!IsOnNumberPad(keys)) {
++        return ShowKeys(keys.serialized);
++      }
++    }
++  }
++  return std::u16string();
++}
++
+ ShortcutsPage::ShortcutsPage(NSWindow* window, base::RepeatingClosure reload)
+     : window_(window), reload_(std::move(reload)) {}
+ 
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -605,7 +605,8 @@ SpacesController::MovedTab::~MovedTab()
+ // static
+ std::vector<SpacesController::MovedTab> SpacesController::PackTabs(
+     BrowserWindowInterface* browser,
+-    bool with_pins) {
++    bool with_pins,
++    const std::vector<tabs::TabInterface*>* only) {
+   std::vector<MovedTab> packed;
+   TabStripModel* const model = browser->GetTabStripModel();
+   std::map<split_tabs::SplitTabId, int> splits;
+@@ -614,6 +615,9 @@ std::vector<SpacesController::MovedTab>
+       continue;
+     }
+     tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++    if (only && !std::ranges::contains(*only, tab)) {
++      continue;
++    }
+     content::WebContents* const contents = tab->GetContents();
+     content::NavigationController& controller = contents->GetController();
+     MovedTab moved;
+@@ -845,6 +849,85 @@ void SpacesController::PutInSpace(Browse
+   }
+ }
+ 
++void SpacesController::MoveTabTo(BrowserWindowInterface* from,
++                                 const std::string& id) {
++  const std::optional<Space> space = FindSpace(id);
++  if (!space || !IsSpaceWindow(from) || !IsOpen(from) ||
++      id == GetSpaceOf(from)) {
++    return;
++  }
++  TabStripModel* const model = from->GetTabStripModel();
++  tabs::TabInterface* const active = model->GetActiveTab();
++  if (!active || active->IsPinned()) {
++    return;
++  }
++  const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, active);
++  // Its folder stays here.
++  for (tabs::TabInterface* tab : unit) {
++    SetFolderMark(tab->GetContents(), std::string());
++  }
++  std::vector<int> indices;
++  for (tabs::TabInterface* tab : unit) {
++    indices.push_back(model->GetIndexOfTab(tab));
++  }
++  std::ranges::sort(indices);
++  BrowserWindowInterface* target = FindWindow(id, from);
++  const auto keep_window = [&] {
++    if (static_cast<int>(unit.size()) == model->count()) {
++      // A window without tabs would close; this space keeps an empty one.
++      chrome::AddTabAt(from, GURL(), -1, /*foreground=*/false);
++    }
++  };
++
++  if (ProfileDirOf(from) != space->profile_dir) {
++    std::vector<MovedTab> packed = PackTabs(from, /*with_pins=*/false, &unit);
++    if (packed.size() != unit.size()) {
++      return;  // One hasn't loaded anything yet: it would be lost.
++    }
++    keep_window();
++    // Taken out rather than closed: a tab that moves isn't archived.
++    for (auto index = indices.rbegin(); index != indices.rend(); ++index) {
++      std::unique_ptr<tabs::TabModel> gone =
++          model->DetachTabAtForInsertion(*index);
++    }
++    if (target) {
++      UnpackTabs(target, std::move(packed));
++      SwitchTo(from, id);
++    } else {
++      OpenWindow(id, from->GetWindow()->GetBounds(), std::move(packed),
++                 /*show=*/true, from);
++    }
++    return;
++  }
++
++  if (target) {
++    keep_window();
++    // Moving tabs there shows the window, before the fade begins.
++    fade_.Finish();
++    WindowCrossFade::KeepUnseen(target->GetWindow()->GetNativeWindow());
++    target->GetWindow()->SetBounds(from->GetWindow()->GetBounds());
++    chrome::MoveTabsToExistingWindow(from, target, indices);
++    SwitchTo(from, id);
++    return;
++  }
++  BrowserWindowCreateParams params(*from->GetProfile(), /*user_gesture=*/true);
++  params.initial_bounds = from->GetWindow()->GetBounds();
++  params.initial_workspace = kWorkspacePrefix + id;
++  params.should_trigger_session_restore = false;
++  target = CreateBrowserWindow(std::move(params));
++  if (!target) {
++    return;
++  }
++  keep_window();
++  fade_.Finish();
++  WindowCrossFade::KeepUnseen(target->GetWindow()->GetNativeWindow());
++  chrome::MoveTabsToExistingWindow(from, target, indices);
++  FadeOver(from, target);
++  target->GetWindow()->Show();
++  SetCurrent(id);
++  NotifyChanged();
++}
++
+ void SpacesController::SwitchTo(BrowserWindowInterface* from,
+                                 const std::string& id,
+                                 bool list_in_place) {
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -27,6 +27,10 @@
+ 
+ class BrowserWindowInterface;
+ 
++namespace tabs {
++class TabInterface;
++}  // namespace tabs
++
+ namespace brow {
+ 
+ // brow: Arc-style spaces (basic). A space is its own set of tabs; each space
+@@ -91,6 +95,10 @@ class SpacesController {
+   // there. In a space with another profile it loads again, signed in as that
+   // profile. The little window closes.
+   void PutInSpace(BrowserWindowInterface* little, const std::string& id);
++  // Moves the tab in front of `from` (with the split it is in) to the space
++  // `id` and goes along. The page itself moves if both have the same profile;
++  // else it loads again there. Not for pinned tabs.
++  void MoveTabTo(BrowserWindowInterface* from, const std::string& id);
+   // The space's open window (it may be hidden), if any.
+   BrowserWindowInterface* GetWindowOf(const std::string& id) const;
+   // A new space with `from`'s profile, switched to at once.
+@@ -142,8 +150,11 @@ class SpacesController {
+     std::optional<split_tabs::SplitTabVisualData> split_look;
+     bool active = false;
+   };
+-  static std::vector<MovedTab> PackTabs(BrowserWindowInterface* browser,
+-                                        bool with_pins);
++  // `only`: just these tabs, if given.
++  static std::vector<MovedTab> PackTabs(
++      BrowserWindowInterface* browser,
++      bool with_pins,
++      const std::vector<tabs::TabInterface*>* only = nullptr);
+   static std::vector<MovedTab> MakeSavedTabs(const ImportedSpace& imported);
+   static void UnpackTabs(BrowserWindowInterface* browser,
+                          std::vector<MovedTab> tabs);
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -17,6 +17,7 @@
+ #include "ui/views/context_menu_controller.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/views/layout/box_layout_view.h"
+ 
+@@ -46,6 +47,10 @@ void PromptDeleteSpace(BrowserWindowInte
+ void PromptSpaceProfile(BrowserWindowInterface* browser,
+                         const std::string& space_id,
+                         const base::FilePath& profile_dir);
++// A space's emoji, drawn by macOS itself and centred by the shape of the
++// glyph, not by the line of text it sits on (emoji sit high or low otherwise).
++inline constexpr int kSpaceIconSize = 16;
++gfx::ImageSkia RenderSpaceIcon(const std::u16string& emoji);
+ // A profile's name, given its folder.
+ std::u16string GetProfileName(const base::FilePath& profile_dir);
+ 
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -43,21 +43,12 @@
+ 
+ namespace brow {
+ 
+-namespace {
+-
+-constexpr int kBadgeSize = 22;
+-// As tall as the archive button, so both sit on one line.
+-constexpr int kRowHeight = 32;
+-constexpr int kEmojiBox = 16;
+-
+-// The emoji drawn by macOS itself and centred by the shape of the glyph,
+-// not by the line of text it sits on (emoji sit high or low otherwise).
+-gfx::ImageSkia RenderGlyph(const std::u16string& text) {
++gfx::ImageSkia RenderSpaceIcon(const std::u16string& text) {
+   NSString* string = base::SysUTF16ToNSString(text);
+   NSDictionary* attributes =
+       @{NSFontAttributeName : [NSFont systemFontOfSize:13]};
+   NSImage* image = [NSImage
+-       imageWithSize:NSMakeSize(kEmojiBox, kEmojiBox)
++       imageWithSize:NSMakeSize(kSpaceIconSize, kSpaceIconSize)
+              flipped:NO
+       drawingHandler:^BOOL(NSRect rect) {
+         const NSRect glyph =
+@@ -74,6 +65,14 @@ gfx::ImageSkia RenderGlyph(const std::u1
+       }];
+   return gfx::Image(image).AsImageSkia();
+ }
++
++namespace {
++
++constexpr int kBadgeSize = 22;
++// As tall as the archive button, so both sit on one line.
++constexpr int kRowHeight = 32;
++constexpr int kEmojiBox = kSpaceIconSize;
++
+ constexpr int kButtonSize = 26;
+ constexpr int kDotButton = 12;
+ 
+@@ -102,7 +101,7 @@ class SpaceBadge : public views::Button
+     const std::u16string first = name.substr(0, 1);
+     initial_ = !icon.empty() ? icon
+                              : base::i18n::ToUpper(first.empty() ? u"S" : first);
+-    glyph_ = RenderGlyph(initial_);
++    glyph_ = RenderSpaceIcon(initial_);
+     // Only the current space shows its icon; the others are small dots on
+     // the side they sit (earlier spaces left, later ones right).
+     SetPreferredSize(current_ ? gfx::Size(kButtonSize, kRowHeight)
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -579,6 +579,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/archive_panel.h",
+       "../brow/command_bar.cc",
+       "../brow/command_bar.h",
++      "../brow/search_commands.h",
++      "../brow/search_commands.mm",
+       "../brow/archive_panel.mm",
+       "../brow/download_throw.cc",
+       "../brow/download_throw.h",
+--- a/ui/gfx/brow_sf_symbols_mac.mm
++++ b/ui/gfx/brow_sf_symbols_mac.mm
+@@ -271,7 +271,8 @@ NSRect InkBounds(NSImage* image) {
+ SkBitmap RenderSymbol(std::string_view symbol,
+                       int dip_size,
+                       float scale,
+-                      SkColor color) {
++                      SkColor color,
++                      NSFontWeight weight) {
+   constexpr std::string_view kFit = "fit:";
+   const bool fit_ink = symbol.starts_with(kFit);
+   if (fit_ink) {
+@@ -290,7 +291,7 @@ SkBitmap RenderSymbol(std::string_view s
+   // at point size p are about p tall.
+   NSImageSymbolConfiguration* config = [NSImageSymbolConfiguration
+       configurationWithPointSize:std::round(dip_size * 0.75)
+-                          weight:NSFontWeightRegular
++                          weight:weight
+                            scale:NSImageSymbolScaleMedium];
+   config = [config
+       configurationByApplyingConfiguration:
+@@ -368,10 +369,19 @@ bool BrowPaintSFSymbol(Canvas* canvas,
+   if (!Enabled() || !icon.name || dip_size <= 0) {
+     return false;
+   }
+-  const auto it = kSymbols.find(std::string_view(icon.name));
+-  if (it == kSymbols.end()) {
+-    MaybeLogUnmapped(icon.name);
+-    return false;
++  // "symbol:name" asks for a symbol by its own name (search_commands.h).
++  constexpr std::string_view kByName = "symbol:";
++  std::string_view symbol(icon.name);
++  const bool by_name = symbol.starts_with(kByName);
++  if (by_name) {
++    symbol.remove_prefix(kByName.size());
++  } else {
++    const auto it = kSymbols.find(symbol);
++    if (it == kSymbols.end()) {
++      MaybeLogUnmapped(icon.name);
++      return false;
++    }
++    symbol = it->second;
+   }
+   const float scale = canvas->image_scale();
+ 
+@@ -379,7 +389,7 @@ bool BrowPaintSFSymbol(Canvas* canvas,
+   using Key = std::tuple<std::string_view, int, float, SkColor>;
+   static base::NoDestructor<base::Lock> lock;
+   static base::NoDestructor<std::map<Key, SkBitmap>> cache;
+-  const Key key(it->second, dip_size, scale, color);
++  const Key key(by_name ? std::string_view(icon.name) : symbol, dip_size, scale, color);
+   SkBitmap bitmap;
+   {
+     base::AutoLock auto_lock(*lock);
+@@ -389,7 +399,8 @@ bool BrowPaintSFSymbol(Canvas* canvas,
+     }
+   }
+   if (bitmap.isNull()) {
+-    bitmap = RenderSymbol(it->second, dip_size, scale, color);
++    bitmap = RenderSymbol(symbol, dip_size, scale, color,
++                          by_name ? NSFontWeightMedium : NSFontWeightRegular);
+     if (bitmap.isNull()) {
+       MaybeLogUnmapped(icon.name);
+       return false;
+--- a/chrome/browser/ui/views/brow/command_bar.h
++++ b/chrome/browser/ui/views/brow/command_bar.h
+@@ -29,6 +29,9 @@ bool ShowCommandBar(BrowserWindowInterfa
+ // The same if `source` is set to open the pop-up (brow Settings).
+ bool OpenNewTabPopUp(BrowserWindowInterface* browser, NewTabSource source);
+ 
++// How wide the field and its list are, where there is room.
++inline constexpr int kSearchPanelWidth = 766;
++
+ // The same field and suggestions, to be put into a page (new_tab_view.h).
+ // Shows nothing but the field until something is typed.
+ class SearchView : public views::View {
+--- a/chrome/browser/ui/views/brow/window_cross_fade_mac.h
++++ b/chrome/browser/ui/views/brow/window_cross_fade_mac.h
+@@ -26,6 +26,8 @@ class WindowCrossFade {
+   void Begin(gfx::NativeWindow from,
+              gfx::NativeWindow to,
+              base::OnceClosure hide_from);
++  // For a window that something else shows before Begin(): it isn't seen yet.
++  static void KeepUnseen(gfx::NativeWindow to);
+   // Ends a fade that is still going on, at once.
+   void Finish();
+ 
+--- a/chrome/browser/ui/views/brow/window_cross_fade_mac.mm
++++ b/chrome/browser/ui/views/brow/window_cross_fade_mac.mm
+@@ -59,11 +59,16 @@ void WindowCrossFade::Begin(gfx::NativeW
+     timer_.Start(FROM_HERE, base::TimeDelta(), this, &WindowCrossFade::Finish);
+     return;
+   }
+-  // (Not quite 0, or macOS takes it for hidden and its page doesn't draw.)
+-  new_window.alphaValue = 0.01;
++  KeepUnseen(to);
+   timer_.Start(FROM_HERE, kDrawTime, this, &WindowCrossFade::FadeIn);
+ }
+ 
++// static
++void WindowCrossFade::KeepUnseen(gfx::NativeWindow to) {
++  // (Not quite 0, or macOS takes it for hidden and its page doesn't draw.)
++  to.GetNativeNSWindow().alphaValue = 0.01;
++}
++
+ void WindowCrossFade::FadeIn() {
+   FadeTo(windows_->to, 1.0, kFadeIn);
+   timer_.Start(FROM_HERE, kFadeIn, this, &WindowCrossFade::FadeOldOut);

@@ -1,0 +1,2982 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/brow_notice.h
+@@ -0,0 +1,48 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_BROW_NOTICE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_BROW_NOTICE_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: a question or a notice, in place of macOS's alert boxes and Chromium's
++// bubbles: a glass card in the middle of its window, which dims behind it.
++@interface BrowNotice : NSObject
++// Where a notice belongs: the window in use, or `other` if that isn't one of
++// brow's windows of some size.
+++ (NSWindow*)windowInUseOr:(NSWindow*)other;
++// `icon`: a key from space_icons.h, or an emoji; it springs in with the card.
++- (instancetype)initWithIcon:(NSString*)icon
++                       title:(NSString*)title
++                        text:(NSString*)text;
++// In place of the icon.
++@property(nonatomic, strong) NSImage* picture;
++// Between the text and the buttons.
++@property(nonatomic, strong) NSView* accessory;
++@property(nonatomic, weak) NSView* firstField;
++// "Don't show this again", say.
++@property(nonatomic, copy) NSString* checkbox;
++@property(nonatomic, readonly) BOOL checked;
++// The first one is what Return does, unless it's destructive. The last of
++// several is what Escape does. Nothing added: OK.
++- (void)addButton:(NSString*)title;
++// The first button throws something away.
++@property(nonatomic) BOOL destructive;
++// Asked before it closes; NO keeps it open (a field isn't right yet).
++@property(nonatomic, copy) BOOL (^mayClose)(NSInteger button);
++- (void)setProblem:(NSString*)problem;
++// Fields for `accessory`, one below the other, in the look of brow's address
++// field. Tab goes from one to the next.
+++ (NSView*)stackFields:(NSArray<NSTextField*>*)fields;
++
++// `answered` gets the button's index, or -1 for Escape or when the window goes
++// away. Without a `parent`: by itself, in the middle of the screen.
++- (void)showFor:(NSWindow*)parent answered:(void (^)(NSInteger button))answered;
++- (void)close;
++// The card by itself, for pictures of it.
++@property(nonatomic, readonly) NSView* card;
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_BROW_NOTICE_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/brow_notice.mm
+@@ -0,0 +1,693 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/brow_notice.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <cmath>
++
++#import "chrome/browser/ui/views/brow/space_icons.h"
++
++namespace {
++
++constexpr CGFloat kWidth = 372;
++constexpr CGFloat kRadius = 24;
++constexpr CGFloat kEdge = 24;
++constexpr CGFloat kIcon = 34;
++
++bool ReduceMotion() {
++  return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++}
++
++NSColor* Ink(CGFloat dark, CGFloat light) {
++  return [NSColor colorWithName:nil
++                dynamicProvider:^(NSAppearance* appearance) {
++                  const BOOL is_dark =
++                      [[appearance bestMatchFromAppearancesWithNames:@[
++                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++                      ]] isEqualToString:NSAppearanceNameDarkAqua];
++                  return is_dark ? [NSColor colorWithWhite:1 alpha:dark]
++                                 : [NSColor colorWithWhite:0 alpha:light];
++                }];
++}
++
++}  // namespace
++
++// The icon, which springs in.
++@interface BrowNoticeIcon : NSView
++@property(nonatomic, copy) NSString* key;
++- (void)drawIn;
++@end
++
++@implementation BrowNoticeIcon {
++  CAShapeLayer* _shape;
++}
++@synthesize key = _key;
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  if ((self = [super initWithFrame:frame])) {
++    self.wantsLayer = YES;
++    _shape = [CAShapeLayer layer];
++    [self.layer addSublayer:_shape];
++  }
++  return self;
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++- (void)layout {
++  [super layout];
++  const CGFloat scale = NSWidth(self.bounds) / 24;
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  _shape.bounds = CGRectMake(0, 0, 24, 24);
++  _shape.position = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
++  _shape.contentsScale = 3 * scale;
++  _shape.affineTransform = CGAffineTransformMakeScale(scale, scale);
++  _shape.path = BrowSpaceIconPath(self.key);
++  [CATransaction commit];
++  [self paint];
++}
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self paint];
++}
++- (void)paint {
++  [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
++    self->_shape.fillColor = NSColor.labelColor.CGColor;
++  }];
++}
++- (void)drawIn {
++  if (ReduceMotion()) {
++    return;
++  }
++  const CFTimeInterval now = CACurrentMediaTime() + 0.05;
++  CASpringAnimation* const pop =
++      [CASpringAnimation animationWithKeyPath:@"transform.scale"];
++  pop.fromValue = @(0.4 * NSWidth(self.bounds) / 24);
++  pop.stiffness = 320;
++  pop.damping = 17;
++  pop.duration = pop.settlingDuration;
++  pop.beginTime = now;
++  pop.fillMode = kCAFillModeBackwards;
++  [_shape addAnimation:pop forKey:@"pop"];
++  CABasicAnimation* const come =
++      [CABasicAnimation animationWithKeyPath:@"opacity"];
++  come.fromValue = @0;
++  come.duration = 0.12;
++  come.beginTime = now;
++  come.fillMode = kCAFillModeBackwards;
++  [_shape addAnimation:come forKey:@"come"];
++}
++@end
++
++// A capsule: the accent colour, red, or quiet.
++@interface BrowNoticeButton : NSButton
++@property(nonatomic) NSInteger kind;  // 0 quiet, 1 the accent colour, 2 red
++@end
++
++@implementation BrowNoticeButton {
++  BOOL _hot;
++  NSTrackingArea* _area;
++}
++@synthesize kind = _kind;
++- (NSSize)intrinsicContentSize {
++  const CGFloat text =
++      [self.title sizeWithAttributes:@{NSFontAttributeName : self.font}].width;
++  return NSMakeSize(std::max<CGFloat>(84, std::ceil(text) + 32), 32);
++}
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_area) {
++    [self removeTrackingArea:_area];
++  }
++  _area = [[NSTrackingArea alloc]
++      initWithRect:self.bounds
++           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_area];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hot = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hot = NO;
++  self.needsDisplay = YES;
++}
++- (void)drawRect:(NSRect)dirty {
++  const BOOL down = self.highlighted;
++  NSColor* fill = Ink(_hot ? 0.18 : 0.12, _hot ? 0.11 : 0.07);
++  NSColor* ink = NSColor.labelColor;
++  if (self.kind > 0) {
++    fill = self.kind == 1 ? NSColor.controlAccentColor : NSColor.systemRedColor;
++    if (_hot) {
++      fill = [fill blendedColorWithFraction:0.1 ofColor:NSColor.whiteColor];
++    }
++    ink = NSColor.whiteColor;
++  }
++  if (down) {
++    fill = self.kind > 0
++               ? [fill blendedColorWithFraction:0.14 ofColor:NSColor.blackColor]
++               : Ink(0.24, 0.16);
++  }
++  if (!self.enabled) {
++    fill = Ink(0.08, 0.05);
++    ink = NSColor.tertiaryLabelColor;
++  }
++  [fill setFill];
++  const CGFloat radius = NSHeight(self.bounds) / 2;
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:radius
++                                   yRadius:radius] fill];
++  NSDictionary* const look =
++      @{NSFontAttributeName : self.font, NSForegroundColorAttributeName : ink};
++  const NSSize size = [self.title sizeWithAttributes:look];
++  [self.title drawAtPoint:NSMakePoint(NSMidX(self.bounds) - size.width / 2,
++                                      NSMidY(self.bounds) - size.height / 2)
++           withAttributes:look];
++}
++- (NSRect)focusRingMaskBounds {
++  return self.bounds;
++}
++- (void)drawFocusRingMask {
++  const CGFloat radius = NSHeight(self.bounds) / 2;
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:radius
++                                   yRadius:radius] fill];
++}
++@end
++
++// Covers its window, which can't be used meanwhile.
++@interface BrowNoticeWindow : NSPanel
++@property(nonatomic, copy) void (^escaped)(void);
++@property(nonatomic, copy) void (^returned)(void);
++@end
++
++@implementation BrowNoticeWindow
++@synthesize escaped = _escaped;
++@synthesize returned = _returned;
++- (BOOL)canBecomeKeyWindow {
++  return YES;
++}
++- (void)sendEvent:(NSEvent*)event {
++  if (event.type == NSEventTypeKeyDown) {
++    // Not while a letter is being put together (é, or Japanese).
++    NSResponder* const first = self.firstResponder;
++    const BOOL typing = [first isKindOfClass:NSTextView.class] &&
++                        static_cast<NSTextView*>(first).hasMarkedText;
++    constexpr unsigned short kReturn = 36;
++    constexpr unsigned short kEnter = 76;
++    constexpr unsigned short kEscape = 53;
++    if (!typing && event.keyCode == kEscape) {
++      self.escaped();
++      return;
++    }
++    if (!typing && (event.keyCode == kReturn || event.keyCode == kEnter)) {
++      self.returned();
++      return;
++    }
++  }
++  [super sendEvent:event];
++}
++// The window below doesn't hear about shortcuts, but text can be copied and
++// brow can be hidden or quit.
++- (BOOL)performKeyEquivalent:(NSEvent*)event {
++  if ([super performKeyEquivalent:event]) {
++    return YES;
++  }
++  if (!(event.modifierFlags & NSEventModifierFlagCommand)) {
++    return NO;
++  }
++  NSString* const key = event.charactersIgnoringModifiers.lowercaseString;
++  if ([key isEqualToString:@"w"] || [key isEqualToString:@"."]) {
++    self.escaped();
++    return YES;
++  }
++  return ![@[ @"a", @"c", @"v", @"x", @"z", @"q", @"h", @"m", @"`" ]
++      containsObject:key];
++}
++@end
++
++// What isn't the card: a click there closes a notice that asks nothing.
++@interface BrowNoticeShade : NSView
++@property(nonatomic, copy) void (^clicked)(void);
++@end
++@implementation BrowNoticeShade
++@synthesize clicked = _clicked;
++- (void)mouseDown:(NSEvent*)event {
++  if (self.clicked) {
++    self.clicked();
++  }
++}
++@end
++
++// A soft, sunk box around a field.
++@interface BrowNoticeField : NSView
++@end
++@implementation BrowNoticeField
++- (void)drawRect:(NSRect)dirty {
++  [Ink(0.1, 0.06) setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9
++                                   yRadius:9] fill];
++}
++- (void)mouseDown:(NSEvent*)event {
++  [self.window makeFirstResponder:self.subviews.firstObject];
++}
++@end
++
++namespace {
++// They hold on to themselves while they are up.
++NSMutableSet<BrowNotice*>* Shown() {
++  static NSMutableSet<BrowNotice*>* __strong shown = [NSMutableSet set];
++  return shown;
++}
++}  // namespace
++
++@implementation BrowNotice {
++  NSString* _icon;
++  NSString* _title;
++  NSString* _text;
++  NSMutableArray<NSString*>* _buttons;
++  BrowNoticeWindow* _window;
++  __weak NSWindow* _parent;
++  NSView* _card;
++  BrowNoticeShade* _shade;
++  BrowNoticeIcon* _sign;
++  NSTextField* _problem;
++  NSButton* _check;
++  void (^_answered)(NSInteger);
++}
++@synthesize picture = _picture;
++@synthesize accessory = _accessory;
++@synthesize firstField = _firstField;
++@synthesize checkbox = _checkbox;
++@synthesize destructive = _destructive;
++@synthesize mayClose = _mayClose;
++
++- (instancetype)initWithIcon:(NSString*)icon
++                       title:(NSString*)title
++                        text:(NSString*)text {
++  if ((self = [super init])) {
++    _icon = [icon copy];
++    _title = [title copy];
++    _text = [text copy];
++    _buttons = [NSMutableArray array];
++  }
++  return self;
++}
++
+++ (NSWindow*)windowInUseOr:(NSWindow*)other {
++  NSWindow* window = NSApp.keyWindow;
++  while (window.parentWindow) {
++    window = window.parentWindow;
++  }
++  return window.visible && NSWidth(window.frame) >= kWidth + 40 &&
++                 NSHeight(window.frame) >= 300
++             ? window
++             : other;
++}
++
+++ (NSView*)stackFields:(NSArray<NSTextField*>*)fields {
++  NSStackView* const stack = [[NSStackView alloc] init];
++  stack.orientation = NSUserInterfaceLayoutOrientationVertical;
++  stack.spacing = 8;
++  for (NSUInteger i = 0; i < fields.count; ++i) {
++    NSTextField* const field = fields[i];
++    field.bordered = NO;
++    field.bezeled = NO;
++    field.drawsBackground = NO;
++    field.focusRingType = NSFocusRingTypeNone;
++    field.usesSingleLineMode = YES;
++    field.cell.scrollable = YES;
++    field.font = [NSFont systemFontOfSize:13];
++    field.translatesAutoresizingMaskIntoConstraints = NO;
++    field.nextKeyView = fields[(i + 1) % fields.count];
++    BrowNoticeField* const box = [[BrowNoticeField alloc] init];
++    [box addSubview:field];
++    [stack addArrangedSubview:box];
++    [NSLayoutConstraint activateConstraints:@[
++      [box.heightAnchor constraintEqualToConstant:32],
++      [box.widthAnchor constraintEqualToAnchor:stack.widthAnchor],
++      [field.leadingAnchor constraintEqualToAnchor:box.leadingAnchor
++                                          constant:10],
++      [field.trailingAnchor constraintEqualToAnchor:box.trailingAnchor
++                                           constant:-10],
++      [field.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
++    ]];
++  }
++  return stack;
++}
++
++- (void)addButton:(NSString*)title {
++  [_buttons addObject:title];
++}
++
++- (BOOL)checked {
++  return _check.state == NSControlStateValueOn;
++}
++
++- (NSView*)card {
++  if (!_card) {
++    [self makeCard];
++  }
++  return _card;
++}
++
++- (void)makeCard {
++  NSStackView* const column = [[NSStackView alloc] init];
++  column.orientation = NSUserInterfaceLayoutOrientationVertical;
++  column.alignment = NSLayoutAttributeLeading;
++  column.spacing = 0;
++  column.translatesAutoresizingMaskIntoConstraints = NO;
++  constexpr CGFloat kInside = kWidth - 2 * kEdge;
++
++  if (!self.picture && _icon.length && !BrowSpaceIconPath(_icon)) {
++    NSString* const emoji = _icon;
++    self.picture =
++        [NSImage imageWithSize:NSMakeSize(44, 44)
++                       flipped:NO
++                drawingHandler:^BOOL(NSRect box) {
++                  NSDictionary* const look =
++                      @{NSFontAttributeName : [NSFont systemFontOfSize:34]};
++                  const NSSize size = [emoji sizeWithAttributes:look];
++                  [emoji drawAtPoint:NSMakePoint(NSMidX(box) - size.width / 2,
++                                                 NSMidY(box) - size.height / 2)
++                      withAttributes:look];
++                  return YES;
++                }];
++  }
++  NSView* top;
++  if (self.picture) {
++    top = [NSImageView imageViewWithImage:self.picture];
++  } else {
++    _sign = [[BrowNoticeIcon alloc] init];
++    _sign.key = _icon;
++    top = _sign;
++  }
++  const CGFloat size = self.picture ? 44 : kIcon;
++  [top.widthAnchor constraintEqualToConstant:size].active = YES;
++  [top.heightAnchor constraintEqualToConstant:size].active = YES;
++  [column addArrangedSubview:top];
++  [column setCustomSpacing:14 afterView:top];
++
++  const auto label = [&](NSString* text, NSFont* font, NSColor* colour) {
++    NSTextField* const field = [NSTextField wrappingLabelWithString:text];
++    field.font = font;
++    field.textColor = colour;
++    field.selectable = NO;
++    field.preferredMaxLayoutWidth = kInside;
++    [field.widthAnchor constraintEqualToConstant:kInside].active = YES;
++    [column addArrangedSubview:field];
++    return field;
++  };
++  NSView* last =
++      label(_title, [NSFont systemFontOfSize:17 weight:NSFontWeightBold],
++            NSColor.labelColor);
++  [column setCustomSpacing:6 afterView:last];
++  for (NSString* part in [_text componentsSeparatedByString:@"\n\n"]) {
++    if (part.length == 0) {
++      continue;
++    }
++    last = label(part, [NSFont systemFontOfSize:13], Ink(0.74, 0.62));
++    [column setCustomSpacing:8 afterView:last];
++  }
++  if (self.accessory) {
++    [column setCustomSpacing:14 afterView:last];
++    [column addArrangedSubview:self.accessory];
++    [self.accessory.widthAnchor constraintEqualToConstant:kInside].active = YES;
++    last = self.accessory;
++    [column setCustomSpacing:8 afterView:last];
++  }
++  _problem = label(@"", [NSFont systemFontOfSize:12], NSColor.systemRedColor);
++  _problem.hidden = YES;
++
++  if (self.checkbox) {
++    [column setCustomSpacing:16 afterView:last];
++    _check = [NSButton checkboxWithTitle:self.checkbox target:nil action:nil];
++    _check.font = [NSFont systemFontOfSize:12.5];
++    [column addArrangedSubview:_check];
++    last = _check;
++  }
++  [column setCustomSpacing:20 afterView:last];
++  [column setCustomSpacing:20 afterView:_problem];
++
++  // The main one is at the right, as in the welcome.
++  NSStackView* const row = [[NSStackView alloc] init];
++  row.spacing = 8;
++  if (_buttons.count == 0) {
++    [_buttons addObject:@"OK"];
++  }
++  NSView* const push = [[NSView alloc] init];
++  [push setContentHuggingPriority:1
++                   forOrientation:NSLayoutConstraintOrientationHorizontal];
++  [row addArrangedSubview:push];
++  for (NSInteger i = _buttons.count - 1; i >= 0; --i) {
++    BrowNoticeButton* const button =
++        [BrowNoticeButton buttonWithTitle:_buttons[i]
++                                   target:self
++                                   action:@selector(pressed:)];
++    button.bordered = NO;
++    button.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
++    button.kind = i > 0 ? 0 : self.destructive ? 2 : 1;
++    button.tag = i;
++    [button setContentHuggingPriority:NSLayoutPriorityRequired
++                       forOrientation:NSLayoutConstraintOrientationHorizontal];
++    [button.heightAnchor constraintEqualToConstant:32].active = YES;
++    [row addArrangedSubview:button];
++  }
++  [column addArrangedSubview:row];
++  [row.widthAnchor constraintEqualToConstant:kInside].active = YES;
++
++  NSView* const inside = [[NSView alloc] init];
++  [inside addSubview:column];
++  [NSLayoutConstraint activateConstraints:@[
++    [column.topAnchor constraintEqualToAnchor:inside.topAnchor constant:kEdge],
++    [column.leadingAnchor constraintEqualToAnchor:inside.leadingAnchor
++                                         constant:kEdge],
++    [column.trailingAnchor constraintEqualToAnchor:inside.trailingAnchor
++                                          constant:-kEdge],
++    [column.bottomAnchor constraintEqualToAnchor:inside.bottomAnchor
++                                        constant:-20],
++  ]];
++
++  _card = [[NSView alloc] init];
++  _card.wantsLayer = YES;
++  _card.shadow = [[NSShadow alloc] init];
++  _card.layer.shadowOpacity = 0.3;
++  _card.layer.shadowRadius = 34;
++  _card.layer.shadowOffset = CGSizeMake(0, -14);
++  NSView* back;
++  if (@available(macOS 26, *)) {
++    NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++    glass.cornerRadius = kRadius;
++    // Enough of its own colour that every page behind it can be read over.
++    glass.tintColor = [NSColor
++          colorWithName:nil
++        dynamicProvider:^(NSAppearance* appearance) {
++          const BOOL dark = [[appearance bestMatchFromAppearancesWithNames:@[
++            NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++          ]] isEqualToString:NSAppearanceNameDarkAqua];
++          return dark ? [NSColor colorWithWhite:0.2 alpha:0.72]
++                      : [NSColor colorWithWhite:1 alpha:0.72];
++        }];
++    glass.contentView = inside;
++    back = glass;
++  } else {
++    NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++    blur.material = NSVisualEffectMaterialMenu;
++    blur.state = NSVisualEffectStateActive;
++    blur.wantsLayer = YES;
++    blur.layer.cornerRadius = kRadius;
++    blur.layer.masksToBounds = YES;
++    [blur addSubview:inside];
++    back = blur;
++  }
++  inside.translatesAutoresizingMaskIntoConstraints = NO;
++  back.translatesAutoresizingMaskIntoConstraints = NO;
++  _card.translatesAutoresizingMaskIntoConstraints = NO;
++  [_card addSubview:back];
++  for (NSView* view in @[ inside, back ]) {
++    [NSLayoutConstraint activateConstraints:@[
++      [view.topAnchor constraintEqualToAnchor:_card.topAnchor],
++      [view.bottomAnchor constraintEqualToAnchor:_card.bottomAnchor],
++      [view.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor],
++      [view.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor],
++    ]];
++  }
++  [_card.widthAnchor constraintEqualToConstant:kWidth].active = YES;
++}
++
++- (void)setProblem:(NSString*)problem {
++  _problem.stringValue = problem ?: @"";
++  _problem.hidden = problem.length == 0;
++}
++
++// One button: it's all there is to say. More: not done.
++- (void)escape {
++  [self answer:_buttons.count < 2 ? 0 : -1];
++}
++
++- (void)pressed:(NSButton*)button {
++  [self answer:button.tag];
++}
++
++- (void)answer:(NSInteger)button {
++  if (!_window || (_mayClose && button >= 0 && !_mayClose(button))) {
++    return;
++  }
++  // Closing lets go of it, maybe the last one that does.
++  BrowNotice* const keep __attribute__((objc_precise_lifetime)) = self;
++  void (^const answered)(NSInteger) = keep->_answered;
++  _answered = nil;
++  [self close];
++  if (answered) {
++    answered(button);
++  }
++}
++
++- (void)showFor:(NSWindow*)parent answered:(void (^)(NSInteger))answered {
++  _answered = [answered copy];
++  _parent = parent.visible ? parent : nil;
++  NSView* const card = self.card;
++  NSRect frame = _parent.frame;
++  if (!_parent) {
++    [card layoutSubtreeIfNeeded];
++    const NSSize size = card.fittingSize;
++    const NSRect screen = NSScreen.mainScreen.visibleFrame;
++    // With room for its shadow.
++    frame = NSInsetRect(
++        NSMakeRect(NSMidX(screen) - size.width / 2,
++                   NSMidY(screen) - size.height / 2 + NSHeight(screen) * 0.08,
++                   size.width, size.height),
++        -80, -80);
++  }
++  _window =
++      [[BrowNoticeWindow alloc] initWithContentRect:frame
++                                          styleMask:NSWindowStyleMaskBorderless
++                                            backing:NSBackingStoreBuffered
++                                              defer:NO];
++  _window.releasedWhenClosed = NO;
++  _window.opaque = NO;
++  _window.backgroundColor = NSColor.clearColor;
++  _window.hasShadow = NO;
++  _window.hidesOnDeactivate = NO;
++  _window.level = _parent ? _parent.level : NSFloatingWindowLevel;
++  _window.appearance = _parent.effectiveAppearance;
++  _window.animationBehavior = NSWindowAnimationBehaviorNone;
++  __weak BrowNotice* weakSelf = self;
++  _window.escaped = ^{
++    [weakSelf escape];
++  };
++  _window.returned = ^{
++    BrowNotice* const notice = weakSelf;
++    if (notice && !notice.destructive) {
++      [notice answer:0];
++    }
++  };
++  NSView* const root = [[NSView alloc] init];
++  root.wantsLayer = YES;
++  _window.contentView = root;
++  _shade = [[BrowNoticeShade alloc] initWithFrame:root.bounds];
++  _shade.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  _shade.wantsLayer = YES;
++  if (_parent) {
++    _shade.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.2].CGColor;
++    // As round as the window, unless that fills the screen.
++    const NSWindowStyleMask style = _parent.styleMask;
++    _shade.layer.cornerRadius = (style & NSWindowStyleMaskTitled) &&
++                                        !(style & NSWindowStyleMaskFullScreen)
++                                    ? 16
++                                    : 0;
++    _shade.layer.cornerCurve = kCACornerCurveContinuous;
++  }
++  if (_parent && _buttons.count < 2) {
++    _shade.clicked = ^{
++      [weakSelf answer:0];
++    };
++  }
++  [root addSubview:_shade];
++  [root addSubview:card];
++  [NSLayoutConstraint activateConstraints:@[
++    [card.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
++    [card.centerYAnchor constraintEqualToAnchor:root.centerYAnchor
++                                       constant:_parent ? -24 : 0],
++  ]];
++  NSNotificationCenter* const center = NSNotificationCenter.defaultCenter;
++  if (_parent) {
++    [center addObserver:self
++               selector:@selector(parentChanged:)
++                   name:NSWindowDidResizeNotification
++                 object:_parent];
++    [center addObserver:self
++               selector:@selector(parentGone:)
++                   name:NSWindowWillCloseNotification
++                 object:_parent];
++    [_parent addChildWindow:_window ordered:NSWindowAbove];
++  }
++  [Shown() addObject:self];
++  [_window makeKeyAndOrderFront:nil];
++  if (self.firstField) {
++    [_window makeFirstResponder:self.firstField];
++  }
++  [root layoutSubtreeIfNeeded];
++  [_sign drawIn];
++  CABasicAnimation* const fade =
++      [CABasicAnimation animationWithKeyPath:@"opacity"];
++  fade.fromValue = @0;
++  fade.duration = 0.16;
++  [_shade.layer addAnimation:fade forKey:@"fade"];
++  [card.layer addAnimation:fade forKey:@"fade"];
++  if (!ReduceMotion()) {
++    // From its middle; a layer grows from its corner otherwise.
++    const CGSize size = card.bounds.size;
++    CATransform3D small =
++        CATransform3DMakeTranslation(size.width * 0.02, size.height * 0.02, 0);
++    small = CATransform3DScale(small, 0.96, 0.96, 1);
++    CASpringAnimation* const grow =
++        [CASpringAnimation animationWithKeyPath:@"transform"];
++    grow.fromValue = [NSValue valueWithCATransform3D:small];
++    grow.stiffness = 420;
++    grow.damping = 32;
++    grow.duration = grow.settlingDuration;
++    [card.layer addAnimation:grow forKey:@"grow"];
++  }
++}
++
++- (void)parentChanged:(NSNotification*)notification {
++  [_window setFrame:_parent.frame display:YES];
++}
++
++- (void)parentGone:(NSNotification*)notification {
++  _mayClose = nil;
++  [self answer:-1];
++}
++
++- (void)close {
++  if (!_window) {
++    return;
++  }
++  NSWindow* const window = _window;
++  _window = nil;
++  [NSNotificationCenter.defaultCenter removeObserver:self];
++  const BOOL key = window.keyWindow;
++  [_parent removeChildWindow:window];
++  if (key) {
++    [_parent makeKeyWindow];
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.12;
++        window.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        [window close];
++      }];
++  [Shown() removeObject:self];
++}
++
++@end
+--- a/chrome/browser/ui/views/brow/film_notice.cc
++++ b/chrome/browser/ui/views/brow/film_notice.cc
+@@ -3,18 +3,13 @@
+ #include "chrome/browser/ui/views/brow/film_notice.h"
+ 
+ #include <algorithm>
+-#include <memory>
+ #include <optional>
+ #include <string>
+-#include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+-#include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+-#include "base/no_destructor.h"
+ #include "base/strings/strcat.h"
+-#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -23,37 +18,22 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/notice.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "components/prefs/pref_service.h"
+-#include "ui/base/interaction/element_identifier.h"
+-#include "ui/base/models/dialog_model.h"
+-#include "ui/views/bubble/bubble_border.h"
+-#include "ui/views/bubble/bubble_dialog_delegate_view.h"
+-#include "ui/views/bubble/bubble_dialog_model_host.h"
++#include "ui/gfx/native_ui_types.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace brow {
+ 
+ namespace {
+ 
+-DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kFilmNoticeDontShowId);
+-DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSidebarOnlyDontShowId);
+-
+-struct NoticeState {
+-  raw_ptr<ui::DialogModel> model = nullptr;
+-  raw_ptr<PrefService> prefs = nullptr;
+-};
+-
+-void RememberChoice(NoticeState* state) {
+-  if (!state->model || !state->prefs) {
+-    return;
+-  }
+-  if (ui::DialogModelCheckbox* checkbox =
+-          state->model->GetCheckboxByUniqueId(kFilmNoticeDontShowId);
+-      checkbox && checkbox->is_checked()) {
+-    state->prefs->SetBoolean(kFilmNoticeHiddenPref, true);
+-  }
++// The window of `browser_view`, or nothing if it isn't on the screen.
++gfx::NativeWindow WindowOf(BrowserView* browser_view) {
++  views::Widget* const widget =
++      browser_view ? browser_view->GetWidget() : nullptr;
++  return widget ? widget->GetNativeWindow() : gfx::NativeWindow();
+ }
+ 
+ }  // namespace
+@@ -66,51 +46,31 @@ void MaybeShowFilmNotice(BrowserView* br
+   if (prefs->GetBoolean(kFilmNoticeHiddenPref)) {
+     return;
+   }
+-  views::View* const anchor = browser_view->contents_container();
+-  if (!anchor || !anchor->GetWidget()) {
+-    return;
+-  }
+-
+-  auto state = std::make_unique<NoticeState>();
+-  NoticeState* const state_ptr = state.get();
+-  state_ptr->prefs = prefs;
+-  auto model =
+-      ui::DialogModel::Builder()
+-          .SetTitle(u"Scrolling Split View")
+-          .AddParagraph(ui::DialogModelLabel(
+-              u"Every tab in this view stays loaded, even when it is "
+-              u"scrolled out of sight, so it may use more memory (RAM) and "
+-              u"battery."))
+-          .AddParagraph(ui::DialogModelLabel(
+-              u"To use less, you can hibernate tabs you aren't using: "
+-              u"right-click a tab in the sidebar and choose Hibernate Tab. "
+-              u"Click a hibernated tab to wake it."))
+-          .AddCheckbox(kFilmNoticeDontShowId,
+-                       ui::DialogModelLabel(u"Don't show this again"))
+-          .AddOkButton(base::DoNothing(),
+-                       ui::DialogModel::Button::Params().SetLabel(u"OK"))
+-          .SetDialogDestroyingCallback(
+-              base::BindOnce(&RememberChoice, base::Owned(std::move(state))))
+-          .Build();
+-  state_ptr->model = model.get();
+-
+-  auto host = std::make_unique<views::BubbleDialogModelHost>(
+-      std::move(model), anchor, views::BubbleBorder::FLOAT);
+-  // Stays until OK, even if you click the page.
+-  host->set_close_on_deactivate(false);
+-  views::Widget* const widget =
+-      views::BubbleDialogDelegate::CreateBubbleDeprecated(
+-          std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+-  widget->Show();
++  Notice notice;
++  notice.icon = "sign.strip";
++  notice.title = "These pages stay awake";
++  notice.text =
++      "Every page in this row keeps running, also the ones you scrolled past. "
++      "That can take more memory and battery.\n\n"
++      "To use less, right-click a tab in the row and choose Hibernate Tab. One "
++      "click wakes it again.";
++  notice.checkbox = "Don't show this again";
++  notice.buttons = {"Got It"};
++  ShowNotice(WindowOf(browser_view), notice,
++             base::BindOnce(
++                 [](base::WeakPtr<Profile> profile, int button, bool checked) {
++                   if (profile && checked) {
++                     profile->GetPrefs()->SetBoolean(kFilmNoticeHiddenPref,
++                                                     true);
++                   }
++                 },
++                 browser_view->browser()->GetProfile()->GetWeakPtr()));
+ }
+ 
+ namespace {
+ 
+-// The warning that is up now.
+-base::WeakPtr<views::Widget>& OpenWarning() {
+-  static base::NoDestructor<base::WeakPtr<views::Widget>> widget;
+-  return *widget;
+-}
++// Whether the warning below is up now.
++bool g_warning_open = false;
+ 
+ // Whether the space has something that only the sidebar shows.
+ bool UsesSidebarOnly(const std::string& space) {
+@@ -128,43 +88,29 @@ bool UsesSidebarOnly(const std::string&
+   return false;
+ }
+ 
+-views::Widget* ShowGlassNote(std::unique_ptr<ui::DialogModel> model,
+-                             views::View* anchor) {
+-  auto host = std::make_unique<views::BubbleDialogModelHost>(
+-      std::move(model), anchor, views::BubbleBorder::FLOAT);
+-  // Stays until it is answered, even if you click the page.
+-  host->set_close_on_deactivate(false);
+-  views::Widget* const widget =
+-      views::BubbleDialogDelegate::CreateBubbleDeprecated(
+-          std::move(host), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+-  widget->Show();
+-  return widget;
+-}
+-
+-struct WarningState {
+-  base::WeakPtr<BrowserWindowInterface> browser;
+-  std::string space;
+-  raw_ptr<ui::DialogModel> model = nullptr;
+-};
+-
+-void OnWarningAccepted(WarningState* state) {
+-  if (ui::DialogModelCheckbox* const checkbox =
+-          state->model->GetCheckboxByUniqueId(kSidebarOnlyDontShowId);
+-      checkbox && checkbox->is_checked()) {
++void OnWarningAnswered(base::WeakPtr<BrowserWindowInterface> browser,
++                       const std::string& space,
++                       int button,
++                       bool checked) {
++  g_warning_open = false;
++  if (button != 0) {
++    return;
++  }
++  if (checked) {
+     g_browser_process->local_state()->SetBoolean(kSidebarOnlyWarningHiddenPref,
+                                                  true);
+   }
+   // Once the note is gone: this window is hidden then.
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE,
+-      base::BindOnce(
+-          [](base::WeakPtr<BrowserWindowInterface> browser,
+-             const std::string& space) {
+-            if (browser) {
+-              SpacesController::Get()->SwitchTo(browser.get(), space);
+-            }
+-          },
+-          state->browser, state->space));
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<BrowserWindowInterface> browser,
++                        const std::string& space) {
++                       if (browser) {
++                         SpacesController::Get()->SwitchTo(browser.get(),
++                                                           space);
++                       }
++                     },
++                     browser, space));
+ }
+ 
+ }  // namespace
+@@ -175,60 +121,39 @@ void SwitchSpaceWithWarning(BrowserWindo
+   if (!browser) {
+     return;
+   }
+-  if (OpenWarning()) {
++  if (g_warning_open) {
+     // Asked already; it hasn't been answered yet.
+-    OpenWarning()->Activate();
+     return;
+   }
+   const std::string current = spaces->GetSpaceOf(browser);
+   const std::optional<Space> from = spaces->FindSpace(current);
+   const std::optional<Space> to = spaces->FindSpace(id);
+   BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
+-  views::View* const anchor = view ? view->contents_container() : nullptr;
+   const bool from_uses = from && UsesSidebarOnly(current);
+   const bool to_uses = to && UsesSidebarOnly(id);
+   if (current == id || !from || !to || IsFilmAllowed(browser) ||
+-      (!from_uses && !to_uses) || !anchor || !anchor->GetWidget() ||
++      (!from_uses && !to_uses) || !WindowOf(view) ||
+       g_browser_process->local_state()->GetBoolean(
+           kSidebarOnlyWarningHiddenPref)) {
+     spaces->SwitchTo(browser, id);
+     return;
+   }
+ 
+-  std::string names = from_uses ? from->name : to->name;
+-  if (from_uses && to_uses) {
+-    names = base::StrCat({from->name, " and ", to->name});
+-  }
+-  const std::u16string what = base::UTF8ToUTF16(base::StrCat(
+-      {names, from_uses && to_uses ? " have" : " has",
+-       " folders or pages side by side that only the sidebar can show. With "
+-       "tabs on top you'll see them as normal tabs."}));
+-  auto state = std::make_unique<WarningState>();
+-  WarningState* const state_ptr = state.get();
+-  state->browser = browser->GetWeakPtr();
+-  state->space = id;
+-  std::unique_ptr<ui::DialogModel> model =
+-      ui::DialogModel::Builder()
+-          .SetTitle(base::UTF8ToUTF16(
+-              base::StrCat({"Change to \u201C", to->name, "\u201D?"})))
+-          .AddParagraph(ui::DialogModelLabel(what))
+-          .AddParagraph(ui::DialogModelLabel(
+-              u"They come back when your tabs are in the sidebar again. But if "
+-              u"you move, group or unsave those tabs while they are on top, "
+-              u"they can lose their place in a folder or a split."))
+-          .AddCheckbox(kSidebarOnlyDontShowId,
+-                       ui::DialogModelLabel(u"Don't show this again"))
+-          .AddOkButton(
+-              base::BindOnce(&OnWarningAccepted, base::Unretained(state_ptr)),
+-              ui::DialogModel::Button::Params().SetLabel(u"Change Space"))
+-          .AddCancelButton(
+-              base::DoNothing(),
+-              ui::DialogModel::Button::Params().SetLabel(u"Cancel"))
+-          .SetDialogDestroyingCallback(base::BindOnce(
+-              [](std::unique_ptr<WarningState> state) {}, std::move(state)))
+-          .Build();
+-  state_ptr->model = model.get();
+-  OpenWarning() = ShowGlassNote(std::move(model), anchor)->GetWeakPtr();
++  Notice notice;
++  notice.icon = to->icon;
++  notice.title = from_uses && to_uses ? "Both spaces have folders"
++                 : from_uses ? "This space has folders"
++                             : base::StrCat({"“", to->name, "” has folders"});
++  notice.text =
++      "Folders and three or more pages side by side only show in the sidebar. "
++      "They come back when your tabs are there again.\n\n"
++      "If you move, group or unsave those tabs while they are on top, they can "
++      "lose their place.";
++  notice.checkbox = "Don't show this again";
++  notice.buttons = {"Change Space", "Cancel"};
++  g_warning_open = true;
++  ShowNotice(WindowOf(view), notice,
++             base::BindOnce(&OnWarningAnswered, browser->GetWeakPtr(), id));
+ }
+ 
+ void MaybeShowFilmLayoutNotice(BrowserView* browser_view) {
+@@ -236,28 +161,23 @@ void MaybeShowFilmLayoutNotice(BrowserVi
+     return;
+   }
+   PrefService* const prefs = g_browser_process->local_state();
+-  views::View* const anchor = browser_view->contents_container();
+-  if (prefs->GetBoolean(kSidebarOnlyNoticeShownPref) || !anchor ||
+-      !anchor->GetWidget() ||
++  if (prefs->GetBoolean(kSidebarOnlyNoticeShownPref) ||
+       std::ranges::none_of(
+           SpacesController::Get()->GetSpaces(),
+           [](const Space& space) { return UsesSidebarOnly(space.id); })) {
+     return;
+   }
+   prefs->SetBoolean(kSidebarOnlyNoticeShownPref, true);
+-  ShowGlassNote(
+-      ui::DialogModel::Builder()
+-          .SetTitle(u"Folders and Strips Need the Sidebar")
+-          .AddParagraph(ui::DialogModelLabel(
+-              u"With tabs on top, your folders and three or more pages side by "
+-              u"side show as normal tabs. Splitting two tabs still works."))
+-          .AddParagraph(ui::DialogModelLabel(
+-              u"brow keeps them, in all your spaces. They come back when you "
+-              u"move your tabs to the sidebar again."))
+-          .AddOkButton(base::DoNothing(),
+-                       ui::DialogModel::Button::Params().SetLabel(u"OK"))
+-          .Build(),
+-      anchor);
++  Notice notice;
++  notice.icon = "sign.sidebar";
++  notice.title = "Folders need the sidebar";
++  notice.text =
++      "With tabs on top, your folders and three or more pages side by side "
++      "show as normal tabs. Splitting two tabs still works.\n\n"
++      "brow keeps them, in all your spaces. They come back when you move your "
++      "tabs to the sidebar again.";
++  notice.buttons = {"Got It"};
++  ShowNotice(WindowOf(browser_view), notice, base::DoNothing());
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/new_profile.mm
++++ b/chrome/browser/ui/views/brow/new_profile.mm
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/profiles/profile_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "ui/base/base_window.h"
+@@ -46,10 +47,16 @@ BrowserWindowInterface* FrontSpaceWindow
+ }
+ 
+ void SayItFailed() {
+-  NSAlert* const alert = [[NSAlert alloc] init];
+-  alert.messageText = @"The profile couldn\u2019t be created.";
+-  alert.informativeText = @"Nothing was changed. Try again in a moment.";
+-  [alert runModal];
++  BrowserWindowInterface* const front = FrontSpaceWindow();
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:@"sign.bang"
++             title:@"The profile couldn\u2019t be created"
++              text:@"Nothing was changed. Try again in a moment."];
++  [notice showFor:[BrowNotice windowInUseOr:front ? front->GetWindow()
++                                                        ->GetNativeWindow()
++                                                        .GetNativeNSWindow()
++                                                  : nil]
++         answered:nil];
+ }
+ 
+ }  // namespace
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/notice.h
+@@ -0,0 +1,42 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_NOTICE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_NOTICE_H_
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace brow {
++
++// The glass card of brow_notice.h, for code that isn't Objective-C.
++struct Notice {
++  Notice();
++  Notice(const Notice&);
++  ~Notice();
++
++  // A key from space_icons.h, or an emoji.
++  std::string icon;
++  std::string title;
++  // Two newlines start a new paragraph.
++  std::string text;
++  // "Don't show this again", or nothing.
++  std::string checkbox;
++  // The first one is the main one.
++  std::vector<std::string> buttons;
++  bool destructive = false;
++};
++
++// `answered` gets the button's index, or -1 for Escape and when the window goes
++// away, and whether the box is checked.
++void ShowNotice(gfx::NativeWindow window,
++                const Notice& notice,
++                base::OnceCallback<void(int button, bool checked)> answered);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_NOTICE_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/notice.mm
+@@ -0,0 +1,44 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/notice.h"
++
++#import <AppKit/AppKit.h>
++
++#include <utility>
++
++#include "base/strings/sys_string_conversions.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
++
++namespace brow {
++
++Notice::Notice() = default;
++Notice::Notice(const Notice&) = default;
++Notice::~Notice() = default;
++
++void ShowNotice(gfx::NativeWindow window,
++                const Notice& notice,
++                base::OnceCallback<void(int button, bool checked)> answered) {
++  BrowNotice* const card =
++      [[BrowNotice alloc] initWithIcon:base::SysUTF8ToNSString(notice.icon)
++                                 title:base::SysUTF8ToNSString(notice.title)
++                                  text:base::SysUTF8ToNSString(notice.text)];
++  if (!notice.checkbox.empty()) {
++    card.checkbox = base::SysUTF8ToNSString(notice.checkbox);
++  }
++  for (const std::string& button : notice.buttons) {
++    [card addButton:base::SysUTF8ToNSString(button)];
++  }
++  card.destructive = notice.destructive;
++  __block base::OnceCallback<void(int, bool)> run = std::move(answered);
++  __weak BrowNotice* weak_card = card;
++  [card showFor:window.GetNativeNSWindow()
++       answered:^(NSInteger button) {
++         if (run) {
++           std::move(run).Run(static_cast<int>(button), weak_card.checked);
++         }
++       }];
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/passwords_import.mm
++++ b/chrome/browser/ui/views/brow/passwords_import.mm
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_observer.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
+ #include "components/affiliations/core/browser/affiliation_service.h"
+ #include "components/keyed_service/core/service_access_type.h"
+ #include "components/password_manager/core/browser/export/export_progress_status.h"
+@@ -84,16 +85,8 @@ class PasswordsJob : public ProfileObser
+   }
+ 
+   // On the window it started from, or by itself if that is gone.
+-  void Show(NSAlert* alert, void (^answered)(NSModalResponse)) {
+-    if (window_.visible) {
+-      [alert beginSheetModalForWindow:window_ completionHandler:answered];
+-      return;
+-    }
+-    // Not from inside someone else's callback.
+-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-        FROM_HERE, base::BindOnce(^{
+-          answered([alert runModal]);
+-        }));
++  void Show(BrowNotice* notice, void (^answered)(NSInteger button)) {
++    [notice showFor:window_ answered:answered];
+   }
+ 
+   void End() {
+@@ -195,20 +188,21 @@ class PasswordsImport : public Passwords
+          results.displayed_entries) {
+       all.push_back(entry.id);
+     }
+-    NSAlert* const alert = [[NSAlert alloc] init];
+-    alert.messageText = [NSString
+-        stringWithFormat:@"%@ in this file differ%@ from what brow has saved",
+-                         Count(all.size()), all.size() == 1 ? @"s" : @""];
+-    alert.informativeText =
+-        @"Which should brow keep? Everything else in the file is added either "
+-        @"way.";
+-    [alert addButtonWithTitle:@"Keep brow's"];
+-    [alert addButtonWithTitle:@"Use the File's"];
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:@"key"
++               title:[NSString stringWithFormat:@"%@ in this file differ%@ "
++                                                @"from what brow has saved",
++                                                Count(all.size()),
++                                                all.size() == 1 ? @"s" : @""]
++                text:@"Which should brow keep? Everything else in the file is "
++                     @"added either way."];
++    [notice addButton:@"Keep brow's"];
++    [notice addButton:@"Use the File's"];
+     const base::WeakPtr<PasswordsImport> weak = weak_factory_.GetWeakPtr();
+-    Show(alert, ^(NSModalResponse response) {
++    Show(notice, ^(NSInteger button) {
+       if (weak) {
+         weak->importer_.ContinueImport(
+-            response == NSAlertSecondButtonReturn ? all : std::vector<int>(),
++            button == 1 ? all : std::vector<int>(),
+             base::BindOnce(&PasswordsImport::OnResults, weak));
+       }
+     });
+@@ -219,35 +213,37 @@ class PasswordsImport : public Passwords
+     if (done_) {
+       std::move(done_).Run(results.number_imported);
+     }
+-    NSAlert* const alert = [[NSAlert alloc] init];
+-    alert.messageText =
+-        results.number_imported
+-            ? [NSString
+-                  stringWithFormat:@"%@ added", Count(results.number_imported)]
+-            : @"Nothing new to add";
+     const bool can_delete = importer_.IsState(PasswordImporter::kFinished);
++    NSString* const text =
++        can_delete
++            ? @"Anyone who opens the file can read your passwords in it. brow "
++              @"doesn't need it any more. Deleting it can't be undone."
++            : [NSString
++                  stringWithFormat:
++                      @"%@ couldn't be added, because the website, the "
++                      @"password or something else about it is missing or too "
++                      @"long. Look in the file for what's not in brow, then "
++                      @"delete it: anyone who opens it can read your "
++                      @"passwords.",
++                      Count(skipped)];
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:@"key"
++               title:results.number_imported
++                         ? [NSString
++                               stringWithFormat:@"%@ added",
++                                                Count(results.number_imported)]
++                         : @"Nothing new to add"
++                text:text];
+     if (can_delete) {
+-      alert.informativeText =
+-          @"Anyone who opens the file can read your passwords in it. brow "
+-          @"doesn't need it any more. Deleting it can't be undone.";
+-      [alert addButtonWithTitle:@"Delete the File"];
+-      [alert addButtonWithTitle:@"Keep It"];
+-    } else {
+-      alert.informativeText = [NSString
+-          stringWithFormat:
+-              @"%@ couldn't be added, because the website, the password or "
+-              @"something else about it is missing or too long. Look in the "
+-              @"file for what's not in brow, then delete it: anyone who opens "
+-              @"it can read your passwords.",
+-              Count(skipped)];
+-      [alert addButtonWithTitle:@"OK"];
++      [notice addButton:@"Delete the File"];
++      [notice addButton:@"Keep It"];
+     }
+     const base::WeakPtr<PasswordsImport> weak = weak_factory_.GetWeakPtr();
+-    Show(alert, ^(NSModalResponse response) {
++    Show(notice, ^(NSInteger button) {
+       if (!weak) {
+         return;
+       }
+-      if (can_delete && response == NSAlertFirstButtonReturn) {
++      if (can_delete && button == 0) {
+         weak->importer_.DeleteFile();
+       }
+       weak->End();
+@@ -255,11 +251,11 @@ class PasswordsImport : public Passwords
+   }
+ 
+   void Fail(NSString* text, NSString* more) {
+-    NSAlert* const alert = [[NSAlert alloc] init];
+-    alert.messageText = text;
+-    alert.informativeText = more;
++    BrowNotice* const notice = [[BrowNotice alloc] initWithIcon:@"sign.bang"
++                                                          title:text
++                                                           text:more];
+     const base::WeakPtr<PasswordsImport> weak = weak_factory_.GetWeakPtr();
+-    Show(alert, ^(NSModalResponse response) {
++    Show(notice, ^(NSInteger button) {
+       if (weak) {
+         weak->End();
+       }
+@@ -321,25 +317,23 @@ class PasswordsExport : public Passwords
+   void OnWritten() {
+     const bool written = exporter_.GetProgressStatus() ==
+                          password_manager::ExportProgressStatus::kSucceeded;
+-    NSAlert* const alert = [[NSAlert alloc] init];
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:written ? @"sign.file" : @"sign.bang"
++               title:written ? @"Your passwords are in the file"
++                             : @"The file couldn't be written"
++                text:written ? @"Import it where you need it, then delete it: "
++                               @"anyone who opens it can read your passwords."
++                             : @"Check that there is room on the disk, or try "
++                               @"another folder."];
+     if (written) {
+-      alert.messageText = @"Your passwords are in the file";
+-      alert.informativeText =
+-          @"Import it where you need it, then delete it: anyone who opens it "
+-          @"can read your passwords.";
+-      [alert addButtonWithTitle:@"Done"];
+-      [alert addButtonWithTitle:@"Show in Finder"];
+-    } else {
+-      alert.messageText = @"The file couldn't be written";
+-      alert.informativeText = @"Check that there is room on the disk, or try "
+-                              @"another folder.";
+-      [alert addButtonWithTitle:@"OK"];
++      [notice addButton:@"Done"];
++      [notice addButton:@"Show in Finder"];
+     }
+     NSURL* const file =
+         [NSURL fileURLWithPath:base::SysUTF8ToNSString(path_.value())];
+     const base::WeakPtr<PasswordsExport> weak = weak_factory_.GetWeakPtr();
+-    Show(alert, ^(NSModalResponse response) {
+-      if (written && response == NSAlertSecondButtonReturn) {
++    Show(notice, ^(NSInteger button) {
++      if (written && button == 1) {
+         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[ file ]];
+       }
+       if (weak) {
+--- a/chrome/browser/ui/views/brow/passwords_page.mm
++++ b/chrome/browser/ui/views/brow/passwords_page.mm
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #import "chrome/browser/ui/views/brow/passwords_page_view.h"
+@@ -764,30 +765,34 @@ void PasswordsPage::AskToRemove() {
+   if (!shown_ || !item_) {
+     return;
+   }
+-  NSAlert* const alert = [[NSAlert alloc] init];
+-  alert.messageText =
+-      [NSString stringWithFormat:@"Delete the login for %@?", item_.site];
+-  alert.informativeText =
+-      item_.username.length
+-          ? [NSString stringWithFormat:@"The password of “%@” is deleted from "
+-                                       @"the profile “%@” for good.",
+-                                       item_.username, item_.profile]
+-          : [NSString stringWithFormat:@"Its password is deleted from the "
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:@"sign.delete"
++             title:[NSString
++                       stringWithFormat:@"Delete the login for %@?", item_.site]
++              text:item_.username.length
++                       ? [NSString
++                             stringWithFormat:
++                                 @"The password of “%@” is deleted from the "
++                                 @"profile “%@” for good.",
++                                 item_.username, item_.profile]
++                       : [NSString stringWithFormat:
++                                       @"Its password is deleted from the "
+                                        @"profile “%@” for good.",
+-                                       item_.profile];
+-  [alert addButtonWithTitle:@"Delete"].hasDestructiveAction = YES;
+-  [alert addButtonWithTitle:@"Cancel"];
++                                       item_.profile]];
++  notice.destructive = YES;
++  [notice addButton:@"Delete"];
++  [notice addButton:@"Cancel"];
+   const base::WeakPtr<PasswordsPage> weak = weak_factory_.GetWeakPtr();
+   const Shown shown = *shown_;
+-  [alert beginSheetModalForWindow:window_
+-                completionHandler:^(NSModalResponse response) {
+-                  if (response != NSAlertFirstButtonReturn || !weak) {
+-                    return;
+-                  }
+-                  if (Source* const source = weak->FindSource(shown.profile)) {
+-                    source->data.RemoveLogin(shown.entry);
+-                  }
+-                }];
++  [notice showFor:window_
++         answered:^(NSInteger button) {
++           if (button != 0 || !weak) {
++             return;
++           }
++           if (Source* const source = weak->FindSource(shown.profile)) {
++             source->data.RemoveLogin(shown.entry);
++           }
++         }];
+ }
+ 
+ void PasswordsPage::Save(NSString* website,
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -3,10 +3,6 @@
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+-#include "chrome/browser/ui/views/brow/site_previews.h"
+-
+-#import "chrome/browser/ui/views/brow/icon_melt.h"
+-#include "chrome/browser/ui/views/brow/little_window.h"
+ 
+ #import <AppKit/AppKit.h>
+ 
+@@ -54,6 +50,9 @@
+ #include "chrome/browser/ui/profiles/profile_picker.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
++#include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+@@ -63,6 +62,7 @@
+ #include "chrome/browser/ui/views/brow/settings_spaces.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
++#include "chrome/browser/ui/views/brow/site_previews.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+@@ -1076,9 +1076,9 @@ class SettingsWindow : public ProfileObs
+     } else if (names.count > 1) {
+       NSString* const last = names.lastObject;
+       [names removeLastObject];
+-      used = [NSString
+-          stringWithFormat:@"Used by %@ and %@",
+-                           [names componentsJoinedByString:@", "], last];
++      used = [NSString stringWithFormat:@"Used by %@ and %@",
++                                        [names componentsJoinedByString:@", "],
++                                        last];
+     }
+ 
+     // The name's label, once the row is there.
+@@ -1199,13 +1199,14 @@ class SettingsWindow : public ProfileObs
+     if (!entry || others.empty()) {
+       return;
+     }
+-    NSAlert* const alert = [[NSAlert alloc] init];
+-    alert.messageText =
+-        [NSString stringWithFormat:@"Delete “%@”?",
+-                                   base::SysUTF16ToNSString(entry->GetName())];
+-    alert.informativeText =
+-        @"Its logins, cookies, history and extensions are deleted from this "
+-        @"Mac for good. Its spaces keep their tabs and go on with:";
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:nil
++               title:[NSString stringWithFormat:@"Delete “%@”?",
++                                                base::SysUTF16ToNSString(
++                                                    entry->GetName())]
++                text:@"Its logins, cookies, history and extensions are deleted "
++                     @"from this Mac for good. Its spaces keep their tabs."];
++    notice.picture = BrowProfilePicture(entry, 44);
+     std::vector<base::FilePath> folders;
+     NSPopUpButton* const heir =
+         [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 26)
+@@ -1219,37 +1220,45 @@ class SettingsWindow : public ProfileObs
+       folders.push_back(other->GetPath());
+     }
+     [heir selectItemAtIndex:0];
+-    alert.accessoryView = heir;
+-    [alert addButtonWithTitle:@"Delete"].hasDestructiveAction = YES;
+-    [alert addButtonWithTitle:@"Cancel"];
++    NSTextField* const label =
++        [NSTextField labelWithString:@"Its spaces go on with"];
++    label.font = [NSFont systemFontOfSize:13];
++    NSView* const rest = [[NSView alloc] init];
++    [rest setContentHuggingPriority:1
++                     forOrientation:NSLayoutConstraintOrientationHorizontal];
++    notice.accessory = [NSStackView stackViewWithViews:@[ label, heir, rest ]];
++    notice.destructive = YES;
++    [notice addButton:@"Delete Profile"];
++    [notice addButton:@"Cancel"];
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+     const base::FilePath profile = path;
+-    [alert beginSheetModalForWindow:shell_.window
+-                  completionHandler:^(NSModalResponse response) {
+-                    const NSInteger index = heir.indexOfSelectedItem;
+-                    if (response != NSAlertFirstButtonReturn || index < 0) {
+-                      return;
+-                    }
+-                    const base::FilePath next = folders.at(index);
+-                    if (weak) {
+-                      weak->ChooseProfile(next);
+-                    }
+-                    DeleteProfile(profile.BaseName(), next.BaseName());
+-                  }];
++    [notice showFor:shell_.window
++           answered:^(NSInteger button) {
++             const NSInteger index = heir.indexOfSelectedItem;
++             if (button != 0 || index < 0) {
++               return;
++             }
++             const base::FilePath next = folders.at(index);
++             if (weak) {
++               weak->ChooseProfile(next);
++             }
++             DeleteProfile(profile.BaseName(), next.BaseName());
++           }];
+   }
+ 
+   void Ask(NSString* text, NSString* more, NSString* button, Action action) {
+-    NSAlert* const alert = [[NSAlert alloc] init];
+-    alert.messageText = text;
+-    alert.informativeText = more;
+-    [alert addButtonWithTitle:button].hasDestructiveAction = YES;
+-    [alert addButtonWithTitle:@"Cancel"];
+-    [alert beginSheetModalForWindow:shell_.window
+-                  completionHandler:^(NSModalResponse response) {
+-                    if (response == NSAlertFirstButtonReturn) {
+-                      action();
+-                    }
+-                  }];
++    BrowNotice* const notice = [[BrowNotice alloc] initWithIcon:@"sign.delete"
++                                                          title:text
++                                                           text:more];
++    notice.destructive = YES;
++    [notice addButton:button];
++    [notice addButton:@"Cancel"];
++    [notice showFor:shell_.window
++           answered:^(NSInteger answer) {
++             if (answer == 0) {
++               action();
++             }
++           }];
+   }
+ 
+   // More would make the page slow, and nobody reads that far.
+@@ -1301,7 +1310,7 @@ class SettingsWindow : public ProfileObs
+                   bool loaded,
+                   NSString* nothing) {
+     if (!found) {
+-      [form addItem:!loaded          ? @"Loading…"
++      [form addItem:!loaded           ? @"Loading…"
+                     : search_.empty() ? nothing
+                                       : @"Nothing found"
+              detail:nil
+@@ -1309,9 +1318,9 @@ class SettingsWindow : public ProfileObs
+               views:@[]];
+       form.lastItemName.textColor = NSColor.secondaryLabelColor;
+     } else if (found > kMaxRows && MostRows() == kMaxRows) {
+-      [form addNote:[NSString stringWithFormat:
+-                                  @"And %zu more. Search to find them.",
+-                                  found - kMaxRows]];
++      [form addNote:[NSString
++                        stringWithFormat:@"And %zu more. Search to find them.",
++                                         found - kMaxRows]];
+     }
+   }
+ 
+@@ -1397,15 +1406,16 @@ class SettingsWindow : public ProfileObs
+     // The page with all of them does the rest.
+     const base::FilePath path = chosen_->GetPath();
+     const size_t count = data_->logins().size();
+-    [form addLink:count > kFewRows
+-                      ? [NSString stringWithFormat:@"Show all %zu logins", count]
+-                      : @"All passwords"
+-           detail:nil
+-           action:^{
+-             if (weak) {
+-               weak->ShowPasswords(path, @"profiles");
+-             }
+-           }];
++    [form
++        addLink:count > kFewRows
++                    ? [NSString stringWithFormat:@"Show all %zu logins", count]
++                    : @"All passwords"
++         detail:nil
++         action:^{
++           if (weak) {
++             weak->ShowPasswords(path, @"profiles");
++           }
++         }];
+   }
+ 
+   void FillCookies(BrowSettingsForm* form) {
+@@ -1434,17 +1444,17 @@ class SettingsWindow : public ProfileObs
+               }
+             });
+       });
+-      [form addItem:name
+-             detail:cookies.count == 1
+-                        ? @"1 cookie"
+-                        : [NSString
+-                              stringWithFormat:@"%d cookies", cookies.count]
+-            leading:SiteTile(name, GURL("https://" + site + "/"))
+-              views:@[ remove ]];
+-    }
+-    AddShowAll(form, data_->cookies().size(),
+-               [NSString stringWithFormat:@"%zu websites",
+-                                          data_->cookies().size()]);
++      [form
++          addItem:name
++           detail:cookies.count == 1
++                      ? @"1 cookie"
++                      : [NSString stringWithFormat:@"%d cookies", cookies.count]
++          leading:SiteTile(name, GURL("https://" + site + "/"))
++            views:@[ remove ]];
++    }
++    AddShowAll(
++        form, data_->cookies().size(),
++        [NSString stringWithFormat:@"%zu websites", data_->cookies().size()]);
+     AddListEnd(form, found, data_->cookies_loaded(), @"No cookies");
+     [form addNote:@"Cookies keep you signed in, in this profile only."];
+     [form beginGroup:nil];
+@@ -1473,9 +1483,9 @@ class SettingsWindow : public ProfileObs
+               views:@[]];
+     }
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    AddShowAll(form, extensions.size(),
+-               [NSString
+-                   stringWithFormat:@"%zu extensions", extensions.size()]);
++    AddShowAll(
++        form, extensions.size(),
++        [NSString stringWithFormat:@"%zu extensions", extensions.size()]);
+     [form addPlusRow:@"Add Extension"
+               action:^{
+                 if (weak) {
+@@ -1524,18 +1534,19 @@ class SettingsWindow : public ProfileObs
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+     const bool on = main_prefs()->GetBoolean(kLittleWindowPref);
+     [form beginGroup:nil];
+-    [form addSwitch:@"Open links from other apps in a little window"
+-             detail:on ? @"A link you click in Mail, for example. The button at "
+-                         @"the top right puts the page in a space."
+-                       : @"Off: they open as a tab in your main window, and so "
+-                         @"does everything from Handoff."
+-                 on:on
+-             action:^(BOOL now_on) {
+-               if (weak && weak->main_) {
+-                 weak->main_prefs()->SetBoolean(kLittleWindowPref, now_on);
+-                 weak->ReloadAfterSwitch();
+-               }
+-             }];
++    [form
++        addSwitch:@"Open links from other apps in a little window"
++           detail:on ? @"A link you click in Mail, for example. The button at "
++                       @"the top right puts the page in a space."
++                     : @"Off: they open as a tab in your main window, and so "
++                       @"does everything from Handoff."
++               on:on
++           action:^(BOOL now_on) {
++             if (weak && weak->main_) {
++               weak->main_prefs()->SetBoolean(kLittleWindowPref, now_on);
++               weak->ReloadAfterSwitch();
++             }
++           }];
+     if (!on) {
+       return;
+     }
+@@ -1668,80 +1679,87 @@ class SettingsWindow : public ProfileObs
+     Reload();
+   }
+ 
+-  void AskForBang(OwnBang bang, const std::string& replaces) {
+-    NSAlert* alert = [[NSAlert alloc] init];
+-    alert.messageText = replaces.empty() ? @"Add a bang" : @"Edit bang";
+-    alert.informativeText =
+-        @"Search the site once, copy the address and put %s where your "
+-        @"words are.";
+-    [alert addButtonWithTitle:replaces.empty() ? @"Add" : @"Save"];
+-    [alert addButtonWithTitle:@"Cancel"];
+-    NSTextField* name = Field(@"Name, e.g. YouTube", bang.name);
+-    NSTextField* letters = Field(@"Bang, e.g. !yt", bang.bang);
+-    NSTextField* url =
++  void AskForBang(const OwnBang& bang, const std::string& replaces) {
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:@"sign.bang"
++               title:replaces.empty() ? @"Add a bang" : @"Edit bang"
++                text:@"Search the site once, copy the address and put %s where "
++                     @"your words are."];
++    NSTextField* const name = Field(@"Name, e.g. YouTube", bang.name);
++    NSTextField* const letters = Field(@"Bang, e.g. !yt", bang.bang);
++    NSTextField* const url =
+         Field(@"https://www.youtube.com/results?search_query=%s", bang.url);
+-    NSView* fields = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 320, 92)];
+-    name.frame = NSMakeRect(0, 68, 320, 24);
+-    letters.frame = NSMakeRect(0, 34, 320, 24);
+-    url.frame = NSMakeRect(0, 0, 320, 24);
+-    for (NSView* field in @[ name, letters, url ]) {
+-      [fields addSubview:field];
+-    }
+-    name.nextKeyView = letters;
+-    letters.nextKeyView = url;
+-    url.nextKeyView = name;
+-    alert.accessoryView = fields;
+-    alert.window.initialFirstResponder = name;
+-
+-    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    // Asks again until it's right or cancelled.
+-    while ([alert runModal] == NSAlertFirstButtonReturn) {
+-      if (!weak || !main_) {
+-        return;
+-      }
+-      bang.name = Trimmed(name.stringValue);
+-      bang.bang = base::UTF16ToUTF8(
+-          base::i18n::ToLower(base::UTF8ToUTF16(Trimmed(letters.stringValue))));
+-      bang.url = Trimmed(url.stringValue);
+-      if (!bang.bang.empty() && bang.bang.front() != '!') {
+-        bang.bang.insert(0, "!");
+-      }
+-      if (!bang.url.empty() && bang.url.find("://") == std::string::npos) {
+-        bang.url.insert(0, "https://");
+-      }
+-      NSString* problem = nil;
+-      std::vector<OwnBang> bangs = GetOwnBangs(*main_prefs());
+-      std::string test = bang.url;
+-      base::ReplaceSubstringsAfterOffset(&test, 0, "%s", "x");
+-      if (bang.name.empty()) {
+-        problem = @"Give it a name.";
+-      } else if (bang.bang.size() < 2 ||
+-                 bang.bang.find_first_of(base::kWhitespaceASCII) !=
+-                     std::string::npos) {
+-        problem = @"The bang is an exclamation mark and a few letters, without "
+-                  @"spaces.";
+-      } else if (bang.bang != replaces &&
+-                 std::ranges::contains(bangs, bang.bang, &OwnBang::bang)) {
+-        problem = @"You already have a bang with these letters.";
+-      } else if (bang.url.find("%s") == std::string::npos) {
+-        problem = @"The address needs %s where your words go.";
+-      } else if (!GURL(test).is_valid() || !GURL(test).SchemeIsHTTPOrHTTPS()) {
+-        problem = @"That isn't a web address.";
+-      }
+-      if (problem) {
+-        alert.informativeText = problem;
+-        continue;
+-      }
+-      auto old = std::ranges::find(bangs, replaces, &OwnBang::bang);
+-      if (old != bangs.end()) {
+-        *old = bang;
+-      } else {
+-        bangs.push_back(bang);
+-      }
+-      SetOwnBangs(main_prefs(), bangs);
+-      Reload();
+-      return;
++    notice.accessory = [BrowNotice stackFields:@[ name, letters, url ]];
++    notice.firstField = name;
++    [notice addButton:replaces.empty() ? @"Add" : @"Save"];
++    [notice addButton:@"Cancel"];
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const std::string old = replaces;
++    __weak BrowNotice* weak_notice = notice;
++    // Stays open until it's right or cancelled.
++    notice.mayClose = ^BOOL(NSInteger button) {
++      if (button != 0 || !weak || !weak->main_) {
++        return YES;
++      }
++      NSString* const problem = weak->SaveBang(Trimmed(name.stringValue),
++                                               Trimmed(letters.stringValue),
++                                               Trimmed(url.stringValue), old);
++      [weak_notice setProblem:problem];
++      return !problem;
++    };
++    [notice showFor:shell_.window
++           answered:^(NSInteger button) {
++             if (button == 0 && weak && weak->main_) {
++               weak->Reload();
++             }
++           }];
++  }
++
++  // Returns what's wrong with it, or nil once it's saved.
++  NSString* SaveBang(const std::string& name,
++                     const std::string& letters,
++                     const std::string& url,
++                     const std::string& replaces) {
++    OwnBang bang;
++    bang.name = name;
++    bang.bang =
++        base::UTF16ToUTF8(base::i18n::ToLower(base::UTF8ToUTF16(letters)));
++    bang.url = url;
++    if (!bang.bang.empty() && bang.bang.front() != '!') {
++      bang.bang.insert(0, "!");
++    }
++    if (!bang.url.empty() && bang.url.find("://") == std::string::npos) {
++      bang.url.insert(0, "https://");
++    }
++    std::vector<OwnBang> bangs = GetOwnBangs(*main_prefs());
++    std::string test = bang.url;
++    base::ReplaceSubstringsAfterOffset(&test, 0, "%s", "x");
++    if (bang.name.empty()) {
++      return @"Give it a name.";
++    }
++    if (bang.bang.size() < 2 ||
++        bang.bang.find_first_of(base::kWhitespaceASCII) != std::string::npos) {
++      return @"The bang is an exclamation mark and a few letters, without "
++             @"spaces.";
++    }
++    if (bang.bang != replaces &&
++        std::ranges::contains(bangs, bang.bang, &OwnBang::bang)) {
++      return @"You already have a bang with these letters.";
++    }
++    if (bang.url.find("%s") == std::string::npos) {
++      return @"The address needs %s where your words go.";
++    }
++    if (!GURL(test).is_valid() || !GURL(test).SchemeIsHTTPOrHTTPS()) {
++      return @"That isn't a web address.";
++    }
++    auto old = std::ranges::find(bangs, replaces, &OwnBang::bang);
++    if (old != bangs.end()) {
++      *old = bang;
++    } else {
++      bangs.push_back(bang);
+     }
++    SetOwnBangs(main_prefs(), bangs);
++    return nil;
+   }
+ 
+   static NSTextField* Field(NSString* placeholder, const std::string& text) {
+@@ -1825,17 +1843,23 @@ class SettingsWindow : public ProfileObs
+   }
+ 
+   void ResetAll() {
+-    NSAlert* alert = [[NSAlert alloc] init];
+-    alert.messageText = @"Put brow's settings back to how they came?";
+-    alert.informativeText =
+-        @"Tabs move back to the sidebar if they are on top. Your tabs, spaces, "
+-        @"own bangs, passwords and history stay.";
+-    [alert addButtonWithTitle:@"Reset"];
+-    [alert addButtonWithTitle:@"Cancel"];
+-    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    if ([alert runModal] != NSAlertFirstButtonReturn || !weak || !main_) {
+-      return;
+-    }
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:@"sign.back"
++               title:@"Put brow's settings back to how they came?"
++                text:@"Tabs move back to the sidebar if they are on top. Your "
++                     @"tabs, spaces, own bangs, passwords and history stay."];
++    [notice addButton:@"Reset"];
++    [notice addButton:@"Cancel"];
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [notice showFor:shell_.window
++           answered:^(NSInteger button) {
++             if (button == 0 && weak && weak->main_) {
++               weak->ResetNow();
++             }
++           }];
++  }
++
++  void ResetNow() {
+     for (const char* name : SettingsSync::GetSharedNames()) {
+       if (std::string_view(name) != "brow.bangs") {
+         main_prefs()->ClearPref(name);
+@@ -1845,10 +1869,10 @@ class SettingsWindow : public ProfileObs
+   }
+ 
+   void Say(NSString* text, NSString* more) {
+-    NSAlert* alert = [[NSAlert alloc] init];
+-    alert.messageText = text;
+-    alert.informativeText = more ? more : @"";
+-    [alert beginSheetModalForWindow:shell_.window completionHandler:nil];
++    BrowNotice* const notice = [[BrowNotice alloc] initWithIcon:@"sign.back"
++                                                          title:text
++                                                           text:more];
++    [notice showFor:shell_.window answered:nil];
+   }
+ 
+   using UserTuning =
+@@ -1868,8 +1892,8 @@ class SettingsWindow : public ProfileObs
+   base::ScopedMultiSourceObservation<Profile, ProfileObserver> observations_{
+       this};
+   std::unique_ptr<ShortcutsPage> shortcuts_;
+-  // The Profiles & Spaces page: what's in `chosen_`, which list of it shows, and what
+-  // is typed above it.
++  // The Profiles & Spaces page: what's in `chosen_`, which list of it shows,
++  // and what is typed above it.
+   std::unique_ptr<ProfileData> data_;
+   int part_ = 0;
+   // All rows of that list, not the first few.
+--- a/chrome/browser/ui/views/brow/shortcuts_page.mm
++++ b/chrome/browser/ui/views/brow/shortcuts_page.mm
+@@ -21,6 +21,7 @@
+ #include "chrome/browser/ui/browser_shortcuts/browser_shortcut_serialization.h"
+ #include "chrome/browser/ui/browser_shortcuts/browser_shortcut_service.h"
+ #include "chrome/browser/ui/browser_shortcuts/browser_shortcut_service_factory.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+@@ -692,21 +693,22 @@ void ShortcutsPage::Remove() {
+ }
+ 
+ void ShortcutsPage::AskToResetAll() {
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = @"Put every shortcut back to how it came?";
+-  alert.informativeText = @"The keys you chose are forgotten.";
+-  [alert addButtonWithTitle:@"Reset All"];
+-  [alert addButtonWithTitle:@"Cancel"];
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:@"sign.back"
++             title:@"Put every shortcut back to how it came?"
++              text:@"The keys you chose are forgotten."];
++  [notice addButton:@"Reset All"];
++  [notice addButton:@"Cancel"];
+   const base::WeakPtr<ShortcutsPage> weak = weak_factory_.GetWeakPtr();
+-  [alert beginSheetModalForWindow:window_
+-                completionHandler:^(NSModalResponse response) {
+-                  BrowserShortcutService* const service =
+-                      weak ? GetService(weak->profile_) : nullptr;
+-                  if (service && response == NSAlertFirstButtonReturn) {
+-                    service->ResetAccelerators();
+-                    weak->Stop();
+-                  }
+-                }];
++  [notice showFor:window_
++         answered:^(NSInteger button) {
++           BrowserShortcutService* const service =
++               weak ? GetService(weak->profile_) : nullptr;
++           if (service && button == 0) {
++             service->ResetAccelerators();
++             weak->Stop();
++           }
++         }];
+ }
+ 
+ // Key presses come here before the menu bar sees them.
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_icons.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_ICONS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_ICONS_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: the icons of spaces, of one family with the pictures of profiles: one
++// solid, soft shape, its details cut out of it. There are no picture files:
++// every icon is a few shapes on a grid of 24.
++
++// Their keys, in the order they are shown, and what they are called.
++NSArray<NSString*>* BrowSpaceIconKeys();
++NSString* BrowSpaceIconName(NSString* key);
++// Words that find it.
++NSString* BrowSpaceIconWords(NSString* key);
++
++// The outline to fill, y going down, on a grid of 24.
++CGPathRef BrowSpaceIconPath(NSString* key) CF_RETURNS_NOT_RETAINED;
++
++void BrowDrawSpaceIcon(NSString* key,
++                       NSRect box,
++                       NSColor* colour,
++                       bool flipped);
++
++// In the text colour of where it is shown (a template).
++NSImage* BrowSpaceIconImage(NSString* key, CGFloat size);
++
++// One icon on its way to another, 0 to 1: it melts, like a profile's picture.
++void BrowDrawSpaceIconMelt(NSString* from,
++                           NSString* to,
++                           CGFloat way,
++                           NSRect box,
++                           NSColor* colour,
++                           bool flipped);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_ICONS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_icons.mm
+@@ -0,0 +1,646 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/space_icons.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++namespace {
++
++constexpr CGFloat kGrid = 24;
++// How soft the corners are.
++constexpr CGFloat kSoft = 1.6;
++
++// `shapes`, one after the other, with a semicolon between them. How each is
++// used: + filled with soft corners, = a line of that width, - and ~ the same
++// but cut out, _ cut out with soft corners, nothing: filled as it is.
++// The shape: M, L, H, V, C, Q and Z as in SVG, all absolute; R x y width height
++// radius; O x y radius (a circle); W x y petals radius (a flower); E, F and Y
++// below.
++struct Icon {
++  NSString* __unsafe_unretained key;
++  NSString* __unsafe_unretained name;
++  NSString* __unsafe_unretained words;
++  const char* shapes;
++};
++
++constexpr auto kIcons = std::to_array<Icon>({
++    {@"brow", @"Eyebrow", @"face raise brow",
++     "=3.3 M4 11.8 C7 6 14.4 4.2 20 9; O 12.5 16.6 2.9"},
++    {@"home", @"Home", @"house private personal",
++     "+M12 4 L3.8 11.2 H5.8 V18 Q5.8 19.8 7.6 19.8 H16.4 Q18.2 19.8 18.2 "
++     "18 V11.2 H20.2 Z; -M9.7 21.5 V16.4 C9.7 13.2 14.3 13.2 14.3 16.4 "
++     "V21.5 Z"},
++    {@"work", @"Work", @"briefcase job office business",
++     "+R 3.6 8.4 16.8 11.2 2.4; =2 M8.5 8 V6.3 Q8.5 4.2 10.6 4.2 H13.4 "
++     "Q15.5 4.2 15.5 6.3 V8; ~1.7 M1 12.4 Q12 16.8 23 12.4; -R 9.4 12 "
++     "5.2 5.6 2; R 10.8 13.2 2.4 3.4 1.2"},
++    {@"study", @"Study", @"school university cap graduation learn",
++     "+M12 4.6 L2.8 9 L12 13.4 L21.2 9 Z; +M6.6 14 V16.4 C8.4 19.4 15.6 "
++     "19.4 17.4 16.4 V14 L12 16.6 Z; =1.9 M21 9.4 V15.4"},
++    {@"book", @"Reading", @"book library read literature",
++     "+M3.4 5.4 C6.2 4.9 8.6 5.3 10.4 6.4 V19 C8.6 17.9 6.2 17.5 3.4 18 "
++     "Z; +M20.6 5.4 C17.8 4.9 15.4 5.3 13.6 6.4 V19 C15.4 17.9 17.8 17.5 "
++     "20.6 18 Z"},
++    {@"pencil", @"Writing", @"pencil write notes blog edit",
++     "+M4.4 19.6 L5.6 14.8 L15.2 5.2 Q16.8 3.6 18.4 5.2 L18.8 5.6 Q20.4 "
++     "7.2 18.8 8.8 L9.2 18.4 Z; ~1.6 M11 4.8 L19.2 13"},
++    {@"palette", @"Art", @"palette design paint draw colour color",
++     "+M12 3.8 C7.2 3.8 3.6 7.4 3.6 12 C3.6 16.6 7.2 20.2 11.6 20.2 "
++     "C13.8 20.2 14.3 18.8 13.6 17.4 C12.8 15.8 13.7 14.5 15.4 14.5 "
++     "H17.2 C19.2 14.5 20.4 13.2 20.4 11.2 C20.4 7 16.8 3.8 12 3.8 Z; -O "
++     "7.6 12.2 1.6; -O 10 7.9 1.6; -O 15 8.3 1.6"},
++    {@"code", @"Code", @"programming developer software terminal",
++     "+R 3.4 5 17.2 14 2.8; ~2 M7.8 9 L10.8 12 L7.8 15 M13 15.2 H16.6"},
++    {@"flask", @"Lab", @"flask science experiment test chemistry",
++     "+M10 4.4 H14 V9.4 L18.7 17 Q20.4 19.8 17 19.8 H7 Q3.6 19.8 5.3 17 "
++     "L10 9.4 Z; =2.2 M8.8 3.9 H15.2; -O 9.8 16.2 1.6; -O 14 13.8 1.2"},
++    {@"chart", @"Growth", @"chart money finance statistics bars",
++     "R 3.4 12.6 4.6 7.8 1.7; R 9.7 8.2 4.6 12.2 1.7; R 16 3.6 4.6 16.8 "
++     "1.7"},
++    {@"card", @"Money", @"card bank shopping pay finance",
++     "+R 3.4 6 17.2 12 2.4; -R 0 9 24 2.7 0; ~1.7 M6.6 15 H9.6"},
++    {@"rocket", @"Launch", @"rocket startup project space",
++     "+M19.8 4.2 C14.6 3.8 10.6 6 7.8 11 L13 16.2 C18 13.4 20.2 9.4 19.8 "
++     "4.2 Z; +M9 8.4 C6.6 8 5 9 3.8 11.6 L7 12.2 Z; +M15.6 15 C16 17.4 "
++     "15 19 12.4 20.2 L11.8 17 Z; -O 14.9 9.1 1.9; +M6.6 15.4 C4.6 16 "
++     "3.9 17.8 3.9 20.1 C6.2 20.1 8 19.4 8.6 17.4 Z"},
++    {@"bulb", @"Ideas", @"bulb light idea think",
++     "+M12 4 C8.2 4 5.6 6.6 5.6 10 C5.6 12.2 6.8 13.8 8.2 15.1 Q8.9 15.8 "
++     "9.1 16.6 H14.9 Q15.1 15.8 15.8 15.1 C17.2 13.8 18.4 12.2 18.4 10 "
++     "C18.4 6.6 15.8 4 12 4 Z; ~1.6 M8.5 10 C8.5 8.2 9.8 6.9 11.6 6.9; "
++     "=2.3 M10 20.3 H14"},
++    {@"planet", @"Planet", @"space universe saturn",
++     "=2 E 12 12.4 10.6 4 -22; -O 12 12 7.6; O 12 12 6.2; ~5 F 12 12.4 "
++     "10.6 4 -22 50 130; =2 F 12 12.4 10.6 4 -22 -14 194"},
++    {@"globe", @"World", @"globe web internet travel language",
++     "O 12 12 9.2; ~1.5 M0 12 H24; ~1.5 E 12 12 4.3 10 0"},
++    {@"plane", @"Send", @"paper plane mail travel message",
++     "+M20 4 L3.8 10 L10.2 13.8 L14 20.2 Z; ~1.6 M9.8 14.2 L15.6 8.4"},
++    {@"mail", @"Mail", @"letter post email inbox",
++     "+R 3.4 5.8 17.2 12.4 2.6; ~1.8 M2.6 6.6 L10.5 12.7 Q12 13.8 13.5 "
++     "12.7 L21.4 6.6"},
++    {@"pin", @"Places", @"map pin location travel",
++     "+M12 3.8 C8.2 3.8 5.4 6.6 5.4 10.2 C5.4 14.6 9.8 17.8 12 20.2 "
++     "C14.2 17.8 18.6 14.6 18.6 10.2 C18.6 6.6 15.8 3.8 12 3.8 Z; -O 12 "
++     "10.2 2.7"},
++    {@"tent", @"Camping", @"tent holiday outdoors trip",
++     "+M12 5 L3.2 19 H20.8 Z; _M12 12.4 L8.4 21.4 H15.6 Z"},
++    {@"mountain", @"Mountains", @"hike climb nature outdoors",
++     "+M3.4 18.8 L9.2 8 L13 13.6 L15 11 L20.6 18.8 Z; ~1.6 M4.2 13.6 "
++     "L7.6 13.4 L9.4 15 L11.4 12.8 L13.4 13; O 17.4 6 2.2"},
++    {@"wave", @"Sea", @"wave water swim beach ocean",
++     "=3 M3.6 9 C5.7 6.4 7.2 6.4 9.2 8.7 C11.2 11 12.8 11 14.8 8.7 C16.8 "
++     "6.4 18.3 6.4 20.4 9; =3 M3.6 15.8 C5.7 13.2 7.2 13.2 9.2 15.5 "
++     "C11.2 17.8 12.8 17.8 14.8 15.5 C16.8 13.2 18.3 13.2 20.4 15.8"},
++    {@"leaf", @"Nature", @"leaf plant green garden",
++     "+M19.6 4.4 C10.4 4.4 5 7.6 5 13.2 C5 16.8 7.4 18.8 10.4 18.8 C16.6 "
++     "18.8 19.6 13.4 19.6 4.4 Z; ~1.6 M14.8 9.6 C10.4 11.8 7.4 15 5 "
++     "20.6; =2 M3.9 20.4 L5.6 17.4"},
++    {@"flower", @"Garden", @"flower plant blossom",
++     "+W 12 12 6 6.8; -O 12 12 2.7"},
++    {@"mushroom", @"Forest", @"mushroom wild autumn",
++     "+M4 12.2 C4 7.4 7.4 4.4 12 4.4 C16.6 4.4 20 7.4 20 12.2 Q20 12.8 "
++     "19.4 12.8 H4.6 Q4 12.8 4 12.2 Z; -O 8.6 9.6 1.5; -O 13 7.4 1.2; -O "
++     "16 10.4 1.4; +M9.2 16 H14.8 L15.4 18.4 Q15.6 19.8 14.2 19.8 H9.8 "
++     "Q8.4 19.8 8.6 18.4 Z"},
++    {@"sun", @"Sun", @"summer weather day",
++     "O 12 12 4.9; =2.4 Y 12 12 8 8.2 9.8"},
++    {@"moon", @"Night", @"moon sleep evening dark",
++     "+M20 14.4 C18.8 15.1 17.4 15.4 16 15.4 C11.8 15.4 8.5 12.1 8.5 8 "
++     "C8.5 6.6 8.9 5.2 9.6 4 C6.2 5.1 3.8 8.2 3.8 11.9 C3.8 16.5 7.5 "
++     "20.2 12.1 20.2 C15.8 20.2 18.9 17.8 20 14.4 Z"},
++    {@"cloud", @"Cloud", @"weather sky dream",
++     "+M7.4 18.4 C4.8 18.4 3.2 16.6 3.2 14.2 C3.2 12 4.8 10.3 7 10 C7.7 "
++     "7.2 9.8 5.4 12.6 5.4 C15.9 5.4 18.2 7.7 18.5 10.8 C20 11.3 20.8 "
++     "12.6 20.8 14.2 C20.8 16.7 19.3 18.4 17 18.4 Z"},
++    {@"flame", @"Fire", @"flame hot trending",
++     "+M12.6 3.8 C13 7.4 18.2 9 18.2 14.2 C18.2 17.8 15.4 20.2 12 20.2 "
++     "C8.6 20.2 5.8 17.8 5.8 14.6 C5.8 12.2 7 10.6 8.4 9.4 C8.7 10.9 9.4 "
++     "11.8 10.4 12.2 C10 9 10.8 6 12.6 3.8 Z; _M12.2 14.4 C13.6 15.6 14 "
++     "16.4 14 17.4 C14 21.6 10 21.6 10 17.4 C10 16.4 11 15.4 12.2 14.4 Z"},
++    {@"bolt", @"Energy", @"lightning power fast",
++     "+M13.4 3.8 L5.9 12.4 Q5 13.6 6.5 13.6 H11.2 L10.4 20.2 L18.1 11.6 "
++     "Q19 10.4 17.5 10.4 H12.8 Z"},
++    {@"star", @"Favourites", @"star favorite best",
++     "+M10.8 4.7 Q12 2.6 13.2 4.7 L15 8.4 L19.2 9 Q21.5 9.5 19.9 11.2 "
++     "L16.9 14.1 L17.6 18.3 Q17.9 20.6 15.8 19.6 L12 17.6 L8.2 19.6 Q6.1 "
++     "20.6 6.4 18.3 L7.1 14.1 L4.1 11.2 Q2.5 9.5 4.8 9 L9 8.4 Z"},
++    {@"heart", @"Love", @"heart family health",
++     "+M12 20 C5.8 15.6 3.5 12.6 3.5 9.2 C3.5 6.4 5.6 4.4 8.1 4.4 C9.8 "
++     "4.4 11.2 5.3 12 6.8 C12.8 5.3 14.2 4.4 15.9 4.4 C18.4 4.4 20.5 6.4 "
++     "20.5 9.2 C20.5 12.6 18.2 15.6 12 20 Z"},
++    {@"crown", @"Royal", @"crown king queen best",
++     "+M4 7.8 L8 11.4 L12 5 L16 11.4 L20 7.8 L18.8 15.4 H5.2 Z; =2.4 "
++     "M6.2 19.2 H17.8"},
++    {@"gem", @"Treasure", @"gem diamond jewel wish",
++     "+M7.6 5 H16.4 L20.6 9.9 L12 19.6 L3.4 9.9 Z; ~1.5 M0 10 H24; ~1.5 "
++     "M8.5 10 L12 20 L15.5 10"},
++    {@"headphones", @"Listening", @"headphones podcast audio music",
++     "=2.5 M4.4 14.5 V12.2 C4.4 7.6 7.7 4.3 12 4.3 C16.3 4.3 19.6 7.6 "
++     "19.6 12.2 V14.5; R 2.9 12.4 5.7 8.2 2.4; R 15.4 12.4 5.7 8.2 2.4"},
++    {@"music", @"Music", @"note song play",
++     "O 6.9 17.4 3.4; O 16.7 15.4 3.4; =2.2 M9.2 17 V6.8 L19 4.8 V15; "
++     "+M9.2 6.8 L19 4.8 V7.8 L9.2 9.8 Z"},
++    {@"film", @"Video", @"film movie play watch",
++     "+R 3.4 5.4 17.2 13.2 3; _M10.3 9.4 L14.8 12 L10.3 14.6 Z"},
++    {@"camera", @"Photos", @"camera picture photography",
++     "+R 3.4 7.4 17.2 11.8 2.6; +M8.4 8 L9.7 5.2 H14.3 L15.6 8 Z; ~1.8 O "
++     "12 13 3.4"},
++    {@"game", @"Games", @"controller play console",
++     "+M7.6 7 H16.4 C19.2 7 20.4 9.6 20.9 13.4 C21.4 17 20.4 18.6 18.8 "
++     "18.6 C17 18.6 16 16.2 14.8 15.4 H9.2 C8 16.2 7 18.6 5.2 18.6 C3.6 "
++     "18.6 2.6 17 3.1 13.4 C3.6 9.6 4.8 7 7.6 7 Z; ~1.7 M8.4 9.3 V12.9 "
++     "M6.6 11.1 H10.2; -O 14.3 12.4 1.2; -O 16.9 9.8 1.2"},
++    {@"ball", @"Sport", @"basketball ball team",
++     "O 12 12 9.2; ~1.5 M12 0 V24 M0 12 H24 M5 3.6 C8.6 8.4 8.6 15.6 5 "
++     "20.4 M19 3.6 C15.4 8.4 15.4 15.6 19 20.4"},
++    {@"weights", @"Fitness", @"gym weights training health",
++     "R 5.9 5.6 4.1 12.8 1.8; R 14 5.6 4.1 12.8 1.8; =2.6 M9 12 H15 M3.3 "
++     "9.8 V14.2 M20.7 9.8 V14.2"},
++    {@"cup", @"Coffee", @"cup tea cafe break",
++     "+M4.8 10 H16 V14.6 C16 17.8 14 19.8 11.4 19.8 H9.4 C6.8 19.8 4.8 "
++     "17.8 4.8 14.6 Z; =2.1 M17 11.4 H17.6 C21 11.4 21 16.4 17.6 16.4 "
++     "H16; =2 M8.2 6.3 C7.4 5.2 9 4.5 8.2 3.2 M12.6 6.3 C11.8 5.2 13.4 "
++     "4.5 12.6 3.2"},
++    {@"bag", @"Shopping", @"bag shop store buy",
++     "+M5.8 8.6 H18.2 L19.1 18 Q19.3 20 17.2 20 H6.8 Q4.7 20 4.9 18 Z; "
++     "=2 M8.6 8.4 V7.2 C8.6 2.9 15.4 2.9 15.4 7.2 V8.4; ~1.8 M8.8 12 "
++     "C9.4 15.4 14.6 15.4 15.2 12"},
++    {@"gift", @"Gifts", @"present birthday wishes",
++     "+R 3.8 8 16.4 2.6 0.8; +R 5 13.6 14 6.4 1.6; ~1.7 M12 7.4 V24; "
++     "=2.1 M12 7 C8.6 7.4 6.8 5.8 7.6 4.2 C8.6 2.4 11.4 3.6 12 7 C12.6 "
++     "3.6 15.4 2.4 16.4 4.2 C17.2 5.8 15.4 7.4 12 7"},
++    {@"chat", @"Chat", @"message social friends talk",
++     "+M12 4.4 C7 4.4 3.6 7.5 3.6 11.6 C3.6 13.8 4.6 15.6 6.2 16.9 L5.6 "
++     "20 L9.2 18.4 C10.1 18.7 11 18.8 12 18.8 C17 18.8 20.4 15.7 20.4 "
++     "11.6 C20.4 7.5 17 4.4 12 4.4 Z; -O 8 11.6 1.35; -O 12 11.6 1.35; "
++     "-O 16 11.6 1.35"},
++    {@"paw", @"Pets", @"paw dog cat animal",
++     "+M12 12.2 C9.6 12.2 7 15.3 7 17.3 C7 18.9 8.2 19.6 9.5 19.3 C11 "
++     "18.9 13 18.9 14.5 19.3 C15.8 19.6 17 18.9 17 17.3 C17 15.3 14.4 "
++     "12.2 12 12.2 Z; E 4.7 11.3 1.95 2.5 -22; E 9.1 6.4 2.05 2.8 -8; E "
++     "14.9 6.4 2.05 2.8 8; E 19.3 11.3 1.95 2.5 22"},
++    {@"car", @"Car", @"drive road trip",
++     "+M4.2 16.4 V12.8 Q4.2 11.4 5.6 10.9 L7.2 7 Q7.7 5.6 9.2 5.6 H14.8 "
++     "Q16.3 5.6 16.8 7 L18.4 10.9 Q19.8 11.4 19.8 12.8 V16.4 Z; =3 M6.4 "
++     "17.6 V18.8 M17.6 17.6 V18.8; _M8.8 10 L9.7 7.8 H14.3 L15.2 10 Z; "
++     "-O 7.2 13.7 1.25; -O 16.8 13.7 1.25"},
++    {@"flag", @"Goals", @"flag goal target milestone",
++     "=2.3 M5.4 4 V20.6; +M7 5.2 C10 3.9 12.6 6.8 18.6 5.1 L17 9.7 L18.6 "
++     "14 C12.6 15.7 10 12.8 7 14.1 Z"},
++    {@"key", @"Private", @"key secret lock safe",
++     "O 8 16 5.2; -O 6.9 17.1 1.8; =2.6 M11.4 12.6 L19.6 4.4 M16.2 7.8 "
++     "L19 10.6"},
++});
++
++// Not for spaces: what brow's own notices show.
++constexpr auto kSigns = std::to_array<Icon>({
++    {@"sign.strip", @"", @"",
++     "R 2.4 5.4 5.6 13.2 2; R 9.2 5.4 5.6 13.2 2; R 16 5.4 5.6 13.2 2"},
++    {@"sign.sidebar", @"", @"",
++     "+R 3.2 5 17.6 14 3; ~1.7 M9.6 2 V22; ~1.5 M5.3 9 H7 M5.3 12 H7"},
++    {@"sign.delete", @"", @"",
++     "=2.2 M4.2 6.6 H19.8; =2 M9 6.2 V5.4 Q9 3.6 10.8 3.6 H13.2 Q15 3.6 "
++     "15 5.4 V6.2; +M6.2 9.8 H17.8 L17 18.2 Q16.8 20 15 20 H9 Q7.2 20 7 "
++     "18.2 Z; ~1.6 M10.2 12.6 V17 M13.8 12.6 V17"},
++    {@"sign.back", @"", @"",
++     "=2.8 M4.4 5 V9.8 H9.2 M5 9.6 C6.4 6.2 9 4.4 12.4 4.4 C16.7 4.4 20 "
++     "7.7 20 12 C20 16.3 16.7 19.6 12.4 19.6 C9.3 19.6 6.8 18 5.5 15.6"},
++    {@"sign.file", @"", @"",
++     "+M12.6 4.2 H8.4 Q6 4.2 6 6.6 V17.4 Q6 19.8 8.4 19.8 H15.6 Q18 19.8 "
++     "18 17.4 V11.2 H13.6 Q12.6 11.2 12.6 10.2 Z; +M15.8 5 L17.6 6.8 "
++     "L17.6 7.6 H15.8 Z"},
++    {@"sign.keep", @"", @"",
++     "+M7.4 10.6 H16.6 Q18.6 10.6 18.6 12.6 V17.8 Q18.6 19.8 16.6 19.8 "
++     "H7.4 Q5.4 19.8 5.4 17.8 V12.6 Q5.4 10.6 7.4 10.6 Z; =2.3 M8 10 V8 "
++     "C8 2.6 16 2.6 16 8 V10; -O 12 14.4 1.6; ~1.7 M12 14.6 V16.8"},
++    {@"sign.bang", @"", @"", "=3.2 M12 4.4 V13.4; O 12 19 2"},
++    {@"menu.tab", @"", @"",
++     "=2 R 3.4 5 17.2 14 3.6; =2 M3.6 9.6 H20.4 M6.6 7.3 H6.8"},
++    {@"menu.folder", @"", @"",
++     "=2 M3.4 8 Q3.4 5 6.4 5 H9 Q10.2 5 11 5.9 L12 7.2 H17.6 Q20.6 7.2 "
++     "20.6 10.2 V16 Q20.6 19 17.6 19 H6.4 Q3.4 19 3.4 16 Z"},
++    {@"menu.split", @"", @"", "=2 R 3.2 5 7.4 14 2.4; =2 R 13.4 5 7.4 14 2.4"},
++    {@"menu.space", @"", @"",
++     "=2 R 3.4 3.4 17.2 17.2 5; =2 M12 8.4 V15.6 M8.4 12 H15.6"},
++    {@"menu.profile", @"", @"",
++     "=2 O 12 12 8.4; =2 M8.6 13.8 C9.6 16.2 14.4 16.2 15.4 13.8; O 9.2 "
++     "9.8 1.2; O 14.8 9.8 1.2"},
++});
++
++const Icon* Find(NSString* key) {
++  for (const Icon& icon : kIcons) {
++    if ([key isEqualToString:icon.key]) {
++      return &icon;
++    }
++  }
++  for (const Icon& icon : kSigns) {
++    if ([key isEqualToString:icon.key]) {
++      return &icon;
++    }
++  }
++  return nullptr;
++}
++
++void AddLines(CGMutablePathRef path, const char* text) {
++  NSScanner* const scan = [NSScanner scannerWithString:@(text)];
++  NSCharacterSet* const letters = NSCharacterSet.letterCharacterSet;
++  CGPoint at = CGPointZero;
++  CGPoint start = CGPointZero;
++  NSString* command = nil;
++  const auto next = [&] {
++    double value = 0;
++    [scan scanDouble:&value];
++    return static_cast<CGFloat>(value);
++  };
++  while (!scan.atEnd) {
++    NSString* found = nil;
++    if ([scan scanCharactersFromSet:letters intoString:&found]) {
++      command = found;
++    }
++    switch ([command characterAtIndex:0]) {
++      case 'M':
++        at.x = next();
++        at.y = next();
++        start = at;
++        CGPathMoveToPoint(path, nullptr, at.x, at.y);
++        break;
++      case 'L':
++        at.x = next();
++        at.y = next();
++        CGPathAddLineToPoint(path, nullptr, at.x, at.y);
++        break;
++      case 'H':
++        at.x = next();
++        CGPathAddLineToPoint(path, nullptr, at.x, at.y);
++        break;
++      case 'V':
++        at.y = next();
++        CGPathAddLineToPoint(path, nullptr, at.x, at.y);
++        break;
++      case 'Q': {
++        const CGFloat cx = next();
++        const CGFloat cy = next();
++        at.x = next();
++        at.y = next();
++        CGPathAddQuadCurveToPoint(path, nullptr, cx, cy, at.x, at.y);
++        break;
++      }
++      case 'C': {
++        const CGFloat ax = next();
++        const CGFloat ay = next();
++        const CGFloat bx = next();
++        const CGFloat by = next();
++        at.x = next();
++        at.y = next();
++        CGPathAddCurveToPoint(path, nullptr, ax, ay, bx, by, at.x, at.y);
++        break;
++      }
++      case 'Z':
++        CGPathCloseSubpath(path);
++        at = start;
++        break;
++      case 'R': {
++        const CGFloat x = next();
++        const CGFloat y = next();
++        const CGFloat width = next();
++        const CGFloat height = next();
++        const CGFloat radius = next();
++        CGPathAddRoundedRect(path, nullptr, CGRectMake(x, y, width, height),
++                             radius, radius);
++        break;
++      }
++      case 'O': {
++        const CGFloat x = next();
++        const CGFloat y = next();
++        const CGFloat radius = next();
++        CGPathAddEllipseInRect(
++            path, nullptr,
++            CGRectMake(x - radius, y - radius, 2 * radius, 2 * radius));
++        break;
++      }
++      case 'W': {
++        const CGFloat x = next();
++        const CGFloat y = next();
++        const int petals = static_cast<int>(next());
++        const CGFloat radius = next();
++        const CGFloat step = 2 * M_PI / petals;
++        // Between two petals, and from there around the outside of one.
++        const CGFloat half = radius * std::sin(step / 2);
++        const CGFloat middle = radius * std::cos(step / 2);
++        for (int i = 0; i < petals; ++i) {
++          const CGFloat way = i * step - M_PI / 2;
++          const CGFloat bulge = 1.12;
++          const CGFloat px = x + middle * bulge * std::cos(way);
++          const CGFloat py = y + middle * bulge * std::sin(way);
++          const CGFloat out = std::hypot(half, middle * (bulge - 1));
++          const CGFloat turn = std::atan2(half, -middle * (bulge - 1));
++          if (i == 0) {
++            CGPathMoveToPoint(path, nullptr, px + out * std::cos(way - turn),
++                              py + out * std::sin(way - turn));
++          }
++          CGPathAddArc(path, nullptr, px, py, out, way - turn, way + turn,
++                       false);
++        }
++        CGPathCloseSubpath(path);
++        break;
++      }
++      case 'E':
++      case 'F': {
++        // An ellipse: x y, its two radii, how far it is turned; F only a part,
++        // from one angle to another.
++        const CGFloat x = next();
++        const CGFloat y = next();
++        const CGFloat wide = next();
++        const CGFloat high = next();
++        CGAffineTransform turn = CGAffineTransformMakeTranslation(x, y);
++        turn = CGAffineTransformRotate(turn, next() * M_PI / 180);
++        turn = CGAffineTransformScale(turn, wide, high);
++        if ([command isEqualToString:@"E"]) {
++          CGPathAddEllipseInRect(path, &turn, CGRectMake(-1, -1, 2, 2));
++          break;
++        }
++        const CGFloat from = next() * M_PI / 180;
++        const CGFloat to = next() * M_PI / 180;
++        CGPathMoveToPoint(path, &turn, std::cos(from), std::sin(from));
++        CGPathAddArc(path, &turn, 0, 0, 1, from, to, false);
++        break;
++      }
++      case 'Y': {
++        // Rays: x y, how many, from and to how far out.
++        const CGFloat x = next();
++        const CGFloat y = next();
++        const int rays = static_cast<int>(next());
++        const CGFloat from = next();
++        const CGFloat to = next();
++        for (int i = 0; i < rays; ++i) {
++          const CGFloat way = i * 2 * M_PI / rays;
++          CGPathMoveToPoint(path, nullptr, x + from * std::cos(way),
++                            y + from * std::sin(way));
++          CGPathAddLineToPoint(path, nullptr, x + to * std::cos(way),
++                               y + to * std::sin(way));
++        }
++        break;
++      }
++      default:
++        return;
++    }
++    if ([command isEqualToString:@"Z"]) {
++      command = nil;
++    }
++  }
++}
++
++// Both given up for the one that comes back.
++CGPathRef Joined(CGPathRef one, CGPathRef other, bool cut) CF_RETURNS_RETAINED;
++CGPathRef Joined(CGPathRef one, CGPathRef other, bool cut) {
++  CGPathRef both = cut ? CGPathCreateCopyBySubtractingPath(one, other, false)
++                       : CGPathCreateCopyByUnioningPath(one, other, false);
++  CGPathRelease(one);
++  CGPathRelease(other);
++  return both;
++}
++
++CGPathRef Make(const char* text) CF_RETURNS_RETAINED;
++CGPathRef Make(const char* text) {
++  CGPathRef whole = CGPathCreateMutable();
++  for (NSString* part in [@(text) componentsSeparatedByString:@";"]) {
++    NSScanner* const scan = [NSScanner scannerWithString:part];
++    NSString* how = @"";
++    [scan scanCharactersFromSet:[NSCharacterSet
++                                    characterSetWithCharactersInString:@"+=-~_"]
++                     intoString:&how];
++    const bool line = [how isEqualToString:@"="] || [how isEqualToString:@"~"];
++    const bool soft = [how isEqualToString:@"+"] || [how isEqualToString:@"_"];
++    const bool cut = [how isEqualToString:@"-"] || [how isEqualToString:@"~"] ||
++                     [how isEqualToString:@"_"];
++    double width = kSoft;
++    if (line) {
++      [scan scanDouble:&width];
++    }
++    CGMutablePathRef shape = CGPathCreateMutable();
++    AddLines(shape, [part substringFromIndex:scan.scanLocation].UTF8String);
++    CGPathRef ready = shape;
++    if (line || soft) {
++      CGPathRef edge = CGPathCreateCopyByStrokingPath(
++          shape, nullptr, width, kCGLineCapRound, kCGLineJoinRound, 4);
++      // A line that crosses itself is one shape.
++      CGPathRef clean = CGPathCreateCopyByNormalizing(edge, false);
++      CGPathRelease(edge);
++      if (soft) {
++        ready = Joined(shape, clean, false);
++      } else {
++        CGPathRelease(shape);
++        ready = clean;
++      }
++    }
++    whole = Joined(whole, ready, cut);
++  }
++  return whole;
++}
++
++// ---- From one to another.
++
++constexpr int kField = 96;
++// Room around the grid of 24, for shapes on their way.
++constexpr CGFloat kAround = 2;
++
++// How far every point is from the shape's edge: above 0 inside of it.
++using Field = std::vector<float>;
++
++Field FieldOf(NSString* key) {
++  std::vector<uint8_t> ink(kField * kField);
++  CGContextRef context = CGBitmapContextCreate(
++      ink.data(), kField, kField, 8, kField, nullptr, kCGImageAlphaOnly);
++  const CGFloat scale = kField / (kGrid + 2 * kAround);
++  CGContextScaleCTM(context, scale, scale);
++  CGContextTranslateCTM(context, kAround, kAround);
++  CGContextAddPath(context, BrowSpaceIconPath(key));
++  CGContextFillPath(context);
++  CGContextRelease(context);
++  // The points at the edge, then for every point the nearest one of them.
++  struct Point {
++    float x;
++    float y;
++  };
++  std::vector<Point> edge;
++  const auto at = [&](int x, int y) -> float {
++    return ink.at(std::clamp(y, 0, kField - 1) * kField +
++                  std::clamp(x, 0, kField - 1)) /
++           255.f;
++  };
++  for (int y = 0; y < kField; ++y) {
++    for (int x = 0; x < kField; ++x) {
++      const float here = at(x, y);
++      for (const auto& [dx, dy] :
++           std::to_array<std::pair<int, int>>({{1, 0}, {0, 1}})) {
++        const float there = at(x + dx, y + dy);
++        if ((here >= 0.5f) != (there >= 0.5f)) {
++          const float way = (here - 0.5f) / (here - there);
++          edge.push_back({x + dx * way, y + dy * way});
++        }
++      }
++    }
++  }
++  Field field(kField * kField);
++  for (int y = 0; y < kField; ++y) {
++    for (int x = 0; x < kField; ++x) {
++      float nearest = kField * kField;
++      for (const Point& point : edge) {
++        const float dx = point.x - x;
++        const float dy = point.y - y;
++        nearest = std::min(nearest, dx * dx + dy * dy);
++      }
++      field.at(y * kField + x) =
++          std::sqrt(nearest) * (at(x, y) >= 0.5f ? 1 : -1);
++    }
++  }
++  return field;
++}
++
++// The middle of the points up to `reach` away.
++Field Softer(const Field& field, int reach) {
++  Field one(kField * kField);
++  const auto pass = [&](const Field& from, Field& to, int step, int across) {
++    for (int line = 0; line < kField; ++line) {
++      for (int i = 0; i < kField; ++i) {
++        float sum = 0;
++        for (int j = -reach; j <= reach; ++j) {
++          sum +=
++              from.at(line * across + std::clamp(i + j, 0, kField - 1) * step);
++        }
++        to.at(line * across + i * step) = sum / (2 * reach + 1);
++      }
++    }
++  };
++  pass(field, one, 1, kField);
++  Field both(kField * kField);
++  pass(one, both, kField, 1);
++  return both;
++}
++
++}  // namespace
++
++NSArray<NSString*>* BrowSpaceIconKeys() {
++  NSMutableArray<NSString*>* const keys = [NSMutableArray array];
++  for (const Icon& icon : kIcons) {
++    [keys addObject:icon.key];
++  }
++  return keys;
++}
++
++NSString* BrowSpaceIconName(NSString* key) {
++  const Icon* const icon = Find(key);
++  return icon ? icon->name : nil;
++}
++
++NSString* BrowSpaceIconWords(NSString* key) {
++  const Icon* const icon = Find(key);
++  return icon ? icon->words : nil;
++}
++
++CGPathRef BrowSpaceIconPath(NSString* key) {
++  static NSMutableDictionary<NSString*, id>* const paths =
++      [NSMutableDictionary dictionary];
++  const Icon* const icon = Find(key);
++  if (!icon) {
++    return nullptr;
++  }
++  if (!paths[key]) {
++    paths[key] = (__bridge_transfer id)Make(icon->shapes);
++  }
++  return (__bridge CGPathRef)paths[key];
++}
++
++void BrowDrawSpaceIcon(NSString* key,
++                       NSRect box,
++                       NSColor* colour,
++                       bool flipped) {
++  CGPathRef const path = BrowSpaceIconPath(key);
++  if (!path) {
++    return;
++  }
++  CGContextRef const context = NSGraphicsContext.currentContext.CGContext;
++  const CGFloat scale = std::min(NSWidth(box), NSHeight(box)) / kGrid;
++  CGContextSaveGState(context);
++  CGContextTranslateCTM(context, NSMidX(box), NSMidY(box));
++  CGContextScaleCTM(context, scale, flipped ? scale : -scale);
++  CGContextTranslateCTM(context, -kGrid / 2, -kGrid / 2);
++  CGContextSetFillColorWithColor(context, colour.CGColor);
++  CGContextAddPath(context, path);
++  CGContextFillPath(context);
++  CGContextRestoreGState(context);
++}
++
++NSImage* BrowSpaceIconImage(NSString* key, CGFloat size) {
++  NSImage* const image =
++      [NSImage imageWithSize:NSMakeSize(size, size)
++                     flipped:NO
++              drawingHandler:^BOOL(NSRect box) {
++                BrowDrawSpaceIcon(key, box, NSColor.blackColor, false);
++                return YES;
++              }];
++  [image setTemplate:YES];
++  return image;
++}
++
++void BrowDrawSpaceIconMelt(NSString* from,
++                           NSString* to,
++                           CGFloat way,
++                           NSRect box,
++                           NSColor* colour,
++                           bool flipped) {
++  if (way <= 0 || way >= 1) {
++    BrowDrawSpaceIcon(way <= 0 ? from : to, box, colour, flipped);
++    return;
++  }
++  static NSMutableDictionary<NSString*, NSData*>* const fields =
++      [NSMutableDictionary dictionary];
++  const auto field = [](NSString* key) {
++    if (!fields[key]) {
++      const Field made = FieldOf(key);
++      fields[key] = [NSData dataWithBytes:made.data()
++                                   length:made.size() * sizeof(float)];
++    }
++    Field out(kField * kField);
++    [fields[key] getBytes:out.data() length:out.size() * sizeof(float)];
++    return out;
++  };
++  const Field one = field(from);
++  const Field other = field(to);
++  std::vector<uint8_t> ink(kField * kField);
++  // Halfway both are only near, and flow together.
++  const float loose = std::sin(way * M_PI);
++  Field at(kField * kField);
++  for (int i = 0; i < kField * kField; ++i) {
++    at.at(i) = std::lerp(one.at(i), other.at(i), way);
++  }
++  const int reach = std::lround(5 * loose);
++  for (int round = 0; reach > 0 && round < 2; ++round) {
++    at = Softer(at, reach);
++  }
++  for (int i = 0; i < kField * kField; ++i) {
++    ink.at(i) = std::clamp(at.at(i) + 1.4f * loose + 0.5f, 0.f, 1.f) * 255;
++  }
++  CGContextRef mask = CGBitmapContextCreate(ink.data(), kField, kField, 8,
++                                            kField, nullptr, kCGImageAlphaOnly);
++  CGImageRef picture = CGBitmapContextCreateImage(mask);
++  CGContextRelease(mask);
++  const CGFloat all =
++      std::min(NSWidth(box), NSHeight(box)) * (kGrid + 2 * kAround) / kGrid;
++  CGContextRef const context = NSGraphicsContext.currentContext.CGContext;
++  CGContextSaveGState(context);
++  CGContextTranslateCTM(context, NSMidX(box), NSMidY(box));
++  CGContextScaleCTM(context, 1, flipped ? 1 : -1);
++  CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
++  CGContextSetFillColorWithColor(context, colour.CGColor);
++  CGContextDrawImage(context, CGRectMake(-all / 2, -all / 2, all, all),
++                     picture);
++  CGContextRestoreGState(context);
++  CGImageRelease(picture);
++}
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -24,20 +24,21 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/profiles/profile_picker.h"
+-#import "chrome/browser/ui/views/brow/space_drop_down.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
+-#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/image/image.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/mac/coordinate_conversion.h"
+-#include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/scoped_canvas.h"
+-#include "ui/gfx/font_list.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/button/button.h"
+@@ -52,22 +53,22 @@ gfx::ImageSkia RenderSpaceIcon(const std
+   NSString* string = base::SysUTF16ToNSString(text);
+   NSDictionary* attributes =
+       @{NSFontAttributeName : [NSFont systemFontOfSize:13]};
+-  NSImage* image = [NSImage
+-       imageWithSize:NSMakeSize(kSpaceIconSize, kSpaceIconSize)
+-             flipped:NO
+-      drawingHandler:^BOOL(NSRect rect) {
+-        const NSRect glyph =
+-            [string boundingRectWithSize:NSMakeSize(100, 100)
++  NSImage* image =
++      [NSImage imageWithSize:NSMakeSize(kSpaceIconSize, kSpaceIconSize)
++                     flipped:NO
++              drawingHandler:^BOOL(NSRect rect) {
++                const NSRect glyph = [string
++                    boundingRectWithSize:NSMakeSize(100, 100)
+                                  options:NSStringDrawingUsesDeviceMetrics
+                               attributes:attributes];
+-        const NSPoint origin = NSMakePoint(
+-            rect.size.width / 2 - NSMinX(glyph) - NSWidth(glyph) / 2,
+-            rect.size.height / 2 - NSMinY(glyph) - NSHeight(glyph) / 2);
+-        [string drawWithRect:NSMakeRect(origin.x, origin.y, 100, 100)
+-                     options:NSStringDrawingUsesDeviceMetrics
+-                  attributes:attributes];
+-        return YES;
+-      }];
++                const NSPoint origin = NSMakePoint(
++                    rect.size.width / 2 - NSMinX(glyph) - NSWidth(glyph) / 2,
++                    rect.size.height / 2 - NSMinY(glyph) - NSHeight(glyph) / 2);
++                [string drawWithRect:NSMakeRect(origin.x, origin.y, 100, 100)
++                             options:NSStringDrawingUsesDeviceMetrics
++                          attributes:attributes];
++                return YES;
++              }];
+   return gfx::Image(image).AsImageSkia();
+ }
+ 
+@@ -123,8 +124,8 @@ void DrawSoftDisc(gfx::Canvas* canvas,
+   SkColor4f none = full;
+   none.fA = 0;
+   const std::array<SkColor4f, 4> colors = {full, full, half, none};
+-  const std::array<SkScalar, 4> places = {
+-      0, inside / outside, (inside + outside) / 2 / outside, 1};
++  const std::array<SkScalar, 4> places = {0, inside / outside,
++                                          (inside + outside) / 2 / outside, 1};
+   cc::PaintFlags flags;
+   flags.setAntiAlias(true);
+   flags.setShader(cc::PaintShader::MakeRadialGradient(
+@@ -161,8 +162,9 @@ class SpaceBadge : public views::Button
+         // One after the other, from the current space outwards.
+         shown_(this, base::Milliseconds(140 + 45 * std::abs(place))) {
+     const std::u16string first = name.substr(0, 1);
+-    initial_ = !icon.empty() ? icon
+-                             : base::i18n::ToUpper(first.empty() ? u"S" : first);
++    initial_ = !icon.empty()
++                   ? icon
++                   : base::i18n::ToUpper(first.empty() ? u"S" : first);
+     glyph_ = RenderSpaceIcon(initial_);
+     // Only the current space shows its icon; the others are small dots on
+     // the side they sit (earlier spaces left, later ones right).
+@@ -170,7 +172,7 @@ class SpaceBadge : public views::Button
+                               : gfx::Size(kDotButton, kRowHeight));
+     SetTooltipText(name);
+     GetViewAccessibility().SetName(current_ ? name + u", current space"
+-                                           : u"Switch to " + name);
++                                            : u"Switch to " + name);
+     views::EnableBrowPressSpring(this);
+   }
+ 
+@@ -216,14 +218,12 @@ class SpaceBadge : public views::Button
+       const float radius = kDotRadius + 0.75f * on;
+       // Out from behind the current space.
+       const float slide = (place_ > 0 ? -4 : 4) * (1 - shown);
+-      DrawSoftDisc(canvas,
+-                   gfx::PointF(width() / 2.0f + slide, height() / 2.0f),
++      DrawSoftDisc(canvas, gfx::PointF(width() / 2.0f + slide, height() / 2.0f),
+                    radius, blur, ink, strength);
+       return;
+     }
+-    const gfx::Rect badge(
+-        (width() - kBadgeSize) / 2, (height() - kBadgeSize) / 2, kBadgeSize,
+-        kBadgeSize);
++    const gfx::Rect badge((width() - kBadgeSize) / 2,
++                          (height() - kBadgeSize) / 2, kBadgeSize, kBadgeSize);
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     if (current_ || hot) {
+@@ -310,8 +310,7 @@ void SpacesBar::Rebuild() {
+               SpacesController::Get()->SwitchTo(browser, id);
+             },
+             browser_.get(), space.id),
+-        space.id, base::UTF8ToUTF16(space.name),
+-        base::UTF8ToUTF16(space.icon),
++        space.id, base::UTF8ToUTF16(space.name), base::UTF8ToUTF16(space.icon),
+         static_cast<int>(i) - static_cast<int>(current_index)));
+     badge->set_context_menu_controller(this);
+   }
+@@ -339,8 +338,7 @@ void SpacesBar::OnMouseExited(const ui::
+   ShowDots(swiping_, /*animate=*/true);
+ }
+ 
+-void SpacesBar::VisibilityChanged(views::View* starting_from,
+-                                  bool is_visible) {
++void SpacesBar::VisibilityChanged(views::View* starting_from, bool is_visible) {
+   // A window that was put away under the pointer never hears it leave.
+   if (!is_visible) {
+     arrival_timer_.Stop();
+@@ -443,9 +441,8 @@ void SpacesBar::OnPaint(gfx::Canvas* can
+     const float icon = std::max(0.0f, 1 - far);
+     // The dots come in one after the other, like under the pointer.
+     const float wait = 0.12f * std::min(std::abs(badge->place()) - 1, 5);
+-    const float shown =
+-        std::max({badge->shown(), icon,
+-                  std::clamp((coming - wait) / 0.4f, 0.0f, 1.0f)});
++    const float shown = std::max(
++        {badge->shown(), icon, std::clamp((coming - wait) / 0.4f, 0.0f, 1.0f)});
+     if (shown <= 0) {
+       continue;
+     }
+@@ -456,11 +453,10 @@ void SpacesBar::OnPaint(gfx::Canvas* can
+                              side * (distance - 4 * (1 - shown)),
+                          height() / 2.0f);
+     const float radius = Mix(kDotRadius, kBadgeSize / 2.0f, icon);
+-    DrawSoftDisc(canvas, at, radius,
+-                 AtDistance(kDotBlur, far) * (1 - icon) + 1.5f * (1 - shown),
+-                 ink,
+-                 Mix(AtDistance(kDotStrength, far), kBadgeStrength, icon) *
+-                     shown);
++    DrawSoftDisc(
++        canvas, at, radius,
++        AtDistance(kDotBlur, far) * (1 - icon) + 1.5f * (1 - shown), ink,
++        Mix(AtDistance(kDotStrength, far), kBadgeStrength, icon) * shown);
+     // Its emoji grows with it, and is there in full once it can be read.
+     const float seen = std::clamp((icon - 0.1f) / 0.45f, 0.0f, 1.0f);
+     if (seen > 0) {
+@@ -562,8 +558,7 @@ void SpacesBar::ShowContextMenuForViewIm
+ 
+   menu_runner_ = std::make_unique<views::MenuRunner>(
+       menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
+-  menu_runner_->RunMenuAt(GetWidget(), nullptr,
+-                          gfx::Rect(point, gfx::Size()),
++  menu_runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()),
+                           views::MenuAnchorPosition::kTopLeft, source_type);
+ }
+ 
+@@ -686,8 +681,7 @@ void PromptSpaceName(const std::string&
+       window.GetNativeNSWindow(), gfx::ScreenRectToNSRect(anchor),
+       base::SysUTF8ToNSString(space->name),
+       ^(NSString* name) {
+-        SpacesController::Get()->RenameSpace(id,
+-                                             base::SysNSStringToUTF8(name));
++        SpacesController::Get()->RenameSpace(id, base::SysNSStringToUTF8(name));
+       },
+       RunOnce(std::move(closed)));
+ }
+@@ -715,33 +709,62 @@ void PromptSpaceIcon(const std::string&
+       RunOnce(std::move(closed)));
+ }
+ 
++namespace {
++
++// brow Settings if you're there, else the space's own window.
++NSWindow* WindowFor(BrowserWindowInterface* browser) {
++  NSWindow* const own =
++      browser->GetWindow()
++          ? browser->GetWindow()->GetNativeWindow().GetNativeNSWindow()
++          : nil;
++  return [BrowNotice windowInUseOr:own];
++}
++
++}  // namespace
++
+ void PromptDeleteSpace(BrowserWindowInterface* browser,
+                        const std::string& space_id) {
+   std::optional<Space> space = SpacesController::Get()->FindSpace(space_id);
+-  if (!space) {
++  if (!browser || !space) {
+     return;
+   }
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = [NSString
+-      stringWithFormat:@"Delete “%@”?", base::SysUTF8ToNSString(space->name)];
+-  alert.informativeText = @"Its tabs will close. This can't be undone.";
+-  NSButton* button = [alert addButtonWithTitle:@"Delete"];
+-  button.hasDestructiveAction = YES;
+-  [alert addButtonWithTitle:@"Cancel"];
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:base::SysUTF8ToNSString(space->icon)
++             title:[NSString
++                       stringWithFormat:@"Delete “%@”?",
++                                        base::SysUTF8ToNSString(space->name)]
++              text:@"Its tabs close, and its pins and folders go with it. "
++                   @"This can't be undone."];
++  notice.destructive = YES;
++  [notice addButton:@"Delete Space"];
++  [notice addButton:@"Cancel"];
+   const std::string id = space->id;
+-  if ([alert runModal] == NSAlertFirstButtonReturn) {
+-    // This bar may be gone by now (its window can close), so use copies.
+-    SpacesController::Get()->DeleteSpace(browser, id);
+-  }
++  const base::WeakPtr<BrowserWindowInterface> window = browser->GetWeakPtr();
++  [notice showFor:WindowFor(browser)
++         answered:^(NSInteger button) {
++           if (button == 0 && window) {
++             // Not from inside the notice: this may close its window.
++             base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++                 FROM_HERE, base::BindOnce(
++                                [](base::WeakPtr<BrowserWindowInterface> window,
++                                   const std::string& id) {
++                                  if (window) {
++                                    SpacesController::Get()->DeleteSpace(
++                                        window.get(), id);
++                                  }
++                                },
++                                window, id));
++           }
++         }];
+ }
+ 
+ std::u16string GetProfileName(const base::FilePath& profile_dir) {
+   ProfileManager* const manager = g_browser_process->profile_manager();
+   ProfileAttributesEntry* const entry =
+-      manager ? manager->GetProfileAttributesStorage()
+-                    .GetProfileAttributesWithPath(
+-                        manager->user_data_dir().Append(profile_dir))
+-              : nullptr;
++      manager
++          ? manager->GetProfileAttributesStorage().GetProfileAttributesWithPath(
++                manager->user_data_dir().Append(profile_dir))
++          : nullptr;
+   return entry ? entry->GetName() : u"Profile";
+ }
+ 
+@@ -753,22 +776,37 @@ void PromptSpaceProfile(BrowserWindowInt
+   if (!browser || !space || space->profile_dir == profile_dir) {
+     return;
+   }
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = [NSString
+-      stringWithFormat:@"Use the profile “%@” for “%@”?",
+-                       base::SysUTF16ToNSString(GetProfileName(profile_dir)),
+-                       base::SysUTF8ToNSString(space->name)];
+-  alert.informativeText =
+-      @"The space keeps its tabs, but they load again with that profile's "
+-      @"sign-ins, passwords and extensions. Anything you typed into a page "
+-      @"and didn't send is lost.";
+-  [alert addButtonWithTitle:@"Change Profile"];
+-  [alert addButtonWithTitle:@"Cancel"];
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:base::SysUTF8ToNSString(space->icon)
++             title:[NSString
++                       stringWithFormat:@"Use the profile “%@” for “%@”?",
++                                        base::SysUTF16ToNSString(
++                                            GetProfileName(profile_dir)),
++                                        base::SysUTF8ToNSString(space->name)]
++              text:@"The space keeps its tabs, but they load again with that "
++                   @"profile's sign-ins, passwords and extensions. Anything "
++                   @"you typed into a page and didn't send is lost."];
++  [notice addButton:@"Change Profile"];
++  [notice addButton:@"Cancel"];
+   const base::WeakPtr<BrowserWindowInterface> window = browser->GetWeakPtr();
+-  if ([alert runModal] == NSAlertFirstButtonReturn && window) {
+-    SpacesController::Get()->SetSpaceProfile(window.get(), space_id,
+-                                             profile_dir);
+-  }
++  const std::string id = space->id;
++  const base::FilePath folder = profile_dir;
++  [notice showFor:WindowFor(browser)
++         answered:^(NSInteger button) {
++           if (button == 0 && window) {
++             base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++                 FROM_HERE,
++                 base::BindOnce(
++                     [](base::WeakPtr<BrowserWindowInterface> window,
++                        const std::string& id, const base::FilePath& folder) {
++                       if (window) {
++                         SpacesController::Get()->SetSpaceProfile(window.get(),
++                                                                  id, folder);
++                       }
++                     },
++                     window, id, folder));
++           }
++         }];
+ }
+ 
+ BEGIN_METADATA(SpacesBar)
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -670,8 +670,14 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/site_preview_card.mm",
+       "../brow/site_previews.h",
+       "../brow/site_previews.mm",
++      "../brow/brow_notice.h",
++      "../brow/brow_notice.mm",
++      "../brow/notice.h",
++      "../brow/notice.mm",
+       "../brow/space_drop_down.h",
+       "../brow/space_drop_down.mm",
++      "../brow/space_icons.h",
++      "../brow/space_icons.mm",
+       "../brow/spaces.cc",
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",

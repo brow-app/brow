@@ -1,0 +1,949 @@
+--- a/chrome/browser/ui/views/brow/icon_melt.h
++++ b/chrome/browser/ui/views/brow/icon_melt.h
+@@ -47,9 +47,10 @@ class IconMelt {
+ #import <AppKit/AppKit.h>
+ 
+ // brow: one profile icon melts into the next. What two icons share stays where
+-// it is, and the rest changes shape. The icons are drawn in
+-// profile_avatar_icon_util.cc; icon_melt.mm has the same ones in parts, so a
+-// new icon goes into both.
++// it is, and the rest changes shape. Once there, it makes a move of its own:
++// Wink winks, Ghost floats. The icons are drawn in profile_avatar_icon_util.cc;
++// icon_melt.mm has the same ones in parts, so a new icon goes into both, and
++// its move into PoseOf().
+ 
+ // Notes on a picture which profile icon it shows, so it can melt. Returns it.
+ NSImage* BrowMarkIcon(NSImage* image, int icon);
+--- a/chrome/browser/ui/views/brow/icon_melt.mm
++++ b/chrome/browser/ui/views/brow/icon_melt.mm
+@@ -29,11 +29,28 @@ namespace {
+ // icon's size. Mixing two of these melts one shape into the other.
+ constexpr int kField = 160;
+ using Field = std::vector<float>;
+-using FieldPtr = std::shared_ptr<const Field>;
++
++// Where a shape is, and how large.
++struct Frame {
++  float x = 0.5;
++  float y = 0.5;
++  float width = 0;
++  float height = 0;
++};
++
++struct Shape {
++  Field field;
++  // The same without its folds and corners, for the way in between.
++  Field soft;
++  Frame frame;
++};
++using ShapePtr = std::shared_ptr<const Shape>;
+ 
+ // Slower than the spring by itself: there is something to see here.
+ constexpr double kPace = 0.74;
+ constexpr double kLength = 0.95 / kPace;
++// Every icon's own move starts when the change has come to rest to the eye.
++constexpr double kMoveStart = 0.86;
+ 
+ enum Kind { kLeftEye, kRightEye, kMouth, kLeftBrow, kRightBrow, kHead, kKinds };
+ 
+@@ -41,7 +58,7 @@ enum Kind { kLeftEye, kRightEye, kMouth,
+ struct Part {
+   float x = 0;
+   float y = 0;
+-  FieldPtr field;
++  ShapePtr field;
+ };
+ // An icon: its head with the other parts cut out of it. Without a head they
+ // are white on the grey.
+@@ -180,7 +197,60 @@ std::vector<double> Distances(const std:
+   return grid;
+ }
+ 
+-FieldPtr MakeField(std::initializer_list<Draw> shapes) {
++Field Soften(const Field& field) {
++  const int reach = std::max<int>(1, std::lround(kField * 0.013));
++  Field out = field;
++  for (int pass = 0; pass < 6; ++pass) {
++    const int step = pass % 2 ? kField : 1;
++    const int next = pass % 2 ? 1 : kField;
++    const Field in = out;
++    for (int line = 0; line < kField; ++line) {
++      const auto value = [&](int i) {
++        return in[line * next + std::clamp(i, 0, kField - 1) * step];
++      };
++      double sum = 0;
++      for (int i = -reach; i <= reach; ++i) {
++        sum += value(i);
++      }
++      for (int i = 0; i < kField; ++i) {
++        out[line * next + i * step] = sum / (2 * reach + 1);
++        sum += value(i + reach + 1) - value(i - reach);
++      }
++    }
++  }
++  return out;
++}
++
++// Null if there is nothing of it.
++ShapePtr MakeShape(Field field) {
++  int left = kField;
++  int top = kField;
++  int right = -1;
++  int bottom = -1;
++  for (int y = 0; y < kField; ++y) {
++    for (int x = 0; x < kField; ++x) {
++      if (field[y * kField + x] > 0) {
++        left = std::min(left, x);
++        right = std::max(right, x);
++        top = std::min(top, y);
++        bottom = std::max(bottom, y);
++      }
++    }
++  }
++  if (right < 0) {
++    return nullptr;
++  }
++  constexpr float kPoint = 1.0f / kField;
++  auto shape = std::make_shared<Shape>();
++  shape->soft = Soften(field);
++  shape->field = std::move(field);
++  shape->frame = {(left + right + 1) * kPoint / 2,
++                  (top + bottom + 1) * kPoint / 2, (right - left + 1) * kPoint,
++                  (bottom - top + 1) * kPoint};
++  return shape;
++}
++
++ShapePtr MakeField(std::initializer_list<Draw> shapes) {
+   // Drawn at twice the size, for smooth edges.
+   constexpr int kSize = kField * 2;
+   std::vector<uint8_t> pixels(kSize * kSize);
+@@ -206,7 +276,7 @@ FieldPtr MakeField(std::initializer_list
+   }
+   const std::vector<double> to_shape = Distances(inside, kSize);
+   const std::vector<double> to_edge = Distances(outside, kSize);
+-  auto field = std::make_shared<Field>(kField * kField);
++  Field field(kField * kField);
+   for (int y = 0; y < kField; ++y) {
+     for (int x = 0; x < kField; ++x) {
+       double sum = 0;
+@@ -216,10 +286,10 @@ FieldPtr MakeField(std::initializer_list
+           sum += std::sqrt(to_edge[at]) - std::sqrt(to_shape[at]);
+         }
+       }
+-      (*field)[y * kField + x] = sum / (4 * kSize);
++      field[y * kField + x] = sum / (4 * kSize);
+     }
+   }
+-  return field;
++  return MakeShape(std::move(field));
+ }
+ 
+ Part MakePart(float x, float y, std::initializer_list<Draw> shapes) {
+@@ -340,6 +410,12 @@ double Spring(double seconds, double spe
+                   damping * speed / swing * std::sin(swing * seconds));
+ }
+ 
++// From 0 to 1, and gently to rest there.
++double Landing(double seconds, double speed) {
++  return seconds <= 0 ? 0
++                      : 1 - std::exp(-speed * seconds) * (1 + speed * seconds);
++}
++
+ float At(const Field& field, float x, float y) {
+   x = std::clamp(x * kField - 0.5f, 0.0f, kField - 1.001f);
+   y = std::clamp(y * kField - 0.5f, 0.0f, kField - 1.001f);
+@@ -352,10 +428,11 @@ float At(const Field& field, float x, fl
+          (field[at + kField] * (1 - u) + field[at + kField + 1] * u) * v;
+ }
+ 
+-// One part on its way from `a` to `b`, `m` from 0 to 1.
++// One part on its way from `a` to `b`: its place is at `m`, its shape at
++// `shape`, both from 0 to 1.
+ class Moving {
+  public:
+-  Moving(Kind kind, const Icon& from, const Icon& to, double m) {
++  Moving(Kind kind, const Icon& from, const Icon& to, double m, double shape) {
+     const Part& a = from[kind];
+     const Part& b = to[kind];
+     if (!a.field && !b.field) {
+@@ -370,13 +447,18 @@ class Moving {
+     if (a.field && b.field) {
+       a_ = a.field;
+       b_ = b.field;
+-      mix_ = Between(m);
++      mix_ = Between(shape);
++      soft_ = Smooth(std::min(mix_, 1 - mix_) * 4);
+       x_ = a.x + (b.x - a.x) * m;
+       y_ = a.y + (b.y - a.y) * m;
+-      ax_ = a.x - x_;
+-      ay_ = a.y - y_;
+-      bx_ = b.x - x_;
+-      by_ = b.y - y_;
++      // Both are stretched to the size in between: one turns into the other
++      // instead of going while the other comes.
++      const Frame& first = a_->frame;
++      const Frame& last = b_->frame;
++      now_ = {static_cast<float>(first.x + (last.x - first.x) * m),
++              static_cast<float>(first.y + (last.y - first.y) * m),
++              first.width + (last.width - first.width) * mix_,
++              first.height + (last.height - first.height) * mix_};
+       return;
+     }
+     // Only one of them has it: it grows, a head out of the middle, an eyebrow
+@@ -397,9 +479,8 @@ class Moving {
+       start = other[kRightEye];
+     }
+     a_ = part.field;
+-    scale_ = kind == kHead ? 0.62 + 0.38 * k : 0.3 + 0.7 * k;
+-    less_ = kind == kHead ? (1 - Smooth((k - 0.22) / 0.5)) * 0.24
+-                          : (1 - Smooth(k * 1.6)) * 0.06;
++    scale_ = kind == kHead ? 0.05 + 0.95 * k : 0.3 + 0.7 * k;
++    less_ = kind == kHead ? 0 : (1 - Smooth(k * 1.6)) * 0.06;
+     x_ = start.x + (part.x - start.x) * k;
+     y_ = start.y + (part.y - start.y) * k;
+     ax_ = part.x - x_;
+@@ -410,13 +491,30 @@ class Moving {
+ 
+   float operator()(float x, float y) const {
+     if (b_) {
+-      return (1 - mix_) * At(*a_, x + ax_, y + ay_) +
+-             mix_ * At(*b_, x + bx_, y + by_);
++      const Frame& first = a_->frame;
++      const Frame& last = b_->frame;
++      const float u = (x - now_.x) / now_.width;
++      const float v = (y - now_.y) / now_.height;
++      const float ax = first.x + u * first.width;
++      const float ay = first.y + v * first.height;
++      const float bx = last.x + u * last.width;
++      const float by = last.y + v * last.height;
++      const float a = (1 - mix_) * std::min(now_.width / first.width,
++                                            now_.height / first.height);
++      const float b =
++          mix_ * std::min(now_.width / last.width, now_.height / last.height);
++      const float value = a * At(a_->field, ax, ay) + b * At(b_->field, bx, by);
++      if (soft_ <= 0) {
++        return value;
++      }
++      const float soft = a * At(a_->soft, ax, ay) + b * At(b_->soft, bx, by);
++      return value + (soft - value) * soft_;
+     }
+     if (scale_ == 1) {
+-      return At(*a_, x + ax_, y + ay_) - less_;
++      return At(a_->field, x + ax_, y + ay_) - less_;
+     }
+-    return At(*a_, (x - x_) / scale_ + x_ + ax_, (y - y_) / scale_ + y_ + ay_) *
++    return At(a_->field, (x - x_) / scale_ + x_ + ax_,
++              (y - y_) / scale_ + y_ + ay_) *
+                scale_ -
+            less_;
+   }
+@@ -429,26 +527,26 @@ class Moving {
+     if (!b_ && scale_ == 1 && less_ == 0 && ax_ == 0 && ay_ == 0) {
+       return {x_, y_, a_};
+     }
+-    auto field = std::make_shared<Field>(kField * kField);
++    Field field(kField * kField);
+     for (int y = 0; y < kField; ++y) {
+       for (int x = 0; x < kField; ++x) {
+-        (*field)[y * kField + x] =
++        field[y * kField + x] =
+             (*this)((x + 0.5f) / kField, (y + 0.5f) / kField);
+       }
+     }
+-    return {x_, y_, std::move(field)};
++    return {x_, y_, MakeShape(std::move(field))};
+   }
+ 
+  private:
+-  FieldPtr a_;
+-  FieldPtr b_;
++  ShapePtr a_;
++  ShapePtr b_;
+   float mix_ = 0;
+   float x_ = 0;
+   float y_ = 0;
+   float ax_ = 0;
+   float ay_ = 0;
+-  float bx_ = 0;
+-  float by_ = 0;
++  float soft_ = 0;
++  Frame now_;
+   float scale_ = 1;
+   float less_ = 0;
+ };
+@@ -463,27 +561,499 @@ std::vector<Moving> MovingParts(const Ic
+                                 double seconds) {
+   constexpr std::array<double, kKinds> kWaits = {0,    0.015, 0.04,
+                                                  0.05, 0.065, 0.01};
+-  const double t = seconds * kPace;
++  // The clock starts from rest as well.
++  constexpr double kRise = 0.03;
++  const double paced = seconds * kPace;
++  const double t = paced - kRise * (1 - std::exp(-paced / kRise));
+   std::vector<Moving> parts;
++  if (seconds >= kMoveStart) {
++    // At rest to the eye.
++    for (int i = 0; i < kKinds; ++i) {
++      parts.emplace_back(static_cast<Kind>(i), to, to, 1, 1);
++    }
++    return parts;
++  }
++  if (!Turns(from, to)) {
++    for (int i = 0; i < kKinds; ++i) {
++      parts.emplace_back(static_cast<Kind>(i), from, to,
++                         Spring(t - kWaits[i], 19, 0.78),
++                         Landing(t - kWaits[i], 19));
++    }
++    return parts;
++  }
++  // The mouth swells into the head, or the head shrinks back into the mouth:
++  // one white shape all the way. A nose comes last and goes first.
++  const bool comes = !!to[kHead].field;
++  Icon first = from;
++  Icon last = to;
++  Icon& face = comes ? first : last;
++  face[kHead] = std::exchange(face[kMouth], Part());
+   for (int i = 0; i < kKinds; ++i) {
+-    const double speed = i == kHead && Turns(from, to) ? 15 : 19;
+-    parts.emplace_back(static_cast<Kind>(i), from, to,
+-                       Spring(t - kWaits[i], speed, 0.78));
++    const double wait = kWaits[i] + (i == kMouth && comes ? 0.11 : 0);
++    const double speed = i == kHead ? 13.5 : i == kMouth && !comes ? 26 : 15;
++    parts.emplace_back(static_cast<Kind>(i), first, last,
++                       Spring(t - wait, speed, i == kHead ? 0.82 : 0.86),
++                       Landing(t - wait, speed * 1.1));
+   }
+   return parts;
+ }
+ 
+-CGImageRef DrawIcon(const Icon& from, const Icon& to, double seconds, int size)
+-    CF_RETURNS_RETAINED {
++// ---- The move every icon makes once it is there: Wink winks, Ghost floats.
++
++// Where one part is meanwhile. Turned and stretched around `x`, `y`.
++struct Move {
++  float dx = 0;
++  float dy = 0;
++  float x = 0.5;
++  float y = 0.5;
++  float stretch_x = 1;
++  float stretch_y = 1;
++  float degrees = 0;
++  // Melts into this one, as far as `mix`.
++  ShapePtr other;
++  float mix = 0;
++};
++
++struct Piece {
++  ShapePtr field;
++  Move move;
++};
++
++struct Pose {
++  std::array<Move, kKinds> parts;
++  // All of it together, and the head in pieces where those move apart.
++  Move whole;
++  std::vector<Piece> head;
++  // What comes along only for the move.
++  std::vector<Piece> extra;
++  // The hem of the ghost.
++  float wave = 0;
++  float wave_at = 0;
++};
++
++// The shapes the moves need besides the icons' own.
++struct Props {
++  ShapePtr shut_left = MakeField({Bar(0.305, 0.385, 0.11, 0.035, 0.017)});
++  ShapePtr shut_right = MakeField({Bar(0.585, 0.385, 0.11, 0.035, 0.017)});
++  ShapePtr glad_left =
++      MakeField({Curve(0.285, 0.43, 0.36, 0.34, 0.435, 0.43, 0.075)});
++  ShapePtr glad_right =
++      MakeField({Curve(0.565, 0.43, 0.64, 0.34, 0.715, 0.43, 0.075)});
++  ShapePtr narrow_left = MakeField({Bar(0.3, 0.45, 0.12, 0.05, 0.025)});
++  ShapePtr wide_left = MakeField({Bar(0.285, 0.29, 0.11, 0.2, 0.055)});
++  ShapePtr wide_right = MakeField({Bar(0.605, 0.29, 0.11, 0.2, 0.055)});
++  ShapePtr peek_left = MakeField({Bar(0.32, 0.245, 0.08, 0.125, 0.04)});
++  ShapePtr peek_right = MakeField({Bar(0.6, 0.245, 0.08, 0.125, 0.04)});
++  ShapePtr z = MakeField({Curve(0.455, 0.45, 0.5, 0.45, 0.545, 0.45, 0.028),
++                          Curve(0.545, 0.45, 0.5, 0.5, 0.455, 0.55, 0.028),
++                          Curve(0.455, 0.55, 0.5, 0.55, 0.545, 0.55, 0.028)});
++  ShapePtr cat_left = MakeField({Bar(0.35, 0.51, 0.1, 0.028, 0.014)});
++  ShapePtr cat_right = MakeField({Bar(0.55, 0.51, 0.1, 0.028, 0.014)});
++  ShapePtr cat_head = MakeField({Oval(0.5, 0.55, 0.29, 0.235)});
++  ShapePtr cat_ear_left = MakeField({Ear(0.25, 0.27, 0.45)});
++  ShapePtr cat_ear_right = MakeField({Ear(0.75, 0.73, 0.55)});
++  ShapePtr bear_head = MakeField({Oval(0.5, 0.54, 0.295, 0.26)});
++  ShapePtr bear_ear_left = MakeField({Oval(0.28, 0.32, 0.115, 0.115)});
++  ShapePtr bear_ear_right = MakeField({Oval(0.72, 0.32, 0.115, 0.115)});
++  ShapePtr bunny_head = MakeField({Oval(0.5, 0.6, 0.26, 0.215)});
++  ShapePtr bunny_ear_left = MakeField({Oval(0.385, 0.28, 0.075, 0.18, -8)});
++  ShapePtr bunny_ear_right = MakeField({Oval(0.615, 0.28, 0.075, 0.18, 8)});
++  ShapePtr robot_head = MakeField({Bar(0.24, 0.31, 0.52, 0.46, 0.12)});
++  ShapePtr robot_aerial = MakeField(
++      {Bar(0.475, 0.17, 0.05, 0.17, 0.025), Oval(0.5, 0.18, 0.05, 0.05)});
++  ShapePtr robot_ear_left = MakeField({Bar(0.15, 0.46, 0.11, 0.17, 0.04)});
++  ShapePtr robot_ear_right = MakeField({Bar(0.74, 0.46, 0.11, 0.17, 0.04)});
++  ShapePtr robot_eye_left = MakeField({Bar(0.325, 0.468, 0.12, 0.024, 0.012)});
++  ShapePtr robot_eye_right = MakeField({Bar(0.555, 0.468, 0.12, 0.024, 0.012)});
++  ShapePtr robot_talk = MakeField({Bar(0.41, 0.6, 0.18, 0.1, 0.035)});
++};
++
++const Props& GetProps() {
++  static dispatch_once_t once;
++  static Props* props = nullptr;
++  dispatch_once(&once, ^{
++    props = new Props();
++  });
++  return *props;
++}
++
++constexpr double kMoveLength = 1.75;
++
++// Up at `in`, down again at `out`.
++double Held(double t, double in, double out, double rise = 0.16) {
++  return Smooth((t - in) / rise) * (1 - Smooth((t - out) / (rise * 1.25)));
++}
++// To and fro from `in` on, less every time.
++double Swinging(double t, double in, double times, double calm) {
++  t -= in;
++  return t <= 0 ? 0
++                : Smooth(t * times * 3) * std::exp(-calm * t) *
++                      std::sin(2 * M_PI * times * t);
++}
++// Small hops from `in` on, `each` seconds long.
++double Hops(double t, double in, double each, int count) {
++  t = (t - in) / each;
++  if (t <= 0 || t >= count) {
++    return 0;
++  }
++  const double part = t - std::floor(t);
++  return 4 * part * (1 - part) * (1 - 0.28 * std::floor(t));
++}
++
++// As `Hops`, but gently up and down.
++double Beats(double t, double in, double each, int count) {
++  t = (t - in) / each;
++  if (t <= 0 || t >= count) {
++    return 0;
++  }
++  const double wave = std::sin(M_PI * (t - std::floor(t)));
++  return wave * wave * (1 - 0.28 * std::floor(t));
++}
++
++Pose PoseOf(int icon, double t) {
++  Pose pose;
++  if (icon < 0 || t <= 0 || t >= kMoveLength) {
++    return pose;
++  }
++  const Props& props = GetProps();
++  Move& left = pose.parts[kLeftEye];
++  Move& right = pose.parts[kRightEye];
++  Move& mouth = pose.parts[kMouth];
++  Move& whole = pose.whole;
++  const auto melt = [](Move& move, const ShapePtr& other, double mix) {
++    move.other = other;
++    move.mix = mix;
++  };
++  const auto around = [](Move& move, float x, float y) {
++    move.x = x;
++    move.y = y;
++  };
++  const auto stretch = [](Move& move, double x, double y) {
++    move.stretch_x = x;
++    move.stretch_y = y;
++  };
++  // Nothing is left of it at the end.
++  const double rest = 1 - Smooth((t - kMoveLength + 0.3) / 0.3);
++  around(whole, 0.5, 0.78);
++  switch (icon) {
++    case 0: {  // Smile: blinks twice and smiles wider.
++      const double blink = Held(t, 0, 0.13, 0.1) + Held(t, 0.34, 0.47, 0.1);
++      melt(left, props.shut_left, blink);
++      melt(right, props.shut_right, blink);
++      const double more = Held(t, 0.42, 1.2, 0.24);
++      around(mouth, 0.5, 0.66);
++      stretch(mouth, 1 + 0.16 * more, 1 + 0.14 * more);
++      whole.degrees = 7 * more;
++      break;
++    }
++    case 1: {  // Grin: laughs.
++      const double laugh = Held(t, 0, 1.2);
++      const double hop = Hops(t, 0.08, 0.25, 4);
++      melt(left, props.glad_left, laugh);
++      melt(right, props.glad_right, laugh);
++      whole.dy = -0.05 * hop;
++      around(mouth, 0.5, 0.59);
++      stretch(mouth, 1 + 0.03 * laugh, 1 + 0.05 * laugh + 0.14 * hop);
++      break;
++    }
++    case 2: {  // Wink: opens the eye, and winks.
++      const double open = Held(t, 0, 0.42, 0.13);
++      const double wink = Spring(t - 0.44, 17, 0.5) * rest;
++      melt(right, props.wide_right, open);
++      right.other = Icons()[0][kRightEye].field;
++      around(right, 0.645, 0.385);
++      stretch(right, 1 + 0.14 * wink * (1 - open), 1);
++      whole.degrees = 11 * wink;
++      around(mouth, 0.5, 0.66);
++      stretch(mouth, 1 + 0.12 * wink, 1 + 0.1 * wink);
++      break;
++    }
++    case 3: {  // Brow: up goes the eyebrow, twice.
++      const double up = Spring(t, 24, 0.55) - Spring(t - 0.26, 24, 0.85) +
++                        Spring(t - 0.52, 24, 0.55) - Spring(t - 1.2, 15, 0.95);
++      const double stern = Held(t, 0.02, 1.15, 0.2);
++      pose.parts[kRightBrow].dy = -0.055 * up;
++      pose.parts[kLeftBrow].dy = 0.035 * stern;
++      melt(left, props.narrow_left, 0.7 * stern);
++      around(mouth, 0.51, 0.71);
++      mouth.degrees = -7 * stern;
++      break;
++    }
++    case 4: {  // Cool: looks over the glasses.
++      const double down =
++          (Spring(t - 0.02, 15, 0.75) - Spring(t - 0.94, 15, 0.7));
++      left.dy = right.dy = 0.085 * down;
++      mouth.dy = 0.062 * down;
++      const double peek = Held(t, 0.12, 0.97, 0.13);
++      const double look =
++          Smooth((t - 0.38) / 0.12) - 2 * Smooth((t - 0.66) / 0.14);
++      for (const ShapePtr& eye : {props.peek_left, props.peek_right}) {
++        Move move;
++        around(move, eye == props.peek_left ? 0.36 : 0.64, 0.36);
++        stretch(move, peek, peek);
++        move.dx = 0.03 * look * peek;
++        if (peek > 0.02) {
++          pose.extra.push_back({eye, move});
++        }
++      }
++      break;
++    }
++    case 5: {  // Wow: even more so.
++      const double wow = (Spring(t, 17, 0.45) - Spring(t - 1.05, 14, 0.95));
++      melt(left, props.wide_left, Between(wow));
++      melt(right, props.wide_right, Between(wow));
++      left.dy = right.dy = -0.03 * wow;
++      around(mouth, 0.5, 0.68);
++      stretch(mouth, 1 + 0.3 * wow, 1 + 0.42 * wow);
++      whole.dx = 0.009 * std::sin(t * 23) * Held(t, 0.1, 0.8);
++      break;
++    }
++    case 6: {  // Sleepy: breathes, and snores a little.
++      const double breath =
++          std::sin(std::min(t / 0.8, 2.0) * M_PI) * (t < 0.8 ? 1 : 0.7);
++      whole.dy = 0.022 * breath;
++      around(mouth, 0.5, 0.67);
++      stretch(mouth, 1 + 0.4 * breath, 1 + 0.5 * breath);
++      for (const double in : {0.03, 0.78}) {
++        const double way = (t - in) / 0.95;
++        if (way <= 0 || way >= 1) {
++          continue;
++        }
++        const double size = std::sin(M_PI * std::pow(way, 0.75)) * 1.05;
++        if (size > 0.05) {
++          Move move;
++          move.dx = 0.2 + 0.09 * way + 0.012 * std::sin(way * 7);
++          move.dy = -0.19 - 0.14 * way;
++          move.degrees = 8 * std::sin(way * 6);
++          stretch(move, size, size);
++          pose.extra.push_back({props.z, move});
++        }
++      }
++      break;
++    }
++    case 7: {  // Cat: an ear twitches, then a slow blink.
++      const double blink = Held(t, 0.62, 0.95, 0.2);
++      melt(left, props.cat_left, blink);
++      melt(right, props.cat_right, blink);
++      whole.degrees = -8 * Held(t, 0.5, 1.2, 0.26);
++      Move ear;
++      around(ear, 0.64, 0.45);
++      ear.degrees = 24 * Swinging(t, 0.02, 4.2, 4.5) * rest;
++      Move other;
++      around(other, 0.36, 0.45);
++      other.degrees = -15 * Swinging(t, 1.0, 4.2, 6) * rest;
++      pose.head = {{props.cat_head, {}},
++                   {props.cat_ear_left, other},
++                   {props.cat_ear_right, ear}};
++      break;
++    }
++    case 8: {  // Bear: rocks, and sniffs.
++      whole.degrees = 12 * Swinging(t, 0, 1.15, 1.3) * rest;
++      const double sniff = Beats(t, 0.1, 0.2, 2) + Beats(t, 0.8, 0.2, 2);
++      around(mouth, 0.5, 0.6);
++      stretch(mouth, 1 + 0.3 * sniff, 1 + 0.18 * sniff);
++      mouth.dy = -0.018 * sniff;
++      Move ear;
++      around(ear, 0.32, 0.36);
++      ear.degrees = 16 * Swinging(t, 0.08, 2.3, 2) * rest;
++      Move other = ear;
++      around(other, 0.68, 0.36);
++      pose.head = {{props.bear_head, {}},
++                   {props.bear_ear_left, ear},
++                   {props.bear_ear_right, other}};
++      break;
++    }
++    case 9: {  // Bunny: two hops, and one ear flops.
++      const double hop = Hops(t, 0.02, 0.34, 2);
++      whole.dy = -0.05 * hop;
++      // The ears come after.
++      const double late = Hops(t, 0.1, 0.34, 2);
++      const double flop =
++          (Spring(t - 0.72, 14, 0.5) - Spring(t - 1.28, 15, 0.8));
++      Move ear;
++      around(ear, 0.4, 0.44);
++      ear.degrees = 9 * late - 4 * flop;
++      Move other;
++      around(other, 0.6, 0.44);
++      other.degrees = -9 * late + 46 * flop;
++      const double sniff = Beats(t, 0.95, 0.13, 3);
++      around(mouth, 0.5, 0.675);
++      stretch(mouth, 1 + 0.25 * sniff, 1 + 0.25 * sniff);
++      pose.head = {{props.bunny_head, {}},
++                   {props.bunny_ear_left, ear},
++                   {props.bunny_ear_right, other}};
++      break;
++    }
++    case 10: {  // Ghost: floats, with a waving hem, and looks around.
++      const double floats = Held(t, 0, 1.35, 0.3);
++      whole.dy = (-0.035 + 0.02 * std::sin(t * 8)) * floats;
++      whole.degrees = 5 * std::sin(t * 4.4) * floats;
++      pose.wave = 0.024 * floats;
++      pose.wave_at = t * 11;
++      const double look = Held(t, 0.12, 0.55, 0.14) - Held(t, 0.62, 1.15, 0.16);
++      left.dx = right.dx = -0.045 * look;
++      break;
++    }
++    case 11: {  // Robot: beeps.
++      Move aerial;
++      around(aerial, 0.5, 0.34);
++      aerial.degrees = 26 * Swinging(t, 0, 3.1, 2.4) * rest;
++      Move ear;
++      ear.dx = -0.025 * (Beats(t, 0.1, 0.24, 1) + Beats(t, 0.62, 0.24, 1));
++      Move other;
++      other.dx = -ear.dx;
++      pose.head = {{props.robot_head, {}},
++                   {props.robot_aerial, aerial},
++                   {props.robot_ear_left, ear},
++                   {props.robot_ear_right, other}};
++      melt(left, props.robot_eye_left, Held(t, 0.12, 0.24, 0.07));
++      melt(right, props.robot_eye_right, Held(t, 0.42, 0.54, 0.07));
++      melt(mouth, props.robot_talk,
++           Between(Beats(t, 0.66, 0.15, 1) + Beats(t, 0.84, 0.15, 1) +
++                   Beats(t, 1.02, 0.26, 1)));
++      whole.degrees = 4 * (Held(t, 0.1, 0.5, 0.07) - Held(t, 0.62, 1.2, 0.07));
++      break;
++    }
++  }
++  return pose;
++}
++
++// Where in the still shape a point of the moved one comes from.
++struct Spot {
++  float x;
++  float y;
++};
++class Undo {
++ public:
++  explicit Undo(const Move& move)
++      : move_(move),
++        cos_(std::cos(move.degrees * M_PI / 180)),
++        sin_(std::sin(move.degrees * M_PI / 180)),
++        scale_(std::min(move.stretch_x, move.stretch_y)) {}
++  Spot operator()(Spot p) const {
++    const float x = p.x - move_.x - move_.dx;
++    const float y = p.y - move_.y - move_.dy;
++    return {move_.x + (x * cos_ + y * sin_) / move_.stretch_x,
++            move_.y + (y * cos_ - x * sin_) / move_.stretch_y};
++  }
++  float scale() const { return scale_; }
++
++ private:
++  Move move_;
++  float cos_;
++  float sin_;
++  float scale_;
++};
++
++// All parts of an icon at one moment.
++class Moment {
++ public:
++  Moment(std::vector<Moving> parts, Pose pose)
++      : parts_(std::move(parts)), pose_(std::move(pose)), whole_(pose_.whole) {
++    for (const Move& move : pose_.parts) {
++      undo_.emplace_back(move);
++    }
++    for (const Piece& piece : pose_.head) {
++      head_.emplace_back(piece.move);
++    }
++    for (const Piece& piece : pose_.extra) {
++      extra_.emplace_back(piece.move);
++    }
++  }
++  Moment(const Moment&) = delete;
++  Moment& operator=(const Moment&) = delete;
++
++  bool Has(int kind) const {
++    return parts_[kind] || (kind == kMouth && !pose_.extra.empty());
++  }
++
++  // `p` in the whole icon. The extra ones go with the mouth.
++  float Of(int kind, Spot p) const {
++    p = whole_(p);
++    float value = -1;
++    if (kind == kHead && !pose_.head.empty()) {
++      for (size_t i = 0; i < head_.size(); ++i) {
++        const Spot q = head_[i](p);
++        value = std::max(value, At(pose_.head[i].field->field, q.x, q.y));
++      }
++      return value;
++    }
++    if (parts_[kind]) {
++      const Move& move = pose_.parts[kind];
++      Spot q = undo_[kind](p);
++      if (kind == kHead && pose_.wave > 0) {
++        q.y += pose_.wave * std::sin(q.x * 26 + pose_.wave_at) *
++               Smooth((q.y - 0.5) / 0.22);
++      }
++      value = parts_[kind](q.x, q.y);
++      if (move.other && move.mix > 0) {
++        value += (At(move.other->field, q.x, q.y) - value) * move.mix;
++      }
++      value *= undo_[kind].scale();
++    }
++    if (kind == kMouth) {
++      for (size_t i = 0; i < extra_.size(); ++i) {
++        const Spot q = extra_[i](p);
++        value = std::max(value, At(pose_.extra[i].field->field, q.x, q.y) *
++                                    extra_[i].scale());
++      }
++    }
++    return value;
++  }
++
++  // As it is now, to go on from.
++  Icon Freeze(bool moved) const {
++    Icon icon;
++    for (int kind = 0; kind < kKinds; ++kind) {
++      if (!moved || !parts_[kind]) {
++        icon[kind] = parts_[kind].Freeze();
++        continue;
++      }
++      Field field(kField * kField);
++      for (int y = 0; y < kField; ++y) {
++        for (int x = 0; x < kField; ++x) {
++          field[y * kField + x] =
++              Of(kind, {(x + 0.5f) / kField, (y + 0.5f) / kField});
++        }
++      }
++      icon[kind] = parts_[kind].Freeze();
++      icon[kind].field = MakeShape(std::move(field));
++    }
++    return icon;
++  }
++
++ private:
++  const std::vector<Moving> parts_;
++  const Pose pose_;
++  const Undo whole_;
++  std::vector<Undo> undo_;
++  std::vector<Undo> head_;
++  std::vector<Undo> extra_;
++};
++
++// All of it gives a little while a head comes or goes: how much smaller it is.
++// `before`: what was left when the change before was broken off.
++double Give(const Icon& from, const Icon& to, double seconds, double before) {
++  const double t = seconds * kPace;
++  const double way = 20 * t;
++  return before * (1 - Landing(t, 14)) +
++         (Turns(from, to) ? 0.045 * way * way * std::exp(-way) / 0.5413 : 0);
++}
++
++// `icon`: whose move follows, -1 for none.
++CGImageRef DrawIcon(const Icon& from,
++                    const Icon& to,
++                    double seconds,
++                    int size,
++                    int icon = -1,
++                    double before = 0) CF_RETURNS_RETAINED {
+   // Small ones at twice their size, for smooth edges.
+   const int fine = size < 100 ? 2 : 1;
+   const int wide = size * fine;
+-  const std::vector<Moving> parts = MovingParts(from, to, seconds);
+-  const double t = seconds * kPace;
++  const Moment moment(MovingParts(from, to, seconds),
++                      PoseOf(icon, seconds - kMoveStart));
+   const float half = wide / 2.0f;
+-  const float radius =
+-      half *
+-      (Turns(from, to) ? 1 - 0.05 * std::exp(-t * 9) * std::sin(t * 19) : 1);
++  const float radius = half * (1 - Give(from, to, seconds, before));
+   constexpr std::array<float, 3> kGrey = {0x8E, 0x8E, 0x93};
+   std::vector<uint8_t> pixels(size * size * 4);
+   for (int row = 0; row < size; ++row) {
+@@ -500,12 +1070,12 @@ CGImageRef DrawIcon(const Icon& from, co
+         }
+         float inside = -1;
+         for (int i = 0; i < kHead; ++i) {
+-          if (parts[i]) {
+-            inside = std::max(inside, parts[i](x + 0.5f, y + 0.5f));
++          if (moment.Has(i)) {
++            inside = std::max(inside, moment.Of(i, {x + 0.5f, y + 0.5f}));
+           }
+         }
+-        if (parts[kHead]) {
+-          const float head = parts[kHead](x + 0.5f, y + 0.5f);
++        if (moment.Has(kHead)) {
++          const float head = moment.Of(kHead, {x + 0.5f, y + 0.5f});
+           inside = std::max(std::min(head, -inside), std::min(-head, inside));
+         }
+         const float white = std::clamp(inside * 2 * radius + 0.5f, 0.0f, 1.0f);
+@@ -555,13 +1125,34 @@ NSArray<NSString*>* BrowIconNames() {
+   ];
+ }
+ 
++@interface BrowIconMelt ()
++- (void)step;
++@end
++
++// The display holds on to this one, not to the melt itself.
++@interface BrowMeltBeat : NSObject
++@property(nonatomic, weak) BrowIconMelt* melt;
++- (void)beat:(CADisplayLink*)link API_AVAILABLE(macos(14));
++@end
++
++@implementation BrowMeltBeat
++@synthesize melt = _melt;
++- (void)beat:(CADisplayLink*)link {
++  [_melt step];
++}
++@end
++
+ @implementation BrowIconMelt {
+   // Where it is going, and what it shows until it is there.
+   NSImage* _target;
+   Icon _from;
+   Icon _to;
++  int _icon;
++  double _give;
+   double _start;
+   NSTimer* _timer;
++  id _link;  // A CADisplayLink, from macOS 14 on.
++  BOOL _moving;
+ }
+ @synthesize show = _show;
+ @synthesize image = _image;
+@@ -571,13 +1162,22 @@ NSArray<NSString*>* BrowIconNames() {
+     // Ready by the time something is picked.
+     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+       Icons();
++      GetProps();
+     });
+   }
+   return self;
+ }
+ 
+ - (void)dealloc {
++  [self stop];
++}
++
++- (void)stop {
++  _moving = NO;
+   [_timer invalidate];
++  _timer = nil;
++  [_link invalidate];
++  _link = nil;
+ }
+ 
+ - (void)setShow:(void (^)(NSImage*))show {
+@@ -599,7 +1199,7 @@ NSArray<NSString*>* BrowIconNames() {
+   const int icon = image ? IconOf(image) : -1;
+   if (icon >= 0 && icon == before) {
+     _target = image;
+-    if (!_timer) {
++    if (!_moving) {
+       [self put:image];
+     }
+     return;
+@@ -607,40 +1207,50 @@ NSArray<NSString*>* BrowIconNames() {
+   _target = image;
+   if (icon < 0 || before < 0 ||
+       NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+-    [_timer invalidate];
+-    _timer = nil;
++    [self stop];
+     [self put:image];
+     return;
+   }
+-  if (_timer) {
+-    const std::vector<Moving> parts =
+-        MovingParts(_from, _to, CACurrentMediaTime() - _start);
+-    for (int i = 0; i < kKinds; ++i) {
+-      _from[i] = parts[i].Freeze();
+-    }
+-    [_timer invalidate];
++  if (_moving) {
++    const double seconds = CACurrentMediaTime() - _start;
++    const Moment now(MovingParts(_from, _to, seconds),
++                     PoseOf(_icon, seconds - kMoveStart));
++    _give = Give(_from, _to, seconds, _give);
++    _from = now.Freeze(seconds > kMoveStart);
++    [self stop];
+   } else {
++    _give = 0;
+     _from = Icons()[before];
+   }
+   _to = Icons()[icon];
++  _icon = icon;
+   _start = CACurrentMediaTime();
+-  const NSInteger frames = NSScreen.mainScreen.maximumFramesPerSecond;
++  _moving = YES;
+   __weak BrowIconMelt* weakSelf = self;
+-  _timer = [NSTimer timerWithTimeInterval:1.0 / std::max<NSInteger>(frames, 60)
+-                                  repeats:YES
+-                                    block:^(NSTimer* timer) {
+-                                      [weakSelf step];
+-                                    }];
+   // Also while a menu is open.
+-  [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
++  if (@available(macOS 14, *)) {
++    // In step with the screen: no picture is left out or shown twice.
++    BrowMeltBeat* const beat = [[BrowMeltBeat alloc] init];
++    beat.melt = self;
++    _link = [NSScreen.mainScreen displayLinkWithTarget:beat
++                                              selector:@selector(beat:)];
++    [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
++  }
++  if (!_link) {
++    _timer = [NSTimer timerWithTimeInterval:1.0 / 60
++                                    repeats:YES
++                                      block:^(NSTimer* timer) {
++                                        [weakSelf step];
++                                      }];
++    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
++  }
+   [self step];
+ }
+ 
+ - (void)step {
+   const double seconds = CACurrentMediaTime() - _start;
+-  if (seconds >= kLength) {
+-    [_timer invalidate];
+-    _timer = nil;
++  if (seconds >= std::max(kLength, kMoveStart + kMoveLength)) {
++    [self stop];
+     _from = {};
+     _to = {};
+     [self put:_target];
+@@ -649,8 +1259,8 @@ NSArray<NSString*>* BrowIconNames() {
+   const NSSize size = _target.size;
+   const CGFloat scale =
+       std::max<CGFloat>(NSScreen.mainScreen.backingScaleFactor, 2);
+-  const CGImageRef picture =
+-      DrawIcon(_from, _to, seconds, std::lround(size.width * scale));
++  const CGImageRef picture = DrawIcon(
++      _from, _to, seconds, std::lround(size.width * scale), _icon, _give);
+   [self put:[[NSImage alloc] initWithCGImage:picture size:size]];
+   CGImageRelease(picture);
+ }

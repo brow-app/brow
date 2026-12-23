@@ -1,0 +1,849 @@
+--- a/chrome/browser/ui/startup/default_browser_prompt/default_browser_infobar_delegate.cc
++++ b/chrome/browser/ui/startup/default_browser_prompt/default_browser_infobar_delegate.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ 
+ #include "base/types/pass_key.h"
++#include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/infobars/confirm_infobar_creator.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -69,9 +70,13 @@ void DefaultBrowserInfoBarDelegate::Info
+ }
+ 
+ std::u16string DefaultBrowserInfoBarDelegate::GetMessageText() const {
++#if BUILDFLAG(IS_MAC)
++  return u"Make brow your default browser?";
++#else
+   return l10n_util::GetStringUTF16(can_pin_to_taskbar_
+                                        ? IDS_DEFAULT_BROWSER_PIN_INFOBAR_TEXT
+                                        : IDS_DEFAULT_BROWSER_INFOBAR_TEXT);
++#endif
+ }
+ 
+ int DefaultBrowserInfoBarDelegate::GetButtons() const {
+@@ -82,9 +87,13 @@ std::u16string DefaultBrowserInfoBarDele
+     InfoBarButton button) const {
+   CHECK(button == BUTTON_OK || button == BUTTON_CANCEL,
+         base::NotFatalUntil::M162);
++#if BUILDFLAG(IS_MAC)
++  return button == BUTTON_OK ? u"Make Default" : u"Don\u2019t Ask Again";
++#else
+   return l10n_util::GetStringUTF16(
+-    button == BUTTON_OK ? IDS_DEFAULT_BROWSER_INFOBAR_OK_BUTTON_LABEL
+-                        : IDS_CARET_BROWSING_DO_NOT_ASK);
++      button == BUTTON_OK ? IDS_DEFAULT_BROWSER_INFOBAR_OK_BUTTON_LABEL
++                          : IDS_CARET_BROWSING_DO_NOT_ASK);
++#endif
+ }
+ 
+ bool DefaultBrowserInfoBarDelegate::Accept() {
+--- a/chrome/browser/ui/ui_features.cc
++++ b/chrome/browser/ui/ui_features.cc
+@@ -444,7 +444,13 @@ BASE_FEATURE(kNonMilestoneUpdateToast, b
+ BASE_FEATURE(kRespectShouldTriggerSessionRestoreOnDesktop,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
++#if BUILDFLAG(IS_MAC)
++// brow: this bar only points at the setting that would stop the tabs from
++// coming back, saved ones included.
++BASE_FEATURE(kSessionRestoreInfobar, base::FEATURE_DISABLED_BY_DEFAULT);
++#else
+ BASE_FEATURE(kSessionRestoreInfobar, base::FEATURE_ENABLED_BY_DEFAULT);
++#endif
+ 
+ BASE_FEATURE_PARAM(bool,
+                    kSetDefaultToContinueSession,
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -6169,6 +6169,7 @@ void BrowserView::Layout(PassKey) {
+   if (IsBrowToolbarInSidebar()) {
+     UpdateBrowTrafficLights();
+   }
++  PlaceBrowInfoBars();
+ #endif
+ 
+   // TODO(jamescook): Why was this in the middle of layout code?
+@@ -6716,9 +6717,60 @@ bool BrowserView::AcceleratorPressed(con
+ // BrowserView, infobars::InfoBarContainer::Delegate overrides:
+ 
+ void BrowserView::InfoBarContainerStateChanged(bool is_animating) {
++#if BUILDFLAG(IS_MAC)
++  if (is_animating) {
++    // The page keeps its size; only the bars move.
++    InvalidateLayout();
++    return;
++  }
++#endif
+   ToolbarSizeChanged(is_animating);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void BrowserView::PlaceBrowInfoBars() {
++  if (!infobar_container_ || infobar_container_->parent() != this) {
++    return;
++  }
++  const bool show =
++      !infobar_container_->IsEmpty() &&
++      (!fullscreen_utils::IsInContentFullscreen(browser_.get()) ||
++       !GetWidget()->IsFullscreen() ||
++       !infobar_container_->ShouldHideInFullscreen());
++  if (!show) {
++    infobar_container_->SetVisible(false);
++    return;
++  }
++
++  // With several pages on show, the one the bars belong to.
++  const gfx::Rect pages = multi_contents_view_->bounds();
++  gfx::Rect page = pages;
++  const WebContents* const active = GetActiveWebContents();
++  for (ContentsWebView* view : GetAllVisibleContentsWebViews()) {
++    if (active && view->web_contents() == active) {
++      page = views::View::ConvertRectToTarget(view, this,
++                                              view->GetLocalBounds());
++    }
++  }
++  page.Intersect(pages);
++  page.Intersect(GetLocalBounds());
++
++  int top = page.y() + 10;
++  auto* const immersive = ImmersiveModeController::From(browser());
++  if (WindowFeatureController::From(browser())->UsesImmersiveFullscreenMode() &&
++      immersive->IsEnabled()) {
++    top += immersive->GetExtraInfobarOffset();
++  }
++  constexpr int kRoom = InfoBarContainerView::kBrowShadowRoom;
++  const gfx::Size wanted = infobar_container_->GetPreferredSize();
++  const int width =
++      std::min(wanted.width(), std::max(0, page.width() - 24) + 2 * kRoom);
++  infobar_container_->SetBounds(page.CenterPoint().x() - width / 2, top - kRoom,
++                                width, wanted.height());
++  infobar_container_->SetVisible(true);
++}
++#endif
++
+ void BrowserView::LoadingAnimationTimerCallback() {
+   LoadingAnimationCallback(base::TimeTicks::Now());
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1028,6 +1028,10 @@ class BrowserView : public BrowserWindow
+   // wash), for things that hang off them; nullopt = plain glass.
+   std::optional<SkColor> brow_bar_colour() const { return brow_bar_colour_; }
+   void UpdateBrowTrafficLights();
++
++  // The bars (default browser, sharing a tab...) float over the top of the page
++  // they belong to.
++  void PlaceBrowInfoBars();
+   // brow: puts the archive/downloads button in the sidebar or the toolbar.
+   void UpdateBrowCornerPlacement();
+ 
+--- a/chrome/browser/ui/views/frame/layout/browser_view_app_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_app_layout_impl.cc
+@@ -169,6 +169,7 @@ BrowserViewAppLayoutImpl::CalculatePropo
+                            top_container_layout.bounds.bottom()));
+   }
+ 
++#if !BUILDFLAG(IS_MAC)
+   // Lay out infobar container if present.
+   if (IsParentedTo(views().infobar_container, views().browser_view)) {
+     gfx::Rect infobar_bounds;
+@@ -186,6 +187,7 @@ BrowserViewAppLayoutImpl::CalculatePropo
+     }
+     layout.AddChild(views().infobar_container, infobar_bounds, infobar_visible);
+   }
++#endif
+ 
+   // Lay out contents container.
+   CHECK(IsParentedToAndVisible(views().multi_contents_view,
+--- a/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.cc
+@@ -37,16 +37,16 @@
+ BrowserViewLayoutDelegateImpl::BrowserViewLayoutDelegateImpl(
+     BrowserView& browser_view)
+     : browser_view_(browser_view) {
+-    PrefService* prefs = browser_view_->GetProfile()->GetPrefs();
+-    tab_search_pinned_to_tab_strip_ =
+-        prefs->GetBoolean(prefs::kTabSearchPinnedToTabstrip);
+-
+-    pref_registrar_.Init(prefs);
+-    pref_registrar_.Add(
+-        prefs::kTabSearchPinnedToTabstrip,
+-        base::BindRepeating(
+-            &BrowserViewLayoutDelegateImpl::OnTabSearchPinnedStateChanged,
+-            base::Unretained(this)));
++  PrefService* prefs = browser_view_->GetProfile()->GetPrefs();
++  tab_search_pinned_to_tab_strip_ =
++      prefs->GetBoolean(prefs::kTabSearchPinnedToTabstrip);
++
++  pref_registrar_.Init(prefs);
++  pref_registrar_.Add(
++      prefs::kTabSearchPinnedToTabstrip,
++      base::BindRepeating(
++          &BrowserViewLayoutDelegateImpl::OnTabSearchPinnedStateChanged,
++          base::Unretained(this)));
+ }
+ BrowserViewLayoutDelegateImpl::~BrowserViewLayoutDelegateImpl() = default;
+ 
+@@ -160,19 +160,20 @@ bool BrowserViewLayoutDelegateImpl::IsBo
+ }
+ 
+ bool BrowserViewLayoutDelegateImpl::IsInfobarVisible() const {
++#if BUILDFLAG(IS_MAC)
++  // brow: they float over the page (BrowserView::PlaceBrowInfoBars) and take
++  // no room of their own.
++  return false;
++#else
+   auto* const container = browser_view_->infobar_container();
+   if (!container || container->IsEmpty()) {
+     return false;
+   }
+-#if BUILDFLAG(IS_MAC)
+-  if (!fullscreen_utils::IsInContentFullscreen(browser_view_->browser())) {
+-    return true;
+-  }
+-#endif
+   if (browser_view_->GetWidget()->IsFullscreen()) {
+     return !container->ShouldHideInFullscreen();
+   }
+   return true;
++#endif
+ }
+ 
+ bool BrowserViewLayoutDelegateImpl::IsContentsSeparatorEnabled() const {
+--- a/chrome/browser/ui/views/frame/layout/browser_view_popup_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_popup_layout_impl.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/frame/layout/browser_view_popup_layout_impl.h"
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/infobars/infobar_container_view.h"
+@@ -80,6 +81,7 @@ BrowserViewPopupLayoutImpl::CalculatePro
+                            top_container_layout.bounds.bottom()));
+   }
+ 
++#if !BUILDFLAG(IS_MAC)
+   // Lay out infobar container if present.
+   if (IsParentedTo(views().infobar_container, views().browser_view)) {
+     gfx::Rect infobar_bounds;
+@@ -97,6 +99,7 @@ BrowserViewPopupLayoutImpl::CalculatePro
+     }
+     layout.AddChild(views().infobar_container, infobar_bounds, infobar_visible);
+   }
++#endif
+ 
+   // Lay out contents container.
+   CHECK(IsParentedToAndVisible(views().multi_contents_view,
+@@ -127,8 +130,7 @@ gfx::Rect BrowserViewPopupLayoutImpl::Ca
+         params.visual_client_area.origin(),
+         gfx::Size(params.visual_client_area.width(),
+                   views().brow_little_bar->GetPreferredSize().height()));
+-    layout.AddChild(views().brow_little_bar, bar_bounds,
+-                    !bar_bounds.IsEmpty());
++    layout.AddChild(views().brow_little_bar, bar_bounds, !bar_bounds.IsEmpty());
+     layout.AddChild(views().top_container_separator, gfx::Rect(), false);
+     params.SetTop(bar_bounds.bottom());
+     return gfx::Rect(params.visual_client_area.x(), original_top,
+--- a/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
++++ b/chrome/browser/ui/views/frame/layout/browser_view_tabbed_layout_impl.cc
+@@ -1402,6 +1402,7 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+     }
+   }
+ 
++#if !BUILDFLAG(IS_MAC)
+   // Lay out infobar container.
+   if (IsParentedTo(views().infobar_container, views().browser_view)) {
+     views().infobar_container->SetRoundedFrameState(
+@@ -1430,6 +1431,7 @@ BrowserViewTabbedLayoutImpl::CalculatePr
+     }
+     layout.AddChild(views().infobar_container, infobar_bounds, infobar_visible);
+   }
++#endif
+ 
+   // Top separator is unnecessary when already in the shadow box; this is
+   // especially obvious in split view, where turning the separator off provides
+--- a/chrome/browser/ui/views/infobars/confirm_infobar.cc
++++ b/chrome/browser/ui/views/infobars/confirm_infobar.cc
+@@ -56,6 +56,9 @@ T* ConfirmInfoBar::AssignMessageLabel(st
+   message_view_ = message_label;
+   int kHorizontalDistanceLabel = ChromeLayoutProvider::Get()->GetDistanceMetric(
+       views::DISTANCE_UNRELATED_CONTROL_HORIZONTAL);
++#if BUILDFLAG(IS_MAC)
++  kHorizontalDistanceLabel = GetDelegate()->GetButtons() ? 18 : 6;
++#endif
+   if (GetDelegate()->ShouldShowLinkBeforeButton()) {
+     kHorizontalDistanceLabel = 4;
+   }
+@@ -176,6 +179,21 @@ ConfirmInfoBar::ConfirmInfoBar(std::uniq
+         views::kMarginsKey,
+         std::make_unique<gfx::Insets>(gfx::Insets::TLBR(0, left_margin, 0, 0)));
+   }
++#if BUILDFLAG(IS_MAC)
++  // brow: the main one last, as everywhere on the Mac.
++  int left = 0;
++  for (views::MdTextButton* button :
++       {cancel_button_.get(), extra_button_.get(), ok_button_.get()}) {
++    if (!button) {
++      continue;
++    }
++    StyleBrowButton(button);
++    button->SetProperty(views::kMarginsKey, gfx::Insets::TLBR(0, left, 0, 0));
++    content_container()->ReorderChildView(
++        button, content_container()->children().size());
++    left = 8;
++  }
++#endif
+   auto link_unique_ptr = CreateLink(delegate_ptr->GetLinkText(),
+                                     delegate_ptr->GetLinkAccessibleText());
+ 
+--- a/chrome/browser/ui/views/infobars/infobar_container_view.cc
++++ b/chrome/browser/ui/views/infobars/infobar_container_view.cc
+@@ -12,6 +12,8 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/time/time.h"
+ #include "base/types/pass_key.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/ui_features.h"
+@@ -20,21 +22,35 @@
+ #include "chrome/browser/ui/views/infobars/infobar_view.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/infobars/core/infobar_delegate.h"
++#include "third_party/skia/include/core/SkRRect.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/shadow_value.h"
++#include "ui/gfx/skia_paint_util.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/cascading_property.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_targeter.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace {
+ 
+ constexpr int kSeparatorHeightDip = 1;
+ 
++#if BUILDFLAG(IS_MAC)
++// Between two bars.
++constexpr int kBrowGap = 8;
++// How far a bar comes down while it appears.
++constexpr int kBrowDrop = 14;
++#endif
++
+ class ChromeBorder : public views::View {
+   METADATA_HEADER(ChromeBorder, views::View)
+ 
+@@ -124,6 +140,11 @@ InfoBarContainerView::InfoBarContainerVi
+   SetID(VIEW_ID_INFO_BAR_CONTAINER);
+   SetProperty(views::kElementIdentifierKey, kInfoBarContainerElementId);
+   chrome_border_ = AddChildView(std::make_unique<ChromeBorder>());
++#if BUILDFLAG(IS_MAC)
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  SetEventTargeter(std::make_unique<views::ViewTargeter>(this));
++#endif
+   views::SetCascadingColorProviderColor(this, views::kCascadingBackgroundColor,
+                                         kColorToolbar);
+   UpdateBackground();
+@@ -160,6 +181,67 @@ void InfoBarContainerView::SetRoundedFra
+   UpdateBackground();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void InfoBarContainerView::Layout(PassKey) {
++  int top = kBrowShadowRoom;
++  for (View* child : children()) {
++    if (child == chrome_border_) {
++      child->SetBoundsRect(gfx::Rect());
++      continue;
++    }
++    auto* const bar = static_cast<InfoBarView*>(child);
++    // Fades in while it comes down the last few points.
++    const double shown =
++        gfx::Tween::CalculateValue(gfx::Tween::EASE_OUT_2, bar->GetBrowShown());
++    const int bar_width = std::min(bar->GetPreferredSize().width(),
++                                   std::max(0, width() - 2 * kBrowShadowRoom));
++    bar->SetBounds((width() - bar_width) / 2,
++                   top - base::ClampRound((1 - shown) * kBrowDrop), bar_width,
++                   bar->target_height());
++    bar->layer()->SetOpacity(shown);
++    top += base::ClampRound(shown * (bar->target_height() + kBrowGap));
++  }
++  // The shadows go along.
++  SchedulePaint();
++}
++
++gfx::Size InfoBarContainerView::GetMinimumSize() const {
++  return gfx::Size();  // It never keeps the window from getting smaller.
++}
++
++void InfoBarContainerView::OnPaint(gfx::Canvas* canvas) {
++  for (const View* child : children()) {
++    if (child == chrome_border_ || child->bounds().IsEmpty()) {
++      continue;
++    }
++    const float shown = child->layer()->opacity();
++    const SkScalar radius = child->height() / 2.0f;
++    const SkRRect capsule =
++        SkRRect::MakeRectXY(gfx::RectToSkRect(child->bounds()), radius, radius);
++    gfx::ScopedCanvas scoped(canvas);
++    // Only around it: the capsule itself is see-through.
++    canvas->sk_canvas()->clipRRect(capsule, SkClipOp::kDifference, true);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setLooper(gfx::CreateShadowDrawLooper(
++        {gfx::ShadowValue(
++             gfx::Vector2d(0, 6), 32,
++             SkColorSetA(SK_ColorBLACK, base::ClampRound(0x40 * shown))),
++         gfx::ShadowValue(
++             gfx::Vector2d(0, 1), 3,
++             SkColorSetA(SK_ColorBLACK, base::ClampRound(0x24 * shown)))}));
++    canvas->sk_canvas()->drawRRect(capsule, flags);
++  }
++}
++
++bool InfoBarContainerView::DoesIntersectRect(const views::View* target,
++                                             const gfx::Rect& rect) const {
++  // Beside the capsules, clicks belong to the page.
++  return std::ranges::any_of(children(), [&](const views::View* child) {
++    return child != chrome_border_ && child->bounds().Intersects(rect);
++  });
++}
++#else
+ void InfoBarContainerView::Layout(PassKey) {
+   CHECK_EQ(chrome_border_, children().back(), base::NotFatalUntil::M162);
+   int top = 0;
+@@ -178,7 +260,27 @@ void InfoBarContainerView::Layout(PassKe
+   }
+   chrome_border_->SetBounds(0, 0, width(), top);
+ }
++#endif
+ 
++#if BUILDFLAG(IS_MAC)
++gfx::Size InfoBarContainerView::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  gfx::Size size;
++  for (const View* child : children()) {
++    if (child == chrome_border_) {
++      continue;
++    }
++    const gfx::Size bar = child->GetPreferredSize();
++    size = gfx::Size(
++        std::max(size.width(), bar.width()),
++        size.height() + bar.height() + (size.IsEmpty() ? 0 : kBrowGap));
++  }
++  if (!size.IsEmpty()) {
++    size.Enlarge(2 * kBrowShadowRoom, 2 * kBrowShadowRoom);
++  }
++  return size;
++}
++#else
+ gfx::Size InfoBarContainerView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+   gfx::Size preferred_size;
+@@ -196,6 +298,7 @@ gfx::Size InfoBarContainerView::Calculat
+   }
+   return preferred_size;
+ }
++#endif
+ 
+ void InfoBarContainerView::OnThemeChanged() {
+   views::AccessiblePaneView::OnThemeChanged();
+@@ -368,15 +471,22 @@ void InfoBarContainerView::UpdateQueuedC
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void InfoBarContainerView::UpdateBackground() {
++  // brow: the page is behind the bars.
++}
++#else
+ void InfoBarContainerView::UpdateBackground() {
+-  const ui::ColorId color_id =
+-      rounded_frame_enabled_ ? kColorToolbar : kColorInfoBarContentAreaSeparator;
++  const ui::ColorId color_id = rounded_frame_enabled_
++                                   ? kColorToolbar
++                                   : kColorInfoBarContentAreaSeparator;
+   if (helium::ShouldUseNativeFrameMaterials(this)) {
+     SetBackground(nullptr);
+     return;
+   }
+   SetBackground(views::CreateSolidBackground(color_id));
+ }
++#endif
+ 
+ BEGIN_METADATA(InfoBarContainerView)
+ END_METADATA
+--- a/chrome/browser/ui/views/infobars/infobar_container_view.h
++++ b/chrome/browser/ui/views/infobars/infobar_container_view.h
+@@ -9,6 +9,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "components/infobars/core/infobar_container_with_priority.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/accessible_pane_view.h"
+@@ -17,7 +18,13 @@
+ class InfoBarView;
+ 
+ // The views-specific implementation of InfoBarContainer.
++//
++// brow: on the Mac the bars don't push the page down. They float over its top
++// as glass capsules, and BrowserView puts this container in place.
+ class InfoBarContainerView : public views::AccessiblePaneView,
++#if BUILDFLAG(IS_MAC)
++                             public views::ViewTargeterDelegate,
++#endif
+                              public infobars::InfoBarContainerWithPriority {
+   METADATA_HEADER(InfoBarContainerView, views::AccessiblePaneView)
+ 
+@@ -38,6 +45,17 @@ class InfoBarContainerView : public view
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+   void OnThemeChanged() override;
++#if BUILDFLAG(IS_MAC)
++  gfx::Size GetMinimumSize() const override;
++  void OnPaint(gfx::Canvas* canvas) override;
++
++  // views::ViewTargeterDelegate:
++  bool DoesIntersectRect(const views::View* target,
++                         const gfx::Rect& rect) const override;
++
++  // Room around the capsules for their shadows.
++  static constexpr int kBrowShadowRoom = 28;
++#endif
+ 
+   // InfobarContainer:
+   void PlatformSpecificAddInfoBar(infobars::InfoBar* infobar,
+--- a/chrome/browser/ui/views/infobars/infobar_view.cc
++++ b/chrome/browser/ui/views/infobars/infobar_view.cc
+@@ -10,6 +10,8 @@
+ #include <string>
+ #include <utility>
+ 
++#include "build/build_config.h"
++#include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+@@ -25,6 +27,7 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/rounded_corners_f.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/text_constants.h"
+ #include "ui/native_theme/native_theme.h"
+@@ -33,6 +36,7 @@
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/image_button.h"
+ #include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+@@ -61,7 +65,37 @@ template void InfoBarView::AssignLabelDe
+ // Helpers --------------------------------------------------------------------
+ 
+ namespace {
++#if BUILDFLAG(IS_MAC)
++// brow: a glass capsule, floating over the page.
++const int kInfobarIconSize = 20;
++constexpr int kBrowHeight = 44;
++constexpr float kBrowBlur = 30;
++
++class BrowCapsuleBackground : public views::Background {
++ public:
++  void Paint(gfx::Canvas* canvas, views::View* view) const override {
++    const bool dark = color_utils::IsDark(
++        view->GetColorProvider()->GetColor(kColorInfoBarBackground));
++    const bool solid = view->GetNativeTheme()->prefers_reduced_transparency();
++    // Enough of its own colour that every page behind it can be read over.
++    // The layer rounds the corners.
++    canvas->DrawColor(
++        dark ? SkColorSetARGB(solid ? 0xFF : 0xC7, 0x33, 0x33, 0x35)
++             : SkColorSetARGB(solid ? 0xFF : 0xC7, 0xFF, 0xFF, 0xFF));
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1);
++    flags.setColor(dark ? SkColorSetA(SK_ColorWHITE, 0x1F)
++                        : SkColorSetA(SK_ColorWHITE, 0x99));
++    gfx::RectF edge(view->GetLocalBounds());
++    edge.Inset(0.5f);
++    canvas->DrawRoundRect(edge, edge.height() / 2, flags);
++  }
++};
++#else
+ const int kInfobarIconSize = 24;
++#endif
+ 
+ // Pill padding; the horizontal inset keeps the "+N" text clear of the
+ // capsule's rounded ends.
+@@ -110,8 +144,9 @@ InfoBarView::InfoBarView(std::unique_ptr
+ 
+   SetBackground(views::CreateSolidBackground(kColorInfoBarBackground));
+ 
+-  const int kRefreshMargin = ChromeLayoutProvider::Get()->GetDistanceMetric(
+-      views::DISTANCE_UNRELATED_CONTROL_HORIZONTAL);
++  [[maybe_unused]] const int kRefreshMargin =
++      ChromeLayoutProvider::Get()->GetDistanceMetric(
++          views::DISTANCE_UNRELATED_CONTROL_HORIZONTAL);
+ 
+   const views::FlexSpecification kSpacerFlex =
+       views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToZero,
+@@ -126,7 +161,11 @@ InfoBarView::InfoBarView(std::unique_ptr
+   auto* layout = SetLayoutManager(std::make_unique<views::FlexLayout>());
+   layout->SetOrientation(views::LayoutOrientation::kHorizontal)
+       .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
++#if BUILDFLAG(IS_MAC)
++      .SetInteriorMargin(gfx::Insets::TLBR(0, 16, 0, 10));
++#else
+       .SetInteriorMargin(gfx::Insets::VH(0, kRefreshMargin));
++#endif
+ 
+   // Add a balancer for elements for centered layout.
+   left_balancer_ = AddChildView(std::make_unique<views::View>());
+@@ -158,12 +197,16 @@ InfoBarView::InfoBarView(std::unique_ptr
+ 
+     // Set the flex property for icon.
+     // Add margin between icon and content for flex layout.
+-    icon_->SetProperty(
+-        views::kMarginsKey,
+-        std::make_unique<gfx::Insets>(gfx::Insets::TLBR(
+-            0, 0, 0,
+-            ChromeLayoutProvider::Get()->GetDistanceMetric(
+-                DISTANCE_INFOBAR_HORIZONTAL_ICON_LABEL_PADDING))));
++    icon_->SetProperty(views::kMarginsKey,
++                       std::make_unique<gfx::Insets>(gfx::Insets::TLBR(0, 0, 0,
++#if BUILDFLAG(IS_MAC)
++                                                                       9)));
++#else
++                                                                       ChromeLayoutProvider::
++                                                                           Get()
++                                                                               ->GetDistanceMetric(
++                                                                                   DISTANCE_INFOBAR_HORIZONTAL_ICON_LABEL_PADDING))));
++#endif
+   }
+ 
+   // Create the content container for flex layout.
+@@ -208,14 +251,23 @@ InfoBarView::InfoBarView(std::unique_ptr
+       close_button_ =
+           right_side_container_->AddChildView(std::move(close_button));
+       close_button_->SetProperty(views::kFlexBehaviorKey, kRigidFlex);
+-      close_button_->SetProperty(
+-          views::kMarginsKey, std::make_unique<gfx::Insets>(
+-                                  gfx::Insets::TLBR(0, kRefreshMargin, 0, 0)));
++      close_button_->SetProperty(views::kMarginsKey,
++                                 std::make_unique<gfx::Insets>(
++#if BUILDFLAG(IS_MAC)
++                                     gfx::Insets::TLBR(0, 10, 0, 0)));
++#else
++                                     gfx::Insets::TLBR(0, kRefreshMargin, 0,
++                                                       0)));
++#endif
+     }
+     InstallCircleHighlightPathGenerator(close_button_);
+   }
++#if BUILDFLAG(IS_MAC)
++  SetTargetHeight(kBrowHeight);
++#else
+   SetTargetHeight(
+       ChromeLayoutProvider::Get()->GetDistanceMetric(DISTANCE_INFOBAR_HEIGHT));
++#endif
+ 
+   GetViewAccessibility().SetRole(ax::mojom::Role::kAlertDialog);
+   GetViewAccessibility().SetName(l10n_util::GetStringUTF8(IDS_ACCNAME_INFOBAR));
+@@ -232,6 +284,31 @@ InfoBarView::~InfoBarView() {
+   CHECK(!menu_runner_.get(), base::NotFatalUntil::M162);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void InfoBarView::RecalculateLayoutBalancing() {
++  // brow: as wide as what it holds, so there is nothing to balance.
++  InvalidateLayout();
++}
++
++// static
++void InfoBarView::StyleBrowButton(views::MdTextButton* button) {
++  constexpr int kHeight = 26;
++  button->SetLabelStyle(views::style::STYLE_BODY_4_MEDIUM);
++  button->SetCornerRadius(kHeight / 2);
++  button->SetCustomPadding(gfx::Insets::VH(0, 13));
++  button->SetMinSize(gfx::Size(0, kHeight));
++  button->SetMaxSize(gfx::Size(0, kHeight));
++  if (!button->GetEnabled()) {
++    return;  // Chromium's own colours for a button that can't be pressed.
++  }
++  const bool main = button->GetStyle() == ui::ButtonStyle::kProminent;
++  button->SetBgColorOverride(ui::ColorVariant(
++      main ? ui::kColorAccent : ui::kColorSysStateHoverOnSubtle));
++  button->SetStrokeColorOverride(ui::ColorVariant(SK_ColorTRANSPARENT));
++  button->SetEnabledTextColors(main ? ui::ColorVariant(SK_ColorWHITE)
++                                    : ui::ColorVariant(ui::kColorSysOnSurface));
++}
++#else
+ void InfoBarView::RecalculateLayoutBalancing() {
+   // We need both the balancer and the container to exist.
+   if (!left_balancer_ || !right_side_container_) {
+@@ -250,6 +327,7 @@ void InfoBarView::RecalculateLayoutBalan
+     InvalidateLayout();
+   }
+ }
++#endif
+ 
+ void InfoBarView::Layout(PassKey) {
+   if (GetLayoutManager()) {
+@@ -262,6 +340,11 @@ void InfoBarView::Layout(PassKey) {
+ 
+ gfx::Size InfoBarView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
++#if BUILDFLAG(IS_MAC)
++  // brow: as wide as what it holds.
++  return gfx::Size(GetLayoutManager()->GetPreferredSize(this).width(),
++                   target_height());
++#else
+   // With the refresh, the infobar has a fixed height and centers its content.
+   // The preferred width is the width of the content.
+   int width = 0;
+@@ -280,11 +363,20 @@ gfx::Size InfoBarView::CalculatePreferre
+       close_button_ ? GetCloseButtonSpacing().width() + close_button_->width()
+                     : GetElementSpacing();
+   return gfx::Size(width + trailing_space, computed_height());
++#endif
+ }
+ 
+ void InfoBarView::OnThemeChanged() {
+   views::View::OnThemeChanged();
+ 
++#if BUILDFLAG(IS_MAC)
++  // The page shines through, blurred.
++  SetBackground(std::make_unique<BrowCapsuleBackground>());
++  layer()->SetFillsBoundsOpaquely(false);
++  layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(kBrowHeight / 2.0f));
++  layer()->SetBackgroundBlur(
++      GetNativeTheme()->prefers_reduced_transparency() ? 0 : kBrowBlur);
++#else
+   const bool should_use_native_frame_materials =
+       helium::ShouldUseNativeFrameMaterials(this);
+   if (should_use_native_frame_materials) {
+@@ -295,6 +387,7 @@ void InfoBarView::OnThemeChanged() {
+   if (layer()) {
+     layer()->SetFillsBoundsOpaquely(!should_use_native_frame_materials);
+   }
++#endif
+ 
+   // Set dark mode status so that it can be used to set a different icon image
+   // that is more suitable for a dark background.
+@@ -321,6 +414,10 @@ std::unique_ptr<views::Label> InfoBarVie
+   auto label = std::make_unique<views::Label>(
+       text, views::style::CONTEXT_DIALOG_BODY_TEXT);
+   label->SetBackgroundColor(SK_ColorTRANSPARENT);
++#if BUILDFLAG(IS_MAC)
++  label->SetFontList(
++      label->font_list().DeriveWithWeight(gfx::Font::Weight::MEDIUM));
++#endif
+   label->SetEnabledColor(kColorInfoBarForeground);
+   label->SetAutoColorReadabilityEnabled(false);
+   AssignLabelDetails(label.get());
+--- a/chrome/browser/ui/views/infobars/infobar_view.h
++++ b/chrome/browser/ui/views/infobars/infobar_view.h
+@@ -16,6 +16,7 @@
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/types/pass_key.h"
++#include "build/build_config.h"
+ #include "components/infobars/core/infobar.h"
+ #include "components/infobars/core/infobar_container.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -39,6 +40,10 @@ class StyledLabel;
+ 
+ class InfoBarContainerView;
+ 
++namespace views {
++class MdTextButton;
++}
++
+ class InfoBarView : public infobars::InfoBar,
+                     public views::View,
+                     public views::ExternalFocusTracker {
+@@ -74,6 +79,11 @@ class InfoBarView : public infobars::Inf
+   void SetQueuedInfoBarCount(size_t count,
+                              base::PassKey<InfoBarContainerView> key);
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: how far it has come in, 0 to 1.
++  double GetBrowShown() { return animation()->GetCurrentValue(); }
++#endif
++
+  protected:
+   using Labels = std::vector<views::Label*>;
+ 
+@@ -134,6 +144,11 @@ class InfoBarView : public infobars::Inf
+   // Allow subclasses to configure the content container.
+   views::View* content_container() { return content_container_.get(); }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: a small capsule, the main one in the Mac's accent colour.
++  static void StyleBrowButton(views::MdTextButton* button);
++#endif
++
+   // Adds a view to the infobar's root, placing it just before the
+   // close button.
+   void AddViewBeforeCloseButton(std::unique_ptr<views::View> view);
+--- a/chrome/browser/ui/views/tab_sharing/tab_sharing_infobar.cc
++++ b/chrome/browser/ui/views/tab_sharing/tab_sharing_infobar.cc
+@@ -94,6 +94,12 @@ TabSharingInfoBar::TabSharingInfoBar(
+                               delegate_ptr->GetButtonImage(type));
+         button->SetEnabled(delegate_ptr->IsButtonEnabled(type));
+         button->SetTooltipText(delegate_ptr->GetButtonTooltip(type));
++#if BUILDFLAG(IS_MAC)
++        if (type !=
++            TabSharingInfoBarDelegate::kCapturedSurfaceControlIndicator) {
++          StyleBrowButton(button);
++        }
++#endif
+         return button;
+       };
+ 
+--- a/components/infobars/core/infobar.cc
++++ b/components/infobars/core/infobar.cc
+@@ -30,6 +30,12 @@ InfoBar::InfoBar(std::unique_ptr<InfoBar
+       !delegate_->ShouldAnimate()) {
+     animation_.SetSlideDuration(base::TimeDelta());
+   }
++#if BUILDFLAG(IS_MAC)
++  else {
++    // brow: they glide in over the page.
++    animation_.SetSlideDuration(base::Milliseconds(240));
++  }
++#endif
+   delegate_->set_infobar(this);
+ }
+ 
+--- a/chrome/browser/ui/startup/default_browser_prompt/default_browser_infobar_delegate.h
++++ b/chrome/browser/ui/startup/default_browser_prompt/default_browser_infobar_delegate.h
+@@ -56,7 +56,8 @@ class DefaultBrowserInfoBarDelegate : pu
+   // If true, the info bar text will indicate that in addition to setting
+   // the default browser, confirming the dialog will attempt to pin Chrome
+   // to the taskbar (only ever true on Windows, currently).
+-  const bool can_pin_to_taskbar_ = false;
++  // brow: not read on the Mac, whose question is its own.
++  [[maybe_unused]] const bool can_pin_to_taskbar_ = false;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_STARTUP_DEFAULT_BROWSER_PROMPT_DEFAULT_BROWSER_INFOBAR_DELEGATE_H_

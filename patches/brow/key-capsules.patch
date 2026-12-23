@@ -1,0 +1,908 @@
+--- a/chrome/browser/ui/cocoa/BUILD.gn
++++ b/chrome/browser/ui/cocoa/BUILD.gn
+@@ -85,6 +85,8 @@ source_set("cocoa") {
+     "apps/titlebar_background_view.mm",
+     "bookmarks/bookmark_menu_bridge.mm",
+     "bookmarks/bookmark_menu_cocoa_controller.mm",
++    "brow_hold_capsule.h",
++    "brow_hold_capsule.mm",
+     "browser_window_command_handler.mm",
+     "chrome_command_dispatcher_delegate.mm",
+     "confirm_quit.cc",
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/brow_hold_capsule.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COCOA_BROW_HOLD_CAPSULE_H_
++#define CHROME_BROWSER_UI_COCOA_BROW_HOLD_CAPSULE_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: "Hold ⌘Q to quit": a glass capsule that fills up while the keys are
++// held, and is full when brow quits. Takes the place of Chromium's grey panel.
++@interface BrowHoldCapsule : NSView
++// `keys`: as in menus, "⌘Q". The view comes in the size it needs.
++- (instancetype)initWithKeys:(NSString*)keys;
++// From empty to full in `seconds`.
++- (void)fillFor:(NSTimeInterval)seconds;
++// Let go too early: it runs empty again.
++- (void)drain;
++@end
++
++#endif  // CHROME_BROWSER_UI_COCOA_BROW_HOLD_CAPSULE_H_
+--- /dev/null
++++ b/chrome/browser/ui/cocoa/brow_hold_capsule.mm
+@@ -0,0 +1,199 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/cocoa/brow_hold_capsule.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <cmath>
++
++namespace {
++
++constexpr CGFloat kHeight = 52;
++constexpr CGFloat kEdge = 22;
++constexpr CGFloat kGap = 10;
++constexpr CGFloat kKeyHeight = 26;
++
++bool IsDark(NSAppearance* appearance) {
++  return [[appearance bestMatchFromAppearancesWithNames:@[
++    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++  ]] isEqualToString:NSAppearanceNameDarkAqua];
++}
++
++NSDictionary* TextLook(CGFloat size) {
++  return @{
++    NSFontAttributeName : [NSFont systemFontOfSize:size
++                                            weight:NSFontWeightSemibold],
++    NSForegroundColorAttributeName : NSColor.labelColor
++  };
++}
++
++}  // namespace
++
++// The words and the key.
++@interface BrowHoldWords : NSView
++- (instancetype)initWithKeys:(NSString*)keys;
++@property(nonatomic, readonly) CGFloat neededWidth;
++@end
++
++@implementation BrowHoldWords {
++  NSString* _keys;
++  CGFloat _keyWidth;
++}
++
++- (instancetype)initWithKeys:(NSString*)keys {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    // A little air between the signs, as on a keyboard.
++    NSMutableArray<NSString*>* const signs = [NSMutableArray array];
++    [keys
++        enumerateSubstringsInRange:NSMakeRange(0, keys.length)
++                           options:
++                               NSStringEnumerationByComposedCharacterSequences
++                        usingBlock:^(NSString* sign, NSRange, NSRange, BOOL*) {
++                          [signs addObject:sign];
++                        }];
++    _keys = [signs componentsJoinedByString:@"\u2009"];
++    _keyWidth = std::max<CGFloat>(
++        44, std::ceil([_keys sizeWithAttributes:TextLook(13)].width) + 18);
++  }
++  return self;
++}
++
++- (CGFloat)neededWidth {
++  return kEdge + std::ceil([@"Hold" sizeWithAttributes:TextLook(17)].width) +
++         kGap + _keyWidth + kGap +
++         std::ceil([@"to quit" sizeWithAttributes:TextLook(17)].width) + kEdge;
++}
++
++- (void)drawRect:(NSRect)dirty {
++  const bool dark = IsDark(self.effectiveAppearance);
++  const CGFloat middle = NSMidY(self.bounds);
++  __block CGFloat x = kEdge;
++  void (^write)(NSString*) = ^(NSString* words) {
++    const NSSize size = [words sizeWithAttributes:TextLook(17)];
++    [words drawAtPoint:NSMakePoint(x, middle - size.height / 2)
++        withAttributes:TextLook(17)];
++    x += std::ceil(size.width) + kGap;
++  };
++  write(@"Hold");
++
++  const NSRect key =
++      NSMakeRect(x, middle - kKeyHeight / 2, _keyWidth, kKeyHeight);
++  const auto fill = [](NSRect box, NSColor* colour) {
++    [colour setFill];
++    [[NSBezierPath bezierPathWithRoundedRect:box xRadius:7 yRadius:7] fill];
++  };
++  fill(NSOffsetRect(key, 0, -1), [NSColor colorWithWhite:0
++                                                   alpha:dark ? 0.5 : 0.18]);
++  fill(key, dark ? [NSColor colorWithWhite:0.34 alpha:1] : NSColor.whiteColor);
++  [[NSColor colorWithWhite:dark ? 1 : 0 alpha:dark ? 0.1 : 0.08] setStroke];
++  [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(key, 0.5, 0.5)
++                                   xRadius:6.5
++                                   yRadius:6.5] stroke];
++  const NSSize size = [_keys sizeWithAttributes:TextLook(13)];
++  [_keys drawAtPoint:NSMakePoint(NSMidX(key) - size.width / 2,
++                                 middle - size.height / 2)
++      withAttributes:TextLook(13)];
++  x += _keyWidth + kGap;
++
++  write(@"to quit");
++}
++
++@end
++
++@implementation BrowHoldCapsule {
++  CALayer* _fill;
++}
++
++- (instancetype)initWithKeys:(NSString*)keys {
++  BrowHoldWords* const words = [[BrowHoldWords alloc] initWithKeys:keys];
++  const NSRect frame = NSMakeRect(0, 0, words.neededWidth, kHeight);
++  if (!(self = [super initWithFrame:frame])) {
++    return nil;
++  }
++  constexpr CGFloat kRadius = kHeight / 2;
++  // Round for macOS too, which draws the window's shadow around what it finds.
++  self.wantsLayer = YES;
++  self.layer.cornerRadius = kRadius;
++  self.layer.masksToBounds = YES;
++
++  NSView* const inside = [[NSView alloc] initWithFrame:frame];
++  inside.wantsLayer = YES;
++  inside.layer.cornerRadius = kRadius;
++  inside.layer.masksToBounds = YES;
++  _fill = [CALayer layer];
++  _fill.anchorPoint = CGPointZero;
++  _fill.bounds = CGRectMake(0, 0, 0, kHeight);
++  [inside.layer addSublayer:_fill];
++  words.frame = frame;
++  [inside addSubview:words];
++
++  if (@available(macOS 26, *)) {
++    NSGlassEffectView* const glass =
++        [[NSGlassEffectView alloc] initWithFrame:frame];
++    glass.cornerRadius = kRadius;
++    // Enough of its own colour that every page behind it can be read over.
++    glass.tintColor = [NSColor
++          colorWithName:nil
++        dynamicProvider:^(NSAppearance* appearance) {
++          return IsDark(appearance) ? [NSColor colorWithWhite:0.2 alpha:0.72]
++                                    : [NSColor colorWithWhite:1 alpha:0.72];
++        }];
++    glass.contentView = inside;
++    [self addSubview:glass];
++  } else {
++    NSVisualEffectView* const blur =
++        [[NSVisualEffectView alloc] initWithFrame:frame];
++    blur.material = NSVisualEffectMaterialMenu;
++    blur.state = NSVisualEffectStateActive;
++    [blur addSubview:inside];
++    [self addSubview:blur];
++  }
++  [self updateFillColour];
++  return self;
++}
++
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self updateFillColour];
++}
++
++- (void)updateFillColour {
++  _fill.backgroundColor = IsDark(self.effectiveAppearance)
++                              ? [NSColor colorWithWhite:1 alpha:0.14].CGColor
++                              : [NSColor colorWithWhite:0 alpha:0.08].CGColor;
++}
++
++- (void)moveTo:(CGFloat)width
++       seconds:(NSTimeInterval)seconds
++         curve:(CAMediaTimingFunctionName)curve {
++  // From where it is right now.
++  const CGRect now =
++      _fill.presentationLayer ? _fill.presentationLayer.bounds : _fill.bounds;
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  _fill.bounds = CGRectMake(0, 0, width, kHeight);
++  [CATransaction commit];
++  CABasicAnimation* const move =
++      [CABasicAnimation animationWithKeyPath:@"bounds"];
++  move.fromValue = [NSValue valueWithRect:NSRectFromCGRect(now)];
++  move.toValue = [NSValue valueWithRect:NSRectFromCGRect(_fill.bounds)];
++  move.duration = seconds;
++  move.timingFunction = [CAMediaTimingFunction functionWithName:curve];
++  [_fill addAnimation:move forKey:@"fill"];
++}
++
++- (void)fillFor:(NSTimeInterval)seconds {
++  // Evenly: it says how much longer.
++  [self moveTo:NSWidth(self.bounds)
++       seconds:seconds
++         curve:kCAMediaTimingFunctionLinear];
++}
++
++- (void)drain {
++  [self moveTo:0 seconds:0.3 curve:kCAMediaTimingFunctionEaseOut];
++}
++
++@end
+--- a/chrome/browser/ui/cocoa/confirm_quit_panel_controller.mm
++++ b/chrome/browser/ui/cocoa/confirm_quit_panel_controller.mm
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#import "chrome/browser/ui/cocoa/brow_hold_capsule.h"
+ #include "chrome/browser/ui/cocoa/confirm_quit.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -34,91 +35,6 @@ const NSTimeInterval kTimeDeltaFuzzFacto
+ // Time to wait between KeyUp events before checking the keyboard state again.
+ constexpr NSTimeInterval kEventQueueWaitTime = 0.1;
+ 
+-namespace {
+-
+-CGFloat ConfirmQuitFrameCornerRadius() {
+-  if (@available(macOS 26, *)) {
+-    return 20.0;
+-  }
+-  return 9.0;
+-}
+-
+-}  // namespace
+-
+-// Custom Content View /////////////////////////////////////////////////////////
+-
+-// The content view of the window that draws a custom frame.
+-@interface ConfirmQuitFrameView : NSView {
+- @private
+-  NSTextField* __weak _message;
+-}
+-- (void)setMessageText:(NSString*)text;
+-@end
+-
+-@implementation ConfirmQuitFrameView
+-
+-- (instancetype)initWithFrame:(NSRect)frameRect {
+-  if ((self = [super initWithFrame:frameRect])) {
+-    // The frame will be fixed up when |-setMessageText:| is called.
+-    NSTextField* message = [[NSTextField alloc] initWithFrame:NSZeroRect];
+-    message.editable = NO;
+-    message.selectable = NO;
+-    message.bezeled = NO;
+-    message.drawsBackground = NO;
+-    message.font = [NSFont boldSystemFontOfSize:24];
+-    message.textColor = NSColor.whiteColor;
+-    [self addSubview:message];
+-    _message = message;
+-  }
+-  return self;
+-}
+-
+-- (void)drawRect:(NSRect)dirtyRect {
+-  const CGFloat cornerRadius = ConfirmQuitFrameCornerRadius();
+-  NSBezierPath* path = [NSBezierPath bezierPathWithRoundedRect:self.bounds
+-                                                       xRadius:cornerRadius
+-                                                       yRadius:cornerRadius];
+-
+-  NSColor* fillColor = [NSColor colorWithCalibratedWhite:0.2 alpha:0.75];
+-  [fillColor set];
+-  [path fill];
+-}
+-
+-- (void)setMessageText:(NSString*)text {
+-  const CGFloat kHorizontalPadding = 30;  // In view coordinates.
+-
+-  // Style the string.
+-  NSMutableAttributedString* attrString =
+-      [[NSMutableAttributedString alloc] initWithString:text];
+-  NSShadow* textShadow = [[NSShadow alloc] init];
+-  textShadow.shadowColor = [NSColor colorWithCalibratedWhite:0 alpha:0.6];
+-  textShadow.shadowOffset = NSMakeSize(0, -1);
+-  textShadow.shadowBlurRadius = 1.0;
+-  [attrString addAttribute:NSShadowAttributeName
+-                     value:textShadow
+-                     range:NSMakeRange(0, text.length)];
+-  _message.attributedStringValue = attrString;
+-
+-  // Fixup the frame of the string.
+-  [_message sizeToFit];
+-  NSRect messageFrame = _message.frame;
+-  NSRect frameInViewSpace = [_message convertRect:self.window.frame
+-                                         fromView:nil];
+-
+-  if (NSWidth(messageFrame) > NSWidth(frameInViewSpace)) {
+-    frameInViewSpace.size.width = NSWidth(messageFrame) + kHorizontalPadding;
+-  }
+-
+-  messageFrame.origin.x = NSWidth(frameInViewSpace) / 2 - NSMidX(messageFrame);
+-  messageFrame.origin.y = NSHeight(frameInViewSpace) / 2 - NSMidY(messageFrame);
+-
+-  [self.window setFrame:[_message convertRect:frameInViewSpace toView:nil]
+-                display:YES];
+-  _message.frame = messageFrame;
+-}
+-
+-@end
+-
+ typedef NS_ENUM(NSInteger, FadeWindowsOperation) { kHide, kShow };
+ 
+ // Animation ///////////////////////////////////////////////////////////////////
+@@ -190,8 +106,8 @@ BOOL isKeyDownForKeyCode(unsigned short
+ 
+ @implementation ConfirmQuitPanelController {
+  @private
+-  // The content view of the window that this controller manages.
+-  ConfirmQuitFrameView* __weak _contentView;
++  // brow: fills up while the keys are held.
++  BrowHoldCapsule* __weak _capsule;
+   // Whether we've hidden all windows and initiated the quitting process.
+   BOOL _didHideWindows;
+   // Invoked when the panel has finished dismissing.
+@@ -207,9 +123,10 @@ BOOL isKeyDownForKeyCode(unsigned short
+ }
+ 
+ - (instancetype)init {
+-  const NSRect kWindowFrame = NSMakeRect(0, 0, 350, 70);
++  BrowHoldCapsule* capsule = [[BrowHoldCapsule alloc]
++      initWithKeys:ConfirmQuitPanelController.keyCommandString];
+   NSWindow* window =
+-      [[NSWindow alloc] initWithContentRect:kWindowFrame
++      [[NSWindow alloc] initWithContentRect:capsule.frame
+                                   styleMask:NSWindowStyleMaskBorderless
+                                     backing:NSBackingStoreBuffered
+                                       defer:NO];
+@@ -217,20 +134,11 @@ BOOL isKeyDownForKeyCode(unsigned short
+     window.delegate = self;
+     window.backgroundColor = NSColor.clearColor;
+     window.opaque = NO;
+-    window.hasShadow = NO;
++    window.hasShadow = YES;
+     window.releasedWhenClosed = NO;
+ 
+-    // Create the content view. Take the frame from the existing content view.
+-    NSRect frame = window.contentView.frame;
+-    ConfirmQuitFrameView* frameView =
+-        [[ConfirmQuitFrameView alloc] initWithFrame:frame];
+-    window.contentView = frameView;
+-
+-    // Set the proper string.
+-    NSString* message = l10n_util::GetNSStringF(
+-        IDS_CONFIRM_TO_QUIT_DESCRIPTION,
+-        base::SysNSStringToUTF16(ConfirmQuitPanelController.keyCommandString));
+-    frameView.messageText = message;
++    window.contentView = capsule;
++    _capsule = capsule;
+   }
+   return self;
+ }
+@@ -321,6 +229,7 @@ BOOL isKeyDownForKeyCode(unsigned short
+     confirm_quit::RecordHistogram(confirm_quit::kHoldDuration);
+     return YES;
+   }
++  [_capsule drain];
+   // Slowly fade the confirm window out in case the user doesn't
+   // understand what they have to do to quit.
+   [self dismissPanel];
+@@ -347,6 +256,10 @@ BOOL isKeyDownForKeyCode(unsigned short
+   [self.window center];
+   self.window.alphaValue = 1.0;
+   [super showWindow:sender];
++  // Full at the moment that brow decides to quit.
++  [_capsule
++      fillFor:confirm_quit::kShowDuration.InSecondsF() - kTimeDeltaFuzzFactor];
++  [self.window invalidateShadow];
+ }
+ 
+ - (void)dismissPanel {
+--- a/chrome/browser/ui/exclusive_access/exclusive_access_bubble_type.cc
++++ b/chrome/browser/ui/exclusive_access/exclusive_access_bubble_type.cc
+@@ -4,7 +4,9 @@
+ 
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_bubble_type.h"
+ 
++#include "base/strings/strcat.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "components/fullscreen_control/fullscreen_features.h"
+ #include "components/strings/grit/components_strings.h"
+@@ -34,6 +36,46 @@ bool IsHoldRequiredToExit(ExclusiveAcces
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++// brow: shorter, and first who did it: "example.com is full screen  esc  to
++// leave". The key stands between pipes.
++std::u16string GetBrowInstructionText(ExclusiveAccessBubbleType type,
++                                      const std::u16string& key,
++                                      const std::optional<std::u16string>& site,
++                                      bool has_download,
++                                      bool notify_overridden) {
++  const std::u16string who = site.value_or(u"This page");
++  std::u16string what;
++  std::u16string then = u" to leave";
++  if (has_download) {
++    what = u"Download started";
++    then =
++        notify_overridden ? u" to leave full screen and see it" : u" to see it";
++  } else {
++    switch (type) {
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_EXIT_INSTRUCTION:
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_FULLSCREEN_POINTERLOCK_EXIT_INSTRUCTION:
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_KEYBOARD_LOCK_EXIT_INSTRUCTION:
++        what = base::StrCat({who, u" is full screen"});
++        break;
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_POINTERLOCK_EXIT_INSTRUCTION:
++        what = base::StrCat({who, u" is hiding your pointer"});
++        then = u" to show it";
++        break;
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_EXTENSION_FULLSCREEN_EXIT_INSTRUCTION:
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_BROWSER_FULLSCREEN_EXIT_INSTRUCTION:
++        what = u"brow is full screen";
++        break;
++      case EXCLUSIVE_ACCESS_BUBBLE_TYPE_NONE:
++      default:
++        NOTREACHED();
++    }
++  }
++  return base::StrCat({what, IsHoldRequiredToExit(type) ? u". Hold |" : u" |",
++                       key, u"|", then});
++}
++#endif
++
+ }  // namespace
+ 
+ std::u16string GetInstructionTextForType(
+@@ -42,6 +84,10 @@ std::u16string GetInstructionTextForType
+     const std::optional<std::u16string>& origin_display_name,
+     bool has_download,
+     bool notify_overridden) {
++#if BUILDFLAG(IS_MAC)
++  return GetBrowInstructionText(type, accelerator, origin_display_name,
++                                has_download, notify_overridden);
++#else
+   if (has_download) {
+     if (notify_overridden) {
+       return IsHoldRequiredToExit(type)
+@@ -106,6 +152,7 @@ std::u16string GetInstructionTextForType
+     default:
+       NOTREACHED();
+   }
++#endif
+ }
+ 
+ std::u16string GetInstructionTextForTypeTouchBased(
+--- a/components/fullscreen_control/subtle_notification_view.cc
++++ b/components/fullscreen_control/subtle_notification_view.cc
+@@ -4,12 +4,14 @@
+ 
+ #include "components/fullscreen_control/subtle_notification_view.h"
+ 
++#include <algorithm>
+ #include <memory>
+ 
+ #include "base/feature_list.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
+ #include "components/color/color_id.h"
+ #include "components/fullscreen_control/fullscreen_features.h"
+ #include "third_party/skia/include/core/SkColor.h"
+@@ -28,8 +30,23 @@
+ #include "ui/views/property_effects.h"
+ #include "ui/views/style/typography.h"
+ #include "ui/views/widget/widget.h"
++
++#if BUILDFLAG(IS_MAC)
++#include "cc/paint/paint_flags.h"
++#include "ui/base/ui_base_types.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/views/background.h"
++#include "ui/views/bubble/bubble_glass_mac.h"
++#include "ui/views/view_class_properties.h"
++#endif
++
+ namespace {
+ 
++#if !BUILDFLAG(IS_MAC)
+ const int kBubbleCornerRadius = 12;
+ 
+ // Space between the site info label.
+@@ -44,6 +61,7 @@ const int kKeyNameBorderPx = 1;
+ const int kKeyNameCornerRadius = 6;
+ const int kKeyNamePaddingVertPx = 2;
+ const int kKeyNamePaddingHorizPx = 4;
++#endif
+ 
+ // Spacing between the key name and image, if any.
+ const int kKeyNameImageSpacingPx = 3;
+@@ -54,10 +72,50 @@ constexpr int kInstructionTextContext =
+ // Delimiter indicating there should be a segment displayed as a keyboard key.
+ constexpr char16_t kKeyNameDelimiter[] = u"|";
+ 
++#if BUILDFLAG(IS_MAC)
++// brow: a glass capsule, with the key drawn as a key.
++constexpr int kBrowHeight = 44;
++constexpr int kBrowPadding = 20;
++constexpr int kBrowKeyHeight = 26;
++constexpr int kBrowKeyMinWidth = 38;
++constexpr int kBrowKeyRadius = 7;
++
++bool IsDark(const views::View* view) {
++  return color_utils::IsDark(
++      view->GetColorProvider()->GetColor(ui::kColorDialogBackground));
++}
++
++class BrowKeyBackground : public views::Background {
++ public:
++  void Paint(gfx::Canvas* canvas, views::View* view) const override {
++    const bool dark = IsDark(view);
++    gfx::RectF key(view->GetLocalBounds());
++    // A point of room above and below, for the shadow under the key.
++    key.Inset(gfx::InsetsF::VH(1, 0));
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(SK_ColorBLACK, dark ? 0x80 : 0x2E));
++    gfx::RectF shadow = key;
++    shadow.Offset(0, 1);
++    canvas->DrawRoundRect(shadow, kBrowKeyRadius, flags);
++    flags.setColor(dark ? SkColorSetRGB(0x57, 0x57, 0x57) : SK_ColorWHITE);
++    canvas->DrawRoundRect(key, kBrowKeyRadius, flags);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1);
++    flags.setColor(dark ? SkColorSetA(SK_ColorWHITE, 0x1A)
++                        : SkColorSetA(SK_ColorBLACK, 0x14));
++    key.Inset(0.5f);
++    canvas->DrawRoundRect(key, kBrowKeyRadius - 0.5f, flags);
++  }
++};
++#endif
++
++#if !BUILDFLAG(IS_MAC)
+ // Returns the background color to use for the notification.
+ ui::ColorId GetSubtleNotificationBackgroundColor() {
+   return color::kFullscreenNotificationOpaqueBackgroundColor;
+ }
++#endif
+ 
+ }  // namespace
+ 
+@@ -96,10 +154,17 @@ class SubtleNotificationView::Instructio
+ 
+ SubtleNotificationView::InstructionView::InstructionView(
+     const std::u16string& text) {
++#if BUILDFLAG(IS_MAC)
++  // The keys bring their own margins.
++  SetLayoutManager(std::make_unique<views::BoxLayout>(
++                       views::BoxLayout::Orientation::kHorizontal))
++      ->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++#else
+   // The |between_child_spacing| is the horizontal margin of the key name.
+   SetLayoutManager(std::make_unique<views::BoxLayout>(
+       views::BoxLayout::Orientation::kHorizontal, gfx::Insets(),
+       kKeyNameMarginHorizPx));
++#endif
+ 
+   SetText(text);
+ }
+@@ -117,8 +182,9 @@ void SubtleNotificationView::Instruction
+     const std::u16string& text,
+     std::vector<std::unique_ptr<views::View>> key_images) {
+   // Avoid replacing the contents with the same text.
+-  if (text == text_ && key_images.empty())
++  if (text == text_ && key_images.empty()) {
+     return;
++  }
+ 
+   RemoveAllChildViews();
+ 
+@@ -167,6 +233,47 @@ void SubtleNotificationView::Instruction
+     return;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  auto words = std::make_unique<views::Label>(text, kInstructionTextContext);
++  words->SetBackgroundColor(SK_ColorTRANSPARENT);
++  words->SetAutoColorReadabilityEnabled(false);
++  words->SetEnabledColor(ui::kColorSysOnSurface);
++  if (!format_as_key) {
++    const bool first = children().empty();
++    words->SetFontList(words->font_list().DeriveWithWeight(
++        first ? gfx::Font::Weight::MEDIUM : gfx::Font::Weight::NORMAL));
++    if (!first) {
++      words->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
++    }
++    AddChildView(std::move(words));
++    return;
++  }
++  words->SetFontList(
++      words->font_list().DeriveWithWeight(gfx::Font::Weight::SEMIBOLD));
++  // Further from who did it than from what the key does; right behind "Hold".
++  const bool after_hold =
++      !children().empty() &&
++      base::EndsWith(static_cast<views::Label*>(children().back())->GetText(),
++                     u"Hold");
++  auto cap = std::make_unique<views::View>();
++  auto inside = std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 9),
++      kKeyNameImageSpacingPx);
++  inside->set_main_axis_alignment(views::BoxLayout::MainAxisAlignment::kCenter);
++  inside->set_minimum_cross_axis_size(kBrowKeyHeight + 2);
++  cap->SetLayoutManager(std::move(inside));
++  cap->SetBackground(std::make_unique<BrowKeyBackground>());
++  cap->SetProperty(views::kMarginsKey,
++                   gfx::Insets::TLBR(0, after_hold ? 8 : 18, 0, 9));
++  if (key_image) {
++    cap->AddChildView(std::move(key_image));
++  }
++  cap->AddChildView(std::move(words));
++  cap->SetPreferredSize(
++      gfx::Size(std::max(cap->GetPreferredSize().width(), kBrowKeyMinWidth),
++                kBrowKeyHeight + 2));
++  AddChildView(std::move(cap));
++#else
+   constexpr SkColor kForegroundColor = SK_ColorWHITE;
+ 
+   views::Label* label = new views::Label(text, kInstructionTextContext);
+@@ -190,14 +297,16 @@ void SubtleNotificationView::Instruction
+   key_name_layout->set_minimum_cross_axis_size(
+       label->GetPreferredSize({}).height());
+   key->SetLayoutManager(std::move(key_name_layout));
+-  if (key_image)
++  if (key_image) {
+     key->AddChildView(std::move(key_image));
++  }
+   key->AddChildViewRaw(label);
+   // The key name has a border around it.
+   std::unique_ptr<views::Border> border(views::CreateRoundedRectBorder(
+       kKeyNameBorderPx, kKeyNameCornerRadius, kForegroundColor));
+   key->SetBorder(std::move(border));
+   AddChildViewRaw(key);
++#endif
+ }
+ 
+ base::CallbackListSubscription
+@@ -211,23 +320,34 @@ ADD_PROPERTY_METADATA(std::u16string, Te
+ END_METADATA
+ 
+ SubtleNotificationView::SubtleNotificationView() : instruction_view_(nullptr) {
++#if !BUILDFLAG(IS_MAC)
+   auto bubble_border = std::make_unique<views::BubbleBorder>(
+       views::BubbleBorder::NONE, views::BubbleBorder::NO_SHADOW);
+   bubble_border->set_background_color(GetSubtleNotificationBackgroundColor());
+   bubble_border->set_rounded_corners(gfx::RoundedCornersF(kBubbleCornerRadius));
+   SetBackground(std::make_unique<views::BubbleBackground>(bubble_border.get()));
+   SetBorder(std::move(bubble_border));
++#endif
+ 
+   instruction_view_ = new InstructionView(std::u16string());
+ 
+-  int outer_padding_horiz = kOuterPaddingHorizPx;
+-  int outer_padding_vert = kOuterPaddingVertPx;
+   AddChildViewRaw(instruction_view_.get());
+ 
++#if BUILDFLAG(IS_MAC)
++  auto* const layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kHorizontal,
++      gfx::Insets::VH(0, kBrowPadding), 0));
++  layout->set_minimum_cross_axis_size(kBrowHeight);
++  layout->set_cross_axis_alignment(
++      views::BoxLayout::CrossAxisAlignment::kCenter);
++#else
++  int outer_padding_horiz = kOuterPaddingHorizPx;
++  int outer_padding_vert = kOuterPaddingVertPx;
+   SetLayoutManager(std::make_unique<views::BoxLayout>(
+       views::BoxLayout::Orientation::kHorizontal,
+       gfx::Insets::VH(outer_padding_vert, outer_padding_horiz),
+       kMiddlePaddingPx));
++#endif
+ 
+   GetViewAccessibility().SetRole(ax::mojom::Role::kAlert);
+   UpdateAccessibleName();
+@@ -275,10 +395,19 @@ views::Widget* SubtleNotificationView::C
+ #endif
+ 
+   params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
++#if BUILDFLAG(IS_MAC)
++  params.shadow_type = views::Widget::InitParams::ShadowType::kDrop;
++#else
+   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
++#endif
+   params.z_order = ui::ZOrderLevel::kSecuritySurface;
+   params.accept_events = false;
+   popup->Init(std::move(params));
++#if BUILDFLAG(IS_MAC)
++  // The one who shows it fades it in and out.
++  view->on_glass_ = views::InstallBubbleGlass(popup, kBrowHeight / 2.0f,
++                                              /*fade_in=*/false);
++#endif
+   popup->SetContentsView(std::move(view));
+   // We set layout manager to nullptr to prevent the widget from sizing its
+   // contents to the same size as itself. This prevents the widget contents from
+@@ -291,14 +420,36 @@ views::Widget* SubtleNotificationView::C
+   return popup;
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++void SubtleNotificationView::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  // Enough of its own colour that it can be read over any page: this is what
++  // tells people that a website has taken the whole screen.
++  const SkAlpha alpha = on_glass_ ? 0xB8 : 0xF5;
++  SetBackground(views::CreateRoundedRectBackground(
++      IsDark(this) ? SkColorSetARGB(alpha, 0x33, 0x33, 0x33)
++                   : SkColorSetA(SK_ColorWHITE, alpha),
++      kBrowHeight / 2.0f));
++}
++#endif
++
+ void SubtleNotificationView::OnInstructionViewTextChanged() {
+   UpdateAccessibleName();
+ }
+ 
+ void SubtleNotificationView::UpdateAccessibleName() {
+   std::u16string accessible_name;
++#if BUILDFLAG(IS_MAC)
++  // Read out as a sentence: "... is full screen. Press esc to leave".
++  std::u16string text = instruction_view_->GetText();
++  if (text.find(u"Hold |") == std::u16string::npos) {
++    base::ReplaceFirstSubstringAfterOffset(&text, 0, u" |", u". Press |");
++  }
++  base::RemoveChars(text, kKeyNameDelimiter, &accessible_name);
++#else
+   base::RemoveChars(instruction_view_->GetText(), kKeyNameDelimiter,
+                     &accessible_name);
++#endif
+   GetViewAccessibility().SetName(accessible_name);
+ }
+ 
+--- a/components/fullscreen_control/subtle_notification_view.h
++++ b/components/fullscreen_control/subtle_notification_view.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "build/build_config.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/views/controls/image_view.h"
+@@ -60,6 +61,14 @@ class SubtleNotificationView : public vi
+ 
+   void UpdateAccessibleName();
+ 
++#if BUILDFLAG(IS_MAC)
++  // views::View:
++  void OnThemeChanged() override;
++
++  // brow: whether real glass lies behind the text.
++  bool on_glass_ = false;
++#endif
++
+   // Text displayed in the bubble, with optional keyboard keys.
+   raw_ptr<InstructionView> instruction_view_;
+ 
+--- a/ui/views/bubble/bubble_glass_mac.h
++++ b/ui/views/bubble/bubble_glass_mac.h
+@@ -17,7 +17,10 @@ class Widget;
+ // window of its own, so the glass is real: it blurs and refracts whatever is
+ // behind the popup, like Apple's popovers. Returns false (and does nothing)
+ // before macOS 26 or for windows drawn in another process.
+-VIEWS_EXPORT bool InstallBubbleGlass(Widget* widget, float corner_radius);
++// `fade_in`: off for a popup that fades itself in.
++VIEWS_EXPORT bool InstallBubbleGlass(Widget* widget,
++                                     float corner_radius,
++                                     bool fade_in = true);
+ 
+ // Fades the whole popup out, glass and content together. The caller closes it
+ // once `duration_ms` have passed.
+--- a/ui/views/bubble/bubble_glass_mac.mm
++++ b/ui/views/bubble/bubble_glass_mac.mm
+@@ -9,11 +9,11 @@
+ 
+ #include <algorithm>
+ 
++#include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+-#include "base/task/single_thread_task_runner.h"
+-#include "base/functional/bind.h"
+ #include "base/scoped_observation.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "components/remote_cocoa/browser/window.h"
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_observer.h"
+@@ -59,11 +59,11 @@ API_AVAILABLE(macos(26.0))
+   __weak NSWindow* window = self.window;
+   [window invalidateShadow];
+   for (double delay : {0.06, 0.3}) {
+-    dispatch_after(
+-        dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delay * NSEC_PER_SEC)),
+-        dispatch_get_main_queue(), ^{
+-          [window invalidateShadow];
+-        });
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
++                                 static_cast<int64_t>(delay * NSEC_PER_SEC)),
++                   dispatch_get_main_queue(), ^{
++                     [window invalidateShadow];
++                   });
+   }
+ }
+ @end
+@@ -90,8 +90,9 @@ class BubbleAppearFade : public WidgetOb
+     // Wait until Chromium has drawn the popup's content (and settled its
+     // size), so text and glass fade in together instead of glass first.
+     base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+-        FROM_HERE, base::BindOnce(&BubbleAppearFade::FadeIn,
+-                                  weak_factory_.GetWeakPtr(), widget),
++        FROM_HERE,
++        base::BindOnce(&BubbleAppearFade::FadeIn, weak_factory_.GetWeakPtr(),
++                       widget),
+         base::Milliseconds(40));
+   }
+ 
+@@ -100,12 +101,13 @@ class BubbleAppearFade : public WidgetOb
+     if (!window) {
+       return;
+     }
+-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+-      context.duration = 0.1;
+-      context.timingFunction = [CAMediaTimingFunction
+-          functionWithName:kCAMediaTimingFunctionEaseOut];
+-      window.animator.alphaValue = 1.0;
+-    }
++    [NSAnimationContext
++        runAnimationGroup:^(NSAnimationContext* context) {
++          context.duration = 0.1;
++          context.timingFunction = [CAMediaTimingFunction
++              functionWithName:kCAMediaTimingFunctionEaseOut];
++          window.animator.alphaValue = 1.0;
++        }
+         completionHandler:^{
+           // Never leave a popup see-through, even if the animation was cut.
+           window.alphaValue = 1.0;
+@@ -124,7 +126,7 @@ class BubbleAppearFade : public WidgetOb
+ 
+ }  // namespace
+ 
+-bool InstallBubbleGlass(Widget* widget, float corner_radius) {
++bool InstallBubbleGlass(Widget* widget, float corner_radius, bool fade_in) {
+   if (@available(macOS 26, *)) {
+     const gfx::NativeWindow native_window = widget->GetNativeWindow();
+     if (!native_window || remote_cocoa::IsWindowRemote(native_window)) {
+@@ -145,7 +147,9 @@ bool InstallBubbleGlass(Widget* widget,
+     // Below the view Chromium draws into, so the popup's content sits on top.
+     [content_view addSubview:glass positioned:NSWindowBelow relativeTo:nil];
+     [glass updateBrowCorners];
+-    new BubbleAppearFade(widget);
++    if (fade_in) {
++      new BubbleAppearFade(widget);
++    }
+     return true;
+   }
+   return false;
+@@ -188,8 +192,8 @@ void FadeOutBubbleGlass(Widget* widget,
+   }
+   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+     context.duration = duration_ms / 1000.0;
+-    context.timingFunction = [CAMediaTimingFunction
+-        functionWithName:kCAMediaTimingFunctionEaseIn];
++    context.timingFunction =
++        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+     window.animator.alphaValue = 0.0;
+   }];
+ }

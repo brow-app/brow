@@ -1,0 +1,3265 @@
+--- /dev/null
++++ b/chrome/browser/ui/brow_site_preview_hook.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_SITE_PREVIEW_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_SITE_PREVIEW_HOOK_H_
++
++#include <string>
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++
++namespace tabs {
++class TabInterface;
++}
++
++namespace views {
++class View;
++}
++
++namespace brow {
++
++// brow: the pointer came onto a tab, drawn by `view`. True if the tab has a
++// preview (mails, calendar, recent pages), which then takes the place of
++// Chromium's card. Set by the browser window; defined in
++// browser_command_controller.cc.
++using SitePreviewHook = bool (*)(views::View* view, tabs::TabInterface* tab);
++extern SitePreviewHook g_site_preview_hook;
++
++// The time to the next event ("12m") for a pinned calendar, else "". `changed`
++// runs when it may be another one, as long as the subscription is kept; there
++// is none for a tab that isn't a calendar.
++struct TileCountdown {
++  std::u16string text;
++  base::CallbackListSubscription subscription;
++};
++using TileCountdownHook = TileCountdown (*)(tabs::TabInterface* tab,
++                                            base::RepeatingClosure changed);
++extern TileCountdownHook g_tile_countdown_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_SITE_PREVIEW_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -16,6 +16,7 @@
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
++#include "chrome/browser/ui/brow_site_preview_hook.h"
+ 
+ // brow: see brow_archive_hook.h.
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
+@@ -29,6 +30,8 @@ brow::NewProfileHook brow::g_new_profile
+ brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+ base::TimeTicks brow::g_bar_for_next_window;
++brow::SitePreviewHook brow::g_site_preview_hook = nullptr;
++brow::TileCountdownHook brow::g_tile_countdown_hook = nullptr;
+ 
+ 
+ #include <stddef.h>
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -172,6 +172,11 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterIntegerPref("brow.little_window.place", 0);
+   // Off: no saving, no filling, no key in the address bar.
+   registry->RegisterBooleanPref("brow.passwords.enabled", true);
++  // The cards on pinned and saved tabs (site_previews.h).
++  registry->RegisterBooleanPref("brow.previews.mail", true);
++  registry->RegisterBooleanPref("brow.previews.calendar", true);
++  registry->RegisterBooleanPref("brow.previews.countdown", true);
++  registry->RegisterBooleanPref("brow.previews.pages", true);
+   // Your own bangs, and which search engines of this profile stand for them.
+   registry->RegisterListPref("brow.bangs");
+   registry->RegisterListPref("brow.bangs.installed");
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/preview_data.h
+@@ -0,0 +1,168 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PREVIEW_DATA_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PREVIEW_DATA_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "base/time/time.h"
++#include "chrome/browser/profiles/profile_observer.h"
++#include "url/gurl.h"
++
++class Profile;
++
++namespace network {
++class SimpleURLLoader;
++}
++
++// brow: what the cards on pinned tiles and saved tabs show (site_previews.h).
++// It comes straight from the website with the profile's own sign-in there, or
++// from brow's history; nothing is kept on disk and nobody else is asked.
++//
++// Where the mails and events are to be found is known from Cra
++// (github.com/crabrowser/cra, MIT, third_party/cra): Gmail's feed of unread
++// mail, and Google Calendar's own page for embedding.
++namespace brow {
++
++enum class PreviewSite {
++  kNone,
++  kGmail,
++  // Google Calendar, and Notion Calendar, which shows the same one.
++  kCalendar,
++  kNotion,
++  kFigma,
++  kLinear,
++  kConfluence,
++};
++
++PreviewSite GetPreviewSite(const GURL& url);
++// Notion, Figma, Linear or Confluence.
++bool HasRecentPages(PreviewSite site);
++
++struct PreviewMail {
++  std::u16string from;
++  std::u16string subject;
++  std::u16string text;
++  base::Time received;
++  GURL url;
++};
++
++struct PreviewEvent {
++  std::u16string title;
++  base::Time start;
++  base::Time end;
++  bool all_day = false;
++  // 0xRRGGBB.
++  std::optional<uint32_t> colour;
++  GURL url;
++  GURL meeting;
++};
++
++struct PreviewPage {
++  std::u16string title;
++  GURL url;
++  base::Time visited;
++};
++
++enum class PreviewState { kLoading, kReady, kSignedOut, kFailed };
++
++// The mails of one Google account in one profile.
++class MailReader : public ProfileObserver {
++ public:
++  MailReader(Profile* profile,
++             std::string account,
++             base::RepeatingClosure changed);
++  MailReader(const MailReader&) = delete;
++  MailReader& operator=(const MailReader&) = delete;
++  ~MailReader() override;
++
++  // Unless the last answer is younger than that.
++  void Refresh(base::TimeDelta unless_younger);
++  PreviewState state() const { return state_; }
++  const std::vector<PreviewMail>& mails() const { return mails_; }
++  bool alive() const { return !!profile_; }
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
++ private:
++  void OnAnswer(std::optional<std::string> body);
++
++  raw_ptr<Profile> profile_;
++  const std::string account_;
++  const base::RepeatingClosure changed_;
++  PreviewState state_ = PreviewState::kLoading;
++  std::vector<PreviewMail> mails_;
++  base::TimeTicks asked_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  base::ScopedObservation<Profile, ProfileObserver> observation_{this};
++};
++
++// Today and tomorrow in the calendars that are ticked in Google Calendar.
++class CalendarReader : public ProfileObserver {
++ public:
++  CalendarReader(Profile* profile,
++                 std::string account,
++                 base::RepeatingClosure changed);
++  CalendarReader(const CalendarReader&) = delete;
++  CalendarReader& operator=(const CalendarReader&) = delete;
++  ~CalendarReader() override;
++
++  void Refresh(base::TimeDelta unless_younger);
++  PreviewState state() const { return state_; }
++  const std::vector<PreviewEvent>& events() const { return events_; }
++  // When the events came in; null before that.
++  base::Time read() const { return read_; }
++  bool reading() const { return !!page_; }
++  bool alive() const { return !!profile_; }
++
++  // "12m" up to an hour before the next event, "Now" while a call runs.
++  std::u16string GetCountdown(base::Time now) const;
++
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
++ private:
++  class HiddenPage;
++
++  void OnAnswer(std::string json);
++
++  raw_ptr<Profile> profile_;
++  const std::string account_;
++  const base::RepeatingClosure changed_;
++  PreviewState state_ = PreviewState::kLoading;
++  std::vector<PreviewEvent> events_;
++  base::Time read_;
++  base::TimeTicks asked_;
++  std::unique_ptr<HiddenPage> page_;
++  base::ScopedObservation<Profile, ProfileObserver> observation_{this};
++  base::WeakPtrFactory<CalendarReader> weak_factory_{this};
++};
++
++// The pages of that website you were on last, newest first, each once and
++// without `own`, the page the tab itself stands for.
++void ReadRecentPages(Profile* profile,
++                     const GURL& own,
++                     base::CancelableTaskTracker* tracker,
++                     base::OnceCallback<void(std::vector<PreviewPage>)> done);
++
++// Which of the Google accounts in this profile the address is about: "0" for
++// the first.
++std::string GetGoogleAccount(const GURL& url);
++
++// Exposed so they can be tried outside brow.
++std::vector<PreviewMail> ParseMailFeed(const std::string& xml);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PREVIEW_DATA_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/preview_data.mm
+@@ -0,0 +1,754 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/preview_data.h"
++
++#include <algorithm>
++#include <array>
++#include <set>
++#include <string_view>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/i18n/time_formatting.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversion_utils.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/history/core/browser/history_service.h"
++#include "components/history/core/browser/history_types.h"
++#include "components/keyed_service/core/service_access_type.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_agent_host_client.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "net/base/isolation_info.h"
++#include "net/base/load_flags.h"
++#include "net/base/url_util.h"
++#include "net/http/http_response_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "ui/base/page_transition_types.h"
++#include "url/origin.h"
++
++namespace brow {
++namespace {
++
++constexpr size_t kMaxMails = 20;
++constexpr size_t kMaxEvents = 200;
++constexpr size_t kMaxPages = 20;
++constexpr size_t kMaxFeedSize = 1024 * 1024;
++constexpr size_t kMaxTextLength = 400;
++
++constexpr net::NetworkTrafficAnnotationTag kMailAnnotation =
++    net::DefineNetworkTrafficAnnotation("brow_mail_preview", R"(
++      semantics {
++        sender: "brow mail preview"
++        description:
++          "Reads the unread mails of the Google account that is signed in at "
++          "Gmail, for the card that opens over a pinned or saved Gmail tab."
++        trigger: "The pointer rests on such a tab."
++        data: "The cookies of mail.google.com."
++        destination: WEBSITE
++      }
++      policy {
++        cookies_allowed: YES
++        cookies_store: "user"
++        setting: "Settings > Tabs > Previews."
++        policy_exception_justification: "Can be switched off in Settings."
++      })");
++
++std::string_view WithoutWww(std::string_view host) {
++  return host.starts_with("www.") ? host.substr(4) : host;
++}
++
++// What stands between <tag> and </tag>.
++std::string_view Inside(std::string_view xml, std::string_view tag) {
++  const std::string open = base::StrCat({"<", tag, ">"});
++  const std::string close = base::StrCat({"</", tag, ">"});
++  const size_t from = xml.find(open);
++  if (from == std::string_view::npos) {
++    return {};
++  }
++  const size_t to = xml.find(close, from + open.size());
++  if (to == std::string_view::npos) {
++    return {};
++  }
++  return xml.substr(from + open.size(), to - from - open.size());
++}
++
++// "&amp;", "&#39;", "&#8217;", "&#x2019;".
++std::u16string Plain(std::string_view xml) {
++  std::string text;
++  text.reserve(xml.size());
++  for (size_t i = 0; i < xml.size(); ++i) {
++    if (xml[i] == '&' && i + 2 < xml.size() && xml[i + 1] == '#') {
++      const size_t end = xml.find(';', i);
++      if (end != std::string_view::npos && end - i <= 10) {
++        std::string_view digits = xml.substr(i + 2, end - i - 2);
++        uint32_t code = 0;
++        const bool hex = digits.starts_with("x") || digits.starts_with("X");
++        if (hex ? base::HexStringToUInt(digits.substr(1), &code)
++                : base::StringToUint(digits, &code)) {
++          if (base::IsValidCodepoint(code)) {
++            base::WriteUnicodeCharacter(static_cast<base_icu::UChar32>(code),
++                                        &text);
++          }
++          i = end;
++          continue;
++        }
++      }
++    }
++    text.push_back(xml[i]);
++  }
++  std::u16string plain = base::CollapseWhitespace(
++      base::UnescapeForHTML(base::UTF8ToUTF16(text)), false);
++  if (plain.size() > kMaxTextLength) {
++    plain.resize(kMaxTextLength);
++  }
++  return plain;
++}
++
++bool IsGoogleUrl(const GURL& url) {
++  return url.SchemeIs("https") && url.DomainIs("google.com");
++}
++
++bool IsMeetingUrl(const GURL& url) {
++  constexpr auto kHosts = std::to_array<std::string_view>(
++      {"meet.google.com", "zoom.us", "teams.microsoft.com", "teams.live.com",
++       "whereby.com", "webex.com", "around.co"});
++  return url.SchemeIs("https") &&
++         std::ranges::any_of(
++             kHosts, [&](std::string_view host) { return url.DomainIs(host); });
++}
++
++// Runs in Google's own page for embedding a calendar, which brings a client
++// for the calendar that is signed in as you are. Asks for the calendars that
++// are ticked, then for their events of today and tomorrow, and hands back
++// only what the card shows.
++std::string CalendarScript(base::Time from, base::Time to) {
++  constexpr std::string_view kScript = R"js((async () => {
++    const done = o => JSON.stringify(o);
++    if (location.hostname === 'accounts.google.com')
++      return done({signedOut: true});
++    const until = Date.now() + 15000;
++    while (!(window.gapi && gapi.client && gapi.client.request)) {
++      if (Date.now() > until) return done({error: 'no client'});
++      await new Promise(r => setTimeout(r, 100));
++    }
++    const ask = (path, params) => new Promise((ok, no) => {
++      gapi.client.request({
++        path: 'https://clients6.google.com/calendar/v3/' + path, params
++      }).then(r => ok(r.result || {}), no);
++    });
++    const events = c =>
++      ask('calendars/' + encodeURIComponent(c.id) + '/events', {
++        singleEvents: true, orderBy: 'startTime', maxResults: 100,
++        timeMin: '$1', timeMax: '$2'
++      }).then(r => (r.items || []).map(e => [c, e]));
++    const primary = {id: 'primary'};
++    let calendars = [primary];
++    try {
++      const all = (await ask('users/me/calendarList', {maxResults: 100})).items;
++      const on = (all || []).filter(c => c.selected && !c.hidden);
++      if (on.length) calendars = on.slice(0, 12);
++    } catch (e) {}
++    let got = await Promise.allSettled(calendars.map(events));
++    if (!got.some(g => g.status === 'fulfilled') && calendars[0] !== primary)
++      got = await Promise.allSettled([events(primary)]);
++    if (!got.some(g => g.status === 'fulfilled')) {
++      const status = (got[0].reason && got[0].reason.status) || 0;
++      return done(status === 401 || status === 403 ? {signedOut: true}
++                                                   : {error: 'status'});
++    }
++    const colours = ['', '#7986cb', '#33b679', '#8e24aa', '#e67c73', '#f6bf26',
++      '#f4511e', '#039be5', '#616161', '#3f51b5', '#0b8043', '#d50000'];
++    const hosts = ['meet.google.com', 'zoom.us', 'teams.microsoft.com',
++      'teams.live.com', 'whereby.com', 'webex.com', 'around.co'];
++    const meeting = e => {
++      if (e.hangoutLink) return e.hangoutLink;
++      const points = (e.conferenceData && e.conferenceData.entryPoints) || [];
++      const video = points.find(p => p.entryPointType === 'video');
++      if (video) return video.uri;
++      const text = ((e.location || '') + ' ' + (e.description || ''))
++        .replace(/&amp;/g, '&');
++      for (const link of text.match(/https:\/\/[^\s"'<>]+/g) || []) {
++        try {
++          const host = new URL(link).hostname;
++          if (hosts.some(h => host === h || host.endsWith('.' + h)))
++            return link;
++        } catch (x) {}
++      }
++      return '';
++    };
++    const day = s => { const p = s.split('-'); return +new Date(p[0], p[1] - 1, p[2]); };
++    const seen = new Set(), out = [];
++    for (const g of got) for (const [c, e] of g.value || []) {
++      if (e.status === 'cancelled' || e.eventType === 'workingLocation' ||
++          !e.start || !e.end) continue;
++      if ((e.attendees || []).some(
++          a => a.self && a.responseStatus === 'declined')) continue;
++      const whole = !!e.start.date;
++      const start = whole ? day(e.start.date) : Date.parse(e.start.dateTime);
++      const end = whole ? day(e.end.date) : Date.parse(e.end.dateTime);
++      const key = (e.iCalUID || e.id) + '|' + start;
++      if (seen.has(key)) continue;
++      seen.add(key);
++      out.push({title: (e.summary || '').slice(0, 300), start, end, whole,
++        colour: colours[+e.colorId] || c.backgroundColor || '',
++        url: e.htmlLink || '', meeting: meeting(e)});
++    }
++    return done({events: out.slice(0, 200)});
++  })())js";
++  return base::ReplaceStringPlaceholders(
++      std::string(kScript),
++      {base::TimeFormatAsIso8601(from), base::TimeFormatAsIso8601(to)},
++      nullptr);
++}
++
++std::optional<uint32_t> ParseColour(const std::string* colour) {
++  uint32_t value = 0;
++  if (!colour || colour->size() != 7 || (*colour)[0] != '#' ||
++      !base::HexStringToUInt(std::string_view(*colour).substr(1), &value)) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++// ---- Recent pages.
++
++// Pages that say nothing about what you worked on.
++bool IsPassingPage(const GURL& url) {
++  constexpr auto kParts = std::to_array<std::string_view>(
++      {"callback", "/login", "/signup", "/logout", "/files/recent", "/oauth"});
++  return std::ranges::any_of(kParts, [&](std::string_view part) {
++    return url.path().find(part) != std::string_view::npos;
++  });
++}
++
++// The same for every address of one page: a Figma file is one page whatever
++// you look at in it, and most of what follows the "?" is about how you came.
++std::string PageKey(const GURL& url, PreviewSite site) {
++  std::string path(url.path());
++  if (site == PreviewSite::kFigma) {
++    const std::vector<std::string> parts = base::SplitString(
++        path, "/", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++    path = "/" +
++           base::JoinString(
++               base::span(parts).first(std::min<size_t>(2, parts.size())), "/");
++  }
++  base::TrimString(path, "/", &path);
++  std::string key = base::StrCat({WithoutWww(url.host()), "/", path});
++  for (const char* name : {"p", "pageId"}) {
++    std::string value;
++    if (net::GetValueForKeyInQuery(url, name, &value)) {
++      base::StrAppend(&key, {"?", name, "=", value});
++    }
++  }
++  return key;
++}
++
++std::u16string TidyTitle(std::u16string title, PreviewSite site) {
++  // "(3) Name".
++  if (title.starts_with(u"(")) {
++    const size_t end = title.find(u") ");
++    int count = 0;
++    if (end != std::u16string::npos && end < 6 &&
++        base::StringToInt(title.substr(1, end - 1), &count)) {
++      title.erase(0, end + 2);
++    }
++  }
++  constexpr auto kTails = std::to_array<std::u16string_view>(
++      {u" – Figma", u" - Figma", u" | Notion", u" - Notion", u" – Notion",
++       u" - Confluence", u" › Linear", u" - Linear"});
++  for (const std::u16string_view tail : kTails) {
++    if (title.size() > tail.size() && title.ends_with(tail)) {
++      title.resize(title.size() - tail.size());
++    }
++  }
++  return std::u16string(base::TrimWhitespace(title, base::TRIM_ALL));
++}
++
++void OnHistory(PreviewSite site,
++               GURL own,
++               base::OnceCallback<void(std::vector<PreviewPage>)> done,
++               history::QueryResults results) {
++  std::set<std::string> seen = {PageKey(own, site)};
++  std::vector<PreviewPage> pages;
++  for (const history::URLResult& result : results) {
++    if (pages.size() >= kMaxPages) {
++      break;
++    }
++    const GURL& url = result.url();
++    if (GetPreviewSite(url) != site || IsPassingPage(url) ||
++        // Each company has a Confluence of its own.
++        (site == PreviewSite::kConfluence && url.host() != own.host())) {
++      continue;
++    }
++    std::u16string title = TidyTitle(result.title(), site);
++    if (title.empty() || title == base::UTF8ToUTF16(url.spec()) ||
++        !seen.insert(PageKey(url, site)).second) {
++      continue;
++    }
++    pages.push_back({std::move(title), url, result.visit_time()});
++  }
++  std::move(done).Run(std::move(pages));
++}
++
++}  // namespace
++
++PreviewSite GetPreviewSite(const GURL& url) {
++  if (!url.SchemeIs("https")) {
++    return PreviewSite::kNone;
++  }
++  const std::string_view host = WithoutWww(url.host());
++  if (host == "mail.google.com") {
++    return PreviewSite::kGmail;
++  }
++  if (host == "calendar.google.com" || host == "calendar.notion.so" ||
++      host == "calendar.notion.com") {
++    return PreviewSite::kCalendar;
++  }
++  if (host == "figma.com") {
++    return PreviewSite::kFigma;
++  }
++  if (host == "linear.app") {
++    return PreviewSite::kLinear;
++  }
++  if (host == "notion.so" || host == "notion.com" || host == "app.notion.com" ||
++      host.ends_with(".notion.site")) {
++    return PreviewSite::kNotion;
++  }
++  if (host.ends_with(".atlassian.net") &&
++      (url.path() == "/wiki" || url.path().starts_with("/wiki/"))) {
++    return PreviewSite::kConfluence;
++  }
++  return PreviewSite::kNone;
++}
++
++bool HasRecentPages(PreviewSite site) {
++  return site == PreviewSite::kNotion || site == PreviewSite::kFigma ||
++         site == PreviewSite::kLinear || site == PreviewSite::kConfluence;
++}
++
++std::string GetGoogleAccount(const GURL& url) {
++  if (url.DomainIs("google.com")) {
++    const std::vector<std::string> parts = base::SplitString(
++        url.path(), "/", base::KEEP_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++    for (size_t i = 0; i + 1 < parts.size(); ++i) {
++      int number = 0;
++      if (parts[i] == "u" && base::StringToInt(parts[i + 1], &number) &&
++          number >= 0) {
++        return base::NumberToString(number);
++      }
++    }
++  }
++  return "0";
++}
++
++// ---- Mails.
++
++std::vector<PreviewMail> ParseMailFeed(const std::string& xml) {
++  std::vector<PreviewMail> mails;
++  std::string_view rest(xml);
++  constexpr std::string_view kOpen = "<entry>";
++  constexpr std::string_view kClose = "</entry>";
++  while (mails.size() < kMaxMails) {
++    const size_t from = rest.find(kOpen);
++    const size_t to = from == std::string_view::npos ? std::string_view::npos
++                                                     : rest.find(kClose, from);
++    if (to == std::string_view::npos) {
++      break;
++    }
++    const std::string_view entry =
++        rest.substr(from + kOpen.size(), to - from - kOpen.size());
++    rest.remove_prefix(to + kClose.size());
++
++    PreviewMail mail;
++    const std::string_view author = Inside(entry, "author");
++    mail.from = Plain(Inside(author, "name"));
++    if (mail.from.empty()) {
++      mail.from = Plain(Inside(author, "email"));
++    }
++    mail.subject = Plain(Inside(entry, "title"));
++    mail.text = Plain(Inside(entry, "summary"));
++    std::string_view time = Inside(entry, "issued");
++    if (time.empty()) {
++      time = Inside(entry, "modified");
++    }
++    if (!base::Time::FromUTCString(std::string(time).c_str(), &mail.received)) {
++      mail.received = base::Time();
++    }
++    const size_t link = entry.find("<link");
++    const size_t link_end = link == std::string_view::npos
++                                ? std::string_view::npos
++                                : entry.find('>', link);
++    if (link_end != std::string_view::npos) {
++      std::string_view tag = entry.substr(link, link_end - link);
++      const size_t href = tag.find("href=\"");
++      if (href != std::string_view::npos) {
++        tag.remove_prefix(href + 6);
++        const GURL url(Plain(tag.substr(0, tag.find('"'))));
++        if (IsGoogleUrl(url)) {
++          mail.url = url;
++        }
++      }
++    }
++    mails.push_back(std::move(mail));
++  }
++  return mails;
++}
++
++MailReader::MailReader(Profile* profile,
++                       std::string account,
++                       base::RepeatingClosure changed)
++    : profile_(profile),
++      account_(std::move(account)),
++      changed_(std::move(changed)) {
++  observation_.Observe(profile);
++}
++
++MailReader::~MailReader() = default;
++
++void MailReader::Refresh(base::TimeDelta unless_younger) {
++  if (!profile_ || loader_ ||
++      (!asked_.is_null() && state_ == PreviewState::kReady &&
++       base::TimeTicks::Now() - asked_ < unless_younger)) {
++    return;
++  }
++  asked_ = base::TimeTicks::Now();
++  const GURL url(base::StrCat(
++      {"https://mail.google.com/mail/u/", account_, "/feed/atom"}));
++  const url::Origin origin = url::Origin::Create(url);
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->credentials_mode = network::mojom::CredentialsMode::kInclude;
++  request->site_for_cookies = net::SiteForCookies::FromOrigin(origin);
++  request->request_initiator = origin;
++  request->trusted_params = network::ResourceRequest::TrustedParams();
++  request->trusted_params->isolation_info =
++      net::IsolationInfo::CreateForInternalRequest(origin);
++  request->load_flags = net::LOAD_DISABLE_CACHE;
++  // Not signed in: Gmail asks for a name and password in macOS's old way.
++  request->do_not_prompt_for_login = true;
++  loader_ =
++      network::SimpleURLLoader::Create(std::move(request), kMailAnnotation);
++  loader_->SetTimeoutDuration(base::Seconds(20));
++  loader_->DownloadToString(
++      profile_->GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess()
++          .get(),
++      base::BindOnce(&MailReader::OnAnswer, base::Unretained(this)),
++      kMaxFeedSize);
++}
++
++void MailReader::OnAnswer(std::optional<std::string> body) {
++  const auto* const info = loader_->ResponseInfo();
++  const int code = info && info->headers ? info->headers->response_code() : 0;
++  const bool login_page =
++      loader_->GetFinalURL().DomainIs("accounts.google.com");
++  loader_.reset();
++  if (body && body->find("<feed") != std::string::npos) {
++    state_ = PreviewState::kReady;
++    mails_ = ParseMailFeed(*body);
++  } else if (code == 401 || code == 403 || login_page) {
++    state_ = PreviewState::kSignedOut;
++    mails_.clear();
++  } else if (state_ != PreviewState::kReady) {
++    state_ = PreviewState::kFailed;
++  }
++  changed_.Run();
++}
++
++void MailReader::OnProfileWillBeDestroyed(Profile* profile) {
++  observation_.Reset();
++  loader_.reset();
++  profile_ = nullptr;
++}
++
++// ---- Events.
++
++// A page nobody sees: loads the address, runs the script once the page is
++// there and hands back the text it comes up with, or "" after 30 seconds.
++class CalendarReader::HiddenPage : public content::WebContentsObserver,
++                                   public content::DevToolsAgentHostClient {
++ public:
++  HiddenPage(Profile* profile,
++             const GURL& url,
++             std::string script,
++             base::OnceCallback<void(std::string)> done)
++      : script_(std::move(script)), done_(std::move(done)) {
++    content::WebContents::CreateParams params(profile);
++    params.initially_hidden = true;
++    contents_ = content::WebContents::Create(params);
++    contents_->SetAudioMuted(true);
++    Observe(contents_.get());
++    // Runs the script the way the developer tools' console does: next to the
++    // page's own scripts.
++    host_ = content::DevToolsAgentHost::GetOrCreateFor(contents_.get());
++    attached_ = host_->AttachClient(this);
++    timeout_.Start(FROM_HERE, base::Seconds(30),
++                   base::BindOnce(&HiddenPage::Finish, base::Unretained(this),
++                                  std::string()));
++    contents_->GetController().LoadURL(url, content::Referrer(),
++                                       ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
++                                       std::string());
++  }
++  HiddenPage(const HiddenPage&) = delete;
++  HiddenPage& operator=(const HiddenPage&) = delete;
++  ~HiddenPage() override {
++    if (attached_) {
++      attached_ = false;
++      host_->DetachClient(this);
++    }
++    host_ = nullptr;
++    Observe(nullptr);
++  }
++
++  // content::WebContentsObserver:
++  void DocumentOnLoadCompletedInPrimaryMainFrame() override { Run(); }
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted() ||
++        handle->IsSameDocument()) {
++      return;
++    }
++    if (handle->IsErrorPage()) {
++      Finish(std::string());
++      return;
++    }
++    // A page that never stops loading gets its script anyway.
++    slow_.Start(FROM_HERE, base::Seconds(5),
++                base::BindOnce(&HiddenPage::Run, base::Unretained(this)));
++  }
++  void PrimaryMainFrameRenderProcessGone(
++      base::TerminationStatus status) override {
++    Finish(std::string());
++  }
++
++  // content::DevToolsAgentHostClient:
++  void DispatchProtocolMessage(content::DevToolsAgentHost* host,
++                               base::span<const uint8_t> message) override {
++    std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
++        base::as_string_view(message), base::JSON_PARSE_RFC);
++    if (!dict || dict->FindInt("id") != kMessageId) {
++      return;
++    }
++    const std::string* const value =
++        dict->FindStringByDottedPath("result.result.value");
++    Finish(value ? *value : std::string());
++  }
++  void AgentHostClosed(content::DevToolsAgentHost* host) override {
++    attached_ = false;
++    Finish(std::string());
++  }
++
++ private:
++  static constexpr int kMessageId = 1;
++
++  void Run() {
++    if (ran_ || !attached_) {
++      return;
++    }
++    ran_ = true;
++    slow_.Stop();
++    const std::string message =
++        base::WriteJson(base::DictValue()
++                            .Set("id", kMessageId)
++                            .Set("method", "Runtime.evaluate")
++                            .Set("params", base::DictValue()
++                                               .Set("expression", script_)
++                                               .Set("awaitPromise", true)
++                                               .Set("returnByValue", true)))
++            .value_or(std::string());
++    host_->DispatchProtocolMessage(this, base::as_byte_span(message));
++  }
++
++  // The page goes away with the answer, which must not happen in the middle
++  // of one of its own calls.
++  void Finish(std::string answer) {
++    timeout_.Stop();
++    slow_.Stop();
++    if (done_) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(std::move(done_), std::move(answer)));
++    }
++  }
++
++  const std::string script_;
++  base::OnceCallback<void(std::string)> done_;
++  std::unique_ptr<content::WebContents> contents_;
++  scoped_refptr<content::DevToolsAgentHost> host_;
++  bool attached_ = false;
++  bool ran_ = false;
++  base::OneShotTimer timeout_;
++  base::OneShotTimer slow_;
++};
++
++CalendarReader::CalendarReader(Profile* profile,
++                               std::string account,
++                               base::RepeatingClosure changed)
++    : profile_(profile),
++      account_(std::move(account)),
++      changed_(std::move(changed)) {
++  observation_.Observe(profile);
++}
++
++CalendarReader::~CalendarReader() = default;
++
++void CalendarReader::Refresh(base::TimeDelta unless_younger) {
++  if (!profile_ || page_ ||
++      (!asked_.is_null() && base::TimeTicks::Now() - asked_ < unless_younger)) {
++    return;
++  }
++  asked_ = base::TimeTicks::Now();
++  const base::Time midnight = base::Time::Now().LocalMidnight();
++  page_ = std::make_unique<HiddenPage>(
++      profile_,
++      GURL(base::StrCat(
++          {"https://calendar.google.com/calendar/u/", account_, "/embed"})),
++      CalendarScript(midnight, midnight + base::Days(2)),
++      base::BindOnce(&CalendarReader::OnAnswer, weak_factory_.GetWeakPtr()));
++}
++
++void CalendarReader::OnAnswer(std::string json) {
++  page_.reset();
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  const base::ListValue* const list = dict ? dict->FindList("events") : nullptr;
++  if (list) {
++    state_ = PreviewState::kReady;
++    read_ = base::Time::Now();
++    events_.clear();
++    for (const base::Value& value : *list) {
++      const base::DictValue* const item = value.GetIfDict();
++      if (!item || events_.size() >= kMaxEvents) {
++        continue;
++      }
++      const std::optional<double> start = item->FindDouble("start");
++      const std::optional<double> end = item->FindDouble("end");
++      if (!start || !end) {
++        continue;
++      }
++      PreviewEvent event;
++      const std::string* const title = item->FindString("title");
++      event.title =
++          title ? base::CollapseWhitespace(base::UTF8ToUTF16(*title), false)
++                : std::u16string();
++      if (event.title.empty()) {
++        event.title = u"(No title)";
++      }
++      event.start = base::Time::FromMillisecondsSinceUnixEpoch(*start);
++      event.end = std::max(event.start,
++                           base::Time::FromMillisecondsSinceUnixEpoch(*end));
++      event.all_day = item->FindBool("whole").value_or(false);
++      event.colour = ParseColour(item->FindString("colour"));
++      if (const std::string* const url = item->FindString("url")) {
++        const GURL link(*url);
++        event.url = IsGoogleUrl(link) ? link : GURL();
++      }
++      if (const std::string* const url = item->FindString("meeting")) {
++        const GURL link(*url);
++        event.meeting = IsMeetingUrl(link) ? link : GURL();
++      }
++      events_.push_back(std::move(event));
++    }
++  } else if (dict && dict->FindBool("signedOut").value_or(false)) {
++    state_ = PreviewState::kSignedOut;
++    events_.clear();
++  } else if (state_ != PreviewState::kReady) {
++    state_ = PreviewState::kFailed;
++  }
++  changed_.Run();
++}
++
++std::u16string CalendarReader::GetCountdown(base::Time now) const {
++  base::Time next;
++  for (const PreviewEvent& event : events_) {
++    if (event.all_day || event.end <= now) {
++      continue;
++    }
++    if (event.start <= now) {
++      if (event.meeting.is_valid()) {
++        return u"Now";
++      }
++      continue;
++    }
++    if (next.is_null() || event.start < next) {
++      next = event.start;
++    }
++  }
++  if (next.is_null()) {
++    return std::u16string();
++  }
++  const int minutes =
++      (next - now).InSecondsF() > 0
++          ? static_cast<int>(((next - now) + base::Seconds(59)).InMinutes())
++          : 0;
++  return minutes <= 60 ? base::NumberToString16(minutes) + u"m"
++                       : std::u16string();
++}
++
++void CalendarReader::OnProfileWillBeDestroyed(Profile* profile) {
++  observation_.Reset();
++  weak_factory_.InvalidateWeakPtrs();
++  page_.reset();
++  profile_ = nullptr;
++}
++
++// ---- Pages.
++
++void ReadRecentPages(Profile* profile,
++                     const GURL& own,
++                     base::CancelableTaskTracker* tracker,
++                     base::OnceCallback<void(std::vector<PreviewPage>)> done) {
++  const PreviewSite site = GetPreviewSite(own);
++  history::HistoryService* const history = HistoryServiceFactory::GetForProfile(
++      profile, ServiceAccessType::EXPLICIT_ACCESS);
++  std::u16string words;
++  switch (site) {
++    case PreviewSite::kNotion:
++      words = u"notion";
++      break;
++    case PreviewSite::kFigma:
++      words = u"figma.com";
++      break;
++    case PreviewSite::kLinear:
++      words = u"linear.app";
++      break;
++    case PreviewSite::kConfluence:
++      words = u"atlassian.net wiki";
++      break;
++    default:
++      break;
++  }
++  if (!history || words.empty()) {
++    std::move(done).Run({});
++    return;
++  }
++  history::QueryOptions options;
++  options.max_count = 300;
++  options.duplicate_policy = history::QueryOptions::REMOVE_ALL_DUPLICATES;
++  history->QueryHistory(words, options,
++                        base::BindOnce(&OnHistory, site, own, std::move(done)),
++                        tracker);
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -58,6 +58,10 @@ constexpr const char* kSharedNames[] = {
+     "brow.new_tab.shortcut",
+     "brow.now_playing.enabled",
+     "brow.passwords.enabled",
++    "brow.previews.calendar",
++    "brow.previews.countdown",
++    "brow.previews.mail",
++    "brow.previews.pages",
+     "brow.saved.close_removes",
+     // The changed keyboard shortcuts.
+     "helium.browser.custom_accelerators",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -3,6 +3,7 @@
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/views/brow/settings_window.h"
++#include "chrome/browser/ui/views/brow/site_previews.h"
+ 
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+@@ -943,6 +944,22 @@ class SettingsWindow : public ProfileObs
+                                                 index == 1);
+                }
+              }];
++    [form beginGroup:@"Previews"];
++    AddSwitch(form, @"Mail",
++              @"Rest the pointer on a pinned or saved Gmail tab to see what's "
++              @"unread.",
++              kMailPreviewPref);
++    AddSwitch(form, @"Calendar",
++              @"The same for Google Calendar and Notion Calendar: today's "
++              @"events, and a button to join a call.",
++              kCalendarPreviewPref);
++    AddSwitch(form, @"Time to the next event",
++              @"Under the icon of a pinned calendar, from an hour before.",
++              kCountdownPref);
++    AddSwitch(form, @"Recent pages",
++              @"For Notion, Figma, Linear and Confluence, from the history on "
++              @"this Mac.",
++              kPagesPreviewPref);
+     if (UserTuning::HasInstance()) {
+       [form beginGroup:@"Hibernation"];
+       [form addSwitch:@"Hibernate tabs you aren't using"
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/site_preview_card.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SITE_PREVIEW_CARD_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SITE_PREVIEW_CARD_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: the little card that opens when the pointer rests on a pinned tile or
++// a saved tab: unread mails, today's calendar, or the pages you had open last.
++// How it looks and moves, plain AppKit; site_previews.mm fills it.
++//
++// The sizes and timings are Arc's, as measured for Cra
++// (github.com/crabrowser/cra, MIT, third_party/cra).
++
++// A mail (sender, subject, first lines) or a page (picture, title).
++@interface BrowPreviewRow : NSObject
++@property(nonatomic, copy) NSString* title;
++@property(nonatomic, copy) NSString* subject;
++@property(nonatomic, copy) NSString* text;
++// "4m".
++@property(nonatomic, copy) NSString* when;
++@property(nonatomic, copy) NSString* url;
++@property(nonatomic) NSImage* picture;
++@end
++
++@interface BrowPreviewEvent : NSObject
++@property(nonatomic, copy) NSString* title;
++@property(nonatomic) NSDate* start;
++@property(nonatomic) NSDate* end;
++@property(nonatomic) BOOL allDay;
++@property(nonatomic) NSColor* colour;
++@property(nonatomic, copy) NSString* url;
++// Only while there is something to join.
++@property(nonatomic, copy) NSString* joinURL;
++@end
++
++typedef NS_ENUM(NSInteger, BrowPreviewKind) {
++  kBrowPreviewMails,
++  kBrowPreviewPages,
++  kBrowPreviewCalendar,
++  // One line, maybe with an emoji above it or a button below.
++  kBrowPreviewNote,
++  kBrowPreviewLoading,
++};
++
++@interface BrowPreviewContent : NSObject
++@property(nonatomic) BrowPreviewKind kind;
++@property(nonatomic, copy) NSArray<BrowPreviewRow*>* rows;
++@property(nonatomic, copy) NSArray<BrowPreviewEvent*>* events;
++@property(nonatomic, copy) NSDate* now;
++// The calendar is being read: a little wheel in the corner.
++@property(nonatomic) BOOL busy;
++@property(nonatomic, copy) NSString* emoji;
++@property(nonatomic, copy) NSString* note;
++@property(nonatomic, copy) NSString* noteButton;
++@property(nonatomic, copy) void (^noteAction)(void);
++@end
++
++@interface BrowSitePreviewPanel : NSPanel
++// The round button at the bottom right.
++@property(nonatomic, copy) NSString* addSymbol;
++@property(nonatomic, copy) NSString* addName;
++@property(nonatomic, copy) void (^add)(void);
++// The gear next to it; only the calendar has one.
++@property(nonatomic, copy) void (^gear)(NSView* button);
++@property(nonatomic, copy) void (^open)(NSString* url);
++@property(nonatomic, copy) void (^join)(NSString* url);
++
++- (instancetype)init;
++// Also while the card is open: it changes in place, and a list stays where
++// it was scrolled to.
++- (void)showContent:(BrowPreviewContent*)content;
++// `anchor`, in screen coordinates: the tile or the tab on top (the card hangs
++// under it, `indent` further in) or the sidebar's row (it opens beside it, on
++// the side where the page is).
++- (void)openFor:(NSWindow*)parent
++         anchor:(NSRect)anchor
++         indent:(CGFloat)indent
++         beside:(BOOL)beside
++         onLeft:(BOOL)onLeft;
++- (void)dismiss;
++// The pointer is on the card, or on the way to it.
++- (BOOL)holdsPointer:(NSPoint)point;
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SITE_PREVIEW_CARD_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/site_preview_card.mm
+@@ -0,0 +1,1021 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/site_preview_card.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace {
++
++constexpr CGFloat kWidth = 260;
++constexpr CGFloat kMaxHeight = 270;
++constexpr CGFloat kRadius = 16;
++constexpr CGFloat kMailHeight = 84;
++constexpr CGFloat kPageHeight = 38;
++constexpr CGFloat kInset = 14;
++constexpr CGFloat kButton = 32;
++constexpr CGFloat kButtonInset = 10;
++constexpr CGFloat kButtonGap = 4;
++constexpr CGFloat kHour = 42;
++constexpr CGFloat kEventsLeft = 58;
++constexpr CGFloat kEventsRight = 12;
++constexpr CGFloat kDayTop = 14;
++constexpr CGFloat kAllDay = 24;
++// From the tile to the card.
++constexpr CGFloat kGap = 6;
++
++BOOL IsDark(NSView* view) {
++  return [[view.effectiveAppearance bestMatchFromAppearancesWithNames:@[
++    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++  ]] isEqualToString:NSAppearanceNameDarkAqua];
++}
++
++NSColor* Ink(NSView* view, CGFloat alpha) {
++  return IsDark(view) ? [NSColor colorWithWhite:0.96 alpha:alpha]
++                      : [NSColor colorWithWhite:0.1 alpha:alpha];
++}
++
++NSBezierPath* Round(NSRect rect, CGFloat radius) {
++  return [NSBezierPath bezierPathWithRoundedRect:rect
++                                         xRadius:radius
++                                         yRadius:radius];
++}
++
++// Up to as many lines as fit, the last one cut with "…".
++void DrawText(NSString* text,
++              NSRect rect,
++              CGFloat size,
++              NSFontWeight weight,
++              NSColor* colour,
++              NSTextAlignment side = NSTextAlignmentLeft,
++              BOOL wraps = NO) {
++  if (!text.length || NSWidth(rect) < 8) {
++    return;
++  }
++  NSMutableParagraphStyle* const style = [[NSMutableParagraphStyle alloc] init];
++  style.alignment = side;
++  style.lineBreakMode =
++      wraps ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
++  [text drawWithRect:rect
++             options:NSStringDrawingUsesLineFragmentOrigin |
++                     NSStringDrawingTruncatesLastVisibleLine
++          attributes:@{
++            NSFontAttributeName : [NSFont systemFontOfSize:size weight:weight],
++            NSForegroundColorAttributeName : colour,
++            NSParagraphStyleAttributeName : style,
++          }
++             context:nil];
++}
++
++void DrawSymbol(NSString* name, NSRect box, CGFloat size, NSColor* colour) {
++  NSImageSymbolConfiguration* const look = [[NSImageSymbolConfiguration
++      configurationWithPointSize:size
++                          weight:NSFontWeightMedium]
++      configurationByApplyingConfiguration:[NSImageSymbolConfiguration
++                                               configurationWithPaletteColors:@[
++                                                 colour
++                                               ]]];
++  NSImage* const image = [[NSImage imageWithSystemSymbolName:name
++                                    accessibilityDescription:nil]
++      imageWithSymbolConfiguration:look];
++  const NSSize drawn = image.size;
++  [image drawInRect:NSMakeRect(NSMidX(box) - drawn.width / 2,
++                               NSMidY(box) - drawn.height / 2, drawn.width,
++                               drawn.height)
++            fromRect:NSZeroRect
++           operation:NSCompositingOperationSourceOver
++            fraction:1
++      respectFlipped:YES
++               hints:nil];
++}
++
++// Text on the Mac's accent colour: black on the light ones.
++NSColor* OnAccent() {
++  NSColor* const accent = [NSColor.controlAccentColor
++      colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
++  const CGFloat light = 0.299 * accent.redComponent +
++                        0.587 * accent.greenComponent +
++                        0.114 * accent.blueComponent;
++  return light > 0.7 ? NSColor.blackColor : NSColor.whiteColor;
++}
++
++NSString* HourName(int hour) {
++  static NSDateFormatter* const format = [] {
++    NSDateFormatter* const made = [[NSDateFormatter alloc] init];
++    // "9 AM" or "09", as the Mac is set.
++    [made setLocalizedDateFormatFromTemplate:@"j"];
++    return made;
++  }();
++  NSCalendar* const calendar = NSCalendar.currentCalendar;
++  return [format
++      stringFromDate:[calendar
++                         dateBySettingHour:hour % 24
++                                    minute:0
++                                    second:0
++                                    ofDate:[calendar
++                                               startOfDayForDate:NSDate.date]
++                                   options:0]
++                         ?: NSDate.date];
++}
++
++NSString* TimeRange(BrowPreviewEvent* event) {
++  static NSDateIntervalFormatter* const format = [] {
++    NSDateIntervalFormatter* const made =
++        [[NSDateIntervalFormatter alloc] init];
++    made.dateStyle = NSDateIntervalFormatterNoStyle;
++    made.timeStyle = NSDateIntervalFormatterShortStyle;
++    return made;
++  }();
++  return [format stringFromDate:event.start toDate:event.end];
++}
++
++}  // namespace
++
++@implementation BrowPreviewRow
++@synthesize title = _title;
++@synthesize subject = _subject;
++@synthesize text = _text;
++@synthesize when = _when;
++@synthesize url = _url;
++@synthesize picture = _picture;
++@end
++
++@implementation BrowPreviewEvent
++@synthesize title = _title;
++@synthesize start = _start;
++@synthesize end = _end;
++@synthesize allDay = _allDay;
++@synthesize colour = _colour;
++@synthesize url = _url;
++@synthesize joinURL = _joinURL;
++@end
++
++@implementation BrowPreviewContent
++@synthesize kind = _kind;
++@synthesize rows = _rows;
++@synthesize events = _events;
++@synthesize now = _now;
++@synthesize busy = _busy;
++@synthesize emoji = _emoji;
++@synthesize note = _note;
++@synthesize noteButton = _noteButton;
++@synthesize noteAction = _noteAction;
++@end
++
++// ---- Things to click.
++
++@interface BrowPreviewClickable : NSView
++@property(nonatomic, copy) void (^clicked)(void);
++@property(nonatomic, copy) NSString* name;
++@property(nonatomic, readonly) BOOL browHovered;
++@property(nonatomic, readonly) BOOL browPressed;
++- (void)browLookChanged;
++@end
++
++@implementation BrowPreviewClickable {
++  NSTrackingArea* _area;
++}
++@synthesize clicked = _clicked;
++@synthesize name = _name;
++@synthesize browHovered = _browHovered;
++@synthesize browPressed = _browPressed;
++
++- (BOOL)isFlipped {
++  return YES;
++}
++// The card never takes the keyboard, so the first click has to count.
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  if (_area) {
++    [self removeTrackingArea:_area];
++  }
++  _area = [[NSTrackingArea alloc]
++      initWithRect:NSZeroRect
++           options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways |
++                   NSTrackingInVisibleRect
++             owner:self
++          userInfo:nil];
++  [self addTrackingArea:_area];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _browHovered = YES;
++  [self browLookChanged];
++}
++- (void)mouseExited:(NSEvent*)event {
++  _browHovered = NO;
++  [self browLookChanged];
++}
++- (void)mouseDown:(NSEvent*)event {
++  _browPressed = YES;
++  [self browLookChanged];
++}
++- (void)mouseUp:(NSEvent*)event {
++  _browPressed = NO;
++  [self browLookChanged];
++  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++                    self.bounds)) {
++    [self click];
++  }
++}
++- (void)click {
++  // The card may close, and this view with it.
++  void (^const run)(void) = self.clicked;
++  if (run) {
++    run();
++  }
++}
++- (void)browLookChanged {
++  self.needsDisplay = YES;
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityButtonRole;
++}
++- (NSString*)accessibilityLabel {
++  return self.name;
++}
++- (BOOL)accessibilityPerformPress {
++  [self click];
++  return YES;
++}
++@end
++
++@interface BrowPreviewRowView : BrowPreviewClickable
++@property(nonatomic) BrowPreviewRow* row;
++@property(nonatomic) BOOL mail;
++@property(nonatomic) BOOL last;
++// The round button lies over this row's bottom right corner.
++@property(nonatomic) BOOL underButton;
++@property(nonatomic, weak) BrowPreviewRowView* above;
++@end
++
++@implementation BrowPreviewRowView
++@synthesize row = _row;
++@synthesize mail = _mail;
++@synthesize last = _last;
++@synthesize underButton = _underButton;
++@synthesize above = _above;
++
++- (void)browLookChanged {
++  self.needsDisplay = YES;
++  // Its line hides next to a lit row.
++  self.above.needsDisplay = YES;
++}
++- (void)drawRect:(NSRect)dirty {
++  const CGFloat width = NSWidth(self.bounds);
++  const CGFloat height = NSHeight(self.bounds);
++  if (self.browHovered) {
++    [Ink(self, self.browPressed ? 0.12 : 0.07) setFill];
++    [Round(NSInsetRect(self.bounds, 5, _mail ? 3 : 1), 11) fill];
++  }
++  const CGFloat room = _underButton ? 38 : 0;
++  if (!_mail) {
++    [NSGraphicsContext saveGraphicsState];
++    const NSRect picture = NSMakeRect(kInset + 1, (height - 16) / 2, 16, 16);
++    [Round(picture, 3) addClip];
++    [_row.picture drawInRect:picture
++                    fromRect:NSZeroRect
++                   operation:NSCompositingOperationSourceOver
++                    fraction:1
++              respectFlipped:YES
++                       hints:nil];
++    [NSGraphicsContext restoreGraphicsState];
++    DrawText(_row.title,
++             NSMakeRect(40, (height - 17) / 2, width - 90 - room, 17), 13,
++             NSFontWeightRegular, Ink(self, 0.92));
++    DrawText(_row.when,
++             NSMakeRect(width - kInset - 40 - room, (height - 14) / 2, 40, 15),
++             11, NSFontWeightRegular, Ink(self, 0.5), NSTextAlignmentRight);
++    return;
++  }
++  DrawText(_row.title, NSMakeRect(kInset, 8, width - 2 * kInset - 40, 17), 13,
++           NSFontWeightSemibold, Ink(self, 0.94));
++  DrawText(_row.when, NSMakeRect(width - kInset - 40, 10, 40, 15), 11,
++           NSFontWeightRegular, Ink(self, 0.5), NSTextAlignmentRight);
++  DrawText(_row.subject, NSMakeRect(kInset, 25, width - 2 * kInset, 17), 13,
++           NSFontWeightRegular, Ink(self, 0.94));
++  DrawText(_row.text, NSMakeRect(kInset, 43, width - 2 * kInset - room, 32), 12,
++           NSFontWeightRegular, Ink(self, 0.55), NSTextAlignmentLeft, YES);
++  if (!_last && !self.browHovered) {
++    BOOL below_lit = NO;
++    for (NSView* view in self.superview.subviews) {
++      if ([view isKindOfClass:BrowPreviewRowView.class] &&
++          static_cast<BrowPreviewRowView*>(view).above == self) {
++        below_lit = static_cast<BrowPreviewRowView*>(view).browHovered;
++      }
++    }
++    if (!below_lit) {
++      [Ink(self, 0.09) setFill];
++      NSRectFillUsingOperation(
++          NSMakeRect(kInset, height - 1, width - 2 * kInset, 1),
++          NSCompositingOperationSourceOver);
++    }
++  }
++}
++@end
++
++@interface BrowPreviewRoundButton : BrowPreviewClickable
++@property(nonatomic, copy) NSString* symbol;
++@end
++
++@implementation BrowPreviewRoundButton
++@synthesize symbol = _symbol;
++- (void)drawRect:(NSRect)dirty {
++  const NSRect disc = NSInsetRect(self.bounds, 5, 5);
++  [NSGraphicsContext saveGraphicsState];
++  NSShadow* const shadow = [[NSShadow alloc] init];
++  shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.18];
++  shadow.shadowBlurRadius = 5;
++  shadow.shadowOffset = NSMakeSize(0, -1.5);
++  [shadow set];
++  const CGFloat step = self.browPressed ? 0.1 : self.browHovered ? 0.05 : 0;
++  [(IsDark(self) ? [NSColor colorWithWhite:0.29 + step alpha:1]
++                 : [NSColor colorWithWhite:1 - step alpha:1]) setFill];
++  [Round(disc, NSWidth(disc) / 2) fill];
++  [NSGraphicsContext restoreGraphicsState];
++  [(IsDark(self) ? [NSColor colorWithWhite:1 alpha:0.16]
++                 : [NSColor colorWithWhite:0 alpha:0.08]) setStroke];
++  [Round(NSInsetRect(disc, 0.5, 0.5), NSWidth(disc) / 2 - 0.5) stroke];
++  DrawSymbol(_symbol, disc, 13, Ink(self, 0.82));
++}
++@end
++
++// "Join", "Sign In": a capsule in the Mac's accent colour.
++@interface BrowPreviewCapsule : BrowPreviewClickable
++@end
++
++@implementation BrowPreviewCapsule
++- (void)drawRect:(NSRect)dirty {
++  [NSColor.controlAccentColor setFill];
++  NSBezierPath* const shape = Round(self.bounds, NSHeight(self.bounds) / 2);
++  [shape fill];
++  if (self.browHovered) {
++    [[NSColor colorWithWhite:self.browPressed ? 0 : 1 alpha:0.14] setFill];
++    [shape fill];
++  }
++  const CGFloat size = NSHeight(self.bounds) < 22 ? 11 : 12.5;
++  DrawText(self.name,
++           NSMakeRect(0, (NSHeight(self.bounds) - size * 1.25) / 2,
++                      NSWidth(self.bounds), size * 1.4),
++           size, NSFontWeightSemibold, OnAccent(), NSTextAlignmentCenter);
++}
++@end
++
++// ---- The day.
++
++@interface BrowPreviewEventView : BrowPreviewClickable
++@property(nonatomic) BrowPreviewEvent* event;
++// Next to another event there is no room beside the name: Join goes below it,
++// in the place of the time.
++@property(nonatomic) BOOL joinBelow;
++@end
++
++@implementation BrowPreviewEventView
++@synthesize event = _event;
++@synthesize joinBelow = _joinBelow;
++- (void)drawRect:(NSRect)dirty {
++  const NSRect bounds = self.bounds;
++  const CGFloat height = NSHeight(bounds);
++  NSColor* const colour = _event.colour ?: NSColor.systemBlueColor;
++  const BOOL dark = IsDark(self);
++  const CGFloat blend = (dark ? 0.62 : 0.74) - (self.browHovered ? 0.1 : 0);
++  [[colour blendedColorWithFraction:blend
++                            ofColor:dark ? [NSColor colorWithWhite:0.17 alpha:1]
++                                         : NSColor.whiteColor] setFill];
++  [Round(bounds, std::min<CGFloat>(7, height / 3)) fill];
++  [colour setFill];
++  const CGFloat bar = std::min<CGFloat>(5, height / 5);
++  [Round(NSMakeRect(0, bar, 3, height - 2 * bar), 1.5) fill];
++  const CGFloat right = _event.joinURL && !_joinBelow ? 60 : 8;
++  const BOOL small = height < 34;
++  const CGFloat size = height < 22 ? 11 : 12;
++  DrawText(_event.title,
++           NSMakeRect(10, small ? (height - size * 1.25) / 2 : 5,
++                      NSWidth(bounds) - 10 - right, size * 1.4),
++           size, NSFontWeightSemibold, Ink(self, 0.92));
++  if (!small && !_joinBelow) {
++    DrawText(TimeRange(_event),
++             NSMakeRect(10, 21, NSWidth(bounds) - 10 - right, 15), 11,
++             NSFontWeightRegular, Ink(self, 0.6));
++  }
++}
++@end
++
++@interface BrowPreviewDay : NSView
++@property(nonatomic) NSDate* now;
++@end
++
++@implementation BrowPreviewDay
++@synthesize now = _now;
++- (BOOL)isFlipped {
++  return YES;
++}
++- (CGFloat)yFor:(NSDate*)date {
++  NSDate* const midnight =
++      [NSCalendar.currentCalendar startOfDayForDate:self.now];
++  const double hours = [date timeIntervalSinceDate:midnight] / 3600;
++  return kDayTop + std::clamp(hours, 0.0, 24.0) * kHour;
++}
++- (void)drawRect:(NSRect)dirty {
++  for (int hour = 0; hour <= 24; ++hour) {
++    const CGFloat y = kDayTop + hour * kHour;
++    if (y + 20 < NSMinY(dirty) || y > NSMaxY(dirty)) {
++      continue;
++    }
++    [Ink(self, 0.09) setFill];
++    NSRectFillUsingOperation(
++        NSMakeRect(kInset, y, NSWidth(self.bounds) - 2 * kInset, 1),
++        NSCompositingOperationSourceOver);
++    if (hour < 24) {
++      DrawText(HourName(hour), NSMakeRect(kInset, y + 3, 42, 14), 10.5,
++               NSFontWeightMedium, Ink(self, 0.5));
++    }
++  }
++}
++@end
++
++@interface BrowPreviewNow : NSView
++@end
++@implementation BrowPreviewNow
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++- (void)drawRect:(NSRect)dirty {
++  [NSColor.systemRedColor setFill];
++  const CGFloat middle = NSMidY(self.bounds);
++  [Round(NSMakeRect(0, middle - 3.5, 7, 7), 3.5) fill];
++  [Round(NSMakeRect(3.5, middle - 0.75, NSWidth(self.bounds) - 3.5, 1.5), 0.75)
++      fill];
++}
++@end
++
++@interface BrowPreviewList : NSView
++@end
++@implementation BrowPreviewList
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++// What lies behind the glass is a hint of light, no shapes behind the text.
++@interface BrowPreviewFrost : NSView
++@end
++@implementation BrowPreviewFrost
++- (BOOL)isFlipped {
++  return YES;
++}
++- (void)drawRect:(NSRect)dirty {
++  [(IsDark(self) ? [NSColor colorWithWhite:0.17 alpha:0.9]
++                 : [NSColor colorWithWhite:0.99 alpha:0.9]) setFill];
++  NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
++}
++- (void)viewDidChangeEffectiveAppearance {
++  self.needsDisplay = YES;
++}
++@end
++
++// ---- The card.
++
++@implementation BrowSitePreviewPanel {
++  BrowPreviewFrost* __strong _page;
++  NSScrollView* __strong _scroll;
++  BrowPreviewKind _kind;
++  BOOL _filled;
++  BOOL _closing;
++  NSRect _anchor;
++  CGFloat _indent;
++  BOOL _beside;
++  BOOL _onLeft;
++}
++@synthesize addSymbol = _addSymbol;
++@synthesize addName = _addName;
++@synthesize add = _add;
++@synthesize gear = _gear;
++@synthesize open = _open;
++@synthesize join = _join;
++
++- (instancetype)init {
++  if ((self = [super initWithContentRect:NSMakeRect(0, 0, kWidth, kMaxHeight)
++                               styleMask:NSWindowStyleMaskBorderless |
++                                         NSWindowStyleMaskNonactivatingPanel
++                                 backing:NSBackingStoreBuffered
++                                   defer:NO])) {
++    self.releasedWhenClosed = NO;
++    self.opaque = NO;
++    self.backgroundColor = NSColor.clearColor;
++    self.hasShadow = YES;
++    self.hidesOnDeactivate = NO;
++    self.animationBehavior = NSWindowAnimationBehaviorNone;
++    self.accessibilityLabel = @"Preview";
++
++    NSView* const root = [[NSView alloc] initWithFrame:self.frame];
++    root.wantsLayer = YES;
++    root.layer.cornerRadius = kRadius;
++    root.layer.cornerCurve = kCACornerCurveContinuous;
++    root.layer.masksToBounds = YES;
++    _page = [[BrowPreviewFrost alloc] initWithFrame:root.bounds];
++    NSView* back;
++    if (@available(macOS 26, *)) {
++      NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++      glass.cornerRadius = kRadius;
++      glass.contentView = _page;
++      back = glass;
++    } else {
++      NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++      blur.material = NSVisualEffectMaterialMenu;
++      blur.state = NSVisualEffectStateActive;
++      _page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++      [blur addSubview:_page];
++      back = blur;
++    }
++    back.frame = root.bounds;
++    back.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [root addSubview:back];
++    self.contentView = root;
++  }
++  return self;
++}
++
++// The page keeps the keyboard.
++- (BOOL)canBecomeKeyWindow {
++  return NO;
++}
++
++- (void)showContent:(BrowPreviewContent*)content {
++  if (_closing) {
++    return;
++  }
++  const BOOL stays = _filled && _kind == content.kind && _scroll;
++  const NSPoint scrolled = _scroll.contentView.bounds.origin;
++  _kind = content.kind;
++  _filled = YES;
++  _scroll = nil;
++  for (NSView* view in [_page.subviews copy]) {
++    [view removeFromSuperview];
++  }
++
++  CGFloat height = kMaxHeight;
++  BOOL buttons = YES;
++  switch (content.kind) {
++    case kBrowPreviewMails:
++    case kBrowPreviewPages:
++      height = [self fillList:content];
++      break;
++    case kBrowPreviewCalendar:
++      [self fillDay:content];
++      break;
++    case kBrowPreviewNote:
++      height = [self fillNote:content];
++      buttons = NO;
++      break;
++    case kBrowPreviewLoading: {
++      height = 64;
++      buttons = NO;
++      NSProgressIndicator* const wheel = [[NSProgressIndicator alloc]
++          initWithFrame:NSMakeRect((kWidth - 18) / 2, (height - 18) / 2, 18,
++                                   18)];
++      [self addWheel:wheel];
++      break;
++    }
++  }
++  if (stays) {
++    const CGFloat bottom = std::max<CGFloat>(
++        0, NSHeight(_scroll.documentView.frame) - NSHeight(_scroll.frame));
++    [_scroll.contentView
++        scrollToPoint:NSMakePoint(0, std::min(scrolled.y, bottom))];
++    [_scroll reflectScrolledClipView:_scroll.contentView];
++  }
++  if (content.busy) {
++    [self addWheel:[[NSProgressIndicator alloc]
++                       initWithFrame:NSMakeRect(kInset + 2, height - 30, 16,
++                                                16)]];
++  }
++  if (buttons) {
++    [self addButtonsAt:height];
++  }
++  [self resizeTo:height];
++}
++
++- (void)addWheel:(NSProgressIndicator*)wheel {
++  wheel.style = NSProgressIndicatorStyleSpinning;
++  wheel.controlSize = NSControlSizeSmall;
++  [wheel startAnimation:nil];
++  [_page addSubview:wheel];
++}
++
++- (void)addButtonsAt:(CGFloat)height {
++  // Room for its shadow around the disc.
++  constexpr CGFloat kBox = kButton + 10;
++  CGFloat right = kWidth - kButtonInset + 5;
++  const CGFloat y = height - kButtonInset + 5 - kBox;
++  if (self.add) {
++    BrowPreviewRoundButton* const button = [[BrowPreviewRoundButton alloc]
++        initWithFrame:NSMakeRect(right - kBox, y, kBox, kBox)];
++    button.symbol = self.addSymbol;
++    button.name = self.addName;
++    button.toolTip = self.addName;
++    button.clicked = self.add;
++    [_page addSubview:button];
++    right -= kButton + kButtonGap;
++  }
++  if (self.gear) {
++    BrowPreviewRoundButton* const button = [[BrowPreviewRoundButton alloc]
++        initWithFrame:NSMakeRect(right - kBox, y, kBox, kBox)];
++    button.symbol = @"gearshape.fill";
++    button.name = @"Options";
++    __weak BrowPreviewRoundButton* const weak_button = button;
++    void (^const gear)(NSView*) = self.gear;
++    button.clicked = ^{
++      if (weak_button) {
++        gear(weak_button);
++      }
++    };
++    [_page addSubview:button];
++  }
++}
++
++- (void)putIn:(NSView*)list from:(CGFloat)top height:(CGFloat)height {
++  _scroll = [[NSScrollView alloc]
++      initWithFrame:NSMakeRect(0, top, kWidth, height - top)];
++  _scroll.drawsBackground = NO;
++  _scroll.contentView.drawsBackground = NO;
++  _scroll.automaticallyAdjustsContentInsets = NO;
++  _scroll.hasVerticalScroller =
++      NSHeight(list.frame) > NSHeight(_scroll.frame) + 0.5;
++  _scroll.scrollerStyle = NSScrollerStyleOverlay;
++  _scroll.autohidesScrollers = YES;
++  _scroll.verticalScrollElasticity = _scroll.hasVerticalScroller
++                                         ? NSScrollElasticityAllowed
++                                         : NSScrollElasticityNone;
++  _scroll.horizontalScrollElasticity = NSScrollElasticityNone;
++  _scroll.documentView = list;
++  [_page addSubview:_scroll];
++}
++
++- (CGFloat)fillList:(BrowPreviewContent*)content {
++  const BOOL mails = content.kind == kBrowPreviewMails;
++  const CGFloat each = mails ? kMailHeight : kPageHeight;
++  const CGFloat edge = mails ? 2 : 5;
++  const NSInteger count = content.rows.count;
++  const CGFloat all = 2 * edge + count * each;
++  const BOOL scrolls = all > kMaxHeight;
++  const CGFloat height = std::max<CGFloat>(52, std::min(all, kMaxHeight));
++  // At the end of a long list the last row can be moved clear of the button.
++  BrowPreviewList* const list = [[BrowPreviewList alloc]
++      initWithFrame:NSMakeRect(0, 0, kWidth,
++                               scrolls ? all + kButton + 6 : height)];
++  BrowPreviewRowView* above = nil;
++  __weak BrowSitePreviewPanel* const weak = self;
++  for (NSInteger i = 0; i < count; ++i) {
++    BrowPreviewRow* const row = content.rows[i];
++    BrowPreviewRowView* const view = [[BrowPreviewRowView alloc]
++        initWithFrame:NSMakeRect(0, edge + i * each, kWidth, each)];
++    view.row = row;
++    view.mail = mails;
++    view.last = i == count - 1;
++    view.underButton = !scrolls && i == count - 1;
++    view.above = above;
++    view.name = mails ? [NSString stringWithFormat:@"%@, %@", row.title,
++                                                   row.subject ?: @""]
++                      : row.title;
++    NSString* const url = row.url;
++    view.clicked = ^{
++      BrowSitePreviewPanel* const panel = weak;
++      if (panel.open && url) {
++        panel.open(url);
++      }
++    };
++    [list addSubview:view];
++    above = view;
++  }
++  [self putIn:list from:0 height:height];
++  return height;
++}
++
++- (void)fillDay:(BrowPreviewContent*)content {
++  NSDate* const now = content.now ?: NSDate.date;
++  NSCalendar* const calendar = NSCalendar.currentCalendar;
++  NSDate* const midnight = [calendar startOfDayForDate:now];
++  NSDate* const tomorrow = [calendar dateByAddingUnit:NSCalendarUnitDay
++                                                value:1
++                                               toDate:midnight
++                                              options:0];
++  __weak BrowSitePreviewPanel* const weak = self;
++  auto clicked = [&](BrowPreviewEventView* view, BrowPreviewEvent* event) {
++    view.event = event;
++    view.name = event.allDay
++                    ? event.title
++                    : [NSString stringWithFormat:@"%@, %@", event.title,
++                                                 TimeRange(event)];
++    view.toolTip = event.title;
++    NSString* const url = event.url;
++    view.clicked = ^{
++      BrowSitePreviewPanel* const panel = weak;
++      if (panel.open && url) {
++        panel.open(url);
++      }
++    };
++  };
++
++  NSMutableArray<BrowPreviewEvent*>* const timed = [NSMutableArray array];
++  NSMutableArray<BrowPreviewEvent*>* const whole = [NSMutableArray array];
++  for (BrowPreviewEvent* event in content.events) {
++    if ([event.end compare:midnight] != NSOrderedDescending ||
++        [event.start compare:tomorrow] != NSOrderedAscending) {
++      continue;
++    }
++    [(event.allDay ? whole : timed) addObject:event];
++  }
++  [timed sortUsingComparator:^(BrowPreviewEvent* a, BrowPreviewEvent* b) {
++    const NSComparisonResult start = [a.start compare:b.start];
++    return start != NSOrderedSame ? start : [b.end compare:a.end];
++  }];
++
++  // The day's own line-up on top: at most two, they stay while you scroll.
++  CGFloat top = 0;
++  const NSInteger shown = std::min<NSInteger>(2, whole.count);
++  for (NSInteger i = 0; i < shown; ++i) {
++    BrowPreviewEvent* event = whole[i];
++    if (i == 1 && whole.count > 2) {
++      BrowPreviewEvent* const more = [[BrowPreviewEvent alloc] init];
++      more.title = [NSString
++          stringWithFormat:@"%lu more", (unsigned long)(whole.count - 1)];
++      more.allDay = YES;
++      more.colour = NSColor.systemGrayColor;
++      event = more;
++    }
++    BrowPreviewEventView* const view = [[BrowPreviewEventView alloc]
++        initWithFrame:NSMakeRect(kInset - 4, 10 + i * kAllDay,
++                                 kWidth - 2 * kInset + 8, kAllDay - 3)];
++    clicked(view, event);
++    [_page addSubview:view];
++    top = 10 + (i + 1) * kAllDay + 3;
++  }
++  if (top > 0) {
++    NSBox* const line =
++        [[NSBox alloc] initWithFrame:NSMakeRect(0, top - 1, kWidth, 1)];
++    line.boxType = NSBoxSeparator;
++    [_page addSubview:line];
++  }
++
++  BrowPreviewDay* const day = [[BrowPreviewDay alloc]
++      initWithFrame:NSMakeRect(0, 0, kWidth, 2 * kDayTop + 24 * kHour + 34)];
++  day.now = now;
++
++  // Events at the same time share the width.
++  struct Place {
++    CGFloat top, bottom;
++    int column, columns;
++  };
++  std::vector<Place> places;
++  std::vector<CGFloat> ends;
++  size_t group = 0;
++  CGFloat group_end = -1;
++  auto close_group = [&] {
++    for (size_t i = group; i < places.size(); ++i) {
++      places[i].columns = static_cast<int>(ends.size());
++    }
++    group = places.size();
++    ends.clear();
++  };
++  for (BrowPreviewEvent* event in timed) {
++    const CGFloat from = [day yFor:event.start];
++    const CGFloat to = std::max(from + 18, [day yFor:event.end]);
++    if (from >= group_end) {
++      close_group();
++    }
++    size_t column = 0;
++    while (column < ends.size() && ends[column] > from) {
++      ++column;
++    }
++    if (column == ends.size()) {
++      ends.push_back(to);
++    } else {
++      ends[column] = to;
++    }
++    places.push_back({from, to, static_cast<int>(column), 1});
++    group_end = std::max(group_end, to);
++  }
++  close_group();
++
++  // Under the events, or it would strike through their names; its dot sticks
++  // out at the left.
++  const CGFloat y = [day yFor:now];
++  [day addSubview:[[BrowPreviewNow alloc]
++                      initWithFrame:NSMakeRect(
++                                        kEventsLeft - 8, y - 5,
++                                        kWidth - kEventsLeft - kEventsRight + 8,
++                                        10)]];
++
++  for (NSUInteger i = 0; i < timed.count; ++i) {
++    BrowPreviewEvent* const event = timed[i];
++    const Place& place = places[i];
++    const CGFloat each = (kWidth - kEventsLeft - kEventsRight) / place.columns;
++    BrowPreviewEventView* const view = [[BrowPreviewEventView alloc]
++        initWithFrame:NSMakeRect(
++                          kEventsLeft + place.column * each, place.top + 1.5,
++                          each - (place.column + 1 < place.columns ? 2 : 0),
++                          place.bottom - place.top - 2)];
++    clicked(view, event);
++    [day addSubview:view];
++    if (event.joinURL) {
++      view.joinBelow = NSWidth(view.frame) < 130 && NSHeight(view.frame) >= 38;
++      const CGFloat high =
++          view.joinBelow
++              ? 16
++              : std::clamp<CGFloat>(NSHeight(view.frame) - 6, 14, 26);
++      const CGFloat wide = high < 22 ? 40 : 48;
++      BrowPreviewCapsule* const join = [[BrowPreviewCapsule alloc]
++          initWithFrame:NSMakeRect(
++                            view.joinBelow ? 9 : NSWidth(view.frame) - wide - 6,
++                            view.joinBelow
++                                ? 21
++                                : std::min<CGFloat>(
++                                      (NSHeight(view.frame) - high) / 2, 7),
++                            wide, high)];
++      join.name = @"Join";
++      NSString* const url = event.joinURL;
++      join.clicked = ^{
++        BrowSitePreviewPanel* const panel = weak;
++        if (panel.join) {
++          panel.join(url);
++        }
++      };
++      [view addSubview:join];
++    }
++  }
++
++  [self putIn:day from:top height:kMaxHeight];
++
++  // The hour that runs is at the top.
++  const NSInteger hour = [calendar component:NSCalendarUnitHour fromDate:now];
++  const CGFloat bottom = NSHeight(day.frame) - NSHeight(_scroll.frame);
++  [_scroll.contentView
++      scrollToPoint:NSMakePoint(0, std::min<CGFloat>(hour * kHour, bottom))];
++  [_scroll reflectScrolledClipView:_scroll.contentView];
++}
++
++- (CGFloat)fillNote:(BrowPreviewContent*)content {
++  CGFloat y = 20;
++  if (content.emoji) {
++    NSTextField* const emoji = [NSTextField labelWithString:content.emoji];
++    emoji.font = [NSFont systemFontOfSize:20];
++    emoji.alignment = NSTextAlignmentCenter;
++    emoji.frame = NSMakeRect(0, y - 3, kWidth, 26);
++    [_page addSubview:emoji];
++    y += 31;
++  }
++  NSTextField* const note = [NSTextField wrappingLabelWithString:content.note];
++  note.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
++  note.textColor = NSColor.labelColor;
++  note.alignment = NSTextAlignmentCenter;
++  note.selectable = NO;
++  const CGFloat high = std::ceil(
++      [note.cell cellSizeForBounds:NSMakeRect(0, 0, kWidth - 2 * kInset, 200)]
++          .height);
++  note.frame = NSMakeRect(kInset, y, kWidth - 2 * kInset, high);
++  [_page addSubview:note];
++  y += high;
++  if (content.noteButton) {
++    y += 14;
++    const CGFloat wide = std::ceil([content.noteButton sizeWithAttributes:@{
++                                     NSFontAttributeName : [NSFont
++                                         systemFontOfSize:12.5
++                                                   weight:NSFontWeightSemibold]
++                                   }]
++                                       .width) +
++                         32;
++    BrowPreviewCapsule* const button = [[BrowPreviewCapsule alloc]
++        initWithFrame:NSMakeRect((kWidth - wide) / 2, y, wide, 28)];
++    button.name = content.noteButton;
++    button.clicked = content.noteAction;
++    [_page addSubview:button];
++    y += 28;
++  }
++  return y + 20;
++}
++
++// ---- Coming and going.
++
++// The top edge stays where it is.
++- (void)resizeTo:(CGFloat)height {
++  NSRect frame = self.frame;
++  if (NSHeight(frame) == height) {
++    return;
++  }
++  frame.origin.y = NSMaxY(frame) - height;
++  frame.size.height = height;
++  [self setFrame:frame display:YES];
++  if (self.visible) {
++    [self place];
++  }
++  [self invalidateShadow];
++}
++
++- (void)place {
++  const NSRect screen =
++      (self.parentWindow.screen ?: NSScreen.mainScreen).visibleFrame;
++  const NSSize size = self.frame.size;
++  NSPoint origin;
++  if (_beside) {
++    origin.x =
++        _onLeft ? NSMinX(_anchor) - kGap - size.width : NSMaxX(_anchor) + kGap;
++    origin.y = NSMaxY(_anchor) - size.height;
++  } else {
++    origin.x = NSMinX(_anchor) + _indent;
++    origin.y = NSMinY(_anchor) - kGap - size.height;
++  }
++  origin.x = std::clamp(
++      origin.x, NSMinX(screen) + kGap,
++      std::max(NSMinX(screen) + kGap, NSMaxX(screen) - size.width - kGap));
++  origin.y = std::clamp(
++      origin.y, NSMinY(screen) + kGap,
++      std::max(NSMinY(screen) + kGap, NSMaxY(screen) - size.height - kGap));
++  [self setFrameOrigin:NSMakePoint(std::round(origin.x), std::round(origin.y))];
++}
++
++- (void)openFor:(NSWindow*)parent
++         anchor:(NSRect)anchor
++         indent:(CGFloat)indent
++         beside:(BOOL)beside
++         onLeft:(BOOL)onLeft {
++  _anchor = anchor;
++  _indent = indent;
++  _beside = beside;
++  _onLeft = onLeft;
++  self.appearance = parent.effectiveAppearance;
++  self.alphaValue = 0;
++  // Before it's placed, so it knows the screen.
++  [parent addChildWindow:self ordered:NSWindowAbove];
++  [self place];
++  [self invalidateShadow];
++  const NSPoint rest = self.frame.origin;
++  const BOOL still =
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++  if (!still) {
++    [self setFrameOrigin:NSMakePoint(rest.x + (beside ? (onLeft ? 8 : -8) : 0),
++                                     rest.y + (beside ? 0 : 8))];
++  }
++  __weak BrowSitePreviewPanel* const weak = self;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.16;
++        context.timingFunction =
++            [CAMediaTimingFunction functionWithControlPoints:0.2:0.9:0.3:1];
++        self.animator.alphaValue = 1;
++        if (!still) {
++          [self.animator
++              setFrame:NSMakeRect(rest.x, rest.y, NSWidth(self.frame),
++                                  NSHeight(self.frame))
++               display:YES];
++        }
++      }
++      completionHandler:^{
++        BrowSitePreviewPanel* const panel = weak;
++        if (panel && !panel->_closing) {
++          panel.alphaValue = 1;
++          [panel place];
++        }
++      }];
++}
++
++- (void)dismiss {
++  if (_closing) {
++    return;
++  }
++  _closing = YES;
++  self.ignoresMouseEvents = YES;
++  self.add = nil;
++  self.gear = nil;
++  self.open = nil;
++  self.join = nil;
++  [self.parentWindow removeChildWindow:self];
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.09;
++        self.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        [self orderOut:nil];
++        [self close];
++      }];
++}
++
++- (BOOL)holdsPointer:(NSPoint)point {
++  if (_closing) {
++    return NO;
++  }
++  // The gap between the tile and the card belongs to it, too.
++  return NSPointInRect(point, NSInsetRect(self.frame, -kGap - 2, -kGap - 2));
++}
++@end
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/site_previews.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SITE_PREVIEWS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SITE_PREVIEWS_H_
++
++#include "base/functional/callback_forward.h"
++#include "chrome/browser/ui/brow_site_preview_hook.h"
++
++namespace brow {
++
++// brow: rest the pointer on a pinned or saved tab of Gmail, Google Calendar,
++// Notion, Figma, Linear or Confluence and a small card opens with what's new
++// there: unread mails, today's events, the pages you had open last. The look
++// is in site_preview_card.h, where it all comes from in preview_data.h.
++//
++// Shared by all profiles; each can be switched off in Settings > Tabs.
++inline constexpr char kMailPreviewPref[] = "brow.previews.mail";
++inline constexpr char kCalendarPreviewPref[] = "brow.previews.calendar";
++inline constexpr char kCountdownPref[] = "brow.previews.countdown";
++inline constexpr char kPagesPreviewPref[] = "brow.previews.pages";
++
++// See brow_site_preview_hook.h.
++bool OfferSitePreview(views::View* view, tabs::TabInterface* tab);
++TileCountdown GetTileCountdown(tabs::TabInterface* tab,
++                               base::RepeatingClosure changed);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SITE_PREVIEWS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/site_previews.mm
+@@ -0,0 +1,775 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/site_previews.h"
++
++#import <AppKit/AppKit.h>
++
++#include <map>
++#include <memory>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/power_monitor/power_monitor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/cancelable_task_tracker.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/preview_data.h"
++#include "chrome/browser/ui/views/brow/settings_window.h"
++#import "chrome/browser/ui/views/brow/site_preview_card.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "components/prefs/pref_service.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "skia/ext/skia_utils_mac.h"
++#include "ui/base/base_window.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/display/screen.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/views/view.h"
++#include "ui/views/view_tracker.h"
++#include "ui/views/widget/widget.h"
++
++// Runs a block from a menu item.
++@interface BrowPreviewMenuItem : NSMenuItem
++@property(nonatomic, copy) void (^run)(void);
++@end
++
++@implementation BrowPreviewMenuItem
++@synthesize run = _run;
++- (instancetype)initWithTitle:(NSString*)title run:(void (^)(void))run {
++  if ((self = [super initWithTitle:title
++                            action:@selector(chosen:)
++                     keyEquivalent:@""])) {
++    self.target = self;
++    self.run = run;
++  }
++  return self;
++}
++- (void)chosen:(id)sender {
++  self.run();
++}
++@end
++
++namespace brow {
++namespace {
++
++// After the pointer lands on the tab, and after it left tab and card.
++constexpr base::TimeDelta kOpenDelay = base::Milliseconds(250);
++constexpr base::TimeDelta kNextDelay = base::Milliseconds(90);
++constexpr base::TimeDelta kCloseDelay = base::Milliseconds(160);
++// Mails usually come within a second; only then a wheel turns.
++constexpr base::TimeDelta kPatience = base::Milliseconds(900);
++constexpr base::TimeDelta kWatch = base::Milliseconds(50);
++constexpr base::TimeDelta kFresh = base::Minutes(1);
++// For the countdown: how often the calendar is read while you're there.
++constexpr base::TimeDelta kPoll = base::Minutes(5);
++constexpr base::TimeDelta kPollOnBattery = base::Minutes(10);
++constexpr base::TimeDelta kTick = base::Seconds(20);
++constexpr double kAwaySeconds = 5 * 60;
++// A call can be joined from this long before it starts.
++constexpr base::TimeDelta kJoinLead = base::Minutes(15);
++
++NSString* Text(const std::u16string& text) {
++  return base::SysUTF16ToNSString(text);
++}
++
++NSString* Address(const GURL& url) {
++  return url.is_valid() ? base::SysUTF8ToNSString(url.spec()) : nil;
++}
++
++// "now", "4m", "3h", "2d".
++NSString* Age(base::Time time, base::Time now) {
++  if (time.is_null()) {
++    return @"";
++  }
++  const base::TimeDelta age = now - time;
++  if (age < base::Minutes(1)) {
++    return @"now";
++  }
++  if (age < base::Hours(1)) {
++    return
++        [NSString stringWithFormat:@"%dm", static_cast<int>(age.InMinutes())];
++  }
++  if (age < base::Days(1)) {
++    return [NSString stringWithFormat:@"%dh", static_cast<int>(age.InHours())];
++  }
++  return [NSString stringWithFormat:@"%dd", static_cast<int>(age.InDays())];
++}
++
++const char* PrefFor(PreviewSite site) {
++  switch (site) {
++    case PreviewSite::kGmail:
++      return kMailPreviewPref;
++    case PreviewSite::kCalendar:
++      return kCalendarPreviewPref;
++    default:
++      return kPagesPreviewPref;
++  }
++}
++
++NSString* NameOf(PreviewSite site) {
++  switch (site) {
++    case PreviewSite::kNotion:
++      return @"Notion";
++    case PreviewSite::kFigma:
++      return @"Figma";
++    case PreviewSite::kLinear:
++      return @"Linear";
++    case PreviewSite::kConfluence:
++      return @"Confluence";
++    default:
++      return @"";
++  }
++}
++
++Profile* ProfileOf(const tabs::TabInterface* tab) {
++  return tab && tab->GetContents()
++             ? Profile::FromBrowserContext(
++                   tab->GetContents()->GetBrowserContext())
++             : nullptr;
++}
++
++class SitePreviews {
++ public:
++  static SitePreviews* Get() {
++    static base::NoDestructor<SitePreviews> previews;
++    return previews.get();
++  }
++
++  SitePreviews() = default;
++  SitePreviews(const SitePreviews&) = delete;
++  SitePreviews& operator=(const SitePreviews&) = delete;
++  ~SitePreviews() = delete;
++
++  bool Offer(views::View* view, tabs::TabInterface* tab) {
++    Profile* const profile = ProfileOf(tab);
++    if (!view || !profile || !profile->IsRegularProfile() ||
++        (!tab->IsPinned() && !IsSavedTab(tab))) {
++      return false;
++    }
++    const GURL url = tab->GetContents()->GetVisibleURL();
++    const PreviewSite site = GetPreviewSite(url);
++    if (site == PreviewSite::kNone ||
++        !profile->GetPrefs()->GetBoolean(PrefFor(site))) {
++      return false;
++    }
++    // You are looking at it already.
++    if (tab->IsActivated()) {
++      return false;
++    }
++    if (tab_ && tab_.get() == tab && view_.view() == view &&
++        (panel_ || open_.IsRunning())) {
++      return true;
++    }
++    const bool was_open = !!panel_;
++    Close();
++    tab_ = tab->GetWeakPtr();
++    view_.SetView(view);
++    site_ = site;
++    url_ = url;
++    pages_.clear();
++    pages_read_ = false;
++    came_ = base::TimeTicks::Now();
++    Read(/*unless_younger=*/kFresh);
++    open_.Start(
++        FROM_HERE, was_open ? kNextDelay : kOpenDelay,
++        base::BindOnce(&SitePreviews::MaybeOpen, base::Unretained(this)));
++    return true;
++  }
++
++  TileCountdown Countdown(tabs::TabInterface* tab,
++                          base::RepeatingClosure changed) {
++    Profile* const profile = ProfileOf(tab);
++    if (!profile || !profile->IsRegularProfile() || !tab->IsPinned()) {
++      return {};
++    }
++    const GURL url = tab->GetContents()->GetVisibleURL();
++    if (GetPreviewSite(url) != PreviewSite::kCalendar) {
++      return {};
++    }
++    TileCountdown countdown;
++    if (changed) {
++      countdown.subscription = countdown_changed_.Add(std::move(changed));
++    }
++    const PrefService* const prefs = profile->GetPrefs();
++    if (prefs->GetBoolean(kCalendarPreviewPref) &&
++        prefs->GetBoolean(kCountdownPref)) {
++      const Key key(profile, GetGoogleAccount(url));
++      // Only for a space that is on the screen.
++      BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++      if (browser && browser->GetWindow() &&
++          browser->GetWindow()->IsVisible()) {
++        watched_.insert(key);
++      }
++      countdown.text = GetCalendar(key)->GetCountdown(base::Time::Now());
++    }
++    if (!tick_.IsRunning()) {
++      tick_.Start(
++          FROM_HERE, kTick,
++          base::BindRepeating(&SitePreviews::Tick, base::Unretained(this)));
++    }
++    return countdown;
++  }
++
++ private:
++  // The profile is only compared, never used.
++  using Key = std::pair<const void*, std::string>;
++
++  MailReader* GetMails() {
++    Profile* const profile = ProfileOf(tab_.get());
++    std::unique_ptr<MailReader>& reader =
++        mails_[Key(profile, GetGoogleAccount(url_))];
++    if (!reader || !reader->alive()) {
++      reader = std::make_unique<MailReader>(
++          profile, GetGoogleAccount(url_),
++          base::BindRepeating(&SitePreviews::OnRead, base::Unretained(this)));
++    }
++    return reader.get();
++  }
++
++  CalendarReader* GetCalendar(const Key& key) {
++    std::unique_ptr<CalendarReader>& reader = calendars_[key];
++    if (!reader || !reader->alive()) {
++      reader = std::make_unique<CalendarReader>(
++          static_cast<Profile*>(const_cast<void*>(key.first)), key.second,
++          base::BindRepeating(&SitePreviews::OnCalendarRead,
++                              base::Unretained(this)));
++    }
++    return reader.get();
++  }
++  CalendarReader* GetCalendar() {
++    return GetCalendar(Key(ProfileOf(tab_.get()), GetGoogleAccount(url_)));
++  }
++
++  void Read(base::TimeDelta unless_younger) {
++    switch (site_) {
++      case PreviewSite::kGmail:
++        GetMails()->Refresh(unless_younger);
++        break;
++      case PreviewSite::kCalendar:
++        GetCalendar()->Refresh(unless_younger);
++        break;
++      default:
++        ReadRecentPages(
++            ProfileOf(tab_.get()), url_, &tracker_,
++            base::BindOnce(&SitePreviews::OnPages, base::Unretained(this)));
++    }
++  }
++
++  void OnPages(std::vector<PreviewPage> pages) {
++    pages_ = std::move(pages);
++    pages_read_ = true;
++    OnRead();
++  }
++
++  void OnRead() {
++    if (panel_ && tab_) {
++      [panel_ showContent:MakeContent()];
++    }
++  }
++
++  void OnCalendarRead() {
++    OnRead();
++    countdown_changed_.Notify();
++  }
++
++  bool IsWaiting() {
++    if (site_ == PreviewSite::kGmail) {
++      return GetMails()->state() == PreviewState::kLoading;
++    }
++    return HasRecentPages(site_) && !pages_read_;
++  }
++
++  static bool PointerIsOn(views::View* view) {
++    return view && view->GetWidget() && view->IsDrawn() &&
++           view->GetBoundsInScreen().Contains(
++               display::Screen::Get()->GetCursorScreenPoint());
++  }
++
++  BrowserView* GetBrowserView() const {
++    const views::View* const view = view_.view();
++    return view && view->GetWidget()
++               ? BrowserView::GetBrowserViewForNativeWindow(
++                     view->GetWidget()->GetNativeWindow())
++               : nullptr;
++  }
++
++  void MaybeOpen() {
++    views::View* const view = view_.view();
++    if (!tab_ || tab_->IsActivated() || !PointerIsOn(view) || !NSApp.active ||
++        NSEvent.pressedMouseButtons != 0) {
++      Close();
++      return;
++    }
++    BrowserView* const browser_view = GetBrowserView();
++    if (!browser_view) {
++      Close();
++      return;
++    }
++    const bool in_sidebar = browser_view->IsBrowToolbarInSidebar();
++    // A floating sidebar has to be all the way out first.
++    if ((IsWaiting() && base::TimeTicks::Now() - came_ < kPatience) ||
++        (in_sidebar && browser_view->GetBrowSidebarVisibility() < 1.0f)) {
++      if (base::TimeTicks::Now() - came_ > base::Seconds(3)) {
++        Close();
++        return;
++      }
++      open_.Start(
++          FROM_HERE, kWatch,
++          base::BindOnce(&SitePreviews::MaybeOpen, base::Unretained(this)));
++      return;
++    }
++
++    held_ = browser_view->GetAsWeakPtr();
++    browser_view->HoldBrowSidebarForPreview(true);
++    anchor_ = view->GetBoundsInScreen();
++    panel_ = [[BrowSitePreviewPanel alloc] init];
++    SetActions();
++    [panel_ showContent:MakeContent()];
++    NSWindow* const window =
++        view->GetWidget()->GetNativeWindow().GetNativeNSWindow();
++    [panel_ openFor:window
++             anchor:gfx::ScreenRectToNSRect(anchor_)
++             indent:in_sidebar ? 20 : 0
++             beside:in_sidebar && !tab_->IsPinned()
++             onLeft:browser_view->IsVerticalTabStripRightAligned()];
++    left_ = base::TimeTicks();
++    watch_.Start(
++        FROM_HERE, kWatch,
++        base::BindRepeating(&SitePreviews::Watch, base::Unretained(this)));
++  }
++
++  void Watch() {
++    if (menu_open_) {
++      return;
++    }
++    views::View* const view = view_.view();
++    if (!tab_ || tab_->IsActivated() || !view || !view->GetWidget() ||
++        !view->IsDrawn() || !NSApp.active ||
++        // The list was scrolled, or the window moved.
++        view->GetBoundsInScreen().origin() != anchor_.origin()) {
++      Close();
++      return;
++    }
++    const bool on_card = [panel_ holdsPointer:NSEvent.mouseLocation];
++    const bool on_tab = PointerIsOn(view);
++    // Pressing the tab opens or drags it.
++    if (on_tab && !on_card && NSEvent.pressedMouseButtons != 0) {
++      Close();
++      return;
++    }
++    if (on_card || on_tab) {
++      left_ = base::TimeTicks();
++    } else if (left_.is_null()) {
++      left_ = base::TimeTicks::Now();
++    } else if (base::TimeTicks::Now() - left_ > kCloseDelay) {
++      Close();
++    }
++  }
++
++  void Close() {
++    open_.Stop();
++    watch_.Stop();
++    tracker_.TryCancelAll();
++    if (panel_) {
++      [panel_ dismiss];
++      panel_ = nil;
++    }
++    tab_.reset();
++    view_.SetView(nullptr);
++    if (held_) {
++      held_->HoldBrowSidebarForPreview(false);
++    }
++    held_.reset();
++  }
++
++  // ---- What the card says.
++
++  BrowPreviewContent* MakeNote(NSString* note,
++                               NSString* emoji = nil,
++                               NSString* button = nil,
++                               void (^action)(void) = nil) {
++    BrowPreviewContent* const content = [[BrowPreviewContent alloc] init];
++    content.kind = kBrowPreviewNote;
++    content.note = note;
++    content.emoji = emoji;
++    content.noteButton = button;
++    content.noteAction = action;
++    return content;
++  }
++
++  BrowPreviewContent* MakeTrouble(PreviewState state,
++                                  NSString* sign_in,
++                                  NSString* failed) {
++    if (state == PreviewState::kSignedOut) {
++      return MakeNote(sign_in, nil, @"Sign In", ^{
++        SitePreviews::Get()->SignIn();
++      });
++    }
++    return MakeNote(failed, nil, @"Try Again", ^{
++      SitePreviews::Get()->Read(base::TimeDelta());
++    });
++  }
++
++  BrowPreviewContent* MakeContent() {
++    BrowPreviewContent* const content = [[BrowPreviewContent alloc] init];
++    const base::Time now = base::Time::Now();
++    content.now = now.ToNSDate();
++    if (site_ == PreviewSite::kGmail) {
++      const MailReader* const reader = GetMails();
++      if (reader->state() == PreviewState::kLoading) {
++        content.kind = kBrowPreviewLoading;
++        return content;
++      }
++      if (reader->state() != PreviewState::kReady) {
++        return MakeTrouble(reader->state(), @"Sign in to see your mail here",
++                           @"Gmail isn't answering right now");
++      }
++      if (reader->mails().empty()) {
++        return MakeNote(@"Nothing unread. Enjoy the quiet.", @"🍃");
++      }
++      NSMutableArray<BrowPreviewRow*>* const rows = [NSMutableArray array];
++      for (const PreviewMail& mail : reader->mails()) {
++        BrowPreviewRow* const row = [[BrowPreviewRow alloc] init];
++        row.title = Text(mail.from);
++        row.subject =
++            mail.subject.empty() ? @"(No subject)" : Text(mail.subject);
++        row.text = Text(mail.text);
++        row.when = Age(mail.received, now);
++        row.url = Address(mail.url);
++        [rows addObject:row];
++      }
++      content.kind = kBrowPreviewMails;
++      content.rows = rows;
++      return content;
++    }
++
++    if (site_ == PreviewSite::kCalendar) {
++      const CalendarReader* const reader = GetCalendar();
++      if (reader->state() == PreviewState::kSignedOut ||
++          reader->state() == PreviewState::kFailed) {
++        return MakeTrouble(reader->state(), @"Sign in to see your events here",
++                           @"Google Calendar isn't answering right now");
++      }
++      NSMutableArray<BrowPreviewEvent*>* const events = [NSMutableArray array];
++      for (const PreviewEvent& event : reader->events()) {
++        BrowPreviewEvent* const item = [[BrowPreviewEvent alloc] init];
++        item.title = Text(event.title);
++        item.start = event.start.ToNSDate();
++        item.end = event.end.ToNSDate();
++        item.allDay = event.all_day;
++        item.colour =
++            event.colour
++                ? skia::SkColorToSRGBNSColor(0xFF000000u | *event.colour)
++                : NSColor.systemBlueColor;
++        item.url = Address(event.url);
++        if (now >= event.start - kJoinLead && now < event.end) {
++          item.joinURL = Address(event.meeting);
++        }
++        [events addObject:item];
++      }
++      content.kind = kBrowPreviewCalendar;
++      content.events = events;
++      content.busy = reader->state() == PreviewState::kLoading;
++      return content;
++    }
++
++    if (pages_.empty()) {
++      return MakeNote(
++          [NSString stringWithFormat:@"Pages you open in %@ show up here",
++                                     NameOf(site_)]);
++    }
++    NSImage* picture = nil;
++    if (auto* const driver = favicon::ContentFaviconDriver::FromWebContents(
++            tab_->GetContents())) {
++      const gfx::Image favicon = driver->GetFavicon();
++      if (!favicon.IsEmpty()) {
++        picture = favicon.ToNSImage();
++      }
++    }
++    NSMutableArray<BrowPreviewRow*>* const rows = [NSMutableArray array];
++    for (const PreviewPage& page : pages_) {
++      BrowPreviewRow* const row = [[BrowPreviewRow alloc] init];
++      row.title = Text(page.title);
++      row.when = Age(page.visited, now);
++      row.url = Address(page.url);
++      row.picture = picture;
++      [rows addObject:row];
++    }
++    content.kind = kBrowPreviewPages;
++    content.rows = rows;
++    return content;
++  }
++
++  // ---- What it does.
++
++  void SetActions() {
++    panel_.open = ^(NSString* url) {
++      SitePreviews::Get()->Open(GURL(base::SysNSStringToUTF8(url)),
++                                /*in_tab=*/true);
++    };
++    panel_.join = ^(NSString* url) {
++      SitePreviews::Get()->Open(GURL(base::SysNSStringToUTF8(url)),
++                                /*in_tab=*/false);
++    };
++    const std::string account = GetGoogleAccount(url_);
++    const bool notion_calendar =
++        site_ == PreviewSite::kCalendar && !url_.DomainIs("google.com");
++    std::string address;
++    bool in_tab = true;
++    panel_.addSymbol = @"plus";
++    switch (site_) {
++      case PreviewSite::kGmail:
++        address = base::StrCat({"https://mail.google.com/mail/u/", account,
++                                "/#inbox?compose=new"});
++        panel_.addSymbol = @"square.and.pencil";
++        panel_.addName = @"New Mail";
++        break;
++      case PreviewSite::kCalendar:
++        address = notion_calendar
++                      ? "https://calendar.notion.so/event/create"
++                      : base::StrCat({"https://calendar.google.com/calendar/u/",
++                                      account, "/r/eventedit"});
++        panel_.addName = @"New Event";
++        break;
++      case PreviewSite::kNotion:
++        address = "https://www.notion.so/new";
++        panel_.addName = @"New Page";
++        in_tab = false;
++        break;
++      case PreviewSite::kFigma:
++        address = "https://www.figma.com/new";
++        panel_.addName = @"New File";
++        in_tab = false;
++        break;
++      case PreviewSite::kLinear:
++        address = "https://linear.app/new";
++        panel_.addName = @"New Issue";
++        in_tab = false;
++        break;
++      case PreviewSite::kConfluence:
++        address = "https://confluence.new";
++        panel_.addName = @"New Page";
++        in_tab = false;
++        break;
++      case PreviewSite::kNone:
++        break;
++    }
++    const GURL add(address);
++    panel_.add = ^{
++      SitePreviews::Get()->Open(add, in_tab);
++    };
++    if (site_ == PreviewSite::kCalendar) {
++      panel_.gear = ^(NSView* button) {
++        SitePreviews::Get()->ShowGearMenu(button);
++      };
++    }
++  }
++
++  void Open(const GURL& url, bool in_tab) {
++    if (!tab_ || !url.is_valid()) {
++      return;
++    }
++    tabs::TabInterface* const tab = tab_.get();
++    BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++    // Google's links to an event begin with www.google.com.
++    const bool same_site =
++        GetPreviewSite(url) == site_ ||
++        (url.DomainIs("google.com") && url_.DomainIs("google.com"));
++    Close();
++    if (!browser) {
++      return;
++    }
++    if (!in_tab || !same_site) {
++      NavigateParams params(browser, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++      params.disposition = WindowOpenDisposition::kNewForegroundTab;
++      Navigate(&params);
++      return;
++    }
++    TabStripModel* const model = browser->GetTabStripModel();
++    const int index = model->GetIndexOfTab(tab);
++    if (index == TabStripModel::kNoTab) {
++      return;
++    }
++    model->ActivateTabAt(index);
++    tab->GetContents()->GetController().LoadURL(
++        url, content::Referrer(), ui::PAGE_TRANSITION_AUTO_BOOKMARK,
++        std::string());
++  }
++
++  void SignIn() {
++    if (!tab_) {
++      return;
++    }
++    tabs::TabInterface* const tab = tab_.get();
++    if (!url_.DomainIs("google.com")) {
++      Open(GURL("https://calendar.google.com/calendar/"), /*in_tab=*/false);
++      return;
++    }
++    BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++    Close();
++    if (browser) {
++      // Its page asks for the sign-in by itself.
++      TabStripModel* const model = browser->GetTabStripModel();
++      const int index = model->GetIndexOfTab(tab);
++      if (index != TabStripModel::kNoTab) {
++        model->ActivateTabAt(index);
++        tab->GetContents()->GetController().Reload(content::ReloadType::NORMAL,
++                                                   /*check_for_repost=*/true);
++      }
++    }
++  }
++
++  void ShowGearMenu(NSView* button) {
++    Profile* const profile = ProfileOf(tab_.get());
++    if (!profile) {
++      return;
++    }
++    const CalendarReader* const reader = GetCalendar();
++    NSMenu* const menu = [[NSMenu alloc] init];
++    menu.autoenablesItems = NO;
++    NSString* status = @"Updating…";
++    if (!reader->reading() && !reader->read().is_null()) {
++      const base::TimeDelta age = base::Time::Now() - reader->read();
++      status =
++          age < base::Minutes(1)
++              ? @"Updated just now"
++              : [NSString
++                    stringWithFormat:@"Updated %@ ago",
++                                     Age(reader->read(), base::Time::Now())];
++    }
++    NSMenuItem* const line = [[NSMenuItem alloc] initWithTitle:status
++                                                        action:nil
++                                                 keyEquivalent:@""];
++    line.enabled = NO;
++    [menu addItem:line];
++    [menu addItem:[[BrowPreviewMenuItem alloc]
++                      initWithTitle:@"Refresh"
++                                run:^{
++                                  SitePreviews::Get()->Read(base::TimeDelta());
++                                }]];
++    [menu addItem:NSMenuItem.separatorItem];
++    const base::WeakPtr<Profile> weak = profile->GetWeakPtr();
++    const bool counts = profile->GetPrefs()->GetBoolean(kCountdownPref);
++    BrowPreviewMenuItem* const countdown = [[BrowPreviewMenuItem alloc]
++        initWithTitle:@"Show Time to Next Event on the Tile"
++                  run:^{
++                    if (weak) {
++                      weak->GetPrefs()->SetBoolean(kCountdownPref, !counts);
++                      SitePreviews::Get()->countdown_changed_.Notify();
++                    }
++                  }];
++    countdown.state = counts ? NSControlStateValueOn : NSControlStateValueOff;
++    [menu addItem:countdown];
++    [menu addItem:[[BrowPreviewMenuItem alloc]
++                      initWithTitle:@"Preview Settings…"
++                                run:^{
++                                  if (weak) {
++                                    SitePreviews::Get()->Close();
++                                    ShowSettingsPage(weak.get(), "tabs");
++                                  }
++                                }]];
++    [menu addItem:[[BrowPreviewMenuItem alloc]
++                      initWithTitle:@"Turn Off Calendar Preview"
++                                run:^{
++                                  if (weak) {
++                                    weak->GetPrefs()->SetBoolean(
++                                        kCalendarPreviewPref, false);
++                                    SitePreviews::Get()->Close();
++                                    SitePreviews::Get()
++                                        ->countdown_changed_.Notify();
++                                  }
++                                }]];
++    // Until it closes, the pointer may go where it likes.
++    menu_open_ = true;
++    [menu popUpMenuPositioningItem:nil
++                        atLocation:NSMakePoint(5, NSHeight(button.bounds) + 2)
++                            inView:button];
++    menu_open_ = false;
++    left_ = base::TimeTicks();
++  }
++
++  // ---- The countdown on the tile.
++
++  void Tick() {
++    if (countdown_changed_.empty()) {
++      tick_.Stop();
++      watched_.clear();
++      return;
++    }
++    // Tiles that are still there say so again, with the new text.
++    watched_.clear();
++    countdown_changed_.Notify();
++    if (watched_.empty() || NSApp.hidden ||
++        CGEventSourceSecondsSinceLastEventType(
++            kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType) >
++            kAwaySeconds) {
++      return;
++    }
++    const base::TimeDelta poll =
++        base::PowerMonitor::GetInstance()->IsOnBatteryPower() ? kPollOnBattery
++                                                              : kPoll;
++    for (const Key& key : watched_) {
++      CalendarReader* const reader = GetCalendar(key);
++      if (reader->state() == PreviewState::kSignedOut) {
++        continue;  // Until you hover it.
++      }
++      reader->Refresh(poll);
++    }
++  }
++
++  // ---- The tab the pointer is on.
++  base::WeakPtr<tabs::TabInterface> tab_;
++  views::ViewTracker view_;
++  PreviewSite site_ = PreviewSite::kNone;
++  GURL url_;
++  gfx::Rect anchor_;
++  base::TimeTicks came_;
++  base::TimeTicks left_;
++  std::vector<PreviewPage> pages_;
++  bool pages_read_ = false;
++  BrowSitePreviewPanel* __strong panel_ = nil;
++  bool menu_open_ = false;
++  base::WeakPtr<BrowserView> held_;
++  base::OneShotTimer open_;
++  base::RepeatingTimer watch_;
++  base::CancelableTaskTracker tracker_;
++
++  std::map<Key, std::unique_ptr<MailReader>> mails_;
++  std::map<Key, std::unique_ptr<CalendarReader>> calendars_;
++  std::set<Key> watched_;
++  base::RepeatingClosureList countdown_changed_;
++  base::RepeatingTimer tick_;
++};
++
++}  // namespace
++
++bool OfferSitePreview(views::View* view, tabs::TabInterface* tab) {
++  return SitePreviews::Get()->Offer(view, tab);
++}
++
++TileCountdown GetTileCountdown(tabs::TabInterface* tab,
++                               base::RepeatingClosure changed) {
++  return SitePreviews::Get()->Countdown(tab, std::move(changed));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -654,6 +654,12 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/window_cross_fade_mac.mm",
+       "../brow/rename_field.cc",
+       "../brow/rename_field.h",
++      "../brow/preview_data.h",
++      "../brow/preview_data.mm",
++      "../brow/site_preview_card.h",
++      "../brow/site_preview_card.mm",
++      "../brow/site_previews.h",
++      "../brow/site_previews.mm",
+       "../brow/space_drop_down.h",
+       "../brow/space_drop_down.mm",
+       "../brow/spaces.cc",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -41,9 +41,11 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
++#include "chrome/browser/ui/brow_site_preview_hook.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/passwords_panel.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
++#include "chrome/browser/ui/views/brow/site_previews.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -1089,6 +1091,9 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_show_profile_settings_hook = &brow::ShowProfileSettings;
+   // brow: the key in the address bar opens the passwords pop-up.
+   brow::g_show_passwords_hook = &brow::ShowPasswordsPanel;
++  // brow: resting on a pinned or saved tab shows what's new there.
++  brow::g_site_preview_hook = &brow::OfferSitePreview;
++  brow::g_tile_countdown_hook = &brow::GetTileCountdown;
+   brow::g_saved_pages_hook = [](BrowserWindowInterface* browser) {
+     std::vector<brow::GuessPage> pages;
+     for (tabs::TabInterface* tab : *browser->GetTabStripModel()) {
+@@ -2258,7 +2263,7 @@ void BrowserView::EndBrowPopupHold() {
+     return;
+   }
+   brow_popup_hold_.reset();
+-  if (brow_library_hold_ || brow_space_hold_) {
++  if (brow_library_hold_ || brow_space_hold_ || brow_preview_hold_) {
+     return;
+   }
+   // Resumes, then slides the sidebar away if the pointer has left it.
+@@ -2270,7 +2275,22 @@ void BrowserView::HoldBrowSidebarForLibr
+     return;
+   }
+   brow_library_hold_ = hold;
+-  if (brow_popup_hold_ || brow_space_hold_) {
++  if (brow_popup_hold_ || brow_space_hold_ || brow_preview_hold_) {
++    return;
++  }
++  if (hold) {
++    zen_mode_.OnFullscreenStateChanging();
++  } else {
++    zen_mode_.OnFullscreenStateChanged();
++  }
++}
++
++void BrowserView::HoldBrowSidebarForPreview(bool hold) {
++  if (hold == brow_preview_hold_) {
++    return;
++  }
++  brow_preview_hold_ = hold;
++  if (brow_popup_hold_ || brow_library_hold_ || brow_space_hold_) {
+     return;
+   }
+   if (hold) {
+@@ -2319,7 +2339,7 @@ void BrowserView::HoldBrowSidebarForSpac
+ }
+ 
+ void BrowserView::RevealBrowSidebarForSpaceChange() {
+-  if ((brow_popup_hold_ || brow_library_hold_) &&
++  if ((brow_popup_hold_ || brow_library_hold_ || brow_preview_hold_) &&
+       zen_mode_.GetState().side_chrome_ratio >= 1.0f) {
+     return;  // Kept out already.
+   }
+@@ -2346,7 +2366,7 @@ void BrowserView::CheckBrowSpaceHold() {
+     return;
+   }
+   brow_space_hold_ = false;
+-  if (!brow_popup_hold_ && !brow_library_hold_) {
++  if (!brow_popup_hold_ && !brow_library_hold_ && !brow_preview_hold_) {
+     // The pointer decides again.
+     zen_mode_.OnFullscreenStateChanged();
+     if (!IsVisible()) {
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -996,6 +996,8 @@ class BrowserView : public BrowserWindow
+   void EndBrowPopupHold();
+   // brow: the same while the Library is open over it.
+   void HoldBrowSidebarForLibrary(bool hold);
++  // brow: the same while a site preview is open (site_previews.h).
++  void HoldBrowSidebarForPreview(bool hold);
+   // brow: types right in the space's name above the tabs. False if it isn't in
+   // sight.
+   bool RenameBrowSpaceInSidebar();
+@@ -1556,6 +1558,7 @@ class BrowserView : public BrowserWindow
+   raw_ptr<views::View> brow_little_bar_ = nullptr;
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
+   bool brow_library_hold_ = false;
++  bool brow_preview_hold_ = false;
+   std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
+   // Keeps the floating sidebar out while one space's window takes over from
+   // another's.
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -1237,6 +1237,19 @@ void TabView::OnPaint(gfx::Canvas* canva
+   tab_styling()->PaintTab(canvas);
+   container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ 
++  if (ShowsBrowCountdown()) {
++    static const base::NoDestructor<gfx::FontList> kCountdownFont(
++        views::Label::GetDefaultFontList().Derive(
++            11 - views::Label::GetDefaultFontList().GetFontSize(),
++            gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD));
++    canvas->DrawStringRectWithFlags(
++        brow_countdown_.text, *kCountdownFont,
++        SkColorSetA(tab_styling()->CalculateTargetColors().foreground_color,
++                    0xD9),
++        gfx::Rect(0, height() / 2 + 4, width(), 16),
++        gfx::Canvas::TEXT_ALIGN_CENTER);
++  }
++
+   // brow: the side of the slash that a click would act on.
+   if (brow_hover_side_ != BrowSide::kNone && brow_away_ && active_) {
+     cc::PaintFlags flags;
+@@ -1651,6 +1664,9 @@ void TabView::OnTabStateChanged() {
+   UpdateTabData(tab_data_observer_->tab_data());
+ 
+   UpdateFocusFreezing();
++#if BUILDFLAG(IS_MAC)
++  UpdateBrowCountdown();
++#endif
+ 
+   UpdateColors();
+   alert_indicator_->UpdateEnabledForMuteToggle();
+@@ -1696,7 +1712,53 @@ void TabView::OnTabDataChanged(TabChange
+   if (data.should_display_favicon != tab_data_.should_display_favicon) {
+     layout_manager()->OnShouldDisplayFaviconChanged();
+   }
++#if BUILDFLAG(IS_MAC)
++  const bool brow_moved_on = data.visible_url != tab_data_.visible_url;
++#endif
+   UpdateTabData(data);
++#if BUILDFLAG(IS_MAC)
++  if (brow_moved_on) {
++    UpdateBrowCountdown();
++  }
++#endif
++}
++
++void TabView::UpdateBrowCountdown() {
++  brow_countdown_.subscription = {};
++  std::u16string text;
++  if (pinned_ && !split_ && orientation_ == TabStripOrientation::kVertical &&
++      collection_node_ && brow::g_tile_countdown_hook) {
++    brow::TileCountdown countdown = brow::g_tile_countdown_hook(
++        const_cast<tabs::TabInterface*>(GetTabInterface()),
++        base::BindRepeating(
++            [](TabView* view) {
++              if (view->collection_node_) {
++                view->SetBrowCountdownText(
++                    brow::g_tile_countdown_hook(
++                        const_cast<tabs::TabInterface*>(
++                            view->GetTabInterface()),
++                        base::RepeatingClosure())
++                        .text);
++              }
++            },
++            base::Unretained(this)));
++    brow_countdown_.subscription = std::move(countdown.subscription);
++    text = std::move(countdown.text);
++  }
++  SetBrowCountdownText(std::move(text));
++}
++
++void TabView::SetBrowCountdownText(std::u16string text) {
++  if (text == brow_countdown_.text) {
++    return;
++  }
++  brow_countdown_.text = std::move(text);
++  InvalidateLayout();
++  SchedulePaint();
++}
++
++bool TabView::ShowsBrowCountdown() const {
++  return pinned_ && !collapsed_ && !brow_countdown_.text.empty();
+ }
+ 
+ void TabView::SetSelection(bool selected) {
+@@ -2014,6 +2076,14 @@ void TabView::UpdateHoverCard(HoverCardA
+     return;
+   }
+ 
++  // brow: what's new in your mail, calendar, ... instead of the usual card.
++  if (target == this && hover_card_update_type == HoverCardUpdateType::kHover &&
++      brow::g_site_preview_hook &&
++      brow::g_site_preview_hook(
++          this, const_cast<tabs::TabInterface*>(GetTabInterface()))) {
++    target = nullptr;
++  }
++
+   if (TabHoverCardController* hover_card_controller =
+           collection_node_->GetController()->GetHoverCardController()) {
+     hover_card_controller->UpdateHoverCard(target, hover_card_update_type);
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -12,6 +12,7 @@
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
++#include "chrome/browser/ui/brow_site_preview_hook.h"
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+@@ -290,6 +291,12 @@ class TabView : public views::View,
+   bool should_fill_background_tab_color_ = false;
+ 
+   std::unique_ptr<GlowHoverController> hover_controller_;
++  // brow: a pinned calendar shows the time to the next event under its icon.
++  void UpdateBrowCountdown();
++  void SetBrowCountdownText(std::u16string text);
++  bool ShowsBrowCountdown() const;
++  brow::TileCountdown brow_countdown_;
++
+   // brow: cross-fades the selected row's highlight on Mac.
+   std::unique_ptr<views::BrowFade> brow_active_fade_;
+   // The same for a pinned tile, and which way its fill runs.
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -142,6 +142,10 @@ views::ProposedLayout TabViewVerticalLay
+                 : gfx::Insets().set_right(child.padding + child.min_width));
+       }
+ 
++      if (is_centered && TabView().ShowsBrowCountdown()) {
++        // Makes room for the time below.
++        layouts.child_layouts.back().bounds.Offset(0, -7);
++      }
+       placed_children += 1;
+     } else if (child.decorate_on_collapse) {
+       layouts.child_layouts.emplace_back(
+--- a/chrome/browser/ui/views/tabs/tab_strip.cc
++++ b/chrome/browser/ui/views/tabs/tab_strip.cc
+@@ -30,6 +30,7 @@
+ #include "base/types/to_address.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_site_preview_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -2087,6 +2088,16 @@ void TabStrip::UpdateHoverCard(HoverCard
+                                HoverCardUpdateType update_type) {
+   if (base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("tab-hover-cards") == "tooltip" ||
+       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("tab-hover-cards") == "none") return;
++  // brow: what's new in your mail, calendar, ... instead of the usual card.
++  if (anchor_target && update_type == HoverCardUpdateType::kHover &&
++      brow::g_site_preview_hook) {
++    const Tab* const tab = views::AsViewClass<Tab>(anchor_target->GetView());
++    if (tab && tab->tab_handle().Get() &&
++        brow::g_site_preview_hook(anchor_target->GetView(),
++                                  tab->tab_handle().Get())) {
++      anchor_target = nullptr;
++    }
++  }
+   if (tab_container_) {
+     tab_container_->UpdateHoverCard(anchor_target, update_type);
+   }
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -13,7 +13,8 @@ Motion figures and icon drawings from th
+ in chrome/browser/ui/views/brow: library_glyph, library_icons, download_throw,
+ new_space_pull, music_notes, the way the now-playing card opens
+ (sidebar_now_playing_view.mm) and the way little windows open
+-(little_window.mm).
++(little_window.mm). Where the mails and events on pinned tabs are read from, and
++the measures of those cards (preview_data.mm, site_preview_card.mm).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.

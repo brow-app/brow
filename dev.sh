@@ -129,11 +129,41 @@ ___helium_build() {
     helium_build -k 0 "${siso_flags[@]}" "$@"
 }
 
+# Clears the dev copy's data. What was there before the first time is kept
+# next to it, as "....dev.before-resets".
+___brow_dev_reset() {
+    local profile="${1:?}"
+    case "$profile" in
+        *"/local.brow.browser.dev"*) ;;
+        *) echo "not a dev profile: $profile" >&2; return 1 ;;
+    esac
+    if pgrep -qf -- "--user-data-dir=$profile"; then
+        echo "The dev copy of brow is still open. Quit it first (Command-Q)," >&2
+        echo "or open it as it is with: he run keep" >&2
+        return 1
+    fi
+    [ -d "$profile" ] || return 0
+    if [ ! -e "$profile.before-resets" ]; then
+        mv "$profile" "$profile.before-resets"
+    else
+        rm -rf "$profile"
+    fi
+    echo "brow starts fresh (to keep the last run's tabs: he run keep)"
+}
+
 ___helium_run() {
     local profile="$HOME/Library/Application Support/local.brow.browser.dev"
     # .git is a file in linked worktrees, and a directory in the main checkout
     if [ -f "$_root_dir/.git" ]; then
         profile="$profile.wt/${_root_dir#*.wt/}"
+    fi
+
+    # brow: every run starts like new, welcome setup included.
+    # "he run keep" goes on with the tabs and settings of the last run.
+    if [ "$1" = keep ]; then
+        shift
+    else
+        ___brow_dev_reset "$profile" || return
     fi
 
     "$_out_dir/brow.app/Contents/MacOS/brow" \

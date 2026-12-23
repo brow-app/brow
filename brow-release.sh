@@ -80,6 +80,9 @@ brow_package() {
   stage="$(mktemp -d)"
   ditto "$_app" "$stage/brow.app"
   ln -s /Applications "$stage/Applications"
+  # Clears brow's data, for whoever wants to begin again with this version.
+  ditto "$_root_dir/resources/brow-assets/Start Fresh.command" \
+    "$stage/Start Fresh.command"
   hdiutil create -quiet -volname brow -srcfolder "$stage" -fs APFS \
     -format ULMO "$dmg"
   rm -rf "$stage"

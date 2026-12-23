@@ -1,0 +1,592 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/menu_drop_down.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MENU_DROP_DOWN_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MENU_DROP_DOWN_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: a short menu on glass, for the + in the sidebar's bottom row.
++
++@interface BrowMenuItem : NSObject
++// A key from space_icons.h.
++@property(nonatomic, copy) NSString* icon;
++@property(nonatomic, copy) NSString* title;
++// "⌘T", or nil.
++@property(nonatomic, copy) NSString* keys;
++// A line above it.
++@property(nonatomic) BOOL startsGroup;
++// Shown, but not possible now.
++@property(nonatomic) BOOL off;
++@property(nonatomic, copy) void (^run)(void);
+++ (instancetype)itemWithIcon:(NSString*)icon
++                       title:(NSString*)title
++                        keys:(NSString*)keys
++                         run:(void (^)(void))run;
++@end
++
++// Above `anchor` (in screen coordinates), their right edges in line. `closed`
++// runs in any case, before what was chosen.
++void BrowShowMenuDropDown(NSWindow* parent,
++                          NSRect anchor,
++                          NSArray<BrowMenuItem*>* items,
++                          void (^closed)(void));
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MENU_DROP_DOWN_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/menu_drop_down.mm
+@@ -0,0 +1,262 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/menu_drop_down.h"
++
++#include <algorithm>
++
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
++#import "chrome/browser/ui/views/brow/space_icons.h"
++
++namespace {
++
++constexpr CGFloat kMenuWidth = 226;
++constexpr CGFloat kMenuSide = 6;
++constexpr CGFloat kRow = 34;
++constexpr CGFloat kGroup = 11;
++
++NSColor* Ink(CGFloat dark, CGFloat light) {
++  return [NSColor colorWithName:nil
++                dynamicProvider:^(NSAppearance* appearance) {
++                  const BOOL is_dark =
++                      [[appearance bestMatchFromAppearancesWithNames:@[
++                        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++                      ]] isEqualToString:NSAppearanceNameDarkAqua];
++                  return is_dark ? [NSColor colorWithWhite:1 alpha:dark]
++                                 : [NSColor colorWithWhite:0 alpha:light];
++                }];
++}
++
++// What lies behind the glass is only a hint of light in here.
++void Frost(NSRect box) {
++  [[NSColor.windowBackgroundColor colorWithAlphaComponent:0.78] setFill];
++  NSRectFillUsingOperation(box, NSCompositingOperationSourceOver);
++}
++
++void Fill(NSRect box, CGFloat radius, NSColor* colour) {
++  [colour setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:box xRadius:radius
++                                   yRadius:radius] fill];
++}
++
++}  // namespace
++
++@interface BrowMenuList : NSView
++- (instancetype)initWithItems:(NSArray<BrowMenuItem*>*)items
++                       picked:(void (^)(NSInteger index))picked;
++// The row under the pointer, or the one the arrow keys chose; -1 for none.
++@property(nonatomic) NSInteger hot;
++@end
++
++@implementation BrowMenuItem
++@synthesize icon = _icon;
++@synthesize title = _title;
++@synthesize keys = _keys;
++@synthesize startsGroup = _startsGroup;
++@synthesize off = _off;
++@synthesize run = _run;
+++ (instancetype)itemWithIcon:(NSString*)icon
++                       title:(NSString*)title
++                        keys:(NSString*)keys
++                         run:(void (^)(void))run {
++  BrowMenuItem* const item = [[BrowMenuItem alloc] init];
++  item.icon = icon;
++  item.title = title;
++  item.keys = keys;
++  item.run = run;
++  return item;
++}
++@end
++
++@implementation BrowMenuList {
++  NSArray<BrowMenuItem*>* _items;
++  NSMutableArray<NSValue*>* _places;
++  void (^_picked)(NSInteger);
++}
++@synthesize hot = _hot;
++
++- (instancetype)initWithItems:(NSArray<BrowMenuItem*>*)items
++                       picked:(void (^)(NSInteger))picked {
++  CGFloat y = kMenuSide;
++  NSMutableArray<NSValue*>* const places = [NSMutableArray array];
++  for (BrowMenuItem* item in items) {
++    y += item.startsGroup ? kGroup : 0;
++    [places
++        addObject:[NSValue valueWithRect:NSMakeRect(kMenuSide, y,
++                                                    kMenuWidth - 2 * kMenuSide,
++                                                    kRow)]];
++    y += kRow;
++  }
++  if ((self =
++           [super initWithFrame:NSMakeRect(0, 0, kMenuWidth, y + kMenuSide)])) {
++    _items = [items copy];
++    _places = places;
++    _picked = [picked copy];
++    _hot = -1;
++    [self addTrackingArea:[[NSTrackingArea alloc]
++                              initWithRect:NSZeroRect
++                                   options:NSTrackingMouseEnteredAndExited |
++                                           NSTrackingMouseMoved |
++                                           NSTrackingActiveAlways |
++                                           NSTrackingInVisibleRect
++                                     owner:self
++                                  userInfo:nil]];
++  }
++  return self;
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstResponder {
++  return YES;
++}
++- (void)setHot:(NSInteger)hot {
++  if (_hot != hot) {
++    _hot = hot;
++    self.needsDisplay = YES;
++  }
++}
++- (void)drawRect:(NSRect)dirty {
++  Frost(self.bounds);
++  for (NSUInteger i = 0; i < _items.count; ++i) {
++    BrowMenuItem* const item = _items[i];
++    const NSRect row = _places[i].rectValue;
++    if (item.startsGroup) {
++      Fill(NSMakeRect(NSMinX(row) + 10, NSMinY(row) - kGroup / 2 - 0.5,
++                      NSWidth(row) - 20, 1),
++           0.5, Ink(0.14, 0.1));
++    }
++    const BOOL hot = static_cast<NSInteger>(i) == _hot;
++    NSColor* const ink = item.off ? Ink(0.32, 0.28) : NSColor.labelColor;
++    if (hot) {
++      Fill(row, 9, Ink(0.12, 0.07));
++    }
++    BrowDrawSpaceIcon(item.icon,
++                      NSMakeRect(NSMinX(row) + 9, NSMidY(row) - 8.5, 17, 17),
++                      ink, true);
++    NSDictionary* const look = @{
++      NSFontAttributeName : [NSFont systemFontOfSize:13
++                                              weight:NSFontWeightMedium],
++      NSForegroundColorAttributeName : ink
++    };
++    const NSSize size = [item.title sizeWithAttributes:look];
++    [item.title drawAtPoint:NSMakePoint(NSMinX(row) + 36,
++                                        NSMidY(row) - size.height / 2)
++             withAttributes:look];
++    if (item.keys.length) {
++      NSDictionary* const quiet = @{
++        NSFontAttributeName : [NSFont systemFontOfSize:12.5],
++        NSForegroundColorAttributeName : NSColor.secondaryLabelColor
++      };
++      const NSSize keys = [item.keys sizeWithAttributes:quiet];
++      [item.keys drawAtPoint:NSMakePoint(NSMaxX(row) - 10 - keys.width,
++                                         NSMidY(row) - keys.height / 2)
++              withAttributes:quiet];
++    }
++  }
++}
++
++- (NSInteger)rowAt:(NSEvent*)event {
++  const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
++  for (NSUInteger i = 0; i < _places.count; ++i) {
++    if (NSPointInRect(at, _places[i].rectValue)) {
++      return _items[i].off ? -1 : static_cast<NSInteger>(i);
++    }
++  }
++  return -1;
++}
++- (void)mouseMoved:(NSEvent*)event {
++  self.hot = [self rowAt:event];
++}
++- (void)mouseDragged:(NSEvent*)event {
++  self.hot = [self rowAt:event];
++}
++- (void)mouseExited:(NSEvent*)event {
++  self.hot = -1;
++}
++- (void)mouseDown:(NSEvent*)event {
++}
++- (void)mouseUp:(NSEvent*)event {
++  const NSInteger row = [self rowAt:event];
++  if (row >= 0) {
++    _picked(row);
++  }
++}
++- (void)keyDown:(NSEvent*)event {
++  [self interpretKeyEvents:@[ event ]];
++}
++// The next row that can be chosen, `step` = 1 or -1.
++- (void)move:(NSInteger)step {
++  const NSInteger count = _items.count;
++  NSInteger next = _hot < 0 && step < 0 ? 0 : _hot;
++  for (NSInteger i = 0; i < count; ++i) {
++    next = (next + step + count) % count;
++    if (!_items[next].off) {
++      self.hot = next;
++      return;
++    }
++  }
++}
++- (void)moveDown:(id)sender {
++  [self move:1];
++}
++- (void)moveUp:(id)sender {
++  [self move:-1];
++}
++- (void)insertNewline:(id)sender {
++  if (_hot >= 0) {
++    _picked(_hot);
++  }
++}
++- (void)insertText:(id)text {
++  if ([text isEqual:@" "]) {
++    [self insertNewline:nil];
++  }
++}
++
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityMenuRole;
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSArray*)accessibilityChildren {
++  NSMutableArray* const rows = [NSMutableArray array];
++  for (NSUInteger i = 0; i < _items.count; ++i) {
++    NSAccessibilityElement* const row = [NSAccessibilityElement
++        accessibilityElementWithRole:NSAccessibilityMenuItemRole
++                               frame:[self.window
++                                         convertRectToScreen:
++                                             [self convertRect:_places[i]
++                                                                   .rectValue
++                                                        toView:nil]]
++                               label:_items[i].title
++                              parent:self];
++    row.accessibilityEnabled = !_items[i].off;
++    [rows addObject:row];
++  }
++  return rows;
++}
++@end
++
++void BrowShowMenuDropDown(NSWindow* parent,
++                          NSRect anchor,
++                          NSArray<BrowMenuItem*>* items,
++                          void (^closed)(void)) {
++  __block __weak BrowDropDown* weak_panel;
++  BrowMenuList* const list = [[BrowMenuList alloc]
++      initWithItems:items
++             picked:^(NSInteger index) {
++               void (^const run)(void) = items[index].run;
++               [weak_panel dismiss:YES];
++               // Once the window has the keyboard again.
++               dispatch_async(dispatch_get_main_queue(), run);
++             }];
++  BrowDropDown* const panel =
++      [[BrowDropDown alloc] initWithContent:list size:list.frame.size];
++  weak_panel = panel;
++  panel.closed = closed;
++  [panel makeFirstResponder:list];
++  [panel showOver:parent anchor:anchor];
++}
+--- a/chrome/browser/ui/views/brow/space_drop_down.h
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -21,6 +21,8 @@
+ @property(nonatomic, weak) NSWindow* browOwner;
+ - (instancetype)initWithContent:(NSView*)content size:(NSSize)size;
+ - (void)showInMiddleOf:(NSWindow*)parent;
++// Above `anchor` (in screen coordinates), their right edges in line.
++- (void)showOver:(NSWindow*)parent anchor:(NSRect)anchor;
+ // `goBack`: the window it belongs to takes the keyboard again.
+ - (void)dismiss:(BOOL)goBack;
+ @end
+--- a/chrome/browser/ui/views/brow/space_drop_down.mm
++++ b/chrome/browser/ui/views/brow/space_drop_down.mm
+@@ -193,6 +193,18 @@ BrowDropDown* __strong g_open = nil;
+   [self showFor:parent origin:origin];
+ }
+ 
++- (void)showOver:(NSWindow*)parent anchor:(NSRect)anchor {
++  const NSRect screen = (parent.screen ?: NSScreen.mainScreen).visibleFrame;
++  const NSSize size = self.frame.size;
++  CGFloat y = NSMaxY(anchor) + kGap;
++  if (y + size.height > NSMaxY(screen) - kGap) {
++    y = NSMinY(anchor) - kGap - size.height;
++  }
++  const CGFloat x =
++      std::max(NSMinX(screen) + kGap, NSMaxX(anchor) - size.width);
++  [self showFor:parent origin:NSMakePoint(std::round(x), std::round(y))];
++}
++
+ - (void)showInMiddleOf:(NSWindow*)parent {
+   const NSRect screen = (parent.screen ?: NSScreen.mainScreen).visibleFrame;
+   const NSRect area = parent ? parent.frame : screen;
+@@ -393,10 +405,9 @@ BrowDropDown* __strong g_open = nil;
+   }
+   if (self.picture) {
+     const NSSize size = self.picture.size;
+-    [self.picture
+-        drawInRect:NSMakeRect(NSMidX(self.bounds) - size.width / 2,
+-                              NSMidY(self.bounds) - size.height / 2, size.width,
+-                              size.height)];
++    [self.picture drawInRect:NSMakeRect(NSMidX(self.bounds) - size.width / 2,
++                                        NSMidY(self.bounds) - size.height / 2,
++                                        size.width, size.height)];
+     return;
+   }
+   // Centred by its shape, not by the line of text it would sit on.
+@@ -695,8 +706,8 @@ void BrowShowEmojiDropDown(NSWindow* par
+     self.layer.masksToBounds = NO;
+     _ring = [CAShapeLayer layer];
+     _ring.frame = self.bounds;
+-    const CGPathRef path = CGPathCreateWithEllipseInRect(
+-        CGRectInset(self.bounds, 3, 3), nullptr);
++    const CGPathRef path =
++        CGPathCreateWithEllipseInRect(CGRectInset(self.bounds, 3, 3), nullptr);
+     _ring.path = path;
+     CGPathRelease(path);
+     _ring.fillColor = nil;
+@@ -704,8 +715,7 @@ void BrowShowEmojiDropDown(NSWindow* par
+     _ring.hidden = YES;
+     _picture = [CALayer layer];
+     _picture.bounds = CGRectMake(0, 0, kPictureSize, kPictureSize);
+-    _picture.position =
+-        CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
++    _picture.position = CGPointMake(NSMidX(self.bounds), NSMidY(self.bounds));
+     // Sharp at its larger size too.
+     _picture.contents = [picture layerContentsForContentsScale:3];
+     _picture.contentsGravity = kCAGravityResizeAspect;
+@@ -845,10 +855,8 @@ void BrowShowPictureDropDown(NSWindow* p
+   heading.frame = NSMakeRect(kInset - 2, 14, 150, 17);
+   [grid addSubview:heading];
+   // The name of the one under the pointer, else of the one in use.
+-  NSTextField* const name =
+-      [NSTextField labelWithString:current >= 0 && current < count
+-                                       ? names[current]
+-                                       : @""];
++  NSTextField* const name = [NSTextField
++      labelWithString:current >= 0 && current < count ? names[current] : @""];
+   name.font = [NSFont systemFontOfSize:12];
+   name.textColor = NSColor.secondaryLabelColor;
+   name.alignment = NSTextAlignmentRight;
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -131,10 +131,10 @@ class SpacesBar : public views::BoxLayou
+   base::WeakPtrFactory<SpacesBar> weak_factory_{this};
+ };
+ 
+-// The ＋ that makes a new space (bottom-right corner of the sidebar).
+-std::unique_ptr<views::View> CreateNewSpaceButton(
+-    BrowserWindowInterface* browser,
+-    const gfx::Size& size);
++// The ＋ in the bottom-right corner of the sidebar, with a menu of everything
++// that can be made anew: tab, folder, split view, space, profile.
++std::unique_ptr<views::View> CreatePlusButton(BrowserWindowInterface* browser,
++                                              const gfx::Size& size);
+ 
+ // The space `step` places after (+) or before (-) `browser`'s, or "".
+ std::string GetNeighbourSpace(BrowserWindowInterface* browser, int step);
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -15,20 +15,29 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "cc/paint/paint_shader.h"
++#include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/profiles/profile_picker.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
++#import "chrome/browser/ui/views/brow/menu_drop_down.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
++#include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_provider.h"
+@@ -473,22 +482,123 @@ void SpacesBar::OnPaint(gfx::Canvas* can
+   }
+ }
+ 
+-std::unique_ptr<views::View> CreateNewSpaceButton(
+-    BrowserWindowInterface* browser,
+-    const gfx::Size& size) {
+-  auto add = std::make_unique<views::ImageButton>(base::BindRepeating(
+-      [](BrowserWindowInterface* browser) {
+-        SpacesController::Get()->AddSpace(browser);
+-      },
+-      browser));
++namespace {
++
++// The menu of the ＋.
++class PlusButton : public views::ImageButton {
++  METADATA_HEADER(PlusButton, views::ImageButton)
++
++ public:
++  explicit PlusButton(BrowserWindowInterface* browser)
++      : views::ImageButton(
++            base::BindRepeating(&PlusButton::ShowMenu, base::Unretained(this))),
++        browser_(browser) {
++    GetViewAccessibility().SetName(u"New");
++    GetViewAccessibility().SetHasPopup(ax::mojom::HasPopup::kMenu);
++    SetTooltipText(u"New");
++  }
++
++  // views::View:
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    // The click that closed the menu doesn't open it again.
++    was_open_ = base::TimeTicks::Now() - closed_at_ < base::Milliseconds(100);
++    return views::ImageButton::OnMousePressed(event);
++  }
++
++ private:
++  void ShowMenu() {
++    if (!GetWidget() || std::exchange(was_open_, false)) {
++      return;
++    }
++    NSMutableArray<BrowMenuItem*>* const items = [NSMutableArray array];
++    const auto add_command = [&](NSString* icon, NSString* title, int command,
++                                 bool possible) {
++      const base::WeakPtr<BrowserWindowInterface> browser =
++          browser_->GetWeakPtr();
++      const std::u16string keys =
++          GetShortcutText(browser_->GetProfile(), command);
++      BrowMenuItem* const item = [BrowMenuItem
++          itemWithIcon:icon
++                 title:title
++                  keys:base::SysUTF16ToNSString(keys)
++                   run:^{
++                     if (browser) {
++                       chrome::ExecuteCommand(browser.get(), command);
++                     }
++                   }];
++      item.off = !possible || !chrome::IsCommandEnabled(browser_, command);
++      [items addObject:item];
++    };
++    tabs::TabInterface* const tab =
++        browser_->GetTabStripModel()->GetActiveTab();
++    add_command(@"menu.tab", @"New Tab", IDC_NEW_TAB, true);
++    add_command(@"menu.folder", @"New Folder", IDC_BROW_NEW_FOLDER,
++                AreFoldersAllowed(browser_));
++    // Not for a pinned tab, or one that is in a split or a strip already.
++    add_command(@"menu.split", @"New Split View", IDC_NEW_SPLIT_TAB,
++                tab && !tab->IsPinned() && !tab->IsSplit() &&
++                    GetFilmId(tab->GetContents()).empty());
++    const base::WeakPtr<BrowserWindowInterface> browser =
++        browser_->GetWeakPtr();
++    BrowMenuItem* const space = [BrowMenuItem
++        itemWithIcon:@"menu.space"
++               title:@"New Space"
++                keys:nil
++                 run:^{
++                   if (browser) {
++                     SpacesController::Get()->AddSpace(browser.get());
++                   }
++                 }];
++    space.startsGroup = YES;
++    [items addObject:space];
++    [items addObject:[BrowMenuItem itemWithIcon:@"menu.profile"
++                                          title:@"New Profile…"
++                                           keys:nil
++                                            run:^{
++                                              ShowNewProfileInNewSpace();
++                                            }]];
++
++    // A floating sidebar stays out meanwhile.
++    if (BrowserView* const view =
++            BrowserView::GetBrowserViewForBrowser(browser_)) {
++      view->HoldBrowSidebarForLibrary(true);
++    }
++    const base::WeakPtr<PlusButton> weak = weak_factory_.GetWeakPtr();
++    BrowShowMenuDropDown(
++        GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++        gfx::ScreenRectToNSRect(GetBoundsInScreen()), items, ^{
++          if (weak) {
++            weak->closed_at_ = base::TimeTicks::Now();
++          }
++          BrowserView* const view =
++              browser ? BrowserView::GetBrowserViewForBrowser(browser.get())
++                      : nullptr;
++          if (view) {
++            view->HoldBrowSidebarForLibrary(false);
++          }
++        });
++  }
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  base::TimeTicks closed_at_;
++  bool was_open_ = false;
++  base::WeakPtrFactory<PlusButton> weak_factory_{this};
++};
++
++BEGIN_METADATA(PlusButton)
++END_METADATA
++
++}  // namespace
++
++std::unique_ptr<views::View> CreatePlusButton(BrowserWindowInterface* browser,
++                                              const gfx::Size& size) {
++  auto add = std::make_unique<PlusButton>(browser);
+   views::ConfigureVectorImageButton(add.get());
+   views::SetImageFromVectorIconWithColor(
+       add.get(), vector_icons::kAddWeight500CustomIcon, 14,
+       views::IconColors(kColorToolbarButtonIcon,
+                         kColorToolbarButtonIconInactive));
+   add->SetPreferredSize(size);
+-  add->GetViewAccessibility().SetName(u"New Space");
+-  add->SetTooltipText(u"New Space");
+   views::EnableBrowPressSpring(add.get());
+   Profile* profile = browser->GetProfile();
+   if (!profile || !profile->IsRegularProfile() ||
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -672,6 +672,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/site_previews.mm",
+       "../brow/brow_notice.h",
+       "../brow/brow_notice.mm",
++      "../brow/menu_drop_down.h",
++      "../brow/menu_drop_down.mm",
+       "../brow/notice.h",
+       "../brow/notice.mm",
+       "../brow/space_drop_down.h",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -238,9 +238,9 @@ VerticalTabStripRegionView::VerticalTabS
+           views::FlexSpecification(views::LayoutOrientation::kHorizontal,
+                                    views::MinimumFlexSizeRule::kScaleToZero,
+                                    views::MaximumFlexSizeRule::kUnbounded));
+-  // ＋ (new space) in the bottom-right corner, as wide as the archive
++  // ＋ (new tab, folder, space…) in the bottom-right corner, as wide as the archive
+   // button on the left so the current space stays centred.
+-  corner_row->AddChildView(brow::CreateNewSpaceButton(
++  corner_row->AddChildView(brow::CreatePlusButton(
+       browser_view->browser(), brow_corner_button_->GetPreferredSize()));
+   // Two-finger sideways swipe anywhere on the sidebar changes space, like
+   // Arc.

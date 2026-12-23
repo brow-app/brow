@@ -1,0 +1,517 @@
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -12,13 +12,16 @@
+ #include "base/callback_list.h"
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+-#include "ui/menus/simple_menu_model.h"
+-#include "ui/views/context_menu_controller.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/native_ui_types.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/context_menu_controller.h"
+ #include "ui/views/layout/box_layout_view.h"
+ 
+ class BrowserWindowInterface;
+@@ -55,9 +58,10 @@ gfx::ImageSkia RenderSpaceIcon(const std
+ std::u16string GetProfileName(const base::FilePath& profile_dir);
+ 
+ // brow: the spaces switcher, centred at the bottom of the sidebar. One
+-// round badge per space (its initial; the current one filled), then ＋ for
+-// a new space. Click to switch; right-click a badge to rename it, pick its
+-// profile or delete it. Hidden in private and guest windows.
++// round badge for the current space; the others are dots beside it, there only
++// while the pointer is on the row, fainter and softer the further away. Click
++// to switch; right-click a badge to rename it, pick its profile or delete it.
++// Hidden in private and guest windows.
+ class SpacesBar : public views::BoxLayoutView,
+                   public views::ContextMenuController,
+                   public ui::SimpleMenuModel::Delegate {
+@@ -69,6 +73,20 @@ class SpacesBar : public views::BoxLayou
+   SpacesBar& operator=(const SpacesBar&) = delete;
+   ~SpacesBar() override;
+ 
++  // The one inside `view` (a window's sidebar), if any.
++  static SpacesBar* FindIn(views::View* view);
++  base::WeakPtr<SpacesBar> AsWeakPtr() { return weak_factory_.GetWeakPtr(); }
++
++  // A two-finger swipe between spaces: the whole row goes along, in step with
++  // the tab list. `way`: from -1 (all the way to the space before) over 0 to
++  // +1 (the one after); on the way the dot there grows into its icon and the
++  // icon here becomes a dot. `give`: points the row moves along when there is
++  // no space on that side.
++  void ShowSwipe(double way, double give);
++  void EndSwipe();
++  // Just arrived here with a swipe: the dots stay a moment, then fade.
++  void ShowArrival();
++
+   // views::ContextMenuController:
+   void ShowContextMenuForViewImpl(
+       views::View* source,
+@@ -80,8 +98,24 @@ class SpacesBar : public views::BoxLayou
+   bool IsCommandIdEnabled(int command_id) const override;
+   void ExecuteCommand(int command_id, int event_flags) override;
+ 
++  // views::View:
++  void OnMouseEntered(const ui::MouseEvent& event) override;
++  void OnMouseExited(const ui::MouseEvent& event) override;
++  void VisibilityChanged(views::View* starting_from, bool is_visible) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++
+  private:
+   void Rebuild();
++  // The other spaces are there only while the pointer is on the row.
++  void ShowDots(bool show, bool animate);
++  // The row draws everything itself while it moves with the fingers.
++  void SetCarried(bool carried);
++  bool swiping_ = false;
++  bool carried_ = false;
++  double way_ = 0;
++  double give_ = 0;
++  views::BrowFade swipe_shown_{this, base::Milliseconds(260)};
++  base::OneShotTimer arrival_timer_;
+   // Rename or Icon, once the menu is gone.
+   void Change(int command_id, const std::string& space);
+ 
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -6,12 +6,16 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#include <algorithm>
++#include <array>
++#include <cstdlib>
+ #include <utility>
+ 
+ #include "base/i18n/case_conversion.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_shader.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+@@ -31,6 +35,7 @@
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -76,6 +81,58 @@ constexpr int kEmojiBox = kSpaceIconSize
+ constexpr int kButtonSize = 26;
+ constexpr int kDotButton = 12;
+ 
++// The dots by how far they are from the current space: how strong, and how
++// far out of focus. All of them stay in sight enough to be picked.
++constexpr std::array<float, 6> kDotStrength = {0.46f, 0.36f, 0.27f,
++                                               0.2f,  0.15f, 0.12f};
++constexpr std::array<float, 6> kDotBlur = {0.3f, 0.8f, 1.2f, 1.6f, 1.9f, 2.1f};
++
++// The middle of the current space's icon to the first dot, and from there on
++// from dot to dot (their buttons' sizes and gaps, see SpacesBar).
++constexpr float kFirstDot = kButtonSize / 2.0f + 2 + kDotButton / 2.0f;
++constexpr float kNextDot = kDotButton + 2;
++constexpr float kDotRadius = 2.5f;
++// How strong the current space's round badge is.
++constexpr float kBadgeStrength = 0x38 / 255.0f;
++
++float Mix(float from, float to, float share) {
++  return from + (to - from) * share;
++}
++
++// The table's value `far` places away (1 = next to the current space).
++float AtDistance(const std::array<float, 6>& table, float far) {
++  const float at = std::clamp(far - 1, 0.0f, table.size() - 1.0f);
++  const size_t index = static_cast<size_t>(at);
++  return Mix(table[index], table[std::min(index + 1, table.size() - 1)],
++             at - index);
++}
++
++// A disc whose edge is `blur` out of focus.
++void DrawSoftDisc(gfx::Canvas* canvas,
++                  const gfx::PointF& middle,
++                  float radius,
++                  float blur,
++                  SkColor ink,
++                  float strength) {
++  const float outside = radius + blur + 0.35f;
++  const float inside = std::max(0.0f, radius - blur - 0.35f);
++  SkColor4f full = SkColor4f::FromColor(ink);
++  full.fA *= strength;
++  SkColor4f half = full;
++  half.fA *= 0.5f;
++  SkColor4f none = full;
++  none.fA = 0;
++  const std::array<SkColor4f, 4> colors = {full, full, half, none};
++  const std::array<SkScalar, 4> places = {
++      0, inside / outside, (inside + outside) / 2 / outside, 1};
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setShader(cc::PaintShader::MakeRadialGradient(
++      gfx::PointFToSkPoint(middle), outside, colors.data(), places.data(),
++      colors.size(), SkTileMode::kClamp));
++  canvas->DrawCircle(middle, outside, flags);
++}
++
+ enum Command {
+   kRename = 1,
+   kNewSpace = 2,
+@@ -96,8 +153,13 @@ class SpaceBadge : public views::Button
+              const std::string& id,
+              const std::u16string& name,
+              const std::u16string& icon,
+-             bool current)
+-      : views::Button(std::move(callback)), id_(id), current_(current) {
++             int place)
++      : views::Button(std::move(callback)),
++        id_(id),
++        place_(place),
++        current_(place == 0),
++        // One after the other, from the current space outwards.
++        shown_(this, base::Milliseconds(140 + 45 * std::abs(place))) {
+     const std::u16string first = name.substr(0, 1);
+     initial_ = !icon.empty() ? icon
+                              : base::i18n::ToUpper(first.empty() ? u"S" : first);
+@@ -107,13 +169,26 @@ class SpaceBadge : public views::Button
+     SetPreferredSize(current_ ? gfx::Size(kButtonSize, kRowHeight)
+                               : gfx::Size(kDotButton, kRowHeight));
+     SetTooltipText(name);
+-    GetViewAccessibility().SetName(current ? name + u", current space"
++    GetViewAccessibility().SetName(current_ ? name + u", current space"
+                                            : u"Switch to " + name);
+     views::EnableBrowPressSpring(this);
+   }
+ 
+   const std::string& id() const { return id_; }
+ 
++  void SetShown(bool shown, bool animate) { shown_.SetOn(shown, animate); }
++
++  float shown() const {
++    return current_ ? 1.0f : static_cast<float>(shown_.value());
++  }
++  const gfx::ImageSkia& glyph() const { return glyph_; }
++  // The row draws it for now.
++  void SetCarried(bool carried) {
++    carried_ = carried;
++    SchedulePaint();
++  }
++  int place() const { return place_; }
++
+   void StateChanged(ButtonState old_state) override {
+     views::Button::StateChanged(old_state);
+     hot_.SetOn(GetState() == STATE_HOVERED || GetState() == STATE_PRESSED,
+@@ -121,15 +196,29 @@ class SpaceBadge : public views::Button
+   }
+ 
+   void PaintButtonContents(gfx::Canvas* canvas) override {
++    if (carried_) {
++      return;
++    }
+     const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
+     const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+     if (!current_) {
+       const float on = static_cast<float>(hot_.value());
+-      cc::PaintFlags dot;
+-      dot.setAntiAlias(true);
+-      dot.setColor(SkColorSetA(ink, static_cast<int>(0x73 + 0x59 * on)));
+-      canvas->DrawCircle(gfx::PointF(width() / 2.0f, height() / 2.0f),
+-                         2.5f + 0.75f * on, dot);
++      const float shown = static_cast<float>(shown_.value());
++      if (shown <= 0) {
++        return;
++      }
++      const size_t far =
++          std::min<size_t>(std::abs(place_), kDotStrength.size()) - 1;
++      // Under the pointer it comes into focus.
++      const float strength =
++          (kDotStrength[far] + (0.8f - kDotStrength[far]) * on) * shown;
++      const float blur = kDotBlur[far] * (1 - on) + 1.5f * (1 - shown);
++      const float radius = kDotRadius + 0.75f * on;
++      // Out from behind the current space.
++      const float slide = (place_ > 0 ? -4 : 4) * (1 - shown);
++      DrawSoftDisc(canvas,
++                   gfx::PointF(width() / 2.0f + slide, height() / 2.0f),
++                   radius, blur, ink, strength);
+       return;
+     }
+     const gfx::Rect badge(
+@@ -153,10 +242,14 @@ class SpaceBadge : public views::Button
+ 
+  private:
+   const std::string id_;
++  // How many places after (+) or before (-) the current space.
++  const int place_;
+   const bool current_;
+   std::u16string initial_;
+   gfx::ImageSkia glyph_;
+   views::BrowFade hot_{this, base::Milliseconds(150)};
++  views::BrowFade shown_;
++  bool carried_ = false;
+ };
+ 
+ BEGIN_METADATA(SpaceBadge)
+@@ -169,6 +262,8 @@ SpacesBar::SpacesBar(BrowserWindowInterf
+   SetMainAxisAlignment(views::BoxLayout::MainAxisAlignment::kCenter);
+   SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
+   SetBetweenChildSpacing(2);
++  // Also told when the pointer goes from one dot to the next.
++  SetNotifyEnterExitOnChild(true);
+   GetViewAccessibility().SetRole(ax::mojom::Role::kToolbar);
+   GetViewAccessibility().SetName(u"Spaces");
+   Profile* profile = browser_->GetProfile();
+@@ -207,7 +302,8 @@ void SpacesBar::Rebuild() {
+   if (after > before) {
+     pad(after - before);
+   }
+-  for (const Space& space : list) {
++  for (size_t i = 0; i < list.size(); ++i) {
++    const Space& space = list[i];
+     auto* badge = AddChildView(std::make_unique<SpaceBadge>(
+         base::BindRepeating(
+             [](BrowserWindowInterface* browser, std::string id) {
+@@ -215,15 +311,172 @@ void SpacesBar::Rebuild() {
+             },
+             browser_.get(), space.id),
+         space.id, base::UTF8ToUTF16(space.name),
+-        base::UTF8ToUTF16(space.icon), space.id == current));
++        base::UTF8ToUTF16(space.icon),
++        static_cast<int>(i) - static_cast<int>(current_index)));
+     badge->set_context_menu_controller(this);
+   }
+   if (before > after) {
+     pad(before - after);
+   }
++  ShowDots(IsMouseHovered() || swiping_, /*animate=*/false);
++  SetCarried(carried_);
+   PreferredSizeChanged();
+ }
+ 
++void SpacesBar::ShowDots(bool show, bool animate) {
++  for (views::View* child : children()) {
++    if (auto* badge = views::AsViewClass<SpaceBadge>(child)) {
++      badge->SetShown(show, animate);
++    }
++  }
++}
++
++void SpacesBar::OnMouseEntered(const ui::MouseEvent& event) {
++  ShowDots(true, /*animate=*/true);
++}
++
++void SpacesBar::OnMouseExited(const ui::MouseEvent& event) {
++  ShowDots(swiping_, /*animate=*/true);
++}
++
++void SpacesBar::VisibilityChanged(views::View* starting_from,
++                                  bool is_visible) {
++  // A window that was put away under the pointer never hears it leave.
++  if (!is_visible) {
++    arrival_timer_.Stop();
++    SetCarried(false);
++    swiping_ = false;
++  }
++  ShowDots(is_visible && (IsMouseHovered() || swiping_), /*animate=*/false);
++}
++
++// static
++SpacesBar* SpacesBar::FindIn(views::View* view) {
++  if (!view) {
++    return nullptr;
++  }
++  if (auto* const bar = views::AsViewClass<SpacesBar>(view)) {
++    return bar;
++  }
++  for (views::View* child : view->children()) {
++    if (SpacesBar* const bar = FindIn(child)) {
++      return bar;
++    }
++  }
++  return nullptr;
++}
++
++void SpacesBar::SetCarried(bool carried) {
++  carried_ = carried;
++  if (!carried) {
++    way_ = 0;
++    give_ = 0;
++    swipe_shown_.SetOn(false, /*animate=*/false);
++  }
++  for (views::View* child : children()) {
++    if (auto* badge = views::AsViewClass<SpaceBadge>(child)) {
++      badge->SetCarried(carried);
++    }
++  }
++  SchedulePaint();
++}
++
++void SpacesBar::ShowSwipe(double way, double give) {
++  arrival_timer_.Stop();
++  swiping_ = true;
++  if (!carried_) {
++    SetCarried(true);
++    swipe_shown_.SetOn(true, /*animate=*/true);
++  }
++  way_ = std::clamp(way, -1.0, 1.0);
++  give_ = give;
++  SchedulePaint();
++}
++
++void SpacesBar::EndSwipe() {
++  arrival_timer_.Stop();
++  if (!swiping_) {
++    return;
++  }
++  // From the row back to its buttons, which look the same right now.
++  if (carried_) {
++    ShowDots(true, /*animate=*/false);
++    SetCarried(false);
++  }
++  swiping_ = false;
++  ShowDots(IsMouseHovered(), /*animate=*/true);
++}
++
++void SpacesBar::ShowArrival() {
++  swiping_ = true;
++  SetCarried(false);
++  ShowDots(true, /*animate=*/false);
++  arrival_timer_.Start(
++      FROM_HERE, base::Milliseconds(700),
++      base::BindOnce(&SpacesBar::EndSwipe, base::Unretained(this)));
++}
++
++void SpacesBar::OnPaint(gfx::Canvas* canvas) {
++  views::BoxLayoutView::OnPaint(canvas);
++  if (!carried_) {
++    return;
++  }
++  std::vector<const SpaceBadge*> badges;
++  float middle = width() / 2.0f;
++  for (views::View* child : children()) {
++    if (const auto* badge = views::AsViewClass<SpaceBadge>(child)) {
++      badges.push_back(badge);
++      if (badge->place() == 0) {
++        middle = badge->x() + badge->width() / 2.0f;
++      }
++    }
++  }
++  const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++  const float way = static_cast<float>(way_);
++  const float coming = static_cast<float>(swipe_shown_.value());
++  for (const SpaceBadge* badge : badges) {
++    // Where it stands now, counted from the middle: 0 = the current space's
++    // place, 1 = the first dot, and so on.
++    const float place = badge->place() - way;
++    const float far = std::abs(place);
++    // 1 = an icon, 0 = a dot.
++    const float icon = std::max(0.0f, 1 - far);
++    // The dots come in one after the other, like under the pointer.
++    const float wait = 0.12f * std::min(std::abs(badge->place()) - 1, 5);
++    const float shown =
++        std::max({badge->shown(), icon,
++                  std::clamp((coming - wait) / 0.4f, 0.0f, 1.0f)});
++    if (shown <= 0) {
++      continue;
++    }
++    const float side = place < 0 ? -1 : 1;
++    const float distance =
++        far <= 1 ? kFirstDot * far : kFirstDot + kNextDot * (far - 1);
++    const gfx::PointF at(middle + static_cast<float>(give_) +
++                             side * (distance - 4 * (1 - shown)),
++                         height() / 2.0f);
++    const float radius = Mix(kDotRadius, kBadgeSize / 2.0f, icon);
++    DrawSoftDisc(canvas, at, radius,
++                 AtDistance(kDotBlur, far) * (1 - icon) + 1.5f * (1 - shown),
++                 ink,
++                 Mix(AtDistance(kDotStrength, far), kBadgeStrength, icon) *
++                     shown);
++    // Its emoji grows with it, and is there in full once it can be read.
++    const float seen = std::clamp((icon - 0.1f) / 0.45f, 0.0f, 1.0f);
++    if (seen > 0) {
++      gfx::ScopedCanvas scoped(canvas);
++      const float size = radius / (kBadgeSize / 2.0f);
++      canvas->sk_canvas()->translate(at.x(), at.y());
++      canvas->sk_canvas()->scale(size, size);
++      canvas->sk_canvas()->translate(-kEmojiBox / 2.0f, -kEmojiBox / 2.0f);
++      cc::PaintFlags flags;
++      flags.setAlphaf(seen);
++      canvas->DrawImageInt(badge->glyph(), 0, 0, kEmojiBox, kEmojiBox, 0, 0,
++                           kEmojiBox, kEmojiBox, /*filter=*/true, flags);
++    }
++  }
++}
++
+ std::unique_ptr<views::View> CreateNewSpaceButton(
+     BrowserWindowInterface* browser,
+     const gfx::Size& size) {
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -288,6 +288,11 @@ class SpaceSwipeMonitorImpl : public Spa
+       side.id = GetNeighbourSpace(browser_, side.step);
+     }
+     width_ = list->width();
++    SpacesBar* const bar = SpacesBar::FindIn(area_);
++    bar_ = bar ? bar->AsWeakPtr() : nullptr;
++    if (bar_) {
++      bar_->ShowSwipe(0, 0);
++    }
+     if (!pull_) {
+       pull_ = area_->AddChildView(std::make_unique<NewSpacePull>());
+     }
+@@ -331,6 +336,12 @@ class SpaceSwipeMonitorImpl : public Spa
+     }
+     offset_ = offset;
+     Place(list, offset);
++    if (bar_) {
++      // In step with the list. With no space there, it only gives a little.
++      const bool space_there = !SideOf(offset).id.empty();
++      bar_->ShowSwipe(space_there ? -offset / width_ : 0,
++                      space_there ? 0 : std::clamp(offset * 0.12, -6.0, 6.0));
++    }
+     if (pull_ && sides_.back().id.empty()) {
+       pull_->Pull(std::max(0.0, -offset));
+     }
+@@ -474,7 +485,16 @@ class SpaceSwipeMonitorImpl : public Spa
+         base::BindOnce(&SpaceSwipeMonitorImpl::CleanUpIfIdle,
+                        weak_factory_.GetWeakPtr()),
+         open ? base::Milliseconds(480) : base::Milliseconds(1500));
++    // `this` may be gone after this.
+     SpacesController::Get()->SwitchTo(browser_, id, /*list_in_place=*/true);
++    if (BrowserWindowInterface* const there =
++            SpacesController::Get()->GetWindowOf(id)) {
++      BrowserView* const window = BrowserView::GetBrowserViewForBrowser(there);
++      if (SpacesBar* const bar =
++              window ? SpacesBar::FindIn(window->tab_strip_view()) : nullptr) {
++        bar->ShowArrival();
++      }
++    }
+   }
+ 
+   void CleanUpIfIdle() {
+@@ -485,6 +505,9 @@ class SpaceSwipeMonitorImpl : public Spa
+ 
+   // Everything back in its place.
+   void CleanUp() {
++    if (bar_) {
++      bar_->EndSwipe();
++    }
+     for (Side& side : sides_) {
+       if (views::View* const picture = std::exchange(side.picture, nullptr)) {
+         picture->parent()->RemoveChildViewT(picture);
+@@ -510,6 +533,8 @@ class SpaceSwipeMonitorImpl : public Spa
+   std::array<Side, 2> sides_ = {Side{-1}, Side{1}};
+   // Belongs to the sidebar, like the pictures.
+   raw_ptr<NewSpacePull> pull_ = nullptr;
++  // The dots at the bottom.
++  base::WeakPtr<SpacesBar> bar_;
+   bool new_space_ = false;
+   views::BrowSpringAnimation settle_;
+   double width_ = 1;
