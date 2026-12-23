@@ -50,6 +50,17 @@ brow_check_addresses() {
     echo "brow: the Google addresses weren't replaced" >&2
     return 1
   fi
+  # These only stand in files that get dead addresses: if one is still there,
+  # old pieces were left in the app.
+  local address
+  for address in optimizationguide-pa footprints-pa memex-pa safesearch \
+    webpermissionpredictions confection.pa cryptauthvault; do
+    if strings -a "$framework" | grep -F "$address.googleapis.com" >/dev/null
+    then
+      echo "brow: $address.googleapis.com is still in the app" >&2
+      return 1
+    fi
+  done
 }
 
 brow_package() {

@@ -20,6 +20,7 @@ patches can only be worked on while it's off.
 import multiprocessing
 import os
 import sys
+import time
 import zipfile
 import zlib
 from pathlib import Path
@@ -28,6 +29,8 @@ ROOT = Path(__file__).resolve().parent
 SRC = ROOT / 'build' / 'src'
 LISTS = ROOT / 'helium-chromium'
 BACKUP = ROOT / 'build' / 'brow_domains.zip'
+# When the release build first got dead addresses (nanoseconds).
+SINCE = ROOT / 'build' / 'brow_domains.since'
 SECOND = 10**9
 
 sys.path.insert(0, str(LISTS / 'utils'))
@@ -68,6 +71,18 @@ def write(path, data, mode, times):
     temporary.replace(path)
 
 
+def since():
+    """The changed files' time.
+
+    The build only looks at files that are newer than what it made of them, so
+    they must be newer than anything built with the live addresses. It stays the
+    same from then on, or every build would start from scratch.
+    """
+    if not SINCE.exists():
+        SINCE.write_text(str(time.time_ns()))
+    return int(SINCE.read_text())
+
+
 def pool():
     return multiprocessing.get_context('fork').Pool(
         max(1, (os.cpu_count() or 2) - 2))
@@ -97,10 +112,12 @@ def sub():
                             f'{stats.st_mtime_ns} {zlib.crc32(new)}').encode()
             backup.writestr(info, original)
     unfinished.replace(BACKUP)
+    earliest = since()
     for name, _, new in changes:
         stats = (SRC / name).stat()
         write(SRC / name, new, stats.st_mode & 0o7777,
-              (stats.st_atime_ns + SECOND, stats.st_mtime_ns + SECOND))
+              (stats.st_atime_ns + SECOND,
+               max(stats.st_mtime_ns + SECOND, earliest)))
     print(f'brow: dead addresses on, {len(changes)} files changed')
     if skipped:
         print(f'brow: {len(skipped)} files on the list were skipped:',
