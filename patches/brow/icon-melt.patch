@@ -1,0 +1,1599 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/icon_melt.h
+@@ -0,0 +1,75 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_ICON_MELT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_ICON_MELT_H_
++
++#if !defined(BROW_DRAWN_ALONE)
++#include <memory>
++
++#include "base/functional/callback.h"
++
++class ProfileAttributesEntry;
++
++namespace gfx {
++class Image;
++}
++
++namespace brow {
++
++// The number of the profile icon a profile shows, -1 for any other picture.
++int GetMeltIcon(const ProfileAttributesEntry* entry);
++
++// The same as BrowIconMelt below, for places that aren't AppKit.
++class IconMelt {
++ public:
++  using Show = base::RepeatingCallback<void(const gfx::Image&)>;
++
++  IconMelt();
++  IconMelt(const IconMelt&) = delete;
++  IconMelt& operator=(const IconMelt&) = delete;
++  ~IconMelt();
++
++  // Gets every picture on the way, and at once the one on show now.
++  void SetShow(Show show);
++  void ChangeTo(const gfx::Image& image, int icon);
++
++ private:
++  struct Inside;
++  std::unique_ptr<Inside> inside_;
++};
++
++}  // namespace brow
++#endif  // !defined(BROW_DRAWN_ALONE)
++
++#if defined(__OBJC__)
++#import <AppKit/AppKit.h>
++
++// brow: one profile icon melts into the next. What two icons share stays where
++// it is, and the rest changes shape. The icons are drawn in
++// profile_avatar_icon_util.cc; icon_melt.mm has the same ones in parts, so a
++// new icon goes into both.
++
++// Notes on a picture which profile icon it shows, so it can melt. Returns it.
++NSImage* BrowMarkIcon(NSImage* image, int icon);
++// What they are called, in their order.
++NSArray<NSString*>* BrowIconNames();
++
++@interface BrowIconMelt : NSObject
++// Gets every picture on the way and, last, the new one itself.
++@property(nonatomic, copy) void (^show)(NSImage* image);
++// What is on show now.
++@property(nonatomic, readonly) NSImage* image;
++// At once for the first picture, for one that isn't a profile icon, and with
++// Reduce Motion. In the middle of a change it goes on from there.
++- (void)changeTo:(NSImage*)image;
++@end
++
++#if !defined(BROW_DRAWN_ALONE)
++// The picture of a profile as a circle, marked if it can melt.
++NSImage* BrowProfilePicture(ProfileAttributesEntry* entry, int size);
++#endif
++#endif  // defined(__OBJC__)
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_ICON_MELT_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/icon_melt.mm
+@@ -0,0 +1,706 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/icon_melt.h"
++
++#import <QuartzCore/QuartzCore.h>
++#import <objc/runtime.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <initializer_list>
++#include <memory>
++#include <utility>
++#include <vector>
++
++#if !defined(BROW_DRAWN_ALONE)
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_avatar_icon_util.h"
++#include "ui/gfx/image/image.h"
++#endif
++
++namespace {
++
++// How a part is kept: for each point of a square this many points wide, how
++// far it is inside (or, below zero, outside) the shape, in shares of the
++// icon's size. Mixing two of these melts one shape into the other.
++constexpr int kField = 160;
++using Field = std::vector<float>;
++using FieldPtr = std::shared_ptr<const Field>;
++
++// Slower than the spring by itself: there is something to see here.
++constexpr double kPace = 0.74;
++constexpr double kLength = 0.95 / kPace;
++
++enum Kind { kLeftEye, kRightEye, kMouth, kLeftBrow, kRightBrow, kHead, kKinds };
++
++// `x`, `y`: its middle.
++struct Part {
++  float x = 0;
++  float y = 0;
++  FieldPtr field;
++};
++// An icon: its head with the other parts cut out of it. Without a head they
++// are white on the grey.
++using Icon = std::array<Part, kKinds>;
++
++// ---- The shapes. All in shares of the icon's size, from the top left.
++
++using Draw = void (^)(CGContextRef);
++
++Draw Oval(CGFloat x, CGFloat y, CGFloat rx, CGFloat ry, CGFloat degrees = 0) {
++  return ^(CGContextRef context) {
++    CGContextSaveGState(context);
++    CGContextTranslateCTM(context, x, y);
++    CGContextRotateCTM(context, degrees * M_PI / 180);
++    CGContextFillEllipseInRect(context, CGRectMake(-rx, -ry, 2 * rx, 2 * ry));
++    CGContextRestoreGState(context);
++  };
++}
++
++Draw Bar(CGFloat x, CGFloat y, CGFloat width, CGFloat height, CGFloat radius) {
++  return ^(CGContextRef context) {
++    const CGFloat round = std::min({radius, width / 2, height / 2});
++    const CGPathRef path = CGPathCreateWithRoundedRect(
++        CGRectMake(x, y, width, height), round, round, nullptr);
++    CGContextAddPath(context, path);
++    CGContextFillPath(context);
++    CGPathRelease(path);
++  };
++}
++
++Draw Curve(CGFloat x0,
++           CGFloat y0,
++           CGFloat x1,
++           CGFloat y1,
++           CGFloat x2,
++           CGFloat y2,
++           CGFloat width) {
++  return ^(CGContextRef context) {
++    CGContextSetLineWidth(context, width);
++    CGContextMoveToPoint(context, x0, y0);
++    CGContextAddQuadCurveToPoint(context, x1, y1, x2, y2);
++    CGContextStrokePath(context);
++  };
++}
++
++Draw Ear(CGFloat tip, CGFloat outside, CGFloat inside) {
++  return ^(CGContextRef context) {
++    CGContextSetLineWidth(context, 0.07);
++    CGContextMoveToPoint(context, tip, 0.25);
++    CGContextAddLineToPoint(context, outside, 0.5);
++    CGContextAddLineToPoint(context, inside, 0.36);
++    CGContextClosePath(context);
++    CGContextDrawPath(context, kCGPathFillStroke);
++  };
++}
++
++Draw GrinMouth() {
++  return ^(CGContextRef context) {
++    CGContextSetLineWidth(context, 0.06);
++    CGContextMoveToPoint(context, 0.29, 0.59);
++    CGContextAddLineToPoint(context, 0.71, 0.59);
++    CGContextAddCurveToPoint(context, 0.68, 0.86, 0.32, 0.86, 0.29, 0.59);
++    CGContextClosePath(context);
++    CGContextDrawPath(context, kCGPathFillStroke);
++  };
++}
++
++Draw GhostBody() {
++  return ^(CGContextRef context) {
++    CGContextSetLineWidth(context, 0.04);
++    CGContextMoveToPoint(context, 0.27, 0.74);
++    CGContextAddLineToPoint(context, 0.27, 0.45);
++    CGContextAddCurveToPoint(context, 0.27, 0.14, 0.73, 0.14, 0.73, 0.45);
++    CGContextAddLineToPoint(context, 0.73, 0.74);
++    CGContextAddLineToPoint(context, 0.653, 0.67);
++    CGContextAddLineToPoint(context, 0.577, 0.75);
++    CGContextAddLineToPoint(context, 0.5, 0.67);
++    CGContextAddLineToPoint(context, 0.423, 0.75);
++    CGContextAddLineToPoint(context, 0.347, 0.67);
++    CGContextClosePath(context);
++    CGContextDrawPath(context, kCGPathFillStroke);
++  };
++}
++
++// The distance (squared) of every point to the nearest one that is `on`, after
++// Felzenszwalb and Huttenlocher: rows first, then columns.
++std::vector<double> Distances(const std::vector<bool>& on, int size) {
++  constexpr double kFar = 1e9;
++  std::vector<double> grid(on.size());
++  for (size_t i = 0; i < on.size(); ++i) {
++    grid[i] = on[i] ? 0 : kFar;
++  }
++  std::vector<double> line(size);
++  std::vector<double> edge(size + 1);
++  std::vector<int> nearest(size);
++  const auto pass = [&](int start, int step) {
++    for (int q = 0; q < size; ++q) {
++      line[q] = grid[start + q * step];
++    }
++    int k = 0;
++    nearest[0] = 0;
++    edge[0] = -kFar;
++    edge[1] = kFar;
++    for (int q = 1; q < size; ++q) {
++      double cross = 0;
++      while (true) {
++        const int r = nearest[k];
++        cross = (line[q] + q * q - line[r] - r * r) / (2.0 * (q - r));
++        if (cross > edge[k] || k == 0) {
++          break;
++        }
++        --k;
++      }
++      if (cross > edge[k]) {
++        ++k;
++      }
++      nearest[k] = q;
++      edge[k] = k == 0 ? -kFar : cross;
++      edge[k + 1] = kFar;
++    }
++    k = 0;
++    for (int q = 0; q < size; ++q) {
++      while (edge[k + 1] < q) {
++        ++k;
++      }
++      const int r = nearest[k];
++      grid[start + q * step] = (q - r) * (q - r) + line[r];
++    }
++  };
++  for (int x = 0; x < size; ++x) {
++    pass(x, size);
++  }
++  for (int y = 0; y < size; ++y) {
++    pass(y * size, 1);
++  }
++  return grid;
++}
++
++FieldPtr MakeField(std::initializer_list<Draw> shapes) {
++  // Drawn at twice the size, for smooth edges.
++  constexpr int kSize = kField * 2;
++  std::vector<uint8_t> pixels(kSize * kSize);
++  const CGColorSpaceRef grey = CGColorSpaceCreateDeviceGray();
++  const CGContextRef context = CGBitmapContextCreate(
++      pixels.data(), kSize, kSize, 8, kSize, grey, kCGImageAlphaNone);
++  CGColorSpaceRelease(grey);
++  CGContextTranslateCTM(context, 0, kSize);
++  CGContextScaleCTM(context, kSize, -kSize);
++  CGContextSetGrayFillColor(context, 1, 1);
++  CGContextSetGrayStrokeColor(context, 1, 1);
++  CGContextSetLineCap(context, kCGLineCapRound);
++  CGContextSetLineJoin(context, kCGLineJoinRound);
++  for (Draw draw : shapes) {
++    draw(context);
++  }
++  CGContextRelease(context);
++  std::vector<bool> inside(pixels.size());
++  std::vector<bool> outside(pixels.size());
++  for (size_t i = 0; i < pixels.size(); ++i) {
++    inside[i] = pixels[i] > 127;
++    outside[i] = !inside[i];
++  }
++  const std::vector<double> to_shape = Distances(inside, kSize);
++  const std::vector<double> to_edge = Distances(outside, kSize);
++  auto field = std::make_shared<Field>(kField * kField);
++  for (int y = 0; y < kField; ++y) {
++    for (int x = 0; x < kField; ++x) {
++      double sum = 0;
++      for (int j = 0; j < 2; ++j) {
++        for (int i = 0; i < 2; ++i) {
++          const int at = (2 * y + j) * kSize + 2 * x + i;
++          sum += std::sqrt(to_edge[at]) - std::sqrt(to_shape[at]);
++        }
++      }
++      (*field)[y * kField + x] = sum / (4 * kSize);
++    }
++  }
++  return field;
++}
++
++Part MakePart(float x, float y, std::initializer_list<Draw> shapes) {
++  return {x, y, MakeField(shapes)};
++}
++
++std::vector<Icon>* MakeIcons() {
++  auto* const icons = new std::vector<Icon>(12);
++  const auto eye = [](CGFloat x) {
++    return MakePart(x, 0.395, {Bar(x - 0.045, 0.31, 0.09, 0.17, 0.045)});
++  };
++  // Shared, so they stay still.
++  const Part left = eye(0.36);
++  const Part right = eye(0.64);
++  const Part smile =
++      MakePart(0.5, 0.66, {Curve(0.29, 0.6, 0.5, 0.86, 0.71, 0.6, 0.085)});
++  const Part none;
++  // Left eye, right eye, mouth or nose, eyebrows, head.
++  (*icons)[0] = {left, right, smile};
++  (*icons)[1] = {left, right, MakePart(0.5, 0.66, {GrinMouth()})};
++  (*icons)[2] = {left,
++                 MakePart(0.645, 0.385,
++                          {Curve(0.56, 0.42, 0.645, 0.33, 0.73, 0.42, 0.08)}),
++                 smile};
++  (*icons)[3] = {
++      MakePart(0.36, 0.47, {Bar(0.315, 0.4, 0.09, 0.14, 0.045)}),
++      MakePart(0.64, 0.47, {Bar(0.595, 0.4, 0.09, 0.14, 0.045)}),
++      MakePart(0.51, 0.71, {Curve(0.36, 0.7, 0.52, 0.76, 0.66, 0.66, 0.085)}),
++      MakePart(0.355, 0.32, {Curve(0.27, 0.33, 0.36, 0.31, 0.44, 0.33, 0.075)}),
++      MakePart(0.65, 0.215,
++               {Curve(0.54, 0.27, 0.65, 0.16, 0.76, 0.25, 0.075)})};
++  (*icons)[4] = {
++      MakePart(0.335, 0.42,
++               {Bar(0.2, 0.33, 0.27, 0.19, 0.08),
++                Bar(0.2, 0.33, 0.36, 0.065, 0.03)}),
++      MakePart(0.665, 0.42,
++               {Bar(0.53, 0.33, 0.27, 0.19, 0.08),
++                Bar(0.44, 0.33, 0.36, 0.065, 0.03)}),
++      MakePart(0.51, 0.7, {Curve(0.34, 0.66, 0.52, 0.8, 0.68, 0.64, 0.085)})};
++  (*icons)[5] = {eye(0.34), eye(0.66),
++                 MakePart(0.5, 0.68, {Oval(0.5, 0.68, 0.095, 0.115)})};
++  (*icons)[6] = {
++      MakePart(0.34, 0.45, {Curve(0.25, 0.42, 0.34, 0.51, 0.43, 0.42, 0.08)}),
++      MakePart(0.66, 0.45, {Curve(0.57, 0.42, 0.66, 0.51, 0.75, 0.42, 0.08)}),
++      MakePart(0.5, 0.67, {Oval(0.5, 0.67, 0.065, 0.06)})};
++  (*icons)[7] = {MakePart(0.4, 0.52, {Bar(0.365, 0.46, 0.07, 0.12, 0.035)}),
++                 MakePart(0.6, 0.52, {Bar(0.565, 0.46, 0.07, 0.12, 0.035)}),
++                 MakePart(0.5, 0.625, {Oval(0.5, 0.625, 0.04, 0.028)}),
++                 none,
++                 none,
++                 MakePart(0.5, 0.5,
++                          {Ear(0.25, 0.27, 0.45), Ear(0.75, 0.73, 0.55),
++                           Oval(0.5, 0.55, 0.29, 0.235)})};
++  (*icons)[8] = {
++      MakePart(0.39, 0.48, {Oval(0.39, 0.48, 0.04, 0.045)}),
++      MakePart(0.61, 0.48, {Oval(0.61, 0.48, 0.04, 0.045)}),
++      MakePart(0.5, 0.6, {Oval(0.5, 0.6, 0.07, 0.05)}),
++      none,
++      none,
++      MakePart(0.5, 0.5,
++               {Oval(0.28, 0.32, 0.115, 0.115), Oval(0.72, 0.32, 0.115, 0.115),
++                Oval(0.5, 0.54, 0.295, 0.26)})};
++  (*icons)[9] = {MakePart(0.405, 0.575, {Bar(0.37, 0.52, 0.07, 0.11, 0.035)}),
++                 MakePart(0.595, 0.575, {Bar(0.56, 0.52, 0.07, 0.11, 0.035)}),
++                 MakePart(0.5, 0.675, {Oval(0.5, 0.675, 0.038, 0.027)}),
++                 none,
++                 none,
++                 MakePart(0.5, 0.5,
++                          {Oval(0.385, 0.28, 0.075, 0.18, -8),
++                           Oval(0.615, 0.28, 0.075, 0.18, 8),
++                           Oval(0.5, 0.6, 0.26, 0.215)})};
++  (*icons)[10] = {MakePart(0.41, 0.45, {Oval(0.41, 0.45, 0.045, 0.06)}),
++                  MakePart(0.59, 0.45, {Oval(0.59, 0.45, 0.045, 0.06)}),
++                  none,
++                  none,
++                  none,
++                  MakePart(0.5, 0.5, {GhostBody()})};
++  (*icons)[11] = {
++      MakePart(0.385, 0.48, {Oval(0.385, 0.48, 0.055, 0.055)}),
++      MakePart(0.615, 0.48, {Oval(0.615, 0.48, 0.055, 0.055)}),
++      MakePart(0.5, 0.6475, {Bar(0.38, 0.62, 0.24, 0.055, 0.027)}),
++      none,
++      none,
++      MakePart(
++          0.5, 0.5,
++          {Bar(0.475, 0.17, 0.05, 0.15, 0.025), Oval(0.5, 0.18, 0.05, 0.05),
++           Bar(0.15, 0.46, 0.09, 0.17, 0.04), Bar(0.76, 0.46, 0.09, 0.17, 0.04),
++           Bar(0.24, 0.31, 0.52, 0.46, 0.12)})};
++  return icons;
++}
++
++const std::vector<Icon>& Icons() {
++  static dispatch_once_t once;
++  static std::vector<Icon>* icons = nullptr;
++  dispatch_once(&once, ^{
++    icons = MakeIcons();
++  });
++  return *icons;
++}
++
++// ---- The change.
++
++double Between(double value) {
++  return std::clamp(value, 0.0, 1.0);
++}
++double Smooth(double value) {
++  value = Between(value);
++  return value * value * (3 - 2 * value);
++}
++// From 0 to 1, a little over on the way.
++double Spring(double seconds, double speed, double damping) {
++  if (seconds <= 0) {
++    return 0;
++  }
++  const double swing = speed * std::sqrt(1 - damping * damping);
++  return 1 - std::exp(-damping * speed * seconds) *
++                 (std::cos(swing * seconds) +
++                  damping * speed / swing * std::sin(swing * seconds));
++}
++
++float At(const Field& field, float x, float y) {
++  x = std::clamp(x * kField - 0.5f, 0.0f, kField - 1.001f);
++  y = std::clamp(y * kField - 0.5f, 0.0f, kField - 1.001f);
++  const int column = x;
++  const int row = y;
++  const float u = x - column;
++  const float v = y - row;
++  const int at = row * kField + column;
++  return (field[at] * (1 - u) + field[at + 1] * u) * (1 - v) +
++         (field[at + kField] * (1 - u) + field[at + kField + 1] * u) * v;
++}
++
++// One part on its way from `a` to `b`, `m` from 0 to 1.
++class Moving {
++ public:
++  Moving(Kind kind, const Icon& from, const Icon& to, double m) {
++    const Part& a = from[kind];
++    const Part& b = to[kind];
++    if (!a.field && !b.field) {
++      return;
++    }
++    if (a.field == b.field) {
++      a_ = a.field;
++      x_ = a.x;
++      y_ = a.y;
++      return;
++    }
++    if (a.field && b.field) {
++      a_ = a.field;
++      b_ = b.field;
++      mix_ = Between(m);
++      x_ = a.x + (b.x - a.x) * m;
++      y_ = a.y + (b.y - a.y) * m;
++      ax_ = a.x - x_;
++      ay_ = a.y - y_;
++      bx_ = b.x - x_;
++      by_ = b.y - y_;
++      return;
++    }
++    // Only one of them has it: it grows, a head out of the middle, an eyebrow
++    // out of its eye, a mouth where it is.
++    const Part& part = a.field ? a : b;
++    const Icon& other = a.field ? to : from;
++    const double k = a.field ? 1 - m : m;
++    if (k <= 0.02) {
++      return;
++    }
++    Part start = part;
++    if (kind == kHead) {
++      start.x = 0.5;
++      start.y = 0.52;
++    } else if (kind == kLeftBrow) {
++      start = other[kLeftEye];
++    } else if (kind == kRightBrow) {
++      start = other[kRightEye];
++    }
++    a_ = part.field;
++    scale_ = kind == kHead ? 0.62 + 0.38 * k : 0.3 + 0.7 * k;
++    less_ = kind == kHead ? (1 - Smooth((k - 0.22) / 0.5)) * 0.24
++                          : (1 - Smooth(k * 1.6)) * 0.06;
++    x_ = start.x + (part.x - start.x) * k;
++    y_ = start.y + (part.y - start.y) * k;
++    ax_ = part.x - x_;
++    ay_ = part.y - y_;
++  }
++
++  explicit operator bool() const { return !!a_; }
++
++  float operator()(float x, float y) const {
++    if (b_) {
++      return (1 - mix_) * At(*a_, x + ax_, y + ay_) +
++             mix_ * At(*b_, x + bx_, y + by_);
++    }
++    if (scale_ == 1) {
++      return At(*a_, x + ax_, y + ay_) - less_;
++    }
++    return At(*a_, (x - x_) / scale_ + x_ + ax_, (y - y_) / scale_ + y_ + ay_) *
++               scale_ -
++           less_;
++  }
++
++  // As it is now, to go on from.
++  Part Freeze() const {
++    if (!a_) {
++      return {};
++    }
++    if (!b_ && scale_ == 1 && less_ == 0 && ax_ == 0 && ay_ == 0) {
++      return {x_, y_, a_};
++    }
++    auto field = std::make_shared<Field>(kField * kField);
++    for (int y = 0; y < kField; ++y) {
++      for (int x = 0; x < kField; ++x) {
++        (*field)[y * kField + x] =
++            (*this)((x + 0.5f) / kField, (y + 0.5f) / kField);
++      }
++    }
++    return {x_, y_, std::move(field)};
++  }
++
++ private:
++  FieldPtr a_;
++  FieldPtr b_;
++  float mix_ = 0;
++  float x_ = 0;
++  float y_ = 0;
++  float ax_ = 0;
++  float ay_ = 0;
++  float bx_ = 0;
++  float by_ = 0;
++  float scale_ = 1;
++  float less_ = 0;
++};
++
++// A head comes or goes: only then the whole icon gives a little.
++bool Turns(const Icon& from, const Icon& to) {
++  return !from[kHead].field != !to[kHead].field;
++}
++
++std::vector<Moving> MovingParts(const Icon& from,
++                                const Icon& to,
++                                double seconds) {
++  constexpr std::array<double, kKinds> kWaits = {0,    0.015, 0.04,
++                                                 0.05, 0.065, 0.01};
++  const double t = seconds * kPace;
++  std::vector<Moving> parts;
++  for (int i = 0; i < kKinds; ++i) {
++    const double speed = i == kHead && Turns(from, to) ? 15 : 19;
++    parts.emplace_back(static_cast<Kind>(i), from, to,
++                       Spring(t - kWaits[i], speed, 0.78));
++  }
++  return parts;
++}
++
++CGImageRef DrawIcon(const Icon& from, const Icon& to, double seconds, int size)
++    CF_RETURNS_RETAINED {
++  // Small ones at twice their size, for smooth edges.
++  const int fine = size < 100 ? 2 : 1;
++  const int wide = size * fine;
++  const std::vector<Moving> parts = MovingParts(from, to, seconds);
++  const double t = seconds * kPace;
++  const float half = wide / 2.0f;
++  const float radius =
++      half *
++      (Turns(from, to) ? 1 - 0.05 * std::exp(-t * 9) * std::sin(t * 19) : 1);
++  constexpr std::array<float, 3> kGrey = {0x8E, 0x8E, 0x93};
++  std::vector<uint8_t> pixels(size * size * 4);
++  for (int row = 0; row < size; ++row) {
++    for (int column = 0; column < size; ++column) {
++      std::array<float, 4> sum = {};
++      for (int sample = 0; sample < fine * fine; ++sample) {
++        const float x =
++            (column * fine + sample % fine + 0.5f - half) / radius / 2;
++        const float y = (row * fine + sample / fine + 0.5f - half) / radius / 2;
++        const float edge = std::clamp(
++            (1 - 2 * std::sqrt(x * x + y * y)) * radius + 0.5f, 0.0f, 1.0f);
++        if (edge == 0) {
++          continue;
++        }
++        float inside = -1;
++        for (int i = 0; i < kHead; ++i) {
++          if (parts[i]) {
++            inside = std::max(inside, parts[i](x + 0.5f, y + 0.5f));
++          }
++        }
++        if (parts[kHead]) {
++          const float head = parts[kHead](x + 0.5f, y + 0.5f);
++          inside = std::max(std::min(head, -inside), std::min(-head, inside));
++        }
++        const float white = std::clamp(inside * 2 * radius + 0.5f, 0.0f, 1.0f);
++        for (int i = 0; i < 3; ++i) {
++          sum[i] += (kGrey[i] + (255 - kGrey[i]) * white) * edge;
++        }
++        sum[3] += 255 * edge;
++      }
++      for (int i = 0; i < 4; ++i) {
++        pixels[(row * size + column) * 4 + i] =
++            std::lround(sum[i] / (fine * fine));
++      }
++    }
++  }
++  const CGColorSpaceRef colours = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  const CGContextRef context = CGBitmapContextCreate(
++      pixels.data(), size, size, 8, size * 4, colours,
++      static_cast<uint32_t>(kCGImageAlphaPremultipliedLast));
++  CGColorSpaceRelease(colours);
++  const CGImageRef image = CGBitmapContextCreateImage(context);
++  CGContextRelease(context);
++  return image;
++}
++
++// Its address marks the note on a picture.
++char g_icon_key;
++
++int IconOf(NSImage* image) {
++  NSNumber* const icon = objc_getAssociatedObject(image, &g_icon_key);
++  return icon ? icon.intValue : -1;
++}
++
++}  // namespace
++
++NSImage* BrowMarkIcon(NSImage* image, int icon) {
++  if (image && icon >= 0 && icon < 12) {
++    objc_setAssociatedObject(image, &g_icon_key, @(icon),
++                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++  }
++  return image;
++}
++
++NSArray<NSString*>* BrowIconNames() {
++  return @[
++    @"Smile", @"Grin", @"Wink", @"Brow", @"Cool", @"Wow", @"Sleepy", @"Cat",
++    @"Bear", @"Bunny", @"Ghost", @"Robot"
++  ];
++}
++
++@implementation BrowIconMelt {
++  // Where it is going, and what it shows until it is there.
++  NSImage* _target;
++  Icon _from;
++  Icon _to;
++  double _start;
++  NSTimer* _timer;
++}
++@synthesize show = _show;
++@synthesize image = _image;
++
++- (instancetype)init {
++  if ((self = [super init])) {
++    // Ready by the time something is picked.
++    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
++      Icons();
++    });
++  }
++  return self;
++}
++
++- (void)dealloc {
++  [_timer invalidate];
++}
++
++- (void)setShow:(void (^)(NSImage*))show {
++  _show = [show copy];
++  if (_show && _image) {
++    _show(_image);
++  }
++}
++
++- (void)put:(NSImage*)image {
++  _image = image;
++  if (_show) {
++    _show(image);
++  }
++}
++
++- (void)changeTo:(NSImage*)image {
++  const int before = _target ? IconOf(_target) : -1;
++  const int icon = image ? IconOf(image) : -1;
++  if (icon >= 0 && icon == before) {
++    _target = image;
++    if (!_timer) {
++      [self put:image];
++    }
++    return;
++  }
++  _target = image;
++  if (icon < 0 || before < 0 ||
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    [_timer invalidate];
++    _timer = nil;
++    [self put:image];
++    return;
++  }
++  if (_timer) {
++    const std::vector<Moving> parts =
++        MovingParts(_from, _to, CACurrentMediaTime() - _start);
++    for (int i = 0; i < kKinds; ++i) {
++      _from[i] = parts[i].Freeze();
++    }
++    [_timer invalidate];
++  } else {
++    _from = Icons()[before];
++  }
++  _to = Icons()[icon];
++  _start = CACurrentMediaTime();
++  const NSInteger frames = NSScreen.mainScreen.maximumFramesPerSecond;
++  __weak BrowIconMelt* weakSelf = self;
++  _timer = [NSTimer timerWithTimeInterval:1.0 / std::max<NSInteger>(frames, 60)
++                                  repeats:YES
++                                    block:^(NSTimer* timer) {
++                                      [weakSelf step];
++                                    }];
++  // Also while a menu is open.
++  [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
++  [self step];
++}
++
++- (void)step {
++  const double seconds = CACurrentMediaTime() - _start;
++  if (seconds >= kLength) {
++    [_timer invalidate];
++    _timer = nil;
++    _from = {};
++    _to = {};
++    [self put:_target];
++    return;
++  }
++  const NSSize size = _target.size;
++  const CGFloat scale =
++      std::max<CGFloat>(NSScreen.mainScreen.backingScaleFactor, 2);
++  const CGImageRef picture =
++      DrawIcon(_from, _to, seconds, std::lround(size.width * scale));
++  [self put:[[NSImage alloc] initWithCGImage:picture size:size]];
++  CGImageRelease(picture);
++}
++
++@end
++
++#if !defined(BROW_DRAWN_ALONE)
++
++NSImage* BrowProfilePicture(ProfileAttributesEntry* entry, int size) {
++  return BrowMarkIcon(
++      profiles::GetSizedAvatarIcon(entry->GetAvatarIcon(size), size, size,
++                                   profiles::SHAPE_CIRCLE)
++          .AsNSImage(),
++      brow::GetMeltIcon(entry));
++}
++
++namespace brow {
++
++int GetMeltIcon(const ProfileAttributesEntry* entry) {
++  return entry && entry->GetAvatarIconWithType(16).second ==
++                      AvatarIconType::kPlaceholder
++             ? entry->GetBrowIcon()
++             : -1;
++}
++
++struct IconMelt::Inside {
++  BrowIconMelt* __strong melt = [[BrowIconMelt alloc] init];
++};
++
++IconMelt::IconMelt() : inside_(std::make_unique<Inside>()) {}
++
++IconMelt::~IconMelt() {
++  inside_->melt.show = nil;
++}
++
++void IconMelt::SetShow(Show show) {
++  if (!show) {
++    inside_->melt.show = nil;
++    return;
++  }
++  inside_->melt.show = ^(NSImage* image) {
++    show.Run(image ? gfx::Image(image) : gfx::Image());
++  };
++}
++
++void IconMelt::ChangeTo(const gfx::Image& image, int icon) {
++  // A picture of its own: the note must not stay on a shared one.
++  NSImage* const picture = image.IsEmpty() ? nil : [image.AsNSImage() copy];
++  [inside_->melt changeTo:BrowMarkIcon(picture, icon)];
++}
++
++}  // namespace brow
++#endif  // !defined(BROW_DRAWN_ALONE)
+--- a/chrome/browser/ui/views/brow/library_spaces.h
++++ b/chrome/browser/ui/views/brow/library_spaces.h
+@@ -36,6 +36,7 @@ class MenuRunner;
+ 
+ namespace brow {
+ 
++class IconMelt;
+ class LibrarySpaceColumn;
+ 
+ // brow: the Library's Spaces page: every space side by side, each a glass
+@@ -122,6 +123,8 @@ class LibrarySpaces : public views::View
+   const base::RepeatingCallback<void(bool)> close_;
+ 
+   std::vector<raw_ptr<LibrarySpaceColumn>> columns_;
++  // The profile icons, by space: the columns are made anew for every change.
++  std::map<std::string, std::unique_ptr<IconMelt>> melts_;
+   raw_ptr<views::View> add_ = nullptr;
+   int offset_ = 0;
+   SidewaysScroll scroll_{this};
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/rename_field.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -334,18 +335,18 @@ END_METADATA
+ 
+ // The profile's picture, or the smile, as a small circle.
+ constexpr int kProfileIcon = 14;
+-gfx::ImageSkia ProfileIcon(const base::FilePath& profile_dir) {
++void MeltIntoIconOf(const base::FilePath& profile_dir, IconMelt& melt) {
+   ProfileManager* const manager = g_browser_process->profile_manager();
+   ProfileAttributesEntry* const entry =
+       manager ? manager->GetProfileAttributesStorage()
+                     .GetProfileAttributesWithPath(
+                         manager->user_data_dir().Append(profile_dir))
+               : nullptr;
+-  return entry ? profiles::GetSizedAvatarIcon(
+-                     entry->GetAvatarIcon(kProfileIcon), kProfileIcon,
+-                     kProfileIcon, profiles::SHAPE_CIRCLE)
+-                     .AsImageSkia()
+-               : gfx::ImageSkia();
++  melt.ChangeTo(entry ? profiles::GetSizedAvatarIcon(
++                            entry->GetAvatarIcon(kProfileIcon), kProfileIcon,
++                            kProfileIcon, profiles::SHAPE_CIRCLE)
++                      : gfx::Image(),
++                GetMeltIcon(entry));
+ }
+ 
+ // The space's profile, on a small pill.
+@@ -353,17 +354,18 @@ class ProfilePill : public QuietButton {
+   METADATA_HEADER(ProfilePill, QuietButton)
+ 
+  public:
+-  ProfilePill(PressedCallback callback,
+-              const std::u16string& profile,
+-              const gfx::ImageSkia& icon)
++  ProfilePill(PressedCallback callback, const std::u16string& profile)
+       : QuietButton(std::move(callback),
+                     base::StrCat({u"Profile: ", profile})),
+-        profile_(profile),
+-        icon_(icon) {
++        profile_(profile) {
+     SetTooltipText(u"Choose this space's profile");
+     SetPreferredSize(gfx::Size(
+         std::min(100, gfx::GetStringWidth(profile, SmallFont()) + 34), 22));
+   }
++  void SetIcon(const gfx::Image& icon) {
++    icon_ = icon.AsImageSkia();
++    SchedulePaint();
++  }
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+     PaintCard(canvas, height() / 2.0f, 0x20);
+     canvas->DrawImageInt(icon_, 5, (height() - kProfileIcon) / 2);
+@@ -373,7 +375,7 @@ class ProfilePill : public QuietButton {
+ 
+  private:
+   const std::u16string profile_;
+-  const gfx::ImageSkia icon_;
++  gfx::ImageSkia icon_;
+ };
+ 
+ BEGIN_METADATA(ProfilePill)
+@@ -452,7 +454,11 @@ class LibrarySpaceColumn : public views:
+   METADATA_HEADER(LibrarySpaceColumn, views::View)
+ 
+  public:
+-  LibrarySpaceColumn(LibrarySpaces* page, const Space& space, bool current)
++  // `melt` outlives the column and goes on in the next one.
++  LibrarySpaceColumn(LibrarySpaces* page,
++                     const Space& space,
++                     bool current,
++                     IconMelt& melt)
+       : page_(page),
+         id_(space.id),
+         name_(base::UTF8ToUTF16(space.name)),
+@@ -475,9 +481,12 @@ class LibrarySpaceColumn : public views:
+         base::BindRepeating(&LibrarySpaces::Rename, base::Unretained(page),
+                             id_),
+         name_));
+-    pill_ = AddChildView(std::make_unique<ProfilePill>(
+-        views::Button::PressedCallback(), GetProfileName(space.profile_dir),
+-        ProfileIcon(space.profile_dir)));
++    auto* const pill = AddChildView(std::make_unique<ProfilePill>(
++        views::Button::PressedCallback(), GetProfileName(space.profile_dir)));
++    pill_ = pill;
++    melt.SetShow(base::BindRepeating(&ProfilePill::SetIcon,
++                                     base::Unretained(pill)));
++    MeltIntoIconOf(space.profile_dir, melt);
+     static_cast<views::Button*>(pill_)->SetCallback(
+         base::BindRepeating(&LibrarySpaces::ShowProfileMenu,
+                             base::Unretained(page), id_, pill_.get()));
+@@ -897,6 +906,7 @@ LibrarySpaces::~LibrarySpaces() {
+   RemovePreTargetHandler(&scroll_);
+   animator_.Cancel();
+   moving_ = nullptr;
++  melts_.clear();
+   columns_.clear();
+   add_ = nullptr;
+   // The columns point at this page.
+@@ -966,6 +976,9 @@ void LibrarySpaces::Rebuild() {
+     scrolled[column->id()] = column->GetScroll();
+   }
+   const size_t before = columns_.size();
++  for (const auto& [id, melt] : melts_) {
++    melt->SetShow({});
++  }
+   columns_.clear();
+   add_ = nullptr;
+   RemoveAllChildViews();
+@@ -973,8 +986,12 @@ void LibrarySpaces::Rebuild() {
+ 
+   const std::string current = spaces->GetSpaceOf(browser_);
+   for (const Space& space : spaces->GetSpaces()) {
++    std::unique_ptr<IconMelt>& melt = melts_[space.id];
++    if (!melt) {
++      melt = std::make_unique<IconMelt>();
++    }
+     columns_.push_back(AddChildView(std::make_unique<LibrarySpaceColumn>(
+-        this, space, space.id == current)));
++        this, space, space.id == current, *melt)));
+     if (BrowserWindowInterface* const window = spaces->GetWindowOf(space.id)) {
+       window->GetTabStripModel()->AddObserver(this);
+     }
+--- a/chrome/browser/ui/views/brow/passwords_page.mm
++++ b/chrome/browser/ui/views/brow/passwords_page.mm
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #import "chrome/browser/ui/views/brow/passwords_page_view.h"
+ #include "chrome/browser/ui/views/brow/profile_data.h"
+@@ -72,9 +73,7 @@ ProfileAttributesEntry* GetEntry(const b
+ 
+ NSImage* ProfilePicture(ProfileAttributesEntry* entry) {
+   constexpr int kSize = 20;
+-  return profiles::GetSizedAvatarIcon(entry->GetAvatarIcon(kSize), kSize, kSize,
+-                                      profiles::SHAPE_CIRCLE)
+-      .AsNSImage();
++  return BrowProfilePicture(entry, kSize);
+ }
+ 
+ base::Time LastUsed(const CredentialUIEntry& entry) {
+--- a/chrome/browser/ui/views/brow/passwords_page_view.mm
++++ b/chrome/browser/ui/views/brow/passwords_page_view.mm
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <cmath>
+ 
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+ 
+ namespace {
+@@ -103,6 +104,16 @@ void DrawPicture(NSImage* image, NSRect
+                }];
+ }
+ 
++// With some room before a menu item's name.
++NSImage* WithRoom(NSImage* icon) {
++  return [NSImage imageWithSize:NSMakeSize(24, 20)
++                        flipped:NO
++                 drawingHandler:^BOOL(NSRect rect) {
++                   [icon drawInRect:NSMakeRect(0, 0, 20, 20)];
++                   return YES;
++                 }];
++}
++
+ NSTextField* MakeLabel(NSString* text,
+                        NSRect frame,
+                        CGFloat size,
+@@ -398,6 +409,10 @@ NSTextField* MakeLabel(NSString* text,
+   NSTextField* _newUsername;
+   NSTextField* _newPassword;
+   NSPopUpButton* _newProfile;
++  NSArray<NSImage*>* _newIcons;
++  // The icons at the top, on the card and in New Password.
++  BrowIconMelt* _profileMelt;
++  BrowIconMelt* _cardMelt;
+   NSTextField* _error;
+ }
+ @synthesize back = _back;
+@@ -577,6 +592,11 @@ NSTextField* MakeLabel(NSString* text,
+   const CGFloat textX = icons.count > 1 ? 39 : 31;
+   const CGFloat width = 150;
+   const CGFloat right = NSMinX(_add.frame) - 10;
++  if (!_profileMelt) {
++    _profileMelt = [[BrowIconMelt alloc] init];
++  }
++  _profileMelt.show = nil;
++  __weak BrowIconMelt* const melt = _profileMelt;
+   _profile = [BrowPill
+       pillWithFrame:NSMakeRect(right - width, 12, width, 28)
+                name:[@"Profile: " stringByAppendingString:name]
+@@ -584,12 +604,12 @@ NSTextField* MakeLabel(NSString* text,
+                face:^(NSRect box) {
+                  const CGFloat middle = NSMidY(box);
+                  if (icons.count > 1) {
+-                   DrawPicture(icons[0], NSMakeRect(7, middle - 8, 16, 16));
++                   DrawPicture(melt.image, NSMakeRect(7, middle - 8, 16, 16));
+                    Box(NSMakeRect(14.5, middle - 9.5, 19, 19), 9.5,
+                        BrowSettingsPageColour());
+                    DrawPicture(icons[1], NSMakeRect(16, middle - 8, 16, 16));
+                  } else if (icons.count) {
+-                   DrawPicture(icons[0], NSMakeRect(8, middle - 8, 16, 16));
++                   DrawPicture(melt.image, NSMakeRect(8, middle - 8, 16, 16));
+                  }
+                  Text(name, textX, middle, NSWidth(box) - textX - 22, 13,
+                       NSFontWeightMedium, NSColor.labelColor);
+@@ -602,6 +622,11 @@ NSTextField* MakeLabel(NSString* text,
+     [weak popProfileMenu];
+   };
+   [self addSubview:_profile];
++  __weak BrowPill* const pill = _profile;
++  _profileMelt.show = ^(NSImage* image) {
++    pill.needsDisplay = YES;
++  };
++  [_profileMelt changeTo:icons.firstObject];
+ }
+ 
+ - (void)setCount:(NSInteger)count {
+@@ -895,12 +920,25 @@ NSTextField* MakeLabel(NSString* text,
+   return button;
+ }
+ 
++- (BrowIconMelt*)cardMelt {
++  if (!_cardMelt) {
++    _cardMelt = [[BrowIconMelt alloc] init];
++  }
++  return _cardMelt;
++}
++
+ - (void)addProfile:(NSString*)title icon:(NSImage*)picture y:(CGFloat*)y {
+   BrowSoftBox* const box = [self addSection:@"Profile" lines:1 y:y];
+-  NSImageView* const icon = [NSImageView imageViewWithImage:picture];
++  NSImageView* const icon = [[NSImageView alloc] init];
+   icon.imageScaling = NSImageScaleProportionallyUpOrDown;
+   icon.frame = NSMakeRect(13, 11, 20, 20);
+   [box addSubview:icon];
++  // From one card to the next.
++  __weak NSImageView* const weakIcon = icon;
++  self.cardMelt.show = ^(NSImage* image) {
++    weakIcon.image = image;
++  };
++  [self.cardMelt changeTo:picture];
+   NSTextField* const name = [self addValue:title to:box middle:21 right:14];
+   NSRect place = name.frame;
+   place.origin.x += 28;
+@@ -1169,16 +1207,20 @@ NSTextField* MakeLabel(NSString* text,
+                                                           action:nil
+                                                    keyEquivalent:@""];
+       // With some room before the name, as beside a profile you can't change.
+-      NSImage* const icon = icons[i];
+-      item.image = [NSImage imageWithSize:NSMakeSize(24, 20)
+-                                  flipped:NO
+-                           drawingHandler:^BOOL(NSRect rect) {
+-                             [icon drawInRect:NSMakeRect(0, 0, 20, 20)];
+-                             return YES;
+-                           }];
++      item.image = WithRoom(icons[i]);
+       [_newProfile.menu addItem:item];
+     }
+     [_newProfile selectItemAtIndex:selected];
++    _newIcons = [icons copy];
++    _newProfile.target = self;
++    _newProfile.action = @selector(newProfilePicked:);
++    __weak NSPopUpButton* const button = _newProfile;
++    self.cardMelt.show = nil;
++    [self.cardMelt changeTo:icons[std::max<NSInteger>(selected, 0)]];
++    self.cardMelt.show = ^(NSImage* image) {
++      button.selectedItem.image = WithRoom(image);
++      button.needsDisplay = YES;
++    };
+     _newProfile.accessibilityLabel = @"Profile";
+     _newProfile.frame = NSMakeRect(6, 9, NSWidth(box.bounds) - 16, 24);
+     _newProfile.autoresizingMask = NSViewWidthSizable;
+@@ -1190,6 +1232,17 @@ NSTextField* MakeLabel(NSString* text,
+   [self.window makeFirstResponder:_website];
+ }
+ 
++- (void)newProfilePicked:(id)sender {
++  // The one before may have been left halfway.
++  const NSInteger picked = _newProfile.indexOfSelectedItem;
++  for (NSInteger i = 0; i < _newProfile.numberOfItems; ++i) {
++    [_newProfile itemAtIndex:i].image = WithRoom(_newIcons[i]);
++  }
++  if (picked >= 0) {
++    [_cardMelt changeTo:_newIcons[picked]];
++  }
++}
++
+ - (void)showEdit:(BrowPasswordItem*)item password:(NSString*)password {
+   [self clearCard];
+   _shownKey = item.key;
+--- a/chrome/browser/ui/views/brow/passwords_panel.cc
++++ b/chrome/browser/ui/views/brow/passwords_panel.cc
+@@ -50,6 +50,7 @@
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -795,6 +796,11 @@ class PasswordsPanel
+     whose_icon_ = whose_->AddChildView(std::make_unique<views::ImageView>());
+     whose_icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
+     whose_icon_->SetCanProcessEventsWithinSubtree(false);
++    whose_melt_.SetShow(base::BindRepeating(
++        [](views::ImageView* view, const gfx::Image& image) {
++          view->SetImage(ui::ImageModel::FromImage(image));
++        },
++        base::Unretained(whose_icon_.get())));
+     whose_name_ = whose_->AddChildView(
+         MakeText(std::u16string(), 0, gfx::Font::Weight::MEDIUM));
+     whose_name_->SetMaximumWidthSingleLine(94);
+@@ -866,7 +872,8 @@ class PasswordsPanel
+   void LoadPasswords() {
+     const std::u16string name = ProfileName(profile_);
+     whose_name_->SetText(name);
+-    whose_icon_->SetImage(ui::ImageModel::FromImage(ProfileIcon(profile_)));
++    whose_melt_.ChangeTo(ProfileIcon(profile_),
++                         GetMeltIcon(GetProfileEntry(profile_)));
+     whose_->GetViewAccessibility().SetName(u"Profile: " + name);
+     presenter_ = std::make_unique<password_manager::SavedPasswordsPresenter>(
+         AffiliationServiceFactory::GetForProfile(profile_),
+@@ -1559,6 +1566,7 @@ class PasswordsPanel
+   raw_ptr<Pick> whose_ = nullptr;
+   raw_ptr<views::ImageView> whose_icon_ = nullptr;
+   raw_ptr<views::Label> whose_name_ = nullptr;
++  IconMelt whose_melt_;
+   raw_ptr<views::ImageButton> sort_ = nullptr;
+   raw_ptr<views::ImageButton> files_ = nullptr;
+   raw_ptr<views::BoxLayoutView> filters_ = nullptr;
+--- a/chrome/browser/ui/views/brow/settings_kit.h
++++ b/chrome/browser/ui/views/brow/settings_kit.h
+@@ -125,6 +125,7 @@ NSButton* BrowMakeIconButton(NSString* s
+ NSView* BrowMakeEditablePicture(NSImage* image,
+                                 NSString* description,
+                                 void (^clicked)(NSRect place));
++void BrowSetEditablePicture(NSView* picture, NSImage* image);
+ NSMenuItem* BrowMakeMenuItem(NSString* title, void (^action)(void));
+ 
+ // The window itself.
+--- a/chrome/browser/ui/views/brow/settings_kit.mm
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -540,6 +540,13 @@ NSView* BrowMakeEditablePicture(NSImage*
+   return view;
+ }
+ 
++void BrowSetEditablePicture(NSView* picture, NSImage* image) {
++  if ([picture isKindOfClass:[BrowEditablePicture class]]) {
++    static_cast<BrowEditablePicture*>(picture).image = image;
++    picture.needsDisplay = YES;
++  }
++}
++
+ NSButton* BrowMakeButton(NSString* title, void (^action)(void)) {
+   NSButton* button = [NSButton buttonWithTitle:title target:nil action:nil];
+   SetBlock(button, ^(id sender) {
+--- a/chrome/browser/ui/views/brow/settings_spaces.mm
++++ b/chrome/browser/ui/views/brow/settings_spaces.mm
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+@@ -70,9 +71,7 @@ BrowserWindowInterface* FrontWindow() {
+ 
+ NSImage* ProfilePicture(ProfileAttributesEntry* entry) {
+   constexpr int kSize = 16;
+-  return profiles::GetSizedAvatarIcon(entry->GetAvatarIcon(kSize), kSize, kSize,
+-                                      profiles::SHAPE_CIRCLE)
+-      .AsNSImage();
++  return BrowProfilePicture(entry, kSize);
+ }
+ 
+ std::vector<ProfileAttributesEntry*> GetEntries() {
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ 
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ 
+ #import <AppKit/AppKit.h>
+@@ -1025,15 +1026,22 @@ class SettingsWindow : public ProfileObs
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+     const base::FilePath path = chosen_->GetPath();
+     constexpr int kSize = 26;
+-    NSView* const picture = BrowMakeEditablePicture(
+-        profiles::GetSizedAvatarIcon(entry->GetAvatarIcon(kSize), kSize, kSize,
+-                                     profiles::SHAPE_CIRCLE)
+-            .AsNSImage(),
+-        @"Change Icon", ^(NSRect place) {
++    NSImage* const face = BrowProfilePicture(entry, kSize);
++    NSView* const picture =
++        BrowMakeEditablePicture(face, @"Change Icon", ^(NSRect place) {
+           if (weak) {
+             weak->ChooseIcon(path, place);
+           }
+         });
++    // The card is made anew for every change; the icon goes on in it.
++    if (!card_melt_) {
++      card_melt_ = [[BrowIconMelt alloc] init];
++    }
++    __weak NSView* const weak_picture = picture;
++    card_melt_.show = ^(NSImage* image) {
++      BrowSetEditablePicture(weak_picture, image);
++    };
++    [card_melt_ changeTo:face];
+ 
+     NSMutableArray<NSString*>* const names = [NSMutableArray array];
+     for (const Space& space : SpacesController::Get()->GetSpaces()) {
+@@ -1118,17 +1126,14 @@ class SettingsWindow : public ProfileObs
+     if (!entry) {
+       return;
+     }
+-    NSArray<NSString*>* const names = @[
+-      @"Smile", @"Grin", @"Wink", @"Brow", @"Cool", @"Wow", @"Sleepy", @"Cat",
+-      @"Bear", @"Bunny", @"Ghost", @"Robot"
+-    ];
+     NSMutableArray<NSImage*>* const pictures = [NSMutableArray array];
+     for (int i = 0; i < profiles::kBrowProfileIconCount; ++i) {
+       [pictures addObject:profiles::GetBrowProfileIcon(i, 42).AsNSImage()];
+     }
+     const base::FilePath profile = path;
+     BrowShowPictureDropDown(
+-        shell_.window, place, @"Icon", pictures, names, entry->GetBrowIcon(),
++        shell_.window, place, @"Icon", pictures, BrowIconNames(),
++        entry->GetBrowIcon(),
+         ^(NSInteger index) {
+           if (ProfileAttributesEntry* const changed =
+                   Storage().GetProfileAttributesWithPath(profile)) {
+@@ -1850,6 +1855,8 @@ class SettingsWindow : public ProfileObs
+   bool all_rows_ = false;
+   // Below it.
+   std::unique_ptr<SettingsSpaces> spaces_;
++  // The icon on the profile card.
++  BrowIconMelt* __strong card_melt_ = nil;
+   std::unique_ptr<PasswordsPage> passwords_page_;
+   base::OneShotTimer reload_timer_;
+   std::u16string search_;
+--- a/chrome/browser/ui/views/brow/space_columns_view.mm
++++ b/chrome/browser/ui/views/brow/space_columns_view.mm
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include <cmath>
+ 
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ 
+ namespace {
+@@ -323,6 +324,8 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+ @property(nonatomic, strong) BrowSpaceColumn* column;
+ @property(nonatomic, readonly) BOOL renaming;
+ @property(nonatomic) CGFloat scrolled;
++// The profile's icon, as it is right now.
++@property(nonatomic, strong) NSImage* face;
+ - (instancetype)initWithFrame:(NSRect)frame
+                        column:(BrowSpaceColumn*)column
+                         owner:(BrowSpaceColumnsView*)owner;
+@@ -330,6 +333,7 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+ @end
+ 
+ @implementation BrowSpaceCard {
++  BrowSpaceSpot* _pill;
+   BOOL _hot;
+   __weak BrowSpaceColumnsView* _owner;
+   BrowSpaceSpot* _name;
+@@ -339,6 +343,12 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+   CGFloat _y;
+ }
+ @synthesize column = _column;
++@synthesize face = _face;
++
++- (void)setFace:(NSImage*)face {
++  _face = face;
++  _pill.needsDisplay = YES;
++}
+ 
+ - (BOOL)isFlipped {
+   return YES;
+@@ -386,7 +396,7 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+   [self addSubview:icon];
+ 
+   // The profile, as a pill at the right.
+-  NSImage* const face = column.profileIcon;
++  _face = column.profileIcon;
+   NSString* const profile = column.profile;
+   const CGFloat pillWidth =
+       std::min(110.0, WidthOf(profile, 11, NSFontWeightSemibold) + 30);
+@@ -395,7 +405,7 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+                name:[@"Profile: " stringByAppendingString:profile]
+              radius:11
+                face:^(NSRect box) {
+-                 [face drawInRect:NSMakeRect(4, 4, 14, 14)
++                 [weakSelf.face drawInRect:NSMakeRect(4, 4, 14, 14)
+                            fromRect:NSZeroRect
+                           operation:NSCompositingOperationSourceOver
+                            fraction:1
+@@ -413,6 +423,7 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+     }
+   };
+   [self addSubview:pill];
++  _pill = pill;
+ 
+   const CGFloat room = NSMinX(pill.frame) - 4 - 37;
+   _name = [BrowSpaceSpot
+@@ -716,6 +727,8 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+   BrowNestedScroll* _scroll;
+   BrowSpaceList* _document;
+   NSMutableArray<BrowSpaceCard*>* _cards;
++  // By space: the cards are made anew for every change.
++  NSMutableDictionary<NSString*, BrowIconMelt*>* _melts;
+   BrowSpaceCard* _moving;
+   CGFloat _grab;
+   // The spaces changed while you were dragging or typing.
+@@ -831,6 +844,19 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+                column:column
+                 owner:self];
+     [_document addSubview:card];
++    if (!_melts) {
++      _melts = [NSMutableDictionary dictionary];
++    }
++    BrowIconMelt* melt = _melts[column.identifier];
++    if (!melt) {
++      melt = [[BrowIconMelt alloc] init];
++      _melts[column.identifier] = melt;
++    }
++    __weak BrowSpaceCard* const weakCard = card;
++    melt.show = ^(NSImage* image) {
++      weakCard.face = image;
++    };
++    [melt changeTo:column.profileIcon];
+     card.scrolled = scrolled[column.identifier].doubleValue;
+     [_cards addObject:card];
+   }
+--- a/chrome/browser/ui/views/brow/welcome_kit.h
++++ b/chrome/browser/ui/views/brow/welcome_kit.h
+@@ -62,6 +62,11 @@ typedef NS_ENUM(NSInteger, BrowWelcomePr
+ - (void)addNames:(NSArray<NSString*>*)names
+         selected:(NSInteger)selected
+           action:(void (^)(NSInteger index))action;
++// Icons in a circle to choose from, the chosen one large above them.
++- (void)addIcons:(NSArray<NSImage*>*)icons
++           names:(NSArray<NSString*>*)names
++        selected:(NSInteger)selected
++          action:(void (^)(NSInteger index))action;
+ // A name on the left, a menu to choose from on the right.
+ - (void)addMenu:(NSString*)title
+           items:(NSArray<NSString*>*)items
+--- a/chrome/browser/ui/views/brow/welcome_kit.mm
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -10,6 +10,8 @@
+ #include <array>
+ #include <cmath>
+ 
++#import "chrome/browser/ui/views/brow/icon_melt.h"
++
+ namespace {
+ 
+ constexpr CGFloat kWindowWidth = 960;
+@@ -1469,6 +1471,43 @@ CGFloat WidthOf(NSString* text, CGFloat
+ 
+ @end
+ 
++// ---- Icons to choose from.
++
++@interface BrowWelcomeFace : BrowWelcomeChoice
++@property(nonatomic, strong) NSImage* image;
++@end
++
++@implementation BrowWelcomeFace
++@synthesize image = _image;
++- (void)drawRect:(NSRect)rect {
++  [_image drawInRect:NSInsetRect(self.bounds, 7, 7)
++            fromRect:NSZeroRect
++           operation:NSCompositingOperationSourceOver
++            fraction:1
++      respectFlipped:YES
++               hints:@{
++                 NSImageHintInterpolation : @(NSImageInterpolationHigh)
++               }];
++}
++@end
++
++// Around the chosen one; glides to the next.
++@interface BrowWelcomeRing : NSView
++@end
++
++@implementation BrowWelcomeRing
++- (void)drawRect:(NSRect)rect {
++  NSBezierPath* path =
++      [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds, 2.5, 2.5)];
++  path.lineWidth = 2;
++  [NSColor.controlAccentColor setStroke];
++  [path stroke];
++}
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++@end
++
+ // ---- A page of questions.
+ 
+ @interface BrowWelcomePage ()
+@@ -1673,6 +1712,83 @@ CGFloat WidthOf(NSString* text, CGFloat
+   [self add:grid gap:18];
+ }
+ 
++- (void)addIcons:(NSArray<NSImage*>*)icons
++           names:(NSArray<NSString*>*)names
++        selected:(NSInteger)selected
++          action:(void (^)(NSInteger))action {
++  constexpr CGFloat kLarge = 112;
++  constexpr CGFloat kFace = 52;
++  constexpr NSInteger kInRow = 6;
++  const NSInteger count = icons.count;
++  selected = std::clamp<NSInteger>(selected, 0, count - 1);
++
++  NSView* top = [[NSView alloc] init];
++  NSImageView* large = [[NSImageView alloc] init];
++  large.imageScaling = NSImageScaleProportionallyUpOrDown;
++  large.accessibilityElement = NO;
++  large.translatesAutoresizingMaskIntoConstraints = NO;
++  [top addSubview:large];
++  [NSLayoutConstraint activateConstraints:@[
++    [top.heightAnchor constraintEqualToConstant:kLarge],
++    [large.widthAnchor constraintEqualToConstant:kLarge],
++    [large.heightAnchor constraintEqualToConstant:kLarge],
++    [large.centerXAnchor constraintEqualToAnchor:top.centerXAnchor],
++    [large.topAnchor constraintEqualToAnchor:top.topAnchor],
++  ]];
++  [self add:top gap:26];
++  NSTextField* name =
++      Label(names[selected],
++            [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold],
++            NSColor.labelColor);
++  name.alignment = NSTextAlignmentCenter;
++  [self add:name gap:12];
++
++  // The page keeps it for as long as its pictures are there.
++  BrowIconMelt* melt = [[BrowIconMelt alloc] init];
++  __weak NSImageView* weakLarge = large;
++  melt.show = ^(NSImage* image) {
++    weakLarge.image = image;
++  };
++  [melt changeTo:icons[selected]];
++
++  const NSInteger rows = (count + kInRow - 1) / kInRow;
++  const CGFloat step = (kContentWidth - kFace) / (kInRow - 1);
++  NSView* grid = [[NSView alloc] init];
++  [grid.heightAnchor constraintEqualToConstant:rows * (kFace + 4)].active = YES;
++  const auto place = ^(NSInteger index) {
++    return NSMakeRect((index % kInRow) * step,
++                      (rows - 1 - index / kInRow) * (kFace + 4), kFace, kFace);
++  };
++  BrowWelcomeRing* ring =
++      [[BrowWelcomeRing alloc] initWithFrame:place(selected)];
++  __weak BrowWelcomeRing* weakRing = ring;
++  __weak NSTextField* weakName = name;
++  for (NSInteger i = 0; i < count; ++i) {
++    BrowWelcomeFace* face = [[BrowWelcomeFace alloc] initWithFrame:place(i)];
++    face.image = icons[i];
++    face.radius = kFace / 2;
++    face.chosen = i == selected;
++    face.toolTip = names[i];
++    face.accessibilityLabel = names[i];
++    __weak BrowWelcomeFace* weakFace = face;
++    face.run = ^{
++      [weakFace chooseOnlyThis];
++      weakName.stringValue = names[i];
++      [melt changeTo:icons[i]];
++      [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = ReduceMotion() ? 0 : 0.42;
++        context.timingFunction =
++            [CAMediaTimingFunction functionWithControlPoints:0.3:1.25:0.4:1];
++        weakRing.animator.frame = place(i);
++      }];
++      action(i);
++    };
++    [grid addSubview:face];
++  }
++  [grid addSubview:ring];
++  [self add:grid gap:18];
++}
++
+ - (void)addToggles:(NSArray<NSString*>*)names
+                 on:(NSIndexSet*)on
+             action:(void (^)(NSInteger, BOOL))action {
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -34,6 +34,10 @@
+ #include "chrome/browser/importer/importer_progress_observer.h"
+ #include "chrome/browser/importer/profile_writer.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_avatar_icon_util.h"
++#include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/profiles/profile_observer.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/shell_integration.h"
+@@ -44,6 +48,7 @@
+ #include "chrome/browser/ui/singleton_tabs.h"
+ #include "chrome/browser/ui/views/brow/arc_import.h"
+ #include "chrome/browser/ui/views/brow/bookmarks_import.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #import "chrome/browser/ui/views/brow/welcome_kit.h"
+@@ -82,6 +87,7 @@ constexpr size_t kMaxEngines = 8;
+ 
+ enum Page {
+   kLook,
++  kIcon,
+   kServices,
+   kThings,
+   kPasswords,
+@@ -405,6 +411,9 @@ class WelcomeWindow : public ProfileObse
+       case kLook:
+         FillLook(form);
+         break;
++      case kIcon:
++        FillIcon(form);
++        break;
+       case kServices:
+         FillServices(form);
+         break;
+@@ -505,6 +514,40 @@ class WelcomeWindow : public ProfileObse
+              }];
+   }
+ 
++  // ---- The icon of this profile.
++
++  void FillIcon(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneLook;
++    ProfileAttributesEntry* const entry = ProfileEntry();
++    NSMutableArray<NSImage*>* const icons = [NSMutableArray array];
++    for (int i = 0; i < profiles::kBrowProfileIconCount; ++i) {
++      [icons addObject:BrowMarkIcon(
++                           profiles::GetBrowProfileIcon(i, 112).AsNSImage(),
++                           i)];
++    }
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form title:@"Pick your icon"
++           text:@"It shows which profile you're in: for passwords, in the "
++                @"Library and in Settings."];
++    [form addIcons:icons
++             names:BrowIconNames()
++          selected:entry ? entry->GetBrowIcon() : 0
++            action:^(NSInteger index) {
++              ProfileAttributesEntry* const changed =
++                  weak && weak->profile_ ? weak->ProfileEntry() : nullptr;
++              if (changed) {
++                changed->SetBrowIcon(static_cast<int>(index));
++                SpacesController::Get()->OnProfileLookChanged();
++              }
++            }];
++  }
++
++  ProfileAttributesEntry* ProfileEntry() {
++    return g_browser_process->profile_manager()
++        ->GetProfileAttributesStorage()
++        .GetProfileAttributesWithPath(profile_->GetPath());
++  }
++
+   // ---- Services.
+ 
+   void FillServices(BrowWelcomePage* form) {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -592,6 +592,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+       "../brow/manage_profiles.mm",
++      "../brow/icon_melt.h",
++      "../brow/icon_melt.mm",
+       "../brow/motion_clock.cc",
+       "../brow/motion_clock.h",
+       "../brow/music_notes.h",
