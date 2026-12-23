@@ -9,10 +9,14 @@
   Built on <a href="https://github.com/imputnet/helium">Helium</a> and Chromium.
 </p>
 
+<p align="center">
+  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow: the sidebar takes each website's colours, tabs are cleared, Spaces change, pages glide side by side, the Library slides in, and profile icons melt into each other">
+</p>
+
 ---
 
 > [!WARNING]
-> **Early release.** brow is at version 0.2.x and is a personal project.
+> **Early release.** brow is at version 0.3 and is a personal project.
 > Many features are new and not fully tested yet, so expect bugs, odd
 > glitches and the occasional crash. There are no automatic updates: check
 > [Releases](../../releases) for new versions. Found a problem? Please
@@ -21,13 +25,14 @@
 ## What it is
 
 brow is a Mac browser with your tabs in a Liquid Glass sidebar, Spaces for
-keeping work and life apart, and a search pop-up instead of empty new tabs.
+keeping work and life apart, and a search pop-up that also runs commands.
 It keeps Helium's privacy: no Google services, no tracking, and brow itself
 never phones home.
 
 ## Features
 
-The moving pictures are drawings of how each part works, not recordings.
+The film above and the moving pictures below are drawings of how brow works,
+not recordings.
 
 ### The sidebar
 - **Liquid Glass**: the sidebar is real macOS glass. Pinned open it shows
@@ -64,6 +69,13 @@ The moving pictures are drawings of how each part works, not recordings.
 - **Auto-archive**: tabs you haven't looked at in 12 hours (you can change
   this) are closed and kept in the archive.
 
+- **Previews**: rest the pointer on a pinned or saved Gmail tab to see what's
+  unread, or on Google Calendar or Notion Calendar for today's events and a
+  button to join the call. Notion, Figma, Linear and Confluence show your recent
+  pages. All of it is read on your Mac with your own sign-in.
+- **⌘D** saves the tab you're on. brow has no bookmarks: saved tabs and folders
+  take their place.
+
 ### Spaces
 
 <p align="center">
@@ -73,13 +85,22 @@ The moving pictures are drawings of how each part works, not recordings.
   </picture>
 </p>
 
-- Each Space has its own tabs, emoji and profile. Switch with the emoji row at
-  the bottom of the sidebar or a two-finger swipe.
+- Each Space has its own tabs, icon and profile. Pick one of brow's own icons or
+  any emoji.
+- Switch with a two-finger swipe, or at the bottom of the sidebar: the other
+  Spaces show up as dots when you move the pointer there.
+- The **+** next to them makes a new tab, folder, split view, Space or profile.
+- **Profiles** keep sign-ins apart. Each has a little face or animal you choose,
+  and they melt into each other when you change your mind.
 
 ### Search pop-up
 - ⌘T opens a glass search pop-up instead of an empty tab: type to search,
   open a site or jump to an open tab. The first row is always what Enter does.
+- **Commands**: type what you want to do, such as "hibernate" or "move tab", and
+  pick it from the list. Press Tab in the empty field to see them all.
 - Drag it anywhere; brow remembers where you put it.
+- Prefer a page? Settings lets ⌘T or the New Tab button open a glass new tab with
+  the search field in the middle.
 
 ### Split view
 
@@ -95,6 +116,10 @@ The moving pictures are drawings of how each part works, not recordings.
   strip you glide through with two fingers. Drag the edges to resize, and put
   panes you're not using to sleep to save battery. Each pane has its own
   back / forward / reload. (Vertical tabs only.)
+
+### Little windows
+- A link you click in another app opens in a small window of its own. Keep it by
+  sending it to a Space with ⌘O, or just close it. You can turn this off.
 
 ### The Library
 
@@ -118,14 +143,19 @@ The moving pictures are drawings of how each part works, not recordings.
   They stay on your Mac, locked with a key in your keychain, and aren't synced.
 - **Bring yours along** from another browser or Apple's Passwords app with the
   file they export, and take them out again the same way.
-- The key in the address bar opens all of them in a small pop-up.
+- The key in the address bar opens all of them in a small pop-up, and Settings
+  has a page to search, add and edit them for every profile.
 - Happy with another password manager? Turn brow's off in Settings.
 
 ### Settling in
-- A short welcome sets up the look, search and privacy, and brings
+- The welcome fills the whole screen. You name your profile and first Space, pick
+  the sites you want pinned, and choose the look, search and privacy. It brings
   history, extensions and bookmarks (as saved tabs) from your other browsers.
   From Arc it can also bring your spaces, folders and pinned tabs.
-- brow's own Settings window (⌘,) has everything that is special to brow.
+- brow's own Settings window (⌘,) has everything that is special to brow, with
+  keyboard shortcuts you can change.
+- Want to begin again? **Start Fresh** in the download moves brow's data to the
+  Trash, after asking you.
 
 ### Feels like a Mac
 - Real macOS menus, glass pop-ups, SF Symbols icons, Apple text sizes and
