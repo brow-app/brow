@@ -1,0 +1,928 @@
+--- a/chrome/browser/ui/views/brow/settings_kit.h
++++ b/chrome/browser/ui/views/brow/settings_kit.h
+@@ -14,10 +14,18 @@
+ @interface BrowSettingsPage : NSObject
+ @property(nonatomic, copy) NSString* identifier;
+ @property(nonatomic, copy) NSString* title;
+-@property(nonatomic, copy) NSString* symbol;  // SF Symbol.
++@property(nonatomic, copy) NSString* symbol;   // SF Symbol.
++@property(nonatomic, strong) NSColor* colour;  // Behind the symbol.
+ + (instancetype)pageWithId:(NSString*)identifier
+                      title:(NSString*)title
+-                    symbol:(NSString*)symbol;
++                    symbol:(NSString*)symbol
++                    colour:(NSColor*)colour;
++@end
++
++// Large keycaps in the accent colour, one per key.
++@interface BrowKeycaps : NSView
++// `held`: pushed in. The key "brow" is a little face. No keys: empty places.
++- (void)showKeys:(NSArray<NSString*>*)keys held:(BOOL)held;
+ @end
+ 
+ // Fills a page from top to bottom, like System Settings: rounded boxes with a
+@@ -58,6 +66,12 @@
+ - (void)addCentredImage:(NSImage*)image
+                   title:(NSString*)title
+                  detail:(NSString*)detail;
++// Stays put at the right of the page while the rest scrolls: keycaps, a
++// heading, a few words, buttons. Comes first; the rest gets narrower.
++- (void)setAside:(BrowKeycaps*)caps
++           title:(NSString*)title
++          detail:(NSString*)detail
++         buttons:(NSArray<NSButton*>*)buttons;
+ // Finds something on the page; keeps the cursor when the page is filled anew.
+ - (void)addSearch:(NSString*)placeholder
+              text:(NSString*)text
+--- a/chrome/browser/ui/views/brow/settings_kit.mm
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -4,6 +4,7 @@
+ 
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+ 
++#import <CoreText/CoreText.h>
+ #import <objc/runtime.h>
+ 
+ #include <algorithm>
+@@ -23,6 +24,9 @@ constexpr CGFloat kRowSide = 14;
+ constexpr CGFloat kRowTop = 11;
+ constexpr CGFloat kRowHeight = 44;
+ constexpr CGFloat kGroupGap = 22;
++// The part at the right that stays put.
++constexpr CGFloat kAsideWidth = 176;
++constexpr CGFloat kKeyGap = 4;
+ 
+ NSString* const kSearchIdentifier = @"BrowSettingsSearch";
+ 
+@@ -171,13 +175,16 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+ @synthesize identifier = _identifier;
+ @synthesize title = _title;
+ @synthesize symbol = _symbol;
++@synthesize colour = _colour;
+ + (instancetype)pageWithId:(NSString*)identifier
+                      title:(NSString*)title
+-                    symbol:(NSString*)symbol {
++                    symbol:(NSString*)symbol
++                    colour:(NSColor*)colour {
+   BrowSettingsPage* page = [[BrowSettingsPage alloc] init];
+   page.identifier = identifier;
+   page.title = title;
+   page.symbol = symbol;
++  page.colour = colour;
+   return page;
+ }
+ @end
+@@ -329,8 +336,273 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+ }
+ @end
+ 
++// The accent colour with its strength and brightness changed.
++NSColor* Tone(CGFloat strength, CGFloat brightness) {
++  NSColor* accent = [NSColor.controlAccentColor
++      colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
++  CGFloat hue = 0, saturation = 0, value = 0, alpha = 1;
++  [accent getHue:&hue saturation:&saturation brightness:&value alpha:&alpha];
++  return [NSColor colorWithHue:hue
++                    saturation:fmin(1, saturation * strength)
++                    brightness:fmin(1, brightness > 0 ? brightness : value)
++                         alpha:1];
++}
++
++@interface BrowKeycap : NSView
++@property(nonatomic, copy) NSString* key;
++@property(nonatomic) BOOL held;
++@end
++@implementation BrowKeycap
++@synthesize key = _key;
++@synthesize held = _held;
++- (BOOL)isFlipped {
++  return YES;
++}
++- (void)drawRect:(NSRect)rect {
++  const CGFloat size = self.bounds.size.width;
++  const CGFloat radius = size * 0.21;
++  const CGFloat frame = size * 0.062;
++  if (!_key) {
++    NSBezierPath* empty =
++        [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1, 1)
++                                        xRadius:radius
++                                        yRadius:radius];
++    const CGFloat dash[] = {5, 4};
++    [empty setLineDash:dash count:2 phase:0];
++    empty.lineWidth = 1.5;
++    [NSColor.tertiaryLabelColor setStroke];
++    [empty stroke];
++    return;
++  }
++  const BOOL dark =
++      [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[
++        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++      ]] isEqualToString:NSAppearanceNameDarkAqua];
++  // The front of the key; held down, it all but disappears.
++  const CGFloat front = size * 0.085;
++  const CGFloat sunk = _held ? front * 0.8 : 0;
++  NSRect body = self.bounds;
++  body.origin.y += sunk;
++  body.size.height -= sunk;
++  NSColor* rim = dark ? Tone(1.05, 0.72) : Tone(1.15, 0);
++  NSColor* rim_low = dark ? Tone(1.15, 0.5) : Tone(1.2, 0.5);
++  [[[NSGradient alloc]
++      initWithColorsAndLocations:rim, 0.0, rim, 0.72,
++                                 [rim blendedColorWithFraction:0.45
++                                                       ofColor:rim_low],
++                                 1.0, nil]
++      drawInBezierPath:[NSBezierPath bezierPathWithRoundedRect:body
++                                                       xRadius:radius
++                                                       yRadius:radius]
++                 angle:90];
++  NSRect face = NSInsetRect(body, frame, frame);
++  face.size.height -= front - sunk;
++  NSColor* high = dark ? Tone(0.2, 0.97) : Tone(0.17, 1);
++  NSColor* low = dark ? Tone(0.36, 0.92) : Tone(0.30, 0.98);
++  [[[NSGradient alloc] initWithStartingColor:high endingColor:low]
++      drawInBezierPath:[NSBezierPath bezierPathWithRoundedRect:face
++                                                       xRadius:radius - frame
++                                                       yRadius:radius - frame]
++                 angle:90];
++  NSColor* ink = dark ? Tone(1.2, 0.55) : rim;
++  if ([_key isEqualToString:@"brow"]) {
++    [self drawFaceIn:face ink:ink];
++    return;
++  }
++  NSDictionary<NSString*, NSString*>* const symbols = @{
++    @"⌘" : @"command",
++    @"⇧" : @"shift",
++    @"⌥" : @"option",
++    @"⌃" : @"control",
++    @"←" : @"arrow.left",
++    @"→" : @"arrow.right",
++    @"↑" : @"arrow.up",
++    @"↓" : @"arrow.down",
++  };
++  if (NSString* const symbol = symbols[_key]) {
++    NSImage* image = [Symbol(symbol, size * 0.4, NSFontWeightSemibold)
++        imageWithSymbolConfiguration:
++            [[NSImageSymbolConfiguration
++                configurationWithPointSize:size * 0.4
++                                    weight:NSFontWeightSemibold]
++                configurationByApplyingConfiguration:
++                    [NSImageSymbolConfiguration
++                        configurationWithPaletteColors:@[ ink ]]]];
++    const NSSize drawn = image.size;
++    [image drawInRect:NSMakeRect(NSMidX(face) - drawn.width / 2,
++                                 NSMidY(face) - drawn.height / 2, drawn.width,
++                                 drawn.height)
++              fromRect:NSZeroRect
++             operation:NSCompositingOperationSourceOver
++              fraction:1
++        respectFlipped:YES
++                 hints:nil];
++    return;
++  }
++  CGFloat height = size * 0.45;
++  NSAttributedString* text = nil;
++  // Long names ("Space") get smaller until they fit.
++  while (true) {
++    NSFontDescriptor* rounded = [[NSFont systemFontOfSize:height
++                                                   weight:NSFontWeightSemibold]
++                                     .fontDescriptor
++        fontDescriptorWithDesign:NSFontDescriptorSystemDesignRounded];
++    text = [[NSAttributedString alloc]
++        initWithString:_key
++            attributes:@{
++              NSFontAttributeName : [NSFont fontWithDescriptor:rounded
++                                                          size:height],
++              NSForegroundColorAttributeName : ink,
++            }];
++    if (text.size.width <= face.size.width * 0.84 || height < 8) {
++      break;
++    }
++    height -= 1;
++  }
++  // Centred by what is really visible, not by the line's height.
++  CTLineRef line =
++      CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)text);
++  const CGRect seen =
++      CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
++  CGContextRef context = NSGraphicsContext.currentContext.CGContext;
++  CGContextSaveGState(context);
++  CGContextSetTextMatrix(context, CGAffineTransformMakeScale(1, -1));
++  CGContextSetTextPosition(context, NSMidX(face) - CGRectGetMidX(seen),
++                           NSMidY(face) + CGRectGetMidY(seen));
++  CTLineDraw(line, context);
++  CGContextRestoreGState(context);
++  CFRelease(line);
++}
++// Two eyes, a smile and one raised eyebrow.
++- (void)drawFaceIn:(NSRect)face ink:(NSColor*)ink {
++  const CGFloat unit = self.bounds.size.width / 72;
++  const CGFloat x = NSMidX(face);
++  const CGFloat y = NSMidY(face) + 3 * unit;
++  [ink set];
++  NSBezierPath* path = [NSBezierPath bezierPath];
++  path.lineWidth = 4 * unit;
++  path.lineCapStyle = NSLineCapStyleRound;
++  for (CGFloat eye : {-7.0, 7.0}) {
++    [path moveToPoint:NSMakePoint(x + eye * unit, y - 6 * unit)];
++    [path lineToPoint:NSMakePoint(x + eye * unit, y - 1 * unit)];
++  }
++  [path moveToPoint:NSMakePoint(x - 11 * unit, y + 8 * unit)];
++  [path curveToPoint:NSMakePoint(x + 11 * unit, y + 8 * unit)
++       controlPoint1:NSMakePoint(x - 6 * unit, y + 13.5 * unit)
++       controlPoint2:NSMakePoint(x + 6 * unit, y + 13.5 * unit)];
++  [path moveToPoint:NSMakePoint(x + 1.5 * unit, y - 14 * unit)];
++  [path curveToPoint:NSMakePoint(x + 14 * unit, y - 13 * unit)
++       controlPoint1:NSMakePoint(x + 5 * unit, y - 20 * unit)
++       controlPoint2:NSMakePoint(x + 11 * unit, y - 19.5 * unit)];
++  [path stroke];
++}
++@end
++
++@implementation BrowKeycaps
++- (instancetype)init {
++  if ((self = [super initWithFrame:NSMakeRect(0, 0, kAsideWidth, 72)])) {
++    [self.widthAnchor constraintEqualToConstant:kAsideWidth].active = YES;
++  }
++  return self;
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++// Two large ones side by side; three share the width; more make a second row.
++- (NSSize)intrinsicContentSize {
++  return NSMakeSize(kAsideWidth, NSMaxY(self.subviews.lastObject.frame));
++}
++- (void)showKeys:(NSArray<NSString*>*)keys held:(BOOL)held {
++  const NSUInteger count = keys.count ? keys.count : 2;
++  const NSUInteger columns = count == 3 || count > 4 ? 3 : 2;
++  const CGFloat size =
++      columns == 2 ? 72 : floor((kAsideWidth - 2 * kKeyGap) / 3);
++  while (self.subviews.count > count) {
++    [self.subviews.lastObject removeFromSuperview];
++  }
++  for (NSUInteger i = 0; i < count; ++i) {
++    BrowKeycap* cap = nil;
++    if (i < self.subviews.count) {
++      cap = static_cast<BrowKeycap*>(self.subviews[i]);
++    } else {
++      cap = [[BrowKeycap alloc] init];
++      [self addSubview:cap];
++    }
++    cap.frame = NSMakeRect((i % columns) * (size + kKeyGap),
++                           (i / columns) * (size + kKeyGap), size, size);
++    cap.key = keys.count ? keys[i] : nil;
++    cap.held = held;
++    cap.needsDisplay = YES;
++  }
++  [self invalidateIntrinsicContentSize];
++}
++- (BOOL)isAccessibilityElement {
++  return NO;
++}
++@end
++
++// The icon of a page: a white symbol on a coloured tile, as in System Settings.
++@interface BrowIconTile : NSView
++- (instancetype)initWithSymbol:(NSString*)symbol colour:(NSColor*)colour;
++@end
++@implementation BrowIconTile {
++  NSString* __strong _symbol;
++  NSColor* __strong _colour;
++}
++- (instancetype)initWithSymbol:(NSString*)symbol colour:(NSColor*)colour {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _symbol = [symbol copy];
++    _colour = colour;
++  }
++  return self;
++}
++- (NSSize)intrinsicContentSize {
++  return NSMakeSize(20, 20);
++}
++- (void)drawRect:(NSRect)rect {
++  NSBezierPath* tile = [NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                                       xRadius:5.5
++                                                       yRadius:5.5];
++  // The same strong colours in Dark Mode, where macOS makes them paler.
++  __block NSColor* colour = nil;
++  [[NSAppearance
++      appearanceNamed:NSAppearanceNameAqua] performAsCurrentDrawingAppearance:^{
++    colour = [self->_colour colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
++  }];
++  [[[NSGradient alloc]
++      initWithStartingColor:[colour blendedColorWithFraction:0.22
++                                                     ofColor:NSColor.whiteColor]
++                endingColor:colour] drawInBezierPath:tile angle:-90];
++  // The thin light edge at the top.
++  NSBezierPath* edge = [NSBezierPath
++      bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.25, 0.25)
++                        xRadius:5.25
++                        yRadius:5.25];
++  edge.lineWidth = 0.5;
++  [[NSColor colorWithWhite:1 alpha:0.28] setStroke];
++  [edge stroke];
++  NSImage* image = [Symbol(_symbol, 11, NSFontWeightMedium)
++      imageWithSymbolConfiguration:
++          [[NSImageSymbolConfiguration
++              configurationWithPointSize:11
++                                  weight:NSFontWeightMedium]
++              configurationByApplyingConfiguration:
++                  [NSImageSymbolConfiguration
++                      configurationWithPaletteColors:@[ NSColor.whiteColor ]]]];
++  NSSize size = image.size;
++  // Wide ones (the keyboard) get smaller instead of touching the edges.
++  const CGFloat fit = fmin(1, 15 / fmax(size.width, size.height));
++  size = NSMakeSize(size.width * fit, size.height * fit);
++  [image drawInRect:NSMakeRect(NSMidX(self.bounds) - size.width / 2,
++                               NSMidY(self.bounds) - size.height / 2,
++                               size.width, size.height)];
++}
++@end
++
+ @interface BrowSettingsForm ()
+ - (instancetype)initWithStack:(NSStackView*)page;
++// See setAside.
++@property(nonatomic, readonly) NSView* aside;
+ @end
+ 
+ @implementation BrowSettingsForm {
+@@ -338,12 +610,15 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+   // The rows of the box being filled.
+   NSStackView* __strong _rows;
+   NSString* __strong _title;
++  CGFloat _width;
+ }
++@synthesize aside = _aside;
+ @synthesize lastItemName = _lastItemName;
+ 
+ - (instancetype)initWithStack:(NSStackView*)page {
+   if ((self = [super init])) {
+     _page = page;
++    _width = kPageWidth;
+   }
+   return self;
+ }
+@@ -353,7 +628,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+     [_page setCustomSpacing:gap afterView:last];
+   }
+   [_page addArrangedSubview:view];
+-  [view.widthAnchor constraintEqualToConstant:kPageWidth].active = YES;
++  [view.widthAnchor constraintEqualToConstant:_width].active = YES;
+ }
+ 
+ - (void)beginGroup:(NSString*)title {
+@@ -390,10 +665,12 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+     line.colour = HairlineColour();
+     Pin(line, holder, NSEdgeInsetsMake(0, kRowSide, 0, kRowSide));
+     [holder.heightAnchor constraintEqualToConstant:1].active = YES;
+-    [holder.widthAnchor constraintEqualToConstant:kCardWidth].active = YES;
++    [holder.widthAnchor constraintEqualToConstant:_width - 2 * kPageMargin]
++        .active = YES;
+     [_rows addArrangedSubview:holder];
+   }
+-  [row.widthAnchor constraintEqualToConstant:kCardWidth].active = YES;
++  [row.widthAnchor constraintEqualToConstant:_width - 2 * kPageMargin].active =
++      YES;
+   [_rows addArrangedSubview:row];
+ }
+ 
+@@ -661,6 +938,35 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+   [self addToPage:stack gap:0];
+ }
+ 
++- (void)setAside:(BrowKeycaps*)caps
++           title:(NSString*)title
++          detail:(NSString*)detail
++         buttons:(NSArray<NSButton*>*)buttons {
++  _width = kPageWidth - kAsideWidth - 22;
++  NSTextField* name =
++      Label(title, [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold],
++            NSColor.labelColor);
++  NSTextField* more =
++      Label(detail, [NSFont systemFontOfSize:12], NSColor.secondaryLabelColor);
++  for (NSTextField* label in @[ name, more ]) {
++    label.maximumNumberOfLines = 0;
++    label.lineBreakMode = NSLineBreakByWordWrapping;
++    label.preferredMaxLayoutWidth = kAsideWidth;
++  }
++  NSStackView* all = [NSStackView stackViewWithViews:@[ caps, name, more ]];
++  all.orientation = NSUserInterfaceLayoutOrientationVertical;
++  all.alignment = NSLayoutAttributeLeading;
++  all.spacing = 5;
++  [all setCustomSpacing:20 afterView:caps];
++  if (buttons.count) {
++    NSStackView* row = [NSStackView stackViewWithViews:buttons];
++    row.spacing = 8;
++    [all addArrangedSubview:row];
++    [all setCustomSpacing:14 afterView:more];
++  }
++  _aside = all;
++}
++
+ - (void)addSearch:(NSString*)placeholder
+              text:(NSString*)text
+            action:(void (^)(NSString* text))action {
+@@ -681,7 +987,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+ - (void)addNote:(NSString*)text {
+   NSTextField* note =
+       Label(text, [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor);
+-  note.preferredMaxLayoutWidth = kCardWidth - 2 * kRowSide;
++  note.preferredMaxLayoutWidth = _width - 2 * kPageMargin - 2 * kRowSide;
+   NSView* holder = [[NSView alloc] init];
+   Pin(note, holder,
+       NSEdgeInsetsMake(0, kPageMargin + kRowSide, 0, kPageMargin + kRowSide));
+@@ -698,6 +1004,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+   NSScrollView* __strong _scroll;
+   NSTextField* __strong _title;
+   BrowFill* __strong _line;
++  NSView* __strong _aside;
+   BOOL _reloadPending;
+ }
+ @synthesize window = _window;
+@@ -771,6 +1078,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+     NSString* identifier = page.identifier;
+     BrowClickRow* row = [self addPageRow:page.title
+                                   symbol:page.symbol
++                                  colour:page.colour
+                               identifier:identifier];
+     row.clicked = ^{
+       [weakSelf showPage:identifier];
+@@ -778,7 +1086,8 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+     [list addArrangedSubview:row];
+   }
+   BrowClickRow* footer = [self addPageRow:footerLink
+-                                   symbol:@"arrow.up.forward.square"
++                                   symbol:@"arrow.up.forward"
++                                   colour:NSColor.systemGrayColor
+                                identifier:nil];
+   footer.clicked = footerAction;
+   footer.translatesAutoresizingMaskIntoConstraints = NO;
+@@ -845,12 +1154,13 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+ 
+ - (BrowClickRow*)addPageRow:(NSString*)title
+                      symbol:(NSString*)symbol
++                     colour:(NSColor*)colour
+                  identifier:(NSString*)identifier {
+   BrowClickRow* row = [[BrowClickRow alloc] init];
+   row.radius = 8;
+   row.accessibilityLabel = title;
+-  NSImageView* icon =
+-      [NSImageView imageViewWithImage:Symbol(symbol, 14, NSFontWeightRegular)];
++  BrowIconTile* icon = [[BrowIconTile alloc] initWithSymbol:symbol
++                                                     colour:colour];
+   NSTextField* name =
+       Label(title, [NSFont systemFontOfSize:13], NSColor.labelColor);
+   for (NSView* view in @[ icon, name ]) {
+@@ -863,12 +1173,11 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+     [row.heightAnchor constraintEqualToConstant:30],
+     // Icons share one centre line.
+     [icon.centerXAnchor constraintEqualToAnchor:row.leadingAnchor constant:20],
+-    [name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:38],
++    [name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:39],
+   ]];
+-  icon.contentTintColor = NSColor.secondaryLabelColor;
+   if (identifier) {
+     _rows[identifier] = row;
+-    _rowParts[identifier] = @[ icon, name ];
++    _rowParts[identifier] = @[ name ];
+   }
+   return row;
+ }
+@@ -884,10 +1193,7 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+     }
+     _rows[candidate.identifier].chosen = chosen;
+     NSArray<NSView*>* parts = _rowParts[candidate.identifier];
+-    static_cast<NSImageView*>(parts[0]).contentTintColor =
+-        chosen ? NSColor.alternateSelectedControlTextColor
+-               : NSColor.secondaryLabelColor;
+-    static_cast<NSTextField*>(parts[1]).textColor =
++    static_cast<NSTextField*>(parts[0]).textColor =
+         chosen ? NSColor.alternateSelectedControlTextColor : NSColor.labelColor;
+   }
+   if (!page) {
+@@ -922,6 +1228,18 @@ NSMenuItem* BrowMakeMenuItem(NSString* t
+   if (_fillPage) {
+     _fillPage(pageId, form);
+   }
++  [_aside removeFromSuperview];
++  _aside = form.aside;
++  if (_aside) {
++    _aside.translatesAutoresizingMaskIntoConstraints = NO;
++    [_scroll.superview addSubview:_aside];
++    [NSLayoutConstraint activateConstraints:@[
++      [_aside.topAnchor constraintEqualToAnchor:_scroll.topAnchor constant:9],
++      [_aside.trailingAnchor constraintEqualToAnchor:_scroll.trailingAnchor
++                                            constant:-kPageMargin],
++      [_aside.widthAnchor constraintEqualToConstant:kAsideWidth],
++    ]];
++  }
+   document.translatesAutoresizingMaskIntoConstraints = NO;
+   _scroll.documentView = document;
+   NSClipView* clip = _scroll.contentView;
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -90,26 +90,62 @@ NSString* ToNS(std::string_view text) {
+ }
+ 
+ NSArray<BrowSettingsPage*>* MakePages() {
+-  NSMutableArray<BrowSettingsPage*>* pages = [NSMutableArray array];
+-  for (NSArray<NSString*>* page in @[
+-         @[ @"general", @"General", @"gearshape" ],
+-         @[ @"appearance", @"Appearance", @"paintbrush" ],
+-         @[ @"shortcuts", @"Shortcuts", @"keyboard" ],
+-         @[ @"tabs", @"Tabs", @"rectangle.on.rectangle" ],
+-         @[ @"spaces", @"Spaces", @"square.stack.3d.up" ],
+-         @[ @"split", @"Split View", @"rectangle.split.3x1" ],
+-         @[ @"little", @"Little Windows", @"macwindow.on.rectangle" ],
+-         @[ @"search", @"Search", @"magnifyingglass" ],
+-         @[ @"passwords", @"Passwords", @"key" ],
+-         @[ @"media", @"Media", @"play.rectangle" ],
+-         @[ @"privacy", @"Privacy", @"hand.raised" ],
+-         @[ @"about", @"About", @"info.circle" ],
+-       ]) {
+-    [pages addObject:[BrowSettingsPage pageWithId:page[0]
+-                                            title:page[1]
+-                                           symbol:page[2]]];
+-  }
+-  return pages;
++  // macOS's own yellow is too pale behind white, its pink too close to red.
++  NSColor* gold = [NSColor colorWithSRGBRed:0.93 green:0.66 blue:0.05 alpha:1];
++  NSColor* magenta = [NSColor colorWithSRGBRed:0.92
++                                         green:0.25
++                                          blue:0.66
++                                         alpha:1];
++  return @[
++    [BrowSettingsPage pageWithId:@"general"
++                           title:@"General"
++                          symbol:@"gearshape.fill"
++                          colour:NSColor.systemGrayColor],
++    [BrowSettingsPage pageWithId:@"appearance"
++                           title:@"Appearance"
++                          symbol:@"paintbrush.fill"
++                          colour:NSColor.systemIndigoColor],
++    [BrowSettingsPage pageWithId:@"shortcuts"
++                           title:@"Shortcuts"
++                          symbol:@"keyboard.fill"
++                          colour:NSColor.systemOrangeColor],
++    [BrowSettingsPage pageWithId:@"tabs"
++                           title:@"Tabs"
++                          symbol:@"rectangle.on.rectangle"
++                          colour:NSColor.systemBlueColor],
++    [BrowSettingsPage pageWithId:@"spaces"
++                           title:@"Spaces"
++                          symbol:@"square.stack.3d.up.fill"
++                          colour:NSColor.systemPurpleColor],
++    [BrowSettingsPage pageWithId:@"split"
++                           title:@"Split View"
++                          symbol:@"rectangle.split.3x1.fill"
++                          colour:NSColor.systemTealColor],
++    [BrowSettingsPage pageWithId:@"little"
++                           title:@"Little Windows"
++                          symbol:@"macwindow"
++                          colour:NSColor.systemGreenColor],
++    [BrowSettingsPage pageWithId:@"search"
++                           title:@"Search"
++                          symbol:@"magnifyingglass"
++                          colour:NSColor.systemRedColor],
++    [BrowSettingsPage pageWithId:@"passwords"
++                           title:@"Passwords"
++                          symbol:@"key.fill"
++                          colour:gold],
++    [BrowSettingsPage pageWithId:@"media"
++                           title:@"Media"
++                          symbol:@"play.fill"
++                          colour:magenta],
++    [BrowSettingsPage pageWithId:@"privacy"
++                           title:@"Privacy"
++                          symbol:@"hand.raised.fill"
++                          colour:NSColor.systemBlueColor],
++    [BrowSettingsPage pageWithId:@"about"
++                           title:@"About"
++                          symbol:@"info"
++                          colour:NSColor.systemGrayColor],
++  ];
+ }
+ 
+ // The window in front, or the last one that was. Private windows don't count.
+--- a/chrome/browser/ui/views/brow/shortcuts_page.h
++++ b/chrome/browser/ui/views/brow/shortcuts_page.h
+@@ -13,6 +13,7 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/weak_ptr.h"
+ 
++@class BrowKeycaps;
+ @class BrowSettingsForm;
+ class Profile;
+ 
+@@ -41,6 +42,8 @@ class ShortcutsPage {
+     // Pressed, but in use by `owner`: waits for a yes.
+     std::string new_keys;
+     std::u16string owner;
++    // Set: the new keys, shown for a moment.
++    std::string done;
+     // Why the last keys pressed won't do.
+     std::u16string problem;
+   };
+@@ -54,6 +57,10 @@ class ShortcutsPage {
+   bool OnKey(NSEvent* event);
+   void OnModifiers(NSEvent* event);
+   void Take(const std::string& keys);
++  // The new keys have been shown long enough.
++  void OnShown();
++  // The keycaps at the right.
++  void SetAside(BrowSettingsForm* form);
+   void Remove();
+ 
+   void Watch();
+@@ -66,8 +73,8 @@ class ShortcutsPage {
+   base::WeakPtr<Profile> profile_;
+   std::u16string search_;
+   std::optional<Change> change_;
+-  // The button that shows the keys as they are pressed.
+-  NSButton* __weak pressed_;
++  // Shows the keys as they are pressed.
++  BrowKeycaps* __weak pressed_;
+   id __strong watcher_;
+   id __strong left_;
+   base::WeakPtrFactory<ShortcutsPage> weak_factory_{this};
+--- a/chrome/browser/ui/views/brow/shortcuts_page.mm
++++ b/chrome/browser/ui/views/brow/shortcuts_page.mm
+@@ -14,6 +14,8 @@
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_shortcuts/browser_shortcut_serialization.h"
+@@ -166,6 +168,18 @@ std::u16string GetName(const CommandInfo
+   return name;
+ }
+ 
++// The page's name for it, or else the engine's.
++std::u16string FindName(const CommandInfo& command, const PrefService& prefs) {
++  for (const Group& group : GetGroups()) {
++    for (const auto& [command_id, name] : group.commands) {
++      if (command_id == command.command_id) {
++        return GetName(command, name, prefs);
++      }
++    }
++  }
++  return command.name;
++}
++
+ std::u16string ShowModifiers(int modifiers) {
+   std::u16string text;
+   if (modifiers & ui::EF_CONTROL_DOWN) {
+@@ -201,6 +215,20 @@ std::u16string ShowKeys(const std::strin
+              ui::Accelerator(accelerator->key_code(), ui::EF_NONE));
+ }
+ 
++// One text per keycap: "⇧", "⌘", "K".
++NSArray<NSString*>* SplitKeys(const std::u16string& keys) {
++  NSMutableArray<NSString*>* caps = [NSMutableArray array];
++  size_t i = 0;
++  for (; i < keys.size() && std::u16string_view(u"⌃⌥⇧⌘").contains(keys[i]);
++       ++i) {
++    [caps addObject:base::SysUTF16ToNSString(keys.substr(i, 1))];
++  }
++  if (i < keys.size()) {
++    [caps addObject:base::SysUTF16ToNSString(keys.substr(i))];
++  }
++  return caps;
++}
++
+ // The same key on the number pad: it goes along with the one in the row above
+ // the letters and isn't shown by itself.
+ std::string OnNumberPad(const std::string& keys) {
+@@ -308,6 +336,7 @@ void ShortcutsPage::Fill(BrowSettingsFor
+   if (!service) {
+     return;
+   }
++  SetAside(form);
+   const base::WeakPtr<ShortcutsPage> weak = weak_factory_.GetWeakPtr();
+   [form addSearch:@"Search by name or keys"
+              text:base::SysUTF16ToNSString(search_)
+@@ -377,6 +406,64 @@ void ShortcutsPage::Fill(BrowSettingsFor
+   }
+ }
+ 
++void ShortcutsPage::SetAside(BrowSettingsForm* form) {
++  BrowKeycaps* caps = [[BrowKeycaps alloc] init];
++  if (!change_) {
++    [caps showKeys:@[ @"⌘", @"brow" ] held:NO];
++    [form setAside:caps
++             title:@"Make them yours"
++            detail:@"Click any shortcut, then press the keys you’d rather use."
++           buttons:@[]];
++    return;
++  }
++  const base::WeakPtr<ShortcutsPage> weak = weak_factory_.GetWeakPtr();
++  NSMutableArray<NSButton*>* buttons = [NSMutableArray array];
++  std::u16string detail;
++  if (!change_->done.empty()) {
++    [caps showKeys:SplitKeys(ShowKeys(change_->done)) held:NO];
++    detail = u"Saved.";
++  } else if (!change_->new_keys.empty()) {
++    [caps showKeys:SplitKeys(ShowKeys(change_->new_keys)) held:NO];
++    detail = base::StrCat({u"These keys belong to “", change_->owner, u"”."});
++    NSButton* use = BrowMakeButton(@"Use It Here", ^{
++      if (weak && weak->change_) {
++        const std::string keys = weak->change_->new_keys;
++        weak->Take(keys);
++      }
++    });
++    use.bezelColor = NSColor.controlAccentColor;
++    [buttons addObject:use];
++  } else {
++    pressed_ = caps;
++    [caps showKeys:SplitKeys(ShowKeys(change_->old_keys)) held:NO];
++    detail = change_->problem.empty()
++                 ? u"Press the new keys. Esc keeps it as it was."
++                 : change_->problem;
++    if (!change_->old_keys.empty()) {
++      [buttons addObject:BrowMakeButton(@"Remove", ^{
++                 if (weak) {
++                   weak->Remove();
++                 }
++               })];
++    }
++  }
++  if (change_->done.empty()) {
++    [buttons addObject:BrowMakeButton(@"Cancel", ^{
++               if (weak) {
++                 weak->Stop();
++               }
++             })];
++  }
++  const CommandInfo* const command =
++      FindCommand(*GetService(profile_), change_->command_id);
++  [form setAside:caps
++           title:base::SysUTF16ToNSString(
++                     command ? FindName(*command, *profile_->GetPrefs())
++                             : std::u16string())
++          detail:base::SysUTF16ToNSString(detail)
++         buttons:buttons];
++}
++
+ void ShortcutsPage::AddCommand(BrowSettingsForm* form,
+                                int command_id,
+                                const std::u16string& name) {
+@@ -386,50 +473,8 @@ void ShortcutsPage::AddCommand(BrowSetti
+   NSString* const title = base::SysUTF16ToNSString(name);
+   NSMutableArray<NSView*>* views = [NSMutableArray array];
+ 
+-  if (change_ && change_->command_id == command_id) {
+-    std::u16string detail;
+-    if (!change_->new_keys.empty()) {
+-      detail = base::StrCat({ShowKeys(change_->new_keys), u" belongs to “",
+-                             change_->owner, u"”."});
+-      NSButton* use = BrowMakeButton(@"Use It Here", ^{
+-        if (weak && weak->change_) {
+-          const std::string keys = weak->change_->new_keys;
+-          weak->Take(keys);
+-        }
+-      });
+-      use.bezelColor = NSColor.controlAccentColor;
+-      [views addObject:use];
+-    } else {
+-      detail = change_->problem.empty()
+-                   ? u"Press the new keys. Esc keeps it as it was."
+-                   : change_->problem;
+-      // Shows what is held down; pressing it does nothing.
+-      NSButton* pressed = MakeKeysButton(u"Press keys…", ^{
+-                                         });
+-      [pressed.widthAnchor constraintGreaterThanOrEqualToConstant:96].active =
+-          YES;
+-      pressed.bezelColor = NSColor.controlAccentColor;
+-      pressed_ = pressed;
+-      [views addObject:pressed];
+-      if (!change_->old_keys.empty()) {
+-        [views addObject:BrowMakeButton(@"Remove", ^{
+-                 if (weak) {
+-                   weak->Remove();
+-                 }
+-               })];
+-      }
+-    }
+-    [views addObject:BrowMakeButton(@"Cancel", ^{
+-             if (weak) {
+-               weak->Stop();
+-             }
+-           })];
+-    [form addItem:title
+-           detail:base::SysUTF16ToNSString(detail)
+-          leading:nil
+-            views:views];
+-    return;
+-  }
++  // The keys being changed, or just changed.
++  const bool changing = change_ && change_->command_id == command_id;
+ 
+   if (command->modified) {
+     [views addObject:BrowMakeIconButton(
+@@ -455,6 +500,10 @@ void ShortcutsPage::AddCommand(BrowSetti
+       }
+     });
+     button.enabled = keys.user_modifiable;
++    if (changing && (change_->done.empty() ? change_->old_keys
++                                           : change_->done) == serialized) {
++      button.bezelColor = NSColor.controlAccentColor;
++    }
+     button.accessibilityLabel =
+         base::SysUTF16ToNSString(name + u", " + ShowKeys(serialized));
+     [views addObject:button];
+@@ -465,7 +514,11 @@ void ShortcutsPage::AddCommand(BrowSetti
+         weak->Start(command_id, std::string());
+       }
+     });
+-    button.contentTintColor = NSColor.secondaryLabelColor;
++    if (changing) {
++      button.bezelColor = NSColor.controlAccentColor;
++    } else {
++      button.contentTintColor = NSColor.secondaryLabelColor;
++    }
+     button.accessibilityLabel = base::SysUTF16ToNSString(name + u", None");
+     [views addObject:button];
+   }
+@@ -542,14 +595,8 @@ bool ShortcutsPage::OnKey(NSEvent* event
+                owner && *owner != change_->command_id) {
+       change_->new_keys = keys;
+       const CommandInfo* const command = FindCommand(*service, *owner);
+-      change_->owner = command ? command->name : u"something else";
+-      for (const Group& group : GetGroups()) {
+-        for (const auto& [command_id, name] : group.commands) {
+-          if (command && command_id == *owner) {
+-            change_->owner = GetName(*command, name, *profile_->GetPrefs());
+-          }
+-        }
+-      }
++      change_->owner = command ? FindName(*command, *profile_->GetPrefs())
++                               : u"something else";
+     } else {
+       Take(keys);
+       return true;
+@@ -565,8 +612,12 @@ void ShortcutsPage::OnModifiers(NSEvent*
+   }
+   const std::u16string held =
+       ShowModifiers(ui::EventFlagsFromModifiers(event.modifierFlags));
+-  pressed_.title =
+-      held.empty() ? @"Press keys…" : base::SysUTF16ToNSString(held);
++  // Nothing held: the keys it has now.
++  if (held.empty()) {
++    [pressed_ showKeys:SplitKeys(ShowKeys(change_->old_keys)) held:NO];
++  } else {
++    [pressed_ showKeys:SplitKeys(held) held:YES];
++  }
+ }
+ 
+ void ShortcutsPage::Take(const std::string& keys) {
+@@ -574,16 +625,38 @@ void ShortcutsPage::Take(const std::stri
+   if (!service || !change_) {
+     return;
+   }
+-  const Change change = *change_;
+-  if (keys != change.old_keys &&
+-      service->AssignAcceleratorToCommand(change.command_id, keys) ==
+-          AssignmentResult::kSuccess &&
+-      !change.old_keys.empty()) {
+-    service->UnassignAcceleratorFromCommand(change.command_id, change.old_keys);
+-    service->UnassignAcceleratorFromCommand(change.command_id,
+-                                            OnNumberPad(change.old_keys));
++  const int command_id = change_->command_id;
++  const std::string old_keys = change_->old_keys;
++  if (keys != old_keys) {
++    if (service->AssignAcceleratorToCommand(command_id, keys) !=
++        AssignmentResult::kSuccess) {
++      change_->new_keys.clear();
++      change_->problem = u"Those keys can’t be used.";
++      reload_.Run();
++      return;
++    }
++    if (!old_keys.empty()) {
++      service->UnassignAcceleratorFromCommand(command_id, old_keys);
++      service->UnassignAcceleratorFromCommand(command_id,
++                                              OnNumberPad(old_keys));
++    }
++  }
++  // The new keys show for a moment.
++  change_->new_keys.clear();
++  change_->done = keys;
++  StopWatching();
++  reload_.Run();
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&ShortcutsPage::OnShown, weak_factory_.GetWeakPtr()),
++      base::Milliseconds(1200));
++}
++
++void ShortcutsPage::OnShown() {
++  // Unless another one is being changed by now.
++  if (change_ && !change_->done.empty()) {
++    Stop();
+   }
+-  Stop();
+ }
+ 
+ void ShortcutsPage::Remove() {

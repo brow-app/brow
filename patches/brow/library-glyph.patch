@@ -1,0 +1,1519 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -12,12 +12,13 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "chrome/browser/ui/views/brow/library_glyph.h"
+ #include "chrome/browser/ui/views/brow/library_icons.h"
++#include "chrome/browser/ui/views/brow/motion_clock.h"
+ #include "components/download/content/public/all_download_item_notifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/menus/simple_menu_model.h"
+-#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/button/image_button.h"
+ 
+ class BrowserWindowInterface;
+@@ -117,16 +118,25 @@ class DownloadsCornerButton
+   std::unique_ptr<TabArchiver> archiver_;
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+   std::unique_ptr<views::MenuRunner> menu_runner_;
+-  // The last finished download, shown on the button (Quick Look preview).
++  // The last finished download, shown on the button for a while (Quick Look
++  // preview).
+   void RefreshPreview();
+   void PaintPreview(gfx::Canvas* canvas);
+-  // The archive box. Its lid stands open under the pointer.
++  // The file has been seen, or has been there long enough: it turns into the
++  // archive box, which swells and settles.
++  void TuckPreview();
++  void OnTuckStep();
++  // The archive box and what's in it.
+   void PaintBox(gfx::Canvas* canvas);
+   // Opens the Library over the sidebar; false with tabs on top.
+   bool ToggleLibrary(std::optional<LibraryPage> page);
+-  views::BrowFade lid_{this, base::Milliseconds(180)};
++  LibraryGlyph glyph_{this};
+   base::FilePath preview_path_;
+   gfx::ImageSkia preview_;
++  // Files finished before this don't come (back) to the button.
++  base::Time preview_seen_;
++  base::OneShotTimer tuck_timer_;
++  MotionClock tuck_;
+ 
+   base::WeakPtrFactory<DownloadsCornerButton> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -37,6 +37,10 @@
+ #include "ui/gfx/canvas.h"
+ #include <algorithm>
+ #include <cmath>
++#include <numbers>
++
++#include "base/numerics/safe_conversions.h"
++#include "cc/paint/paint_canvas.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/brow_archive_hook.h"
+@@ -73,6 +77,18 @@ constexpr int kIconSize = 22;
+ constexpr base::TimeDelta kHoverDelay = base::Milliseconds(125);
+ constexpr base::TimeDelta kPointerCheck = base::Milliseconds(50);
+ constexpr base::TimeDelta kCloseDelay = base::Milliseconds(100);
++// In the bar beside the button, so a pointer that cuts the corner on its way
++// up to a file still finds the list. (Arc's figure, as measured by Cra.)
++constexpr base::TimeDelta kCloseDelayInBar = base::Milliseconds(500);
++// A finished file stands on the button this long, then tucks into the box.
++// From Cra's DownloadMotion.swift, Copyright (c) 2026 Victor Kildahl, MIT
++// License: see third_party/cra/LICENSE.
++constexpr base::TimeDelta kPreviewStays = base::Seconds(30);
++constexpr double kTuck = 0.15;
++constexpr double kTuckTurn = -45;
++constexpr double kTuckScale = 0.5;
++constexpr double kSwell = 0.25;
++constexpr double kSwellPeak = 1.23;
+ constexpr base::TimeDelta kNewDownloadHold = base::Seconds(4);
+ 
+ enum MenuCommand { kShowTabs = 1, kShowDownloads = 2 };
+@@ -96,7 +112,11 @@ DownloadsCornerButton::DownloadsCornerBu
+     : views::ImageButton(base::BindRepeating(&DownloadsCornerButton::OnPressed,
+                                              base::Unretained(this))),
+       browser_(browser),
+-      archiver_(std::make_unique<TabArchiver>(browser)) {
++      archiver_(std::make_unique<TabArchiver>(browser)),
++      tuck_(this,
++            base::Seconds(kTuck + kSwell),
++            base::BindRepeating(&DownloadsCornerButton::OnTuckStep,
++                                base::Unretained(this))) {
+   Buttons()[browser_] = this;
+   g_show_archive_hook = &ShowArchiveFor;
+   if (Profile* profile = browser_->GetProfile()) {
+@@ -160,15 +180,21 @@ void DownloadsCornerButton::AddedToWidge
+ 
+ void DownloadsCornerButton::OnMouseEntered(const ui::MouseEvent& event) {
+   views::ImageButton::OnMouseEntered(event);
+-  lid_.SetOn(true, /*animate=*/true);
+-  hover_timer_.Start(FROM_HERE, kHoverDelay,
+-                     base::BindOnce(&DownloadsCornerButton::Expand,
+-                                    base::Unretained(this)));
++  glyph_.SetHovered(true);
++  // With a file or a download on the button there's no doubt what you want.
++  const bool at_once = downloading_ || !preview_.isNull();
++  hover_timer_.Start(FROM_HERE, at_once ? base::TimeDelta() : kHoverDelay,
++                     base::BindOnce(
++                         [](DownloadsCornerButton* self) {
++                           self->TuckPreview();  // It's in the list now.
++                           self->Expand();
++                         },
++                         base::Unretained(this)));
+ }
+ 
+ void DownloadsCornerButton::OnMouseExited(const ui::MouseEvent& event) {
+   views::ImageButton::OnMouseExited(event);
+-  lid_.SetOn(false, /*animate=*/true);
++  glyph_.SetHovered(false);
+   hover_timer_.Stop();
+ }
+ 
+@@ -427,7 +453,10 @@ void DownloadsCornerButton::CheckPointer
+   const base::TimeTicks now = base::TimeTicks::Now();
+   if (outside_since_.is_null()) {
+     outside_since_ = now;
+-  } else if (now - outside_since_ >= kCloseDelay) {
++  } else if (now - outside_since_ >=
++             (inline_open && parent()->GetBoundsInScreen().Contains(cursor)
++                  ? kCloseDelayInBar
++                  : kCloseDelay)) {
+     Collapse();
+   }
+ }
+@@ -500,17 +529,18 @@ void DownloadsCornerButton::RefreshPrevi
+   if (!manager) {
+     return;
+   }
+-  // The newest finished download from the last 30 days whose file is
+-  // still there.
++  // The newest download that finished a moment ago and whose file is still
++  // there.
+   download::SimpleDownloadManager::DownloadVector all;
+   manager->GetAllDownloads(&all);
+   download::DownloadItem* latest = nullptr;
+-  const base::Time cutoff = base::Time::Now() - base::Days(30);
++  const base::Time now = base::Time::Now();
++  const base::Time cutoff = std::max(now - kPreviewStays, preview_seen_);
+   for (download::DownloadItem* item : all) {
+     if (item->GetState() != download::DownloadItem::COMPLETE ||
+         item->IsTemporary() || item->IsTransient() ||
+         item->GetFileExternallyRemoved() ||
+-        item->GetTargetFilePath().empty() || item->GetEndTime() < cutoff) {
++        item->GetTargetFilePath().empty() || item->GetEndTime() <= cutoff) {
+       continue;
+     }
+     if (!latest || item->GetEndTime() > latest->GetEndTime()) {
+@@ -519,9 +549,18 @@ void DownloadsCornerButton::RefreshPrevi
+   }
+   const base::FilePath path =
+       latest ? latest->GetTargetFilePath() : base::FilePath();
+-  if (path == preview_path_) {
++  if (path == preview_path_ || (path.empty() && tuck_.running())) {
+     return;
+   }
++  tuck_.Stop();
++  tuck_timer_.Stop();
++  if (latest) {
++    tuck_timer_.Start(FROM_HERE,
++                      std::clamp(latest->GetEndTime() + kPreviewStays - now,
++                                 base::TimeDelta(), kPreviewStays),
++                      base::BindOnce(&DownloadsCornerButton::TuckPreview,
++                                     base::Unretained(this)));
++  }
+   preview_path_ = path;
+   preview_ = gfx::ImageSkia();
+   SchedulePaint();
+@@ -557,6 +596,28 @@ void DownloadsCornerButton::RefreshPrevi
+                          }];
+ }
+ 
++void DownloadsCornerButton::TuckPreview() {
++  if (preview_path_.empty()) {
++    return;
++  }
++  tuck_timer_.Stop();
++  preview_seen_ = base::Time::Now();
++  preview_path_.clear();
++  if (preview_.isNull() || downloading_) {
++    preview_ = gfx::ImageSkia();
++    SchedulePaint();
++    return;
++  }
++  tuck_.Start();
++}
++
++void DownloadsCornerButton::OnTuckStep() {
++  if (tuck_.seconds() >= kTuck && preview_path_.empty()) {
++    preview_ = gfx::ImageSkia();
++  }
++  SchedulePaint();
++}
++
+ void DownloadsCornerButton::PaintPreview(gfx::Canvas* canvas) {
+   // Two little cards: a blank one behind, the preview in front, like a
+   // stack of files.
+@@ -649,10 +710,11 @@ void DownloadsCornerButton::UpdateProgre
+ }
+ 
+ void DownloadsCornerButton::PaintBox(gfx::Canvas* canvas) {
+-  PaintLibraryIcon(canvas, LibraryPage::kArchive,
+-                   gfx::RectF(GetLocalBounds()).CenterPoint(), kIconSize,
+-                   GetColorProvider()->GetColor(kColorToolbarButtonIcon),
+-                   std::nullopt, 0.5 * lid_.value());
++  // In the top toolbar there may be less room.
++  const float scale = std::min(1.2f, std::min(width(), height()) / 30.0f);
++  glyph_.Paint(canvas, gfx::RectF(GetLocalBounds()).CenterPoint(), scale,
++               GetColorProvider()->GetColor(kColorToolbarButtonIcon),
++               GetState() == STATE_PRESSED);
+ }
+ 
+ bool DownloadsCornerButton::ToggleLibrary(std::optional<LibraryPage> page) {
+@@ -673,11 +735,44 @@ bool DownloadsCornerButton::ToggleLibrar
+ }
+ 
+ void DownloadsCornerButton::PaintButtonContents(gfx::Canvas* canvas) {
+-  if (!downloading_ && !preview_.isNull()) {
+-    PaintPreview(canvas);
+-    return;
+-  }
+   if (!downloading_) {
++    const gfx::PointF centre = gfx::RectF(GetLocalBounds()).CenterPoint();
++    const double t = tuck_.running() ? tuck_.seconds() : 0;
++    if (!preview_.isNull()) {
++      // Turning into the box, once it's time.
++      const double gone = std::min(1.0, t / kTuck);
++      if (gone > 0) {
++        canvas->SaveLayerAlpha(base::ClampRound<uint8_t>(255 * gone));
++        PaintBox(canvas);
++        canvas->Restore();
++        canvas->SaveLayerAlpha(base::ClampRound<uint8_t>(255 * (1 - gone)));
++      }
++      {
++        gfx::ScopedCanvas scoped(canvas);
++        const float scale = static_cast<float>(1 - (1 - kTuckScale) * gone);
++        cc::PaintCanvas* const sk = canvas->sk_canvas();
++        sk->translate(centre.x(), centre.y());
++        sk->rotate(static_cast<float>(kTuckTurn * gone));
++        sk->scale(scale, scale);
++        sk->translate(-centre.x(), -centre.y());
++        PaintPreview(canvas);
++      }
++      if (gone > 0) {
++        canvas->Restore();
++      }
++      return;
++    }
++    gfx::ScopedCanvas scoped(canvas);
++    if (t > kTuck) {
++      const float scale = static_cast<float>(
++          1 + (kSwellPeak - 1) *
++                  std::sin(std::numbers::pi *
++                           std::min(1.0, (t - kTuck) / kSwell)));
++      cc::PaintCanvas* const sk = canvas->sk_canvas();
++      sk->translate(centre.x(), centre.y());
++      sk->scale(scale, scale);
++      sk->translate(-centre.x(), -centre.y());
++    }
+     PaintBox(canvas);
+     return;
+   }
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_glyph.cc
+@@ -0,0 +1,306 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Cra (https://github.com/crabrowser/cra), LibraryGlyphMotion.swift
++// and LibraryGlyphView.swift. Copyright (c) 2026 Victor Kildahl, MIT License:
++// see third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/library_glyph.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++#include <vector>
++
++#include "base/time/time.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_filter.h"
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/views/view.h"
++
++namespace brow {
++
++namespace {
++
++// Points from the middle of the button, y down; degrees clockwise.
++constexpr SkRect kBox = SkRect::MakeLTRB(-6, -1, 6, 8);
++constexpr float kBoxTopRadius = 0.5f;
++constexpr float kBoxBottomRadius = 2.5f;
++constexpr SkRect kSlot = SkRect::MakeLTRB(-2, 0, 2, 2);
++// The star, dot and triangle are cut off here, just above the box.
++constexpr float kClipBottom = -2.5f;
++
++// Every part rides one spring without a bounce, this stiff (1/s).
++constexpr double kOmega = 14.5;
++// The old dot and triangle make way for new ones.
++constexpr double kSwap = 0.14;
++constexpr double kDotReturns = 0.30;
++constexpr double kSettled = 1.0;
++constexpr double kOldTriangleScale = 0.5;
++constexpr double kOldTriangleOpacity = 0.4;
++constexpr double kNewTriangleScale = 1.4;
++constexpr double kLongAgo = -1e9;
++
++double Now() {
++  return (base::TimeTicks::Now() - base::TimeTicks()).InSecondsF();
++}
++
++double Decay(double t) {
++  const double u = kOmega * std::max(0.0, t);
++  return (1 + u) * std::exp(-u);
++}
++
++SkPath RoundedPolygon(const std::vector<SkPoint>& points, float radius) {
++  SkPathBuilder path;
++  const SkPoint first = points.front();
++  const SkPoint last = points.back();
++  path.moveTo((first.x() + last.x()) / 2, (first.y() + last.y()) / 2);
++  for (size_t i = 0; i < points.size(); ++i) {
++    path.arcTo(points[i], points[(i + 1) % points.size()], radius);
++  }
++  path.close();
++  return path.detach();
++}
++
++SkRect DotRect(double x, double y) {
++  constexpr float kRadius = 0.95f;
++  return SkRect::MakeXYWH(static_cast<float>(x) - kRadius,
++                          static_cast<float>(y) - kRadius, 2 * kRadius,
++                          2 * kRadius);
++}
++
++SkPath Star(double x, double y, double degrees) {
++  std::vector<SkPoint> points;
++  for (int i = 0; i < 10; ++i) {
++    const double a = (degrees / 180 + i / 5.0) * std::numbers::pi;
++    const double r = i % 2 == 0 ? 5.25 : 2.8;
++    points.push_back(SkPoint::Make(static_cast<float>(x + r * std::sin(a)),
++                                   static_cast<float>(y - r * std::cos(a))));
++  }
++  return RoundedPolygon(points, 0.8f);
++}
++
++SkPath Triangle(double x, double y, double degrees, double scale) {
++  std::vector<SkPoint> points;
++  const double r = 4.1 / std::numbers::sqrt3 * scale;
++  for (int i = 0; i < 3; ++i) {
++    const double a = (degrees / 180 + i * 2 / 3.0) * std::numbers::pi;
++    points.push_back(SkPoint::Make(static_cast<float>(x + r * std::cos(a)),
++                                   static_cast<float>(y + r * std::sin(a))));
++  }
++  return RoundedPolygon(points, static_cast<float>(0.6 * scale));
++}
++
++SkPath Box() {
++  SkRRect box;
++  const SkVector radii[4] = {{kBoxTopRadius, kBoxTopRadius},
++                             {kBoxTopRadius, kBoxTopRadius},
++                             {kBoxBottomRadius, kBoxBottomRadius},
++                             {kBoxBottomRadius, kBoxBottomRadius}};
++  box.setRectRadii(kBox, radii);
++  SkPathBuilder path;
++  path.addRRect(box);
++  path.addRRect(SkRRect::MakeRectXY(kSlot, 1, 1));
++  path.setFillType(SkPathFillType::kEvenOdd);  // The slot shows through.
++  return path.detach();
++}
++
++// Light rises from the full width of the box and fans out as it fades.
++void PaintLight(cc::PaintCanvas* canvas, SkColor ink, float lift) {
++  SkColor4f colour = SkColor4f::FromColor(SkColorSetA(ink, 0xFF));
++  const auto at = [&](float alpha) {
++    SkColor4f c = colour;
++    c.fA = alpha;
++    return c;
++  };
++  constexpr float kTop = -11.5f;
++  const SkRect beam = SkRect::MakeLTRB(-16, kTop, 16, kBox.top());
++  canvas->saveLayerAlphaf(beam.makeOutset(1, 1), lift);
++  {
++    const SkPoint line[2] = {{0, kBox.top()}, {0, kTop}};
++    const SkColor4f colours[4] = {at(0.15f), at(0.32f), at(0.19f), at(0)};
++    const SkScalar stops[4] = {0, 1.0f / 6, 7.0f / 12, 1};
++    cc::PaintFlags flags;
++    flags.setShader(cc::PaintShader::MakeLinearGradient(line, colours, stops, 4,
++                                                        SkTileMode::kClamp));
++    canvas->drawRect(beam, flags);
++  }
++  for (const float x : {kBox.left(), kBox.right()}) {
++    const float in = x < 0 ? 1 : -1;
++    const SkColor4f erase[2] = {at(0), at(1)};
++    // Pinned to the corner, then feathered along the widening beam.
++    const SkPoint lines[2][2] = {
++        {{x + 0.6f * in, kBox.top() - 0.4f}, {x, kBox.top()}},
++        {{x + 2 * in, kBox.top()}, {x - 3 * in, kBox.top() + 0.75f}}};
++    for (const auto& line : lines) {
++      cc::PaintFlags flags;
++      flags.setBlendMode(SkBlendMode::kDstOut);
++      flags.setShader(cc::PaintShader::MakeLinearGradient(
++          line, erase, nullptr, 2, SkTileMode::kClamp));
++      canvas->drawRect(beam, flags);
++    }
++  }
++  canvas->restore();
++}
++
++}  // namespace
++
++// static
++const LibraryGlyph::Pose LibraryGlyph::kRest = {-2.5, -2.78, -8,    2,
++                                                -7.5, 4.7,   -3.75, 12};
++// static
++const LibraryGlyph::Pose LibraryGlyph::kHovered = {-2.9, -4.65, 104,   3,
++                                                   -10,  6.17,  -5.03, -121};
++
++LibraryGlyph::LibraryGlyph(views::View* view)
++    : target_(kRest),
++      from_(kRest),
++      start_(kLongAgo),
++      previous_start_(kLongAgo),
++      clock_(view, base::Seconds(kSettled)) {}
++
++LibraryGlyph::~LibraryGlyph() = default;
++
++void LibraryGlyph::SetHovered(bool hovered) {
++  if (hovered == hovered_) {
++    return;
++  }
++  hovered_ = hovered;
++  const Pose& pose = hovered ? kHovered : kRest;
++  if (gfx::Animation::PrefersReducedMotion()) {
++    target_ = from_ = pose;
++    start_ = previous_start_ = kLongAgo;
++    clock_.Start();  // Just paints.
++    return;
++  }
++  // From wherever it is, at the speed it has.
++  const double now = Now();
++  const Frame frame = FrameAt(now);
++  Pose place;
++  Pose speed;
++  SpringAt(now, &place, &speed);
++  from_ = frame.pose;
++  speed_ = speed;
++  from_triangle_scale_ = frame.triangle_scale;
++  from_triangle_opacity_ = frame.triangle_opacity;
++  target_ = pose;
++  previous_start_ = start_;
++  start_ = now;
++  clock_.Start();
++}
++
++void LibraryGlyph::SpringAt(double time, Pose* place, Pose* speed) const {
++  const double t = std::max(0.0, time - start_);
++  if (t >= kSettled) {
++    *place = target_;
++    speed->fill(0);
++    return;
++  }
++  const double k = std::exp(-kOmega * t);
++  for (size_t i = 0; i < target_.size(); ++i) {
++    const double d = from_[i] - target_[i];
++    const double pull = speed_[i] + kOmega * d;
++    (*place)[i] = target_[i] + (d + pull * t) * k;
++    (*speed)[i] = (speed_[i] - kOmega * pull * t) * k;
++  }
++}
++
++LibraryGlyph::Frame LibraryGlyph::FrameAt(double time) const {
++  Frame frame;
++  const double t = time - start_;
++  if (t >= kSettled) {
++    frame.pose = target_;
++    return frame;
++  }
++  Pose speed;
++  SpringAt(time, &frame.pose, &speed);
++  const double previous = time - previous_start_;
++  const auto away = [](double at) { return at >= kSwap && at < kDotReturns; };
++  frame.dot_visible = !away(t) && !away(previous);
++  if (t >= kDotReturns) {
++    frame.pose[3] = target_[3];
++    frame.pose[4] = target_[4];
++  }
++  if (t < kSwap) {
++    const double f = std::max(0.0, t) / kSwap;
++    frame.triangle_scale =
++        from_triangle_scale_ + (kOldTriangleScale - from_triangle_scale_) * f;
++    frame.triangle_opacity =
++        from_triangle_opacity_ +
++        (kOldTriangleOpacity - from_triangle_opacity_) * f * f;
++  } else {
++    frame.triangle_scale = 1 + (kNewTriangleScale - 1) * Decay(t - kSwap);
++  }
++  if (previous < 0.8) {
++    frame.pieces_opacity = 0.5;  // Turning back halfway.
++  }
++  return frame;
++}
++
++void LibraryGlyph::Paint(gfx::Canvas* canvas,
++                         const gfx::PointF& centre,
++                         float scale,
++                         SkColor ink,
++                         bool pressed) const {
++  const Frame frame = FrameAt(Now());
++  const Pose& pose = frame.pose;
++  const float lift = static_cast<float>(
++      std::clamp((kRest[1] - pose[1]) / (kRest[1] - kHovered[1]), 0.0, 1.0));
++  const bool light_ink = !color_utils::IsDark(ink);
++  const SkColor solid = SkColorSetA(ink, 0xFF);
++  // Shares of the colour the other sidebar buttons have.
++  const float own = SkColorGetA(ink) / 255.0f;
++  const float box_strength = own * (pressed ? 0.95f : 0.72f);
++  const float piece_strength = own *
++                               (pressed ? 0.95f : 0.72f + 0.2f * lift * lift) *
++                               static_cast<float>(frame.pieces_opacity);
++
++  gfx::ScopedCanvas scoped(canvas);
++  cc::PaintCanvas* const sk = canvas->sk_canvas();
++  sk->translate(centre.x(), centre.y());
++  sk->scale(scale, scale);
++  if (light_ink && lift > 0) {
++    PaintLight(sk, ink, lift);
++  }
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(solid);
++  flags.setAlphaf(box_strength);
++  sk->drawPath(Box(), flags);
++  if (frame.dot_visible) {
++    flags.setAlphaf(piece_strength);
++    sk->drawOval(DotRect(pose[3], pose[4]), flags);
++  }
++
++  // Cut off inside the layer, so their glow can fade past the edge.
++  cc::PaintFlags layer;
++  layer.setAlphaf(piece_strength);
++  if (lift > 0) {
++    SkColor4f glow = SkColor4f::FromColor(solid);
++    glow.fA = (light_ink ? 0.6f : 0.3f) * lift;
++    layer.setImageFilter(sk_make_sp<cc::DropShadowPaintFilter>(
++        0, 0, 1.5f, 1.5f, glow,
++        cc::DropShadowPaintFilter::ShadowMode::kDrawShadowAndForeground,
++        nullptr));
++  }
++  sk->saveLayer(layer);
++  sk->clipRect(SkRect::MakeLTRB(-40, -40, 40, kClipBottom),
++               SkClipOp::kIntersect, true);
++  flags.setAlphaf(1.0f);
++  sk->drawPath(Star(pose[0], pose[1], pose[2]), flags);
++  flags.setAlphaf(static_cast<float>(frame.triangle_opacity));
++  sk->drawPath(Triangle(pose[5], pose[6], pose[7], frame.triangle_scale),
++               flags);
++  sk->restore();
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_glyph.h
+@@ -0,0 +1,70 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Cra (https://github.com/crabrowser/cra), LibraryGlyphMotion.swift
++// and LibraryGlyphView.swift. Copyright (c) 2026 Victor Kildahl, MIT License:
++// see third_party/cra/LICENSE.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_GLYPH_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_GLYPH_H_
++
++#include <array>
++
++#include "chrome/browser/ui/views/brow/motion_clock.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/geometry/point_f.h"
++
++namespace gfx {
++class Canvas;
++}  // namespace gfx
++
++namespace brow {
++
++// The archive button's drawing: a box with a star, a dot and a triangle above
++// it. Under the pointer the star climbs out and turns, the others hop, and
++// light rises from the box; leaving runs it all back from where it is.
++class LibraryGlyph {
++ public:
++  explicit LibraryGlyph(views::View* view);
++  LibraryGlyph(const LibraryGlyph&) = delete;
++  LibraryGlyph& operator=(const LibraryGlyph&) = delete;
++  ~LibraryGlyph();
++
++  void SetHovered(bool hovered);
++  void Paint(gfx::Canvas* canvas,
++             const gfx::PointF& centre,
++             float scale,
++             SkColor ink,
++             bool pressed) const;
++
++ private:
++  // The star's centre and turn, the dot, the triangle's centre and turn.
++  using Pose = std::array<double, 8>;
++  struct Frame {
++    Pose pose;
++    bool dot_visible = true;
++    double triangle_scale = 1;
++    double triangle_opacity = 1;
++    double pieces_opacity = 1;
++  };
++  static const Pose kRest;
++  static const Pose kHovered;
++
++  Frame FrameAt(double time) const;
++  void SpringAt(double time, Pose* place, Pose* speed) const;
++
++  bool hovered_ = false;
++  Pose target_;
++  Pose from_;
++  Pose speed_{};
++  double start_;
++  double previous_start_;
++  double from_triangle_scale_ = 1;
++  double from_triangle_opacity_ = 1;
++  MotionClock clock_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_GLYPH_H_
+--- a/chrome/browser/ui/views/brow/library_icons.cc
++++ b/chrome/browser/ui/views/brow/library_icons.cc
+@@ -1,16 +1,22 @@
+ // Copyright 2026 The brow Authors
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// The drawings and their moves are ported from Cra
++// (https://github.com/crabrowser/cra), LibraryRailIcons.swift. Copyright (c)
++// 2026 Victor Kildahl, MIT License: see third_party/cra/LICENSE.
+ 
+ #include "chrome/browser/ui/views/brow/library_icons.h"
+ 
++#include <algorithm>
+ #include <cmath>
+-#include <numbers>
++#include <optional>
++#include <utility>
++#include <vector>
+ 
+-#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
+ #include "cc/paint/paint_canvas.h"
+ #include "cc/paint/paint_flags.h"
+-#include "third_party/skia/include/core/SkMatrix.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "third_party/skia/include/core/SkRRect.h"
+@@ -21,63 +27,319 @@ namespace brow {
+ 
+ namespace {
+ 
+-// The icons are drawn in a box of 24 x 24.
+-constexpr float kBox = 24;
+-constexpr float kLine = 1.7f;
+-
+-SkPath Card(float x, float y, float w, float h, float radius) {
+-  return SkPath::RRect(
+-      SkRRect::MakeRectXY(SkRect::MakeXYWH(x, y, w, h), radius, radius));
+-}
+-
+-SkPath Turned(const SkPath& path, float degrees, float x, float y) {
+-  return path.makeTransform(SkMatrix::RotateDeg(degrees, {x, y}));
+-}
+-
+-class Pen {
+- public:
+-  Pen(cc::PaintCanvas* canvas, SkColor line, std::optional<SkColor> fill)
+-      : canvas_(canvas), fill_colour_(fill) {
+-    line_.setAntiAlias(true);
+-    line_.setStyle(cc::PaintFlags::kStroke_Style);
+-    line_.setStrokeWidth(kLine);
+-    line_.setStrokeCap(cc::PaintFlags::kRound_Cap);
+-    line_.setStrokeJoin(cc::PaintFlags::kRound_Join);
+-    line_.setColor(line);
+-    solid_.setAntiAlias(true);
+-    solid_.setColor(line);
+-  }
+-
+-  // An outline, filled when the icon is.
+-  void Shape(const SkPath& path) {
+-    if (fill_colour_) {
+-      cc::PaintFlags flags;
+-      flags.setAntiAlias(true);
+-      flags.setColor(*fill_colour_);
+-      canvas_->drawPath(path, flags);
+-    }
+-    canvas_->drawPath(path, line_);
+-  }
+-  void Stroke(const SkPath& path) { canvas_->drawPath(path, line_); }
+-  void Solid(const SkPath& path) { canvas_->drawPath(path, solid_); }
+-
+- private:
+-  raw_ptr<cc::PaintCanvas> canvas_;
+-  std::optional<SkColor> fill_colour_;
+-  cc::PaintFlags line_;
+-  cc::PaintFlags solid_;
++// The icons are drawn around the middle of a 36 x 36 box; this much of it is
++// shown at the size asked for.
++constexpr float kMiddle = 18;
++constexpr float kShown = 30;
++// The timeline: at rest at both ends.
++constexpr double kFirstFrame = 1;
++constexpr double kLastFrame = 35;
++// The keys are in units of this many points.
++constexpr double kUnit = 28.0 / 128;
++
++// The curve from this key to the next one: how it leaves here (ox, oy), how it
++// arrives there (ix, iy).
++struct Key {
++  double frame;
++  double value;
++  double ox = 0.33;
++  double oy = 0;
++  double ix = 0.67;
++  double iy = 1;
+ };
++using Track = std::vector<Key>;
+ 
+-// `back` peeks out from behind `front`, with a hairline of space between.
+-void TwoCards(cc::PaintCanvas* canvas,
+-              Pen& pen,
+-              const SkPath& back,
+-              const SkPath& front) {
+-  canvas->save();
+-  canvas->clipPath(front, SkClipOp::kDifference, true);
+-  pen.Shape(back);
+-  canvas->restore();
+-  pen.Shape(front);
++double Ease(double t, const Key& key) {
++  const auto curve = [](double u, double a, double b) {
++    const double v = 1 - u;
++    return 3 * v * v * u * a + 3 * v * u * u * b + u * u * u;
++  };
++  double low = 0;
++  double high = 1;
++  double u = t;
++  for (int i = 0; i < 30; ++i) {
++    (curve(u, key.ox, key.ix) < t ? low : high) = u;
++    u = (low + high) / 2;
++  }
++  return curve(u, key.oy, key.iy);
++}
++
++double At(const Track& track, double frame, double otherwise = 0) {
++  if (track.empty()) {
++    return otherwise;
++  }
++  if (frame <= track.front().frame) {
++    return track.front().value;
++  }
++  for (size_t i = 1; i < track.size(); ++i) {
++    if (frame < track[i].frame) {
++      const Key& a = track[i - 1];
++      const Key& b = track[i];
++      return a.value + (b.value - a.value) *
++                           Ease((frame - a.frame) / (b.frame - a.frame), a);
++    }
++  }
++  return track.back().value;
++}
++
++// Places, as how far from the first one in points.
++Track Moved(Track track) {
++  const double rest = track.front().value;
++  for (Key& key : track) {
++    key.value = (key.value - rest) * kUnit;
++  }
++  return track;
++}
++
++// One piece of an icon. A piece with a `silhouette` hides the lines behind it.
++struct Part {
++  SkPath silhouette;
++  // Lines, or lines that change with the frame.
++  SkPath strokes;
++  SkPath (*shape)(double frame) = nullptr;
++  // As `shape`, and its own silhouette.
++  SkPath (*contour)(double frame) = nullptr;
++  float width = 0;
++  // A solid shape.
++  SkPath solid;
++  // A frame around `paper`, with a picture on it.
++  SkPath paper;
++  SkPath picture;
++  // The piece this one rides on.
++  int parent = -1;
++  SkPoint pivot = SkPoint::Make(0, 0);
++  Track rotation;
++  Track dx;
++  Track dy;
++  Track opacity;
++};
++
++SkPath Rounded(const SkRect& rect, float radius) {
++  return SkPath::RRect(SkRRect::MakeRectXY(rect, radius, radius));
++}
++
++Part Panel(const SkRect& box, float radius, float inside, float inset = 1.6f) {
++  Part part;
++  part.silhouette = Rounded(box, radius);
++  part.paper = Rounded(box.makeInset(inset, inset), inside);
++  part.pivot = box.center();
++  return part;
++}
++
++// Two photographs, the back one leaning left, and a sun in the front one.
++std::vector<Part> Media() {
++  const SkRect back = SkRect::MakeXYWH(5.9f, 8.25f, 20.2f, 15.8f);
++  const SkRect front = back.makeOffset(5.25f, 4.4f);
++  Part behind = Panel(back, 2.45f, 1.2f);
++  behind.rotation = {{1, -7},
++                     {11, 3},
++                     {22, -18.58, 0.3, 0, 0.81, 1},
++                     {28, -3.21, 0.16, 0, 0.79, 1},
++                     {35, -7}};
++  behind.dx = Moved({{1, 54.8, 0.2, 0, 0.83, 1},
++                     {11, 57.3, 0.3, 0, 0.7, 1},
++                     {13, 57.3, 0.32, 0, 0.83, 1},
++                     {35, 54.8}});
++  behind.dy = Moved({{1, 57.74, 0.21, 0, 0.83, 1},
++                     {11, 65.24, 0.3, 0, 0.7, 1},
++                     {13, 65.24, 0.34, 0, 0.79, 0.8},
++                     {22, 47.8, 0.3, -0.73, 0.7, 1.4},
++                     {35, 57.74}});
++  Part photo = Panel(front, 2.45f, 1.2f);
++  photo.picture = SkPathBuilder()
++                      .moveTo(front.left(), 25.8f)
++                      .arcTo({16.5f, 21.5f}, {19, 23.8f}, 1.6f)
++                      .lineTo(19, 23.8f)
++                      .arcTo({24.5f, 19}, {front.right(), 25.65f}, 2)
++                      .lineTo(front.right(), 25.65f)
++                      .lineTo(front.right(), front.bottom())
++                      .lineTo(front.left(), front.bottom())
++                      .close()
++                      .detach();
++  photo.rotation = {{1, 0},
++                    {11, 0, 0.26, 0, 0.76, 1.43},
++                    {20, 9.32, 0.29, 0.63, 0.38, 1},
++                    {31, 0}};
++  photo.dx = Moved({{11, 78.83, 0.2, 0.96, 0.66, 1},
++                    {20, 75.83, 0.43, 0, 0.64, 1},
++                    {31, 78.83}});
++  photo.dy = Moved({{1, 77.74, 0.23, 0, 0.7, 1},
++                    {11, 80.74, 0.25, 0, 0.67, 1},
++                    {20, 62.61, 0.4, 0, 0.66, 1},
++                    {22, 62.61, 0.28, 0, 0.72, 1},
++                    {31, 77.74}});
++  Part sun;
++  sun.solid = SkPath::Circle(18.15f, 18.3f, 2.15f);
++  sun.dx = Moved({{13, 64.76, 0.14, 0.36, 0.61, 0.92},
++                  {20, 61.74, 0.14, -0.06, 0.35, 1},
++                  {35, 64.76}});
++  sun.dy = Moved({{1, 67.89, 0.32, 0, 0.67, 1},
++                  {11, 73.61, 0.32, 0, 0.66, 1},
++                  {13, 73.61, 0.09, 0.35, 0.76, 0.72},
++                  {20, 51.97, 0.21, -0.71, 0.45, 1},
++                  {35, 67.89}});
++  return {std::move(behind), std::move(photo), std::move(sun)};
++}
++
++// The arrow is pressed into a shorter shaft before it jumps.
++SkPath Arrow(double frame) {
++  static const base::NoDestructor<Track> shorter(
++      Track{{1, 0}, {11, 12 * kUnit}, {21, 1.9 * kUnit}, {35, 0}});
++  return SkPathBuilder()
++      .moveTo(18, static_cast<float>(13.1 + At(*shorter, frame)))
++      .lineTo(18, 22)
++      .moveTo(14.5f, 18.4f)
++      .lineTo(18, 22)
++      .lineTo(21.5f, 18.4f)
++      .detach();
++}
++
++// An arrow in a ring: both jump, the arrow further and later.
++std::vector<Part> Downloads() {
++  Part ring;
++  ring.silhouette = SkPath::Circle(18, 17.6f, 9.55f);
++  ring.strokes = ring.silhouette;
++  ring.width = 1.75f;
++  ring.dy = Moved({{1, 63.81, 0.33, 0, 0.71, 2.31},
++                   {11, 66.31, 0.23, 0.15, 0.36, 0.96},
++                   {19, 52.35, 0.48, -0.04, 0.83, 0.89},
++                   {30, 64.66, 0.17, -0.7, 0.83, 0.83},
++                   {35, 63.81}});
++  Part arrow;
++  arrow.shape = &Arrow;
++  arrow.width = 1.4f;
++  arrow.dy = Moved({{1, 63.6, 0.33, 0, 0.7, 1.28},
++                    {11, 73.6, 0.44, 0.2, 0.44, 0.97},
++                    {21, 52.77, 0.45, -0.03, 0.83, 0.9},
++                    {30, 64.26, 0.17, -0.98, 0.83, 0.83},
++                    {35, 63.6}});
++  return {std::move(ring), std::move(arrow)};
++}
++
++// Two cards, the back one leaning left: the front one flicks up and round.
++std::vector<Part> Spaces() {
++  const SkRect back = SkRect::MakeXYWH(7.25f, 6.75f, 16.1f, 20.5f);
++  constexpr double kLean = -8;
++  Part behind = Panel(back, 2.9f, 1.6f);
++  behind.rotation = {{1, -9.5 + kLean},
++                     {13, 14 + kLean},
++                     {23, -19.83 + kLean},
++                     {35, -9.5 + kLean}};
++  behind.dx = Moved({{1, 51.59}, {13, 56.59}, {23, 51.59}, {35, 51.59}});
++  behind.dy = Moved({{1, 61.39}, {13, 71.89}, {23, 55.22}, {35, 61.39}});
++  Part card = Panel(back.makeOffset(5.5f, 3.1f), 2.9f, 1.6f);
++  card.rotation = {{1, 0}, {11, -5}, {19, 28.96}, {35, 0}};
++  card.dy = Moved({{1, 75.98}, {11, 78.23}, {19, 55.76}, {35, 75.98}});
++  return {std::move(behind), std::move(card)};
++}
++
++constexpr float kBoxLeft = 10.2f;
++constexpr float kBoxRight = 25.8f;
++constexpr float kBoxTop = 14;
++constexpr float kBoxBottom = 26.6f;
++constexpr float kBoxRadius = 2;
++
++// The box's rim shows while the lid is off it.
++const Track& Rim() {
++  static const base::NoDestructor<Track> rim(
++      Track{{14, 0.07, 0.17, 0.17, 0.83, 0.83},
++            {17, 1, 0.17, 0.17, 0.83, 0.83},
++            {33, 1, 0.17, 0.17, 0.83, 0.83},
++            {35, 0}});
++  return *rim;
++}
++
++SkPath BoxBody(double frame) {
++  const float shoulder = kBoxRadius * static_cast<float>(At(Rim(), frame));
++  SkPathBuilder path;
++  path.moveTo(kBoxLeft + shoulder, kBoxTop);
++  path.arcTo({kBoxLeft, kBoxTop}, {kBoxLeft, kBoxBottom}, shoulder);
++  path.arcTo({kBoxLeft, kBoxBottom}, {kBoxRight, kBoxBottom}, kBoxRadius);
++  path.arcTo({kBoxRight, kBoxBottom}, {kBoxRight, kBoxTop}, kBoxRadius);
++  path.arcTo({kBoxRight, kBoxTop}, {kBoxRight - 5, kBoxTop}, shoulder);
++  return path.detach();
++}
++
++SkPath BoxRim(double frame) {
++  const float shoulder = kBoxRadius * static_cast<float>(At(Rim(), frame));
++  return SkPathBuilder()
++      .moveTo(kBoxLeft + shoulder, kBoxTop)
++      .lineTo(kBoxRight - shoulder, kBoxTop)
++      .detach();
++}
++
++// The slot sags as the box is pressed down.
++SkPath BoxSlot(double frame) {
++  static const base::NoDestructor<Track> sag(
++      Track{{1, 0}, {11, 2.5 * kUnit}, {21, 0}});
++  return SkPathBuilder()
++      .moveTo(14.8f, 17.9f)
++      .quadTo(18, static_cast<float>(17.9 + 2 * At(*sag, frame)), 21.2f, 17.9f)
++      .detach();
++}
++
++// The box is tossed up, and its lid higher than the rest.
++std::vector<Part> Archive() {
++  Part body;
++  body.contour = &BoxBody;
++  body.width = 1.55f;
++  body.dy = Moved({{11, 79.05, 0.15, 0.41, 0.34, 1},
++                   {21, 63.25, 0.33, 0, 0.62, 0.55},
++                   {27, 79.05}});
++  Part rim;
++  rim.shape = &BoxRim;
++  rim.width = 1.55f;
++  rim.parent = 0;
++  rim.opacity = Rim();
++  Part slot;
++  slot.shape = &BoxSlot;
++  slot.width = 1.55f;
++  slot.dy = Moved({{1, 65, 0.38, 0, 0.44, 1},
++                   {11, 74.04, 0.43, 0, 0.73, -0.57},
++                   {16, 72.42, 0.34, 0.28, 0.7, 0.79},
++                   {21, 61.03, 0.22, -1.27, 0.34, 1.22},
++                   {35, 65}});
++  Part lid =
++      Panel(SkRect::MakeXYWH(7.7f, 8.8f, 20.6f, 5.65f), 1.9f, 0.75f, 1.55f);
++  lid.rotation = {{11, 0, 0.6, 0, 0.65, 1.27},
++                  {22, -5.57, 0.43, 0.14, 0.38, 1},
++                  {29, 3, 0.41, 0, 0.49, 1},
++                  {35, 0}};
++  lid.dy = Moved({{1, 37.15, 0.21, 0, 0.56, 1},
++                  {11, 45.44, 0.38, 0, 0.55, 1},
++                  {22, 17.08, 0.73, 0, 0.63, 1},
++                  {35, 37.15}});
++  return {std::move(body), std::move(rim), std::move(slot), std::move(lid)};
++}
++
++const std::vector<Part>& PartsOf(LibraryPage page) {
++  static const base::NoDestructor<std::vector<Part>> media(Media());
++  static const base::NoDestructor<std::vector<Part>> downloads(Downloads());
++  static const base::NoDestructor<std::vector<Part>> spaces(Spaces());
++  static const base::NoDestructor<std::vector<Part>> archive(Archive());
++  switch (page) {
++    case LibraryPage::kMedia:
++      return *media;
++    case LibraryPage::kDownloads:
++      return *downloads;
++    case LibraryPage::kSpaces:
++      return *spaces;
++    case LibraryPage::kArchive:
++      return *archive;
++  }
++}
++
++void Place(cc::PaintCanvas* canvas,
++           const std::vector<Part>& parts,
++           const Part& part,
++           double frame) {
++  if (part.parent >= 0) {
++    Place(canvas, parts, parts[part.parent], frame);
++  }
++  canvas->translate(part.pivot.x() + static_cast<float>(At(part.dx, frame)),
++                    part.pivot.y() + static_cast<float>(At(part.dy, frame)));
++  canvas->rotate(static_cast<float>(At(part.rotation, frame)));
++  canvas->translate(-part.pivot.x(), -part.pivot.y());
+ }
+ 
+ }  // namespace
+@@ -91,86 +353,75 @@ void PaintLibraryIcon(gfx::Canvas* canva
+                       double motion) {
+   gfx::ScopedCanvas scoped(canvas);
+   cc::PaintCanvas* const sk = canvas->sk_canvas();
+-  sk->translate(centre.x() - size / 2, centre.y() - size / 2);
+-  sk->scale(size / kBox, size / kBox);
+-  Pen pen(sk, line, fill);
+-  // Out and back.
+-  const float out =
+-      static_cast<float>(std::sin(std::numbers::pi * motion) *
+-                         (1 - 0.25 * motion));
+-
+-  switch (page) {
+-    case LibraryPage::kArchive: {
+-      pen.Shape(SkPathBuilder()
+-                    .moveTo(4.8f, 9.8f)
+-                    .lineTo(4.8f, 17.6f)
+-                    .quadTo(4.8f, 20.4f, 7.6f, 20.4f)
+-                    .lineTo(16.4f, 20.4f)
+-                    .quadTo(19.2f, 20.4f, 19.2f, 17.6f)
+-                    .lineTo(19.2f, 9.8f)
+-                    .close()
+-                    .detach());
+-      pen.Stroke(SkPathBuilder()
+-                     .moveTo(9.7f, 13.6f)
+-                     .lineTo(14.3f, 13.6f)
+-                     .detach());
+-      const SkPath lid = Turned(Card(3, 4.8f, 18, 5, 1.6f), -11 * out, 3, 9.8f);
+-      pen.Shape(lid.makeTransform(SkMatrix::Translate(0, -2.2f * out)));
+-      break;
+-    }
+-    case LibraryPage::kDownloads: {
+-      const SkPath disc = SkPath::Circle(12, 12, 8.8f);
+-      pen.Shape(disc);
+-      // The arrow leaves at the bottom and comes back in from the top.
+-      const float eased = static_cast<float>(motion * motion * (3 - 2 * motion));
+-      const float drop = eased < 0.5f ? eased * 28 : (eased - 1) * 28;
+-      sk->save();
+-      sk->clipPath(SkPath::Circle(12, 12, 7.6f), SkClipOp::kIntersect, true);
+-      sk->translate(0, drop);
+-      pen.Stroke(SkPathBuilder()
+-                     .moveTo(12, 8)
+-                     .lineTo(12, 15.8f)
+-                     .moveTo(8.8f, 12.7f)
+-                     .lineTo(12, 15.8f)
+-                     .lineTo(15.2f, 12.7f)
+-                     .detach());
+-      sk->restore();
+-      break;
+-    }
+-    case LibraryPage::kSpaces: {
+-      const SkPath back =
+-          Turned(Card(4, 3.6f, 10, 14.4f, 2.4f), -15 - 11 * out, 9, 18);
+-      const SkPath front =
+-          Turned(Card(9.4f, 6, 10.6f, 14.6f, 2.4f), 7 * out, 14.7f, 20.6f);
+-      TwoCards(sk, pen, back, front);
+-      break;
+-    }
+-    case LibraryPage::kMedia: {
+-      const float tilt = 4 * out;
+-      const SkPath back =
+-          Turned(Card(3, 4.4f, 14.4f, 11, 2.3f), -9 - 9 * out, 10, 15);
+-      const SkPath frame = Card(6.4f, 8.2f, 15.2f, 11.8f, 2.3f);
+-      const SkPath front = Turned(frame, tilt, 14, 20);
+-      TwoCards(sk, pen, back, front);
+-      // The hills and the sun.
+-      sk->save();
+-      sk->clipPath(front, SkClipOp::kIntersect, true);
+-      pen.Solid(Turned(SkPathBuilder()
+-                           .moveTo(6, 20.4f)
+-                           .lineTo(6, 18.2f)
+-                           .lineTo(9.7f, 15.6f)
+-                           .lineTo(12.6f, 17.6f)
+-                           .lineTo(16.6f, 13.6f)
+-                           .lineTo(22, 18.2f)
+-                           .lineTo(22, 20.4f)
+-                           .close()
+-                           .detach(),
+-                       tilt, 14, 20));
+-      pen.Solid(Turned(SkPath::Circle(10.8f, 12.1f, 1.5f), tilt, 14, 20));
+-      sk->restore();
+-      break;
++  sk->translate(centre.x(), centre.y());
++  sk->scale(size / kShown, size / kShown);
++  sk->translate(-kMiddle, -kMiddle);
++  const double frame =
++      kFirstFrame + (kLastFrame - kFirstFrame) * std::clamp(motion, 0.0, 1.0);
++  const std::vector<Part>& parts = PartsOf(page);
++
++  // The insides first, all the lines over them.
++  if (fill) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(*fill);
++    for (const Part& part : parts) {
++      const SkPath outline =
++          part.contour ? part.contour(frame) : part.silhouette;
++      if (!outline.isEmpty()) {
++        sk->save();
++        Place(sk, parts, part, frame);
++        sk->drawPath(outline, flags);
++        sk->restore();
++      }
++    }
++  }
++  // The lines on a layer of their own, so that a piece hides only this icon's
++  // other lines, never what's under the icon.
++  sk->saveLayerAlphaf(SkColorGetA(line) / 255.0f);
++  for (const Part& part : parts) {
++    sk->save();
++    Place(sk, parts, part, frame);
++    const SkPath lines = part.contour ? part.contour(frame)
++                         : part.shape ? part.shape(frame)
++                                      : part.strokes;
++    const SkPath outline = part.contour ? lines : part.silhouette;
++    if (!outline.isEmpty()) {
++      cc::PaintFlags clear;
++      clear.setAntiAlias(true);
++      clear.setBlendMode(SkBlendMode::kClear);
++      sk->drawPath(outline, clear);
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(line, 0xFF));
++    flags.setAlphaf(static_cast<float>(At(part.opacity, frame, 1)));
++    if (!part.solid.isEmpty()) {
++      sk->drawPath(part.solid, flags);
++    }
++    if (!part.paper.isEmpty()) {
++      SkPathBuilder border;
++      border.addPath(part.silhouette);
++      border.addPath(part.paper);
++      border.setFillType(SkPathFillType::kEvenOdd);
++      sk->drawPath(border.detach(), flags);
++      if (!part.picture.isEmpty()) {
++        sk->save();
++        sk->clipPath(part.paper, SkClipOp::kIntersect, true);
++        sk->drawPath(part.picture, flags);
++        sk->restore();
++      }
++    }
++    if (part.width > 0 && !lines.isEmpty()) {
++      flags.setStyle(cc::PaintFlags::kStroke_Style);
++      flags.setStrokeWidth(part.width);
++      flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++      flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++      sk->drawPath(lines, flags);
+     }
++    sk->restore();
+   }
++  sk->restore();
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/library_icons.h
++++ b/chrome/browser/ui/views/brow/library_icons.h
+@@ -20,8 +20,8 @@ namespace brow {
+ enum class LibraryPage { kMedia, kDownloads, kSpaces, kArchive };
+ 
+ // brow: the Library's own icons: rounded outlines that can be filled, each
+-// with a small move of its own (the box's lid lifts, the cards fan out, the
+-// arrow drops through). `motion` runs from 0 to 1 and is at rest at both ends.
++// with a small move of its own (the box is tossed up, the cards flick round, the
++// arrow jumps). `motion` runs from 0 to 1 and is at rest at both ends.
+ void PaintLibraryIcon(gfx::Canvas* canvas,
+                       LibraryPage page,
+                       const gfx::PointF& centre,
+--- a/chrome/browser/ui/views/brow/library_view.h
++++ b/chrome/browser/ui/views/brow/library_view.h
+@@ -144,6 +144,10 @@ class LibraryView : public views::View,
+   raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::BoxLayoutView> list_ = nullptr;
+   raw_ptr<views::View> empty_ = nullptr;
++  // The page `empty_` was last made for, and whether the list was already
++  // empty before it was filled again.
++  LibraryPage empty_page_ = LibraryPage::kDownloads;
++  bool was_empty_ = false;
+   raw_ptr<views::View> footer_ = nullptr;
+   raw_ptr<LibrarySpaces> spaces_ = nullptr;
+   std::vector<raw_ptr<LibraryRow>> download_rows_;
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -315,7 +315,7 @@ class LibraryRailButton : public views::
+         page_(page),
+         name_(name) {
+     GetViewAccessibility().SetName(name);
+-    motion_.SetDuration(base::Milliseconds(480));
++    motion_.SetDuration(base::Milliseconds(567));
+   }
+ 
+   LibraryPage page() const { return page_; }
+@@ -835,6 +835,15 @@ class EmptyPage : public views::BoxLayou
+     words->SetEnabledColor(ui::kColorLabelForegroundSecondary);
+   }
+ 
++  // Fades in while it rises, a hair past its place and back.
++  void Appear() {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    Rise(0);
++    rise_.Reset(0);
++    rise_.AnimateTo(1);
++  }
++
+   void OnPaint(gfx::Canvas* canvas) override {
+     views::BoxLayoutView::OnPaint(canvas);
+     PaintLibraryIcon(canvas, page_, gfx::PointF(width() / 2.0f, 24), 42,
+@@ -842,7 +851,20 @@ class EmptyPage : public views::BoxLayou
+   }
+ 
+  private:
++  void Rise(double value) {
++    if (!layer()) {
++      return;
++    }
++    layer()->SetOpacity(static_cast<float>(std::clamp(value, 0.0, 1.0)));
++    gfx::Transform transform;
++    transform.Translate(0, 14 * (1 - value));
++    SetTransform(transform);
++  }
++
+   const LibraryPage page_;
++  views::BrowSpringAnimation rise_{
++      this, /*response=*/0.38, /*damping=*/0.6,
++      base::BindRepeating(&EmptyPage::Rise, base::Unretained(this))};
+ };
+ 
+ BEGIN_METADATA(EmptyPage)
+@@ -1123,7 +1145,9 @@ void LibraryView::Rebuild() {
+   history_tracker_.TryCancelAll();
+   download_rows_.clear();
+   shown_urls_.clear();
+-  empty_ = nullptr;
++  // Typing in the search field makes the empty page again: it stays put then.
++  was_empty_ =
++      std::exchange(empty_, nullptr) != nullptr && empty_page_ == page_;
+   list_->RemoveAllChildViews();
+   const std::u16string query = base::i18n::ToLower(search_->GetText());
+   switch (page_) {
+@@ -1373,9 +1397,14 @@ LibraryRow* LibraryView::AddPageRow(cons
+ 
+ void LibraryView::ShowEmpty(const std::u16string& title,
+                             const std::u16string& text) {
+-  empty_ =
++  auto* empty =
+       list_->AddChildView(std::make_unique<EmptyPage>(page_, title, text));
+-  empty_->SetProperty(views::kMarginsKey, gfx::Insets::TLBR(150, 0, 16, 0));
++  empty->SetProperty(views::kMarginsKey, gfx::Insets::TLBR(150, 0, 16, 0));
++  empty_ = empty;
++  empty_page_ = page_;
++  if (!was_empty_) {
++    empty->Appear();
++  }
+ }
+ 
+ void LibraryView::OpenPage(const GURL& url) {
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/motion_clock.cc
+@@ -0,0 +1,68 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/motion_clock.h"
++
++#include <utility>
++
++#include "ui/gfx/animation/animation.h"
++#include "ui/views/view.h"
++
++namespace brow {
++
++MotionClock::MotionClock(views::View* view,
++                         base::TimeDelta length,
++                         base::RepeatingClosure on_step)
++    : views::AnimationDelegateViews(view),
++      view_(view),
++      length_(length),
++      on_step_(std::move(on_step)) {
++  animation_.SetDuration(length);
++}
++
++MotionClock::~MotionClock() {
++  running_ = false;
++}
++
++void MotionClock::Start() {
++  Stop();
++  if (gfx::Animation::PrefersReducedMotion() || !view_->GetWidget()) {
++    Step();
++    return;
++  }
++  running_ = true;
++  animation_.Start();
++  Step();
++}
++
++void MotionClock::Stop() {
++  running_ = false;
++  animation_.Stop();
++}
++
++double MotionClock::seconds() const {
++  return (running_ ? animation_.GetCurrentValue() : 1.0) * length_.InSecondsF();
++}
++
++void MotionClock::AnimationProgressed(const gfx::Animation* animation) {
++  if (running_) {
++    Step();
++  }
++}
++
++void MotionClock::AnimationEnded(const gfx::Animation* animation) {
++  if (std::exchange(running_, false)) {
++    Step();
++  }
++}
++
++void MotionClock::Step() {
++  if (on_step_) {
++    on_step_.Run();
++  } else {
++    view_->SchedulePaint();
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/motion_clock.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MOTION_CLOCK_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MOTION_CLOCK_H_
++
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/views/animation/animation_delegate_views.h"
++
++namespace views {
++class View;
++}  // namespace views
++
++namespace brow {
++
++// Runs for `length`, repainting `view` for every frame (or running `on_step`
++// instead), and rests otherwise. What moves works out its own place from
++// seconds(). Doesn't run when the user asks for reduced motion.
++class MotionClock : public views::AnimationDelegateViews {
++ public:
++  MotionClock(views::View* view,
++              base::TimeDelta length,
++              base::RepeatingClosure on_step = {});
++  MotionClock(const MotionClock&) = delete;
++  MotionClock& operator=(const MotionClock&) = delete;
++  ~MotionClock() override;
++
++  void Start();
++  void Stop();
++  bool running() const { return running_; }
++  // Since Start(); the whole length once it has run.
++  double seconds() const;
++
++  // views::AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++ private:
++  void Step();
++
++  const raw_ptr<views::View> view_;
++  const base::TimeDelta length_;
++  const base::RepeatingClosure on_step_;
++  bool running_ = false;
++  gfx::LinearAnimation animation_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MOTION_CLOCK_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -588,6 +588,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+       "../brow/manage_profiles.mm",
++      "../brow/motion_clock.cc",
++      "../brow/motion_clock.h",
+       "../brow/new_tab_view.cc",
+       "../brow/new_tab_view.h",
+       "../brow/new_profile.h",
+@@ -600,6 +602,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/passwords_panel.h",
+       "../brow/film_notice.cc",
+       "../brow/film_notice.h",
++      "../brow/library_glyph.cc",
++      "../brow/library_glyph.h",
+       "../brow/library_icons.cc",
+       "../brow/library_icons.h",
+       "../brow/library_spaces.h",
+@@ -675,6 +679,7 @@ source_set("vertical_tab_strip_region_vi
+       "//chrome/browser/ui/color:color_headers",
+       "//chrome/browser/ui/views/download",
+       "//components/vector_icons",
++      "//third_party/cra",
+       "//ui/display",
+     ]
+     frameworks = [
+--- /dev/null
++++ b/third_party/cra/BUILD.gn
+@@ -0,0 +1,8 @@
++# Copyright 2026 The brow Authors
++# You can use, redistribute, and/or modify this source code under
++# the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++# No code here: the ported files live with the rest of brow's. Depending on
++# this puts Cra's licence into chrome://credits.
++group("cra") {
++}
+--- /dev/null
++++ b/third_party/cra/LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright (c) 2026 Victor Kildahl
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+--- /dev/null
++++ b/third_party/cra/README.chromium
+@@ -0,0 +1,17 @@
++Name: Cra
++Short Name: cra
++URL: https://github.com/crabrowser/cra
++Version: N/A
++Revision: 63ffe17bde966de64a83735aa27e1e9c826bab7c
++License: MIT
++License File: LICENSE
++Shipped: yes
++Security Critical: no
++
++Description:
++Motion figures and icon drawings from the Cra browser, ported from Swift to C++
++in chrome/browser/ui/views/brow: library_glyph, library_icons, download_throw,
++new_space_pull and the way little windows open (little_window.mm).
++
++Local Modifications:
++Rewritten for Chromium's Views and Skia, resized to fit brow.

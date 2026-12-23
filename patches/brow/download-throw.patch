@@ -1,0 +1,523 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/download_throw.cc
+@@ -0,0 +1,202 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// The flight is ported from Cra (https://github.com/crabrowser/cra),
++// DownloadMotion.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/download_throw.h"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/views/brow/motion_clock.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/point_f.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr double kGravity = 2630;  // Points per second, per second.
++constexpr double kApex = 90;       // Over the higher end.
++constexpr double kThrown = 32;     // The disc's diameter as it leaves,
++constexpr double kHighest = 48;    // at the top,
++constexpr double kLanded = 10;     // and on the button.
++// It goes on through the button for this long, fading.
++constexpr double kGone = 0.1;
++// The window it flies in: room for the disc at its largest.
++constexpr int kSide = 52;
++
++class Flight {
++ public:
++  Flight(const gfx::Point& start, const gfx::Point& end, double top)
++      : start_(start) {
++    const double higher = std::min(start.y(), end.y());
++    // Not far out of the window when the button is in its top bar.
++    const double apex =
++        std::clamp(higher - kApex, std::min(top, higher - 8), higher - 8);
++    apex_time_ = std::sqrt(2 * (start.y() - apex) / kGravity);
++    landing_ = apex_time_ + std::sqrt(2 * (end.y() - apex) / kGravity);
++    speed_x_ = (end.x() - start.x()) / landing_;
++    speed_y_ = -kGravity * apex_time_;
++  }
++
++  double landing() const { return landing_; }
++  gfx::PointF At(double t) const {
++    return gfx::PointF(
++        static_cast<float>(start_.x() + speed_x_ * t),
++        static_cast<float>(start_.y() + speed_y_ * t + kGravity * t * t / 2));
++  }
++  double Diameter(double t) const {
++    return t < apex_time_
++               ? kThrown + (kHighest - kThrown) * t / apex_time_
++               : std::max(4.0, kHighest - (kHighest - kLanded) *
++                                              (t - apex_time_) /
++                                              (landing_ - apex_time_));
++  }
++
++ private:
++  const gfx::Point start_;
++  double apex_time_;
++  double landing_;
++  double speed_x_;
++  double speed_y_;
++};
++
++class ThrownDownload : public views::View {
++  METADATA_HEADER(ThrownDownload, views::View)
++
++ public:
++  ThrownDownload(const Flight& flight,
++                 int bottom,
++                 SkColor colour,
++                 base::OnceClosure landed,
++                 base::OnceClosure done)
++      : flight_(flight),
++        bottom_(bottom),
++        colour_(colour),
++        landed_(std::move(landed)),
++        done_(std::move(done)),
++        clock_(this,
++               base::Seconds(flight.landing() + kGone),
++               base::BindRepeating(&ThrownDownload::Step,
++                                   base::Unretained(this))) {}
++
++  void Start() { clock_.Start(); }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    const double t = clock_.seconds();
++    const gfx::PointF at = flight_.At(t) - origin_.OffsetFromOrigin();
++    const float radius = static_cast<float>(flight_.Diameter(t) / 2);
++    const float strength = static_cast<float>(
++        std::clamp(1 - (t - flight_.landing()) / kGone, 0.0, 1.0));
++    if (strength <= 0) {
++      return;
++    }
++    cc::PaintCanvas* const sk = canvas->sk_canvas();
++    sk->save();
++    // Behind the window's bottom edge, not past it.
++    sk->clipRect(SkRect::MakeLTRB(0, 0, kSide,
++                                  static_cast<float>(bottom_ - origin_.y())));
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(colour_);
++    flags.setAlphaf(strength);
++    sk->drawOval(SkRect::MakeXYWH(at.x() - radius, at.y() - radius, 2 * radius,
++                                  2 * radius),
++                 flags);
++    // The arrow, for a disc with a radius of 16.
++    sk->translate(at.x(), at.y());
++    sk->scale(radius / 16, radius / 16);
++    flags.setColor(SK_ColorWHITE);
++    flags.setAlphaf(strength);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(2.2f);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++    sk->drawPath(SkPathBuilder()
++                     .moveTo(0, -6.5f)
++                     .lineTo(0, 6.5f)
++                     .moveTo(-5, 1.5f)
++                     .lineTo(0, 6.5f)
++                     .lineTo(5, 1.5f)
++                     .detach(),
++                 flags);
++    sk->restore();
++  }
++
++ private:
++  void Step() {
++    const double t = clock_.seconds();
++    const gfx::PointF at = flight_.At(t);
++    origin_ = gfx::Point(static_cast<int>(std::floor(at.x())) - kSide / 2,
++                         static_cast<int>(std::floor(at.y())) - kSide / 2);
++    GetWidget()->SetBounds(gfx::Rect(origin_, gfx::Size(kSide, kSide)));
++    SchedulePaint();
++    if (t >= flight_.landing() && landed_) {
++      std::move(landed_).Run();
++    }
++    if (!clock_.running() && done_) {
++      // Not from in here: it closes the window.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, std::move(done_));
++    }
++  }
++
++  const Flight flight_;
++  const int bottom_;
++  const SkColor colour_;
++  base::OnceClosure landed_;
++  base::OnceClosure done_;
++  gfx::Point origin_;
++  MotionClock clock_;
++};
++
++BEGIN_METADATA(ThrownDownload)
++END_METADATA
++
++}  // namespace
++
++std::unique_ptr<views::Widget> ThrowDownload(views::Widget* parent,
++                                             const gfx::Point& start,
++                                             const gfx::Point& end,
++                                             const gfx::Rect& window,
++                                             SkColor colour,
++                                             base::OnceClosure landed,
++                                             base::OnceClosure done) {
++  views::Widget::InitParams params(
++      views::Widget::InitParams::CLIENT_OWNS_WIDGET,
++      views::Widget::InitParams::TYPE_POPUP);
++  params.parent = parent->GetNativeView();
++  params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
++  params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
++  params.activatable = views::Widget::InitParams::Activatable::kNo;
++  params.accept_events = false;
++  params.bounds = gfx::Rect(start - gfx::Vector2d(kSide / 2, kSide / 2),
++                            gfx::Size(kSide, kSide));
++  params.name = "BrowThrownDownload";
++  auto widget = std::make_unique<views::Widget>(std::move(params));
++  auto* const thrown = widget->SetContentsView(std::make_unique<ThrownDownload>(
++      Flight(start, end, window.y()), window.bottom(), colour,
++      std::move(landed), std::move(done)));
++  widget->ShowInactive();
++  thrown->Start();
++  return widget;
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/download_throw.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// The flight is ported from Cra (https://github.com/crabrowser/cra),
++// DownloadMotion.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOAD_THROW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOAD_THROW_H_
++
++#include <memory>
++
++#include "base/functional/callback_forward.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/rect.h"
++
++namespace views {
++class Widget;
++}  // namespace views
++
++namespace brow {
++
++// Throws a download from `start` at `end` (screen points): an arrow on a disc
++// goes up, turns over and falls onto the button. `landed` runs as it gets
++// there, unless the widget returned is gone by then; `done` when there's
++// nothing left to see. It never shows below `window`, or far above it.
++std::unique_ptr<views::Widget> ThrowDownload(views::Widget* parent,
++                                             const gfx::Point& start,
++                                             const gfx::Point& end,
++                                             const gfx::Rect& window,
++                                             SkColor colour,
++                                             base::OnceClosure landed,
++                                             base::OnceClosure done);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_DOWNLOAD_THROW_H_
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -98,8 +98,12 @@ class DownloadsCornerButton
+   void CheckPointer();
+   // Recomputes the progress ring from all downloads in progress.
+   void UpdateProgress();
+-  // The "download started" arrow flying from the page into this box.
+-  void PlayStartedAnimation();
++  // Throws an arrow from the pointer into this box.
++  void ThrowNewDownload();
++  // It has got here: whatever is on the button dips with it.
++  void OnThrowLanded();
++  // How far down the button's contents are because of that.
++  float LandingOffset() const;
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   base::OneShotTimer hover_timer_;
+@@ -137,6 +141,12 @@ class DownloadsCornerButton
+   base::Time preview_seen_;
+   base::OneShotTimer tuck_timer_;
+   MotionClock tuck_;
++  MotionClock landing_;
++  // On its way here; the button doesn't show the download until it lands.
++  bool in_flight_ = false;
++  int flight_ = 0;
++  base::OneShotTimer late_timer_;
++  std::unique_ptr<views::Widget> thrown_;
+ 
+   base::WeakPtrFactory<DownloadsCornerButton> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -26,7 +26,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+-#include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
++#include "chrome/browser/ui/views/brow/download_throw.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/gfx/animation/animation.h"
+@@ -36,6 +36,7 @@
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <numbers>
+ 
+@@ -89,6 +90,7 @@ constexpr double kTuckTurn = -45;
+ constexpr double kTuckScale = 0.5;
+ constexpr double kSwell = 0.25;
+ constexpr double kSwellPeak = 1.23;
++constexpr base::TimeDelta kLanding = base::Milliseconds(400);
+ constexpr base::TimeDelta kNewDownloadHold = base::Seconds(4);
+ 
+ enum MenuCommand { kShowTabs = 1, kShowDownloads = 2 };
+@@ -116,7 +118,8 @@ DownloadsCornerButton::DownloadsCornerBu
+       tuck_(this,
+             base::Seconds(kTuck + kSwell),
+             base::BindRepeating(&DownloadsCornerButton::OnTuckStep,
+-                                base::Unretained(this))) {
++                                base::Unretained(this))),
++      landing_(this, kLanding) {
+   Buttons()[browser_] = this;
+   g_show_archive_hook = &ShowArchiveFor;
+   if (Profile* profile = browser_->GetProfile()) {
+@@ -148,6 +151,7 @@ DownloadsCornerButton::~DownloadsCornerB
+   }
+   drop_down_list_ = nullptr;
+   drop_down_.reset();
++  thrown_.reset();
+ }
+ 
+ DownloadToolbarUIController* DownloadsCornerButton::GetController() {
+@@ -471,14 +475,15 @@ void DownloadsCornerButton::OnDownloadCr
+           download::DownloadItem::TYPE_HISTORY_IMPORT &&
+       item->GetState() == download::DownloadItem::IN_PROGRESS &&
+       !item->IsTemporary() && !item->IsTransient()) {
+-    PlayStartedAnimation();
++    ThrowNewDownload();
+   }
+ }
+ 
+-void DownloadsCornerButton::PlayStartedAnimation() {
++void DownloadsCornerButton::ThrowNewDownload() {
+   // Only in the window you're using, and only while the box is on screen.
+-  if (!browser_->IsActive() || !IsDrawn() ||
+-      !gfx::Animation::ShouldRenderRichAnimation()) {
++  if (!browser_->IsActive() || !IsDrawn() || GetVisibleBounds().IsEmpty() ||
++      !gfx::Animation::ShouldRenderRichAnimation() ||
++      gfx::Animation::PrefersReducedMotion()) {
+     return;
+   }
+   tabs::TabInterface* tab = browser_->GetActiveTabInterface();
+@@ -486,12 +491,54 @@ void DownloadsCornerButton::PlayStartedA
+   if (!contents) {
+     return;
+   }
+-  // A white arrow on the system accent colour flies from the middle of the
+-  // page into this box. It cleans itself up when done.
+-  new DownloadBubbleStartedAnimationViews(
+-      contents, GetBoundsInScreen(), SK_ColorWHITE,
++  // From the link just clicked, or the middle of the page.
++  const gfx::Rect page = contents->GetContainerBounds();
++  const gfx::Point cursor = display::Screen::Get()->GetCursorScreenPoint();
++  in_flight_ = true;
++  // In case the window goes out of sight on the way.
++  late_timer_.Start(FROM_HERE, base::Seconds(2),
++                    base::BindOnce(&DownloadsCornerButton::OnThrowLanded,
++                                   base::Unretained(this)));
++  thrown_ = ThrowDownload(
++      GetWidget(), page.Contains(cursor) ? cursor : page.CenterPoint(),
++      GetBoundsInScreen().CenterPoint(),
++      GetWidget()->GetWindowBoundsInScreen(),
+       GetColorProvider()->GetColor(ui::kColorAccent),
+-      /*brow_fly_to_corner=*/true);
++      base::BindOnce(&DownloadsCornerButton::OnThrowLanded,
++                     weak_factory_.GetWeakPtr()),
++      base::BindOnce(
++          [](base::WeakPtr<DownloadsCornerButton> self, int flight) {
++            // Not one thrown since.
++            if (self && self->flight_ == flight) {
++              self->thrown_.reset();
++            }
++          },
++          weak_factory_.GetWeakPtr(), ++flight_));
++}
++
++void DownloadsCornerButton::OnThrowLanded() {
++  late_timer_.Stop();
++  in_flight_ = false;
++  landing_.Start();
++}
++
++float DownloadsCornerButton::LandingOffset() const {
++  if (!landing_.running()) {
++    return 0;
++  }
++  // Down with it, back up, and a hair too far.
++  static constexpr std::array<double, 5> kTimes = {0, 0.375, 0.5, 0.825, 1};
++  static constexpr std::array<double, 5> kOffsets = {0, 5, 5, -1, 0};
++  const double t = landing_.seconds() / kLanding.InSecondsF();
++  for (size_t i = 1; i < kTimes.size(); ++i) {
++    if (t < kTimes[i]) {
++      const double part = (t - kTimes[i - 1]) / (kTimes[i] - kTimes[i - 1]);
++      const double eased = part * part * (3 - 2 * part);
++      return static_cast<float>(
++          kOffsets[i - 1] + (kOffsets[i] - kOffsets[i - 1]) * eased);
++    }
++  }
++  return 0;
+ }
+ 
+ void DownloadsCornerButton::OnDownloadUpdated(
+@@ -735,6 +782,12 @@ bool DownloadsCornerButton::ToggleLibrar
+ }
+ 
+ void DownloadsCornerButton::PaintButtonContents(gfx::Canvas* canvas) {
++  gfx::ScopedCanvas landing(canvas);
++  canvas->sk_canvas()->translate(0, LandingOffset());
++  if (in_flight_) {
++    PaintBox(canvas);
++    return;
++  }
+   if (!downloading_) {
+     const gfx::PointF centre = gfx::RectF(GetLocalBounds()).CenterPoint();
+     const double t = tuck_.running() ? tuck_.seconds() : 0;
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.cc
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.cc
+@@ -4,8 +4,6 @@
+ 
+ #include "chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h"
+ 
+-#include "ui/gfx/animation/tween.h"
+-
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/views/download/download_started_animation_views.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -96,47 +94,24 @@ DownloadBubbleStartedAnimationViews::Dow
+     content::WebContents* web_contents,
+     const gfx::Rect& toolbar_icon_bounds,
+     SkColor image_foreground_color,
+-    SkColor image_background_color,
+-    bool brow_fly_to_corner)
++    SkColor image_background_color)
+     : DownloadStartedAnimationViews(
+           web_contents,
+-          brow_fly_to_corner ? base::Milliseconds(700) : kAnimationDuration,
++          kAnimationDuration,
+           GetDownloadIconImageModel(image_foreground_color,
+                                     image_background_color)),
+-      toolbar_icon_bounds_(toolbar_icon_bounds),
+-      brow_fly_to_corner_(brow_fly_to_corner) {}
+-
+-namespace {
+-// brow: eased progress along the straight path into the corner box.
+-double BrowPathProgress(double value) {
+-  return gfx::Tween::CalculateValue(gfx::Tween::EASE_IN_OUT, value);
+-}
+-}  // namespace
++      toolbar_icon_bounds_(toolbar_icon_bounds) {}
+ 
+ DownloadBubbleStartedAnimationViews::~DownloadBubbleStartedAnimationViews() =
+     default;
+ 
+ int DownloadBubbleStartedAnimationViews::GetX() const {
+-  if (brow_fly_to_corner_) {
+-    const int start = web_contents_bounds().CenterPoint().x();
+-    const int end = toolbar_icon_bounds_.CenterPoint().x();
+-    return static_cast<int>(start + (end - start) *
+-                                        BrowPathProgress(GetCurrentValue())) -
+-           GetPreferredSize().width() / 2;
+-  }
+   // Align the centers of the animation and the toolbar icon.
+   return toolbar_icon_bounds_.CenterPoint().x() -
+          GetPreferredSize().width() / 2;
+ }
+ 
+ int DownloadBubbleStartedAnimationViews::GetY() const {
+-  if (brow_fly_to_corner_) {
+-    const int start = web_contents_bounds().CenterPoint().y();
+-    const int end = toolbar_icon_bounds_.CenterPoint().y();
+-    return static_cast<int>(start + (end - start) *
+-                                        BrowPathProgress(GetCurrentValue())) -
+-           GetPreferredSize().height() / 2;
+-  }
+   if (GetCurrentValue() <= kAnimationPhaseSwitchProgress) {
+     return GetYForPhaseOne(GetPhaseOneProgress(GetCurrentValue()),
+                            web_contents_bounds(), toolbar_icon_bounds_,
+@@ -148,13 +123,6 @@ int DownloadBubbleStartedAnimationViews:
+ }
+ 
+ float DownloadBubbleStartedAnimationViews::GetOpacity() const {
+-  if (brow_fly_to_corner_) {
+-    // Fade in quickly, travel, fade out as it lands on the box.
+-    const double value = GetCurrentValue();
+-    return static_cast<float>(value < 0.2    ? value / 0.2
+-                              : value > 0.75 ? (1.0 - value) / 0.25
+-                                             : 1.0);
+-  }
+   if (GetCurrentValue() <= kAnimationPhaseSwitchProgress) {
+     return GetOpacityForPhaseOne(GetPhaseOneProgress(GetCurrentValue()));
+   }
+--- a/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h
++++ b/chrome/browser/ui/views/download/bubble/download_bubble_started_animation_views.h
+@@ -33,8 +33,7 @@ class DownloadBubbleStartedAnimationView
+   DownloadBubbleStartedAnimationViews(content::WebContents* web_contents,
+                                       const gfx::Rect& toolbar_icon_bounds,
+                                       SkColor image_foreground_color,
+-                                      SkColor image_background_color,
+-                                      bool brow_fly_to_corner = false);
++                                      SkColor image_background_color);
+   DownloadBubbleStartedAnimationViews(
+       const DownloadBubbleStartedAnimationViews&) = delete;
+   DownloadBubbleStartedAnimationViews& operator=(
+@@ -50,8 +49,6 @@ class DownloadBubbleStartedAnimationView
+ 
+   // Bounds of the download bubble icon in the screen coordinate system.
+   gfx::Rect toolbar_icon_bounds_;
+-  // brow: fly diagonally into the sidebar's bottom-left corner box.
+-  const bool brow_fly_to_corner_;
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_DOWNLOAD_BUBBLE_DOWNLOAD_BUBBLE_STARTED_ANIMATION_VIEWS_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -580,6 +580,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/command_bar.cc",
+       "../brow/command_bar.h",
+       "../brow/archive_panel.mm",
++      "../brow/download_throw.cc",
++      "../brow/download_throw.h",
+       "../brow/downloads_corner_button.h",
+       "../brow/downloads_corner_button.mm",
+       "../brow/arc_import.cc",

@@ -1,0 +1,1059 @@
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -68,6 +68,7 @@
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/text_elider.h"
+ #include "ui/views/background.h"
++#include "ui/views/border.h"
+ #include "ui/views/bubble/bubble_border.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/button.h"
+@@ -239,7 +240,17 @@ class Field : public views::Textfield {
+            GetCursorPosition() == GetText().size();
+   }
+ 
++  void set_on_focused(base::RepeatingClosure on_focused) {
++    on_focused_ = std::move(on_focused);
++  }
++
+   // views::Textfield:
++  void OnFocus() override {
++    views::Textfield::OnFocus();
++    if (on_focused_) {
++      on_focused_.Run();
++    }
++  }
+   void OnPaint(gfx::Canvas* canvas) override {
+     views::Textfield::OnPaint(canvas);
+     if (ShowsGuess()) {
+@@ -255,6 +266,7 @@ class Field : public views::Textfield {
+ 
+  private:
+   std::u16string guess_;
++  base::RepeatingClosure on_focused_;
+ };
+ 
+ BEGIN_METADATA(Field)
+@@ -311,26 +323,30 @@ END_METADATA
+ inline constexpr char kOffsetXPref[] = "brow.command_bar.offset_x";
+ inline constexpr char kOffsetYPref[] = "brow.command_bar.offset_y";
+ 
+-class CommandBar : public views::BubbleDialogDelegateView,
+-                   public views::TextfieldController,
+-                   public AutocompleteController::Observer {
+-  METADATA_HEADER(CommandBar, views::BubbleDialogDelegateView)
++BEGIN_METADATA(SearchView)
++END_METADATA
++
++// The field and the list under it: what the pop-up and the New Tab page have
++// in common.
++class SearchPanel : public SearchView,
++                    public views::TextfieldController,
++                    public AutocompleteController::Observer {
++  METADATA_HEADER(SearchPanel, SearchView)
+ 
+  public:
+-  CommandBar(BrowserWindowInterface* browser, views::View* anchor)
+-      : views::BubbleDialogDelegateView(anchor,
+-                                        views::BubbleBorder::FLOAT),
+-        browser_(browser) {
+-    // Opens where it was last dragged to.
+-    PrefService* const prefs = browser_->GetProfile()->GetPrefs();
+-    drag_offset_ = gfx::Vector2d(prefs->GetInteger(kOffsetXPref),
+-                                 prefs->GetInteger(kOffsetYPref));
+-    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+-    SetShowCloseButton(false);
+-    SetShowTitle(false);
+-    set_margins(gfx::Insets::VH(6, 8));
+-    set_corner_radius(kCornerRadius);
+-    set_fixed_width(kWidth);
++  using ContentsGetter = base::RepeatingCallback<content::WebContents*()>;
++
++  // `on_resized`: the list changed. `on_open`: about to go to what was
++  // picked. `get_contents` is null in the pop-up; in a New Tab page it is the
++  // tab, where what's picked loads.
++  SearchPanel(BrowserWindowInterface* browser,
++              ContentsGetter get_contents,
++              base::RepeatingClosure on_resized,
++              base::RepeatingClosure on_open)
++      : browser_(browser),
++        get_contents_(std::move(get_contents)),
++        on_resized_(std::move(on_resized)),
++        on_open_(std::move(on_open)) {
+     SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
+ 
+@@ -360,8 +376,6 @@ class CommandBar : public views::BubbleD
+         views::BoxLayout::Orientation::kVertical, gfx::Insets::TLBR(6, 0, 0, 0),
+         2));
+ 
+-    SetInitiallyFocusedView(field_);
+-
+     Profile* profile = browser_->GetProfile();
+     AutocompleteControllerConfig config;
+     config.provider_types =
+@@ -374,73 +388,29 @@ class CommandBar : public views::BubbleD
+     controller_->AddObserver(this);
+   }
+ 
+-  ~CommandBar() override {
++  ~SearchPanel() override {
+     controller_->RemoveObserver(this);
+     controller_->Stop(AutocompleteStopReason::kClobbered);
+   }
+ 
+-  // The empty field already offers recent sites, like Arc.
+-  void Start() {
+-    Query(std::u16string());
+-    // Simply there, like Arc's: it is for typing right away.
+-    SetPaintToLayer();
+-    layer()->SetFillsBoundsOpaquely(false);
+-  }
++  Field* field() { return field_; }
+ 
+-  // views::BubbleDialogDelegateView: centred on the page, a little below
+-  // its top (Arc's spot), not hanging off the anchor.
+-  gfx::Rect GetBubbleBounds() override {
+-    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
+-    if (views::View* anchor = GetAnchorView()) {
+-      const gfx::Rect area = anchor->GetBoundsInScreen();
+-      bounds.set_origin(gfx::Point(
+-          area.x() + (area.width() - bounds.width()) / 2,
+-          area.y() + std::max(40, area.height() * 16 / 100)));
+-      // Moved by dragging: keep the move, but never let the panel's middle
+-      // leave the page.
+-      bounds.Offset(drag_offset_);
+-      const gfx::Point centre = bounds.CenterPoint();
+-      bounds.Offset(
+-          std::clamp(centre.x(), area.x(), area.right()) - centre.x(),
+-          std::clamp(centre.y(), area.y(), area.bottom()) - centre.y());
+-    }
+-    return bounds;
+-  }
++  // The empty field of the pop-up already offers recent sites, like Arc.
++  void Start() { Query(std::u16string()); }
+ 
+-  // Drag anywhere that isn't the text or a row (the edges, the magnifying
+-  // glass) to move the panel. The field and the rows handle their own
+-  // clicks, so presses only get here from the empty parts.
+-  bool OnMousePressed(const ui::MouseEvent& event) override {
+-    if (!event.IsOnlyLeftMouseButton()) {
+-      return false;
+-    }
+-    drag_start_ = event.root_location();
+-    drag_start_offset_ = drag_offset_;
+-    return true;
+-  }
+-
+-  bool OnMouseDragged(const ui::MouseEvent& event) override {
+-    drag_offset_ = drag_start_offset_ + (event.root_location() - drag_start_);
+-    if (views::Widget* widget = GetWidget()) {
+-      // root_location is relative to the panel, which moves with the drag:
+-      // measure from where the panel is now.
+-      const gfx::Rect before = widget->GetWindowBoundsInScreen();
+-      widget->SetBounds(GetBubbleBounds());
+-      drag_start_ -= widget->GetWindowBoundsInScreen().OffsetFromOrigin() -
+-                     before.OffsetFromOrigin();
+-    }
+-    return true;
+-  }
+-
+-  // Let go: remember the spot for next time (and after a restart).
+-  void OnMouseReleased(const ui::MouseEvent& event) override {
+-    PrefService* const prefs = browser_->GetProfile()->GetPrefs();
+-    prefs->SetInteger(kOffsetXPref, drag_offset_.x());
+-    prefs->SetInteger(kOffsetYPref, drag_offset_.y());
++  // SearchView:
++  void Reset() override {
++    SetBang(std::u16string());
++    accepted_text_.clear();
++    accepted_page_ = GURL();
++    field_->SetText(std::u16string());
++    Query(std::u16string());
+   }
++  void FocusField() override { field_->RequestFocus(); }
++  bool HasFieldFocus() const override { return field_->HasFocus(); }
+ 
+   void OnThemeChanged() override {
+-    views::BubbleDialogDelegateView::OnThemeChanged();
++    SearchView::OnThemeChanged();
+     search_icon_->SetImage(ui::ImageModel::FromVectorIcon(
+         vector_icons::kSearchIcon,
+         GetColorProvider()->GetColor(ui::kColorLabelForegroundSecondary),
+@@ -604,9 +574,16 @@ class CommandBar : public views::BubbleD
+         tracker);
+   }
+ 
++  // The New Tab page stays empty until you type.
++  bool StaysEmpty(const std::u16string& text) const {
++    return get_contents_ && bang_.empty() &&
++           base::ContainsOnlyChars(text, base::kWhitespaceUTF16);
++  }
++
+   void Query(const std::u16string& text) {
+-    if (!bang_.empty() &&
+-        base::ContainsOnlyChars(text, base::kWhitespaceUTF16)) {
++    if (StaysEmpty(text) ||
++        (!bang_.empty() &&
++         base::ContainsOnlyChars(text, base::kWhitespaceUTF16))) {
+       controller_->Stop(AutocompleteStopReason::kClobbered);
+       UpdateMatches();
+       return;
+@@ -634,6 +611,10 @@ class CommandBar : public views::BubbleD
+     const bool empty = base::ContainsOnlyChars(text, base::kWhitespaceUTF16);
+     std::vector<AutocompleteMatch> matches;
+     row_bangs_.clear();
++    if (StaysEmpty(text)) {
++      ShowMatches({}, Guess());
++      return;
++    }
+     if (!bang_.empty() && empty) {
+       // Only the chip: Enter opens the site itself.
+       if (const TemplateURL* engine =
+@@ -738,15 +719,15 @@ class CommandBar : public views::BubbleD
+       const AutocompleteMatch& match = matches_[i];
+       auto* row = rows_->AddChildView(std::make_unique<Row>(
+           match,
+-          base::BindRepeating(&CommandBar::Open, base::Unretained(this), i),
+-          base::BindRepeating(&CommandBar::Choose, base::Unretained(this),
++          base::BindRepeating(&SearchPanel::Open, base::Unretained(this), i),
++          base::BindRepeating(&SearchPanel::Choose, base::Unretained(this),
+                               static_cast<int>(i))));
+       row_views_.push_back(row);
+       if (i < row_bangs_.size() && !row_bangs_[i].empty()) {
+         if (const TemplateURL* engine =
+                 GetEngines()->GetTemplateURLForKeyword(row_bangs_[i])) {
+           LoadSiteLogo(*engine, &favicon_tracker_,
+-                       base::BindOnce(&CommandBar::SetRowLogo,
++                       base::BindOnce(&SearchPanel::SetRowLogo,
+                                       weak_factory_.GetWeakPtr(), i));
+         }
+         continue;
+@@ -757,7 +738,7 @@ class CommandBar : public views::BubbleD
+         favicons->GetFaviconImageForPageURL(
+             match.destination_url,
+             base::BindOnce(
+-                [](base::WeakPtr<CommandBar> bar, size_t index,
++                [](base::WeakPtr<SearchPanel> bar, size_t index,
+                    const favicon_base::FaviconImageResult& result) {
+                   if (bar && !result.image.IsEmpty() &&
+                       index < bar->row_views_.size()) {
+@@ -770,7 +751,8 @@ class CommandBar : public views::BubbleD
+     }
+     chosen_ = 0;
+     Choose(0);
+-    SizeToContents();
++    InvalidateLayout();
++    on_resized_.Run();
+   }
+ 
+   void Choose(int index) {
+@@ -825,7 +807,7 @@ class CommandBar : public views::BubbleD
+       // Not while the clicked row is still handling its click.
+       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+           FROM_HERE,
+-          base::BindOnce(&CommandBar::PickBang, weak_factory_.GetWeakPtr(),
++          base::BindOnce(&SearchPanel::PickBang, weak_factory_.GetWeakPtr(),
+                          row_bangs_[index]));
+       return;
+     }
+@@ -859,25 +841,50 @@ class CommandBar : public views::BubbleD
+     if (!match.destination_url.is_valid()) {
+       return;
+     }
++    content::WebContents* const own =
++        get_contents_ ? get_contents_.Run() : nullptr;
+     NavigateParams params(browser_, match.destination_url, match.transition);
+     // Already open: go there (Chromium opens a new tab if it isn't found).
+     params.disposition = IsOpenTab(match)
+                              ? WindowOpenDisposition::kSwitchToTab
+                              : WindowOpenDisposition::kNewForegroundTab;
++    if (own) {
++      // Not always the tab in front: a split has more than one pane.
++      params.source_contents = own;
++    }
+     // An empty New Tab page in front (a new window from ⌘N, or one you kept)
+     // takes the page itself rather than gaining a neighbour.
+     if (params.disposition == WindowOpenDisposition::kNewForegroundTab) {
+       content::WebContents* active =
+           browser_->GetTabStripModel()->GetActiveWebContents();
+-      if (active && IsEmptyPage(active->GetVisibleURL())) {
++      if (own || (active && IsEmptyPage(active->GetVisibleURL()))) {
+         params.disposition = WindowOpenDisposition::kCurrentTab;
+       }
+     }
+-    GetWidget()->Close();
++    const bool stays = own && params.disposition ==
++                                  WindowOpenDisposition::kCurrentTab;
++    const base::WeakPtr<content::WebContents> page =
++        own ? own->GetWeakPtr() : nullptr;
++    // `match` is one of these, so they go after its last use.
++    if (get_contents_) {
++      controller_->Stop(AutocompleteStopReason::kClobbered);
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&SearchPanel::ShowMatches,
++                                    weak_factory_.GetWeakPtr(),
++                                    std::vector<AutocompleteMatch>(), Guess()));
++    }
++    on_open_.Run();
+     Navigate(&params);
++    // The page gets the keys, and shows up as soon as it is there.
++    if (stays && page) {
++      page->Focus();
++    }
+   }
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
++  const ContentsGetter get_contents_;
++  const base::RepeatingClosure on_resized_;
++  const base::RepeatingClosure on_open_;
+   raw_ptr<views::ImageView> search_icon_ = nullptr;
+   raw_ptr<Chip> chip_ = nullptr;
+   raw_ptr<Field> field_ = nullptr;
+@@ -894,19 +901,131 @@ class CommandBar : public views::BubbleD
+   std::u16string accepted_text_;
+   GURL accepted_page_;
+   int chosen_ = 0;
++  std::unique_ptr<AutocompleteController> controller_;
++  base::CancelableTaskTracker favicon_tracker_;
++  base::CancelableTaskTracker chip_tracker_;
++  base::WeakPtrFactory<SearchPanel> weak_factory_{this};
++};
++
++BEGIN_METADATA(SearchPanel)
++END_METADATA
++
++class CommandBar : public views::BubbleDialogDelegateView {
++  METADATA_HEADER(CommandBar, views::BubbleDialogDelegateView)
++
++ public:
++  CommandBar(BrowserWindowInterface* browser, views::View* anchor)
++      : views::BubbleDialogDelegateView(anchor, views::BubbleBorder::FLOAT),
++        browser_(browser) {
++    // Opens where it was last dragged to.
++    PrefService* const prefs = browser_->GetProfile()->GetPrefs();
++    drag_offset_ = gfx::Vector2d(prefs->GetInteger(kOffsetXPref),
++                                 prefs->GetInteger(kOffsetYPref));
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowCloseButton(false);
++    SetShowTitle(false);
++    set_margins(gfx::Insets::VH(6, 8));
++    set_corner_radius(kCornerRadius);
++    set_fixed_width(kWidth);
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical));
++    panel_ = AddChildView(std::make_unique<SearchPanel>(
++        browser, SearchPanel::ContentsGetter(),
++        base::BindRepeating(&CommandBar::OnPanelResized,
++                            base::Unretained(this)),
++        base::BindRepeating(&CommandBar::OnOpen, base::Unretained(this))));
++    SetInitiallyFocusedView(panel_->field());
++  }
++
++  // The empty field already offers recent sites, like Arc.
++  void Start() {
++    panel_->Start();
++    // Simply there, like Arc's: it is for typing right away.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++  }
++
++  // views::BubbleDialogDelegateView: centred on the page, a little below
++  // its top (Arc's spot), not hanging off the anchor.
++  gfx::Rect GetBubbleBounds() override {
++    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
++    if (views::View* anchor = GetAnchorView()) {
++      const gfx::Rect area = anchor->GetBoundsInScreen();
++      bounds.set_origin(gfx::Point(
++          area.x() + (area.width() - bounds.width()) / 2,
++          area.y() + std::max(40, area.height() * 16 / 100)));
++      // Moved by dragging: keep the move, but never let the panel's middle
++      // leave the page.
++      bounds.Offset(drag_offset_);
++      const gfx::Point centre = bounds.CenterPoint();
++      bounds.Offset(
++          std::clamp(centre.x(), area.x(), area.right()) - centre.x(),
++          std::clamp(centre.y(), area.y(), area.bottom()) - centre.y());
++    }
++    return bounds;
++  }
++
++  // Drag anywhere that isn't the text or a row (the edges, the magnifying
++  // glass) to move the panel. The field and the rows handle their own
++  // clicks, so presses only get here from the empty parts.
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    if (!event.IsOnlyLeftMouseButton()) {
++      return false;
++    }
++    drag_start_ = event.root_location();
++    drag_start_offset_ = drag_offset_;
++    return true;
++  }
++
++  bool OnMouseDragged(const ui::MouseEvent& event) override {
++    drag_offset_ = drag_start_offset_ + (event.root_location() - drag_start_);
++    if (views::Widget* widget = GetWidget()) {
++      // root_location is relative to the panel, which moves with the drag:
++      // measure from where the panel is now.
++      const gfx::Rect before = widget->GetWindowBoundsInScreen();
++      widget->SetBounds(GetBubbleBounds());
++      drag_start_ -= widget->GetWindowBoundsInScreen().OffsetFromOrigin() -
++                     before.OffsetFromOrigin();
++    }
++    return true;
++  }
++
++  // Let go: remember the spot for next time (and after a restart).
++  void OnMouseReleased(const ui::MouseEvent& event) override {
++    PrefService* const prefs = browser_->GetProfile()->GetPrefs();
++    prefs->SetInteger(kOffsetXPref, drag_offset_.x());
++    prefs->SetInteger(kOffsetYPref, drag_offset_.y());
++  }
++
++ private:
++  void OnPanelResized() { SizeToContents(); }
++  void OnOpen() { GetWidget()->Close(); }
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<SearchPanel> panel_ = nullptr;
+   // How far the panel was dragged from its usual spot.
+   gfx::Vector2d drag_offset_;
+   gfx::Vector2d drag_start_offset_;
+   gfx::Point drag_start_;
+-  std::unique_ptr<AutocompleteController> controller_;
+-  base::CancelableTaskTracker favicon_tracker_;
+-  base::CancelableTaskTracker chip_tracker_;
+-  base::WeakPtrFactory<CommandBar> weak_factory_{this};
+ };
+ 
+ BEGIN_METADATA(CommandBar)
+ END_METADATA
+ 
++std::unique_ptr<SearchView> CreateSearchView(
++    BrowserWindowInterface* browser,
++    base::RepeatingCallback<content::WebContents*()> get_contents,
++    base::RepeatingClosure on_resized,
++    base::RepeatingClosure on_focused) {
++  auto panel = std::make_unique<SearchPanel>(browser, std::move(get_contents),
++                                             std::move(on_resized),
++                                             base::DoNothing());
++  // As much room around it as in the pop-up.
++  panel->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(6, 8)));
++  panel->field()->set_on_focused(std::move(on_focused));
++  return panel;
++}
++
+ namespace {
+ 
+ // The open pop-up, if any (one at a time: ⌘T again just focuses it).
+@@ -929,8 +1048,12 @@ bool ShowCommandBar(BrowserWindowInterfa
+       !browser_view->multi_contents_view()->IsDrawn()) {
+     return false;
+   }
+-  // With tabs on top, New Tab is Chromium's own page and the address bar is
+-  // up there to type in: the pop-up belongs to the sidebar view.
++  // An empty New Tab page has the same field in its middle.
++  if (browser_view->FocusBrowNewTab()) {
++    return true;
++  }
++  // With tabs on top, New Tab opens a tab: the pop-up belongs to the sidebar
++  // view.
+   if (!IsFilmAllowed(browser)) {
+     return false;
+   }
+--- a/chrome/browser/ui/views/brow/command_bar.h
++++ b/chrome/browser/ui/views/brow/command_bar.h
+@@ -3,8 +3,18 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
+ 
++#include <memory>
++
++#include "base/functional/callback.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/view.h"
++
+ class BrowserWindowInterface;
+ 
++namespace content {
++class WebContents;
++}  // namespace content
++
+ namespace brow {
+ 
+ // The search pop-up that replaces New Tab (like Arc's): a glass panel near
+@@ -15,6 +25,25 @@ namespace brow {
+ // Returns false if it can't show in that window.
+ bool ShowCommandBar(BrowserWindowInterface* browser);
+ 
++// The same field and suggestions, to be put into a page (new_tab_view.h).
++// Shows nothing but the field until something is typed.
++class SearchView : public views::View {
++  METADATA_HEADER(SearchView, views::View)
++
++ public:
++  virtual void Reset() = 0;
++  virtual void FocusField() = 0;
++  virtual bool HasFieldFocus() const = 0;
++};
++
++// What is picked loads in `get_contents`' tab. `on_resized`: the list got
++// longer or shorter. `on_focused`: the cursor went into the field.
++std::unique_ptr<SearchView> CreateSearchView(
++    BrowserWindowInterface* browser,
++    base::RepeatingCallback<content::WebContents*()> get_contents,
++    base::RepeatingClosure on_resized,
++    base::RepeatingClosure on_focused);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_COMMAND_BAR_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/new_tab_view.cc
+@@ -0,0 +1,266 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#include "chrome/browser/ui/views/brow/new_tab_view.h"
++
++#include <algorithm>
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/command_bar.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/common/webui_url_constants.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/url_constants.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/events/event.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/views/controls/webview/webview.h"
++#include "ui/views/focus/focus_manager.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kSearchWidth = 640;
++constexpr int kSideMargin = 24;
++constexpr float kCornerRadius = 16;
++// The list under the field at its longest, which should still fit.
++constexpr int kListRoom = 420;
++constexpr float kLogoWidth = 96;
++constexpr int kLogoGap = 34;
++
++// The eyebrow, as in product_logo.icon (56 units wide and high).
++constexpr float kLogoLeft = 5.6f;
++constexpr float kLogoRight = 50.4f;
++constexpr float kLogoBottom = 40.18f;
++constexpr float kLogoStroke = 6.72f;
++
++}  // namespace
++
++bool IsGlassNewTab(content::WebContents* contents) {
++  if (!contents) {
++    return false;
++  }
++  const Profile* const profile =
++      Profile::FromBrowserContext(contents->GetBrowserContext());
++  if (!profile || !profile->IsRegularProfile()) {
++    return false;
++  }
++  content::NavigationController& controller = contents->GetController();
++  content::NavigationEntry* entry = controller.GetLastCommittedEntry();
++  if (!entry || entry->IsInitialEntry()) {
++    entry = controller.GetPendingEntry();  // Just opened.
++  }
++  if (!entry) {
++    return false;
++  }
++  // The real address: an extension's own New Tab page has another one.
++  const GURL& url = entry->GetURL();
++  return url.SchemeIs(content::kChromeUIScheme) &&
++         (url.host() == chrome::kChromeUINewTabHost ||
++          url.host() == chrome::kChromeUINewTabPageHost ||
++          url.host() == chrome::kChromeUINewTabPageThirdPartyHost);
++}
++
++NewTabView::NewTabView(BrowserView* browser_view, views::WebView* page)
++    : browser_view_(browser_view), page_(page) {
++  SetVisible(false);
++  attached_ = page_->AddWebContentsAttachedCallback(
++      base::BindRepeating(&NewTabView::OnPageAttached, base::Unretained(this)));
++  detached_ = page_->AddWebContentsDetachedCallback(
++      base::BindRepeating(&NewTabView::OnPageDetached, base::Unretained(this)));
++  if (page_->web_contents()) {
++    OnPageAttached(page_);
++  }
++}
++
++NewTabView::~NewTabView() = default;
++
++bool NewTabView::FocusSearch() {
++  if (!GetVisible() || !search_) {
++    return false;
++  }
++  search_->FocusField();
++  return true;
++}
++
++void NewTabView::Layout(PassKey) {
++  if (!search_) {
++    return;
++  }
++  const int width =
++      std::max(0, std::min(kSearchWidth, this->width() - 2 * kSideMargin));
++  // The logo and the field together sit in the middle. The list grows
++  // downwards from there and the field stays where it is.
++  const int top = std::min(height() * 43 / 100,
++                           std::max(height() / 5, height() - kListRoom));
++  search_->SetBounds((this->width() - width) / 2, top, width,
++                     search_->GetHeightForWidth(width));
++  SchedulePaint();
++}
++
++void NewTabView::OnPaint(gfx::Canvas* canvas) {
++  if (!search_ || !GetColorProvider()) {
++    return;
++  }
++  const SkColor text = GetColorProvider()->GetColor(ui::kColorLabelForeground);
++  // The field's panel: a little brighter or darker than the glass around it.
++  gfx::RectF panel(search_->bounds());
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(SkColorSetA(text, 0x14));
++  canvas->DrawRoundRect(panel, kCornerRadius, flags);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(1);
++  flags.setColor(SkColorSetA(text, 0x1F));
++  panel.Inset(0.5f);
++  canvas->DrawRoundRect(panel, kCornerRadius - 0.5f, flags);
++
++  // The logo, only the eyebrow itself.
++  const float scale = kLogoWidth / (kLogoRight - kLogoLeft + kLogoStroke);
++  const float bottom = search_->y() - kLogoGap;
++  if (bottom < kLogoWidth * 0.7f) {
++    return;  // No room for it.
++  }
++  gfx::ScopedCanvas scoped(canvas);
++  canvas->sk_canvas()->translate(
++      width() / 2.0f - (kLogoLeft + kLogoRight) / 2 * scale,
++      bottom - (kLogoBottom + kLogoStroke / 2) * scale);
++  canvas->sk_canvas()->scale(scale, scale);
++  SkPathBuilder brow;
++  brow.moveTo(kLogoLeft, kLogoBottom);
++  brow.cubicTo(14.56f, 14.19f, 34.27f, 8.82f, kLogoRight, 24.94f);
++  flags.setStrokeWidth(kLogoStroke);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  flags.setColor(SkColorSetA(text, 0xD9));
++  canvas->DrawPath(brow.detach(), flags);
++}
++
++void NewTabView::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  SchedulePaint();
++}
++
++bool NewTabView::OnMousePressed(const ui::MouseEvent& event) {
++  FocusSearch();
++  return true;
++}
++
++void NewTabView::DidFinishNavigation(content::NavigationHandle* handle) {
++  if (handle->IsInPrimaryMainFrame() && handle->HasCommitted()) {
++    Update();
++  }
++}
++
++void NewTabView::OnWebContentsFocused(content::RenderWidgetHost* host) {
++  TakeFocusSoon();
++}
++
++void NewTabView::OnPageAttached(views::WebView* page) {
++  Observe(page->web_contents());
++  Update();
++}
++
++void NewTabView::OnPageDetached(views::WebView* page) {
++  Observe(nullptr);
++}
++
++void NewTabView::Update() {
++  content::WebContents* const contents = web_contents();
++  const bool show = IsGlassNewTab(contents);
++  const bool changed = show != GetVisible();
++  if (show) {
++    if (!search_) {
++      search_ = AddChildView(CreateSearchView(
++          browser_view_->browser(),
++          base::BindRepeating(
++              [](NewTabView* view) { return view->web_contents(); },
++              base::Unretained(this)),
++          base::BindRepeating(&NewTabView::InvalidateLayout,
++                              base::Unretained(this), false),
++          base::BindRepeating(&NewTabView::OnSearchFocused,
++                              base::Unretained(this))));
++    }
++    if (last_contents_.get() != contents) {
++      last_contents_ = contents->GetWeakPtr();
++      search_->Reset();
++    }
++  } else if (changed) {
++    // Hiding a field that has the cursor would pass it on to the sidebar.
++    if (views::FocusManager* const focus = GetFocusManager();
++        focus && Contains(focus->GetFocusedView())) {
++      focus->ClearFocus();
++    }
++    last_contents_.reset();
++    search_->Reset();
++  }
++  if (!changed) {
++    return;
++  }
++  SetVisible(show);
++  // Chromium's page stays where it is, unseen, so the glass shows.
++  page_->layer()->SetOpacity(show ? 0.0f : 1.0f);
++  browser_view_->UpdateBrowPageTint();
++  if (show) {
++    TakeFocusSoon();
++  }
++}
++
++void NewTabView::TakeFocusSoon() {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&NewTabView::TakeFocus, weak_factory_.GetWeakPtr()));
++}
++
++void NewTabView::TakeFocus() {
++  // Not while the page that was picked is on its way.
++  if (GetVisible() && page_->HasFocus() && web_contents() &&
++      (!web_contents()->GetController().GetPendingEntry() ||
++       !web_contents()->GetController().GetLastCommittedEntry() ||
++       web_contents()
++           ->GetController()
++           .GetLastCommittedEntry()
++           ->IsInitialEntry())) {
++    FocusSearch();
++  }
++}
++
++void NewTabView::OnSearchFocused() {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&NewTabView::ActivatePane, weak_factory_.GetWeakPtr()));
++}
++
++void NewTabView::ActivatePane() {
++  if (!GetVisible() || !search_ || !search_->HasFieldFocus()) {
++    return;
++  }
++  TabStripModel* const model = browser_view_->browser()->GetTabStripModel();
++  const int index = model->GetIndexOfWebContents(web_contents());
++  if (index != TabStripModel::kNoTab && index != model->active_index()) {
++    model->ActivateTabAt(index);
++    FocusSearch();
++  }
++}
++
++BEGIN_METADATA(NewTabView)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/new_tab_view.h
+@@ -0,0 +1,75 @@
++// Copyright 2026 brow authors. Licensed under GPL-3.0.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_NEW_TAB_VIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_NEW_TAB_VIEW_H_
++
++#include "base/callback_list.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/view.h"
++
++class BrowserView;
++
++namespace views {
++class WebView;
++}  // namespace views
++
++namespace brow {
++
++class SearchView;
++
++// True while a tab shows brow's empty New Tab page (not in incognito, and not
++// if an extension brings its own).
++bool IsGlassNewTab(content::WebContents* contents);
++
++// The New Tab page: nothing but the window's glass, brow's logo and a search
++// field in the middle. Lies over the page area of one pane and hides
++// Chromium's page under it for as long as that pane shows a New Tab page.
++class NewTabView : public views::View, public content::WebContentsObserver {
++  METADATA_HEADER(NewTabView, views::View)
++
++ public:
++  NewTabView(BrowserView* browser_view, views::WebView* page);
++  NewTabView(const NewTabView&) = delete;
++  NewTabView& operator=(const NewTabView&) = delete;
++  ~NewTabView() override;
++
++  // Puts the cursor in the search field. False if there is no New Tab here.
++  bool FocusSearch();
++
++  // views::View:
++  void Layout(PassKey) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++  void OnThemeChanged() override;
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override;
++  void OnWebContentsFocused(content::RenderWidgetHost* host) override;
++
++ private:
++  void OnPageAttached(views::WebView* page);
++  void OnPageDetached(views::WebView* page);
++  void Update();
++  // Moves the cursor from the hidden page to the field, a moment later.
++  void TakeFocusSoon();
++  void TakeFocus();
++  // In a split: typing here makes this the pane you're in.
++  void OnSearchFocused();
++  void ActivatePane();
++
++  const raw_ptr<BrowserView> browser_view_;
++  const raw_ptr<views::WebView> page_;
++  raw_ptr<SearchView> search_ = nullptr;
++  // Whose text is in the field.
++  base::WeakPtr<content::WebContents> last_contents_;
++  base::CallbackListSubscription attached_;
++  base::CallbackListSubscription detached_;
++  base::WeakPtrFactory<NewTabView> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_NEW_TAB_VIEW_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -588,6 +588,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+       "../brow/manage_profiles.mm",
++      "../brow/new_tab_view.cc",
++      "../brow/new_tab_view.h",
+       "../brow/new_profile.h",
+       "../brow/new_profile.mm",
+       "../brow/profiles_panel.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -196,6 +196,7 @@
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/views/brow/command_bar.h"
++#include "chrome/browser/ui/views/brow/new_tab_view.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+@@ -1176,6 +1177,9 @@ BrowserView::BrowserView(BrowserWindowIn
+   auto multi_contents_view = std::make_unique<MultiContentsView>(
+       this, std::make_unique<MultiContentsViewDelegateImpl>(*browser_));
+   multi_contents_view_ = AddChildView(std::move(multi_contents_view));
++#if BUILDFLAG(IS_MAC)
++  AddBrowNewTabs();
++#endif
+ 
+   set_contents_view(multi_contents_view_);
+ 
+@@ -1980,6 +1984,7 @@ void BrowserView::UpdateBrowSplitBars()
+   const bool split = panes && region && region->HasAttachedToolbar();
+   ContentsContainerView* active =
+       multi_contents_view_->GetActiveContentsContainerView();
++  AddBrowNewTabs();  // A longer strip has new panes.
+   // Where the toolbar is now, if lent.
+   brow::SplitPaneBar* holder = nullptr;
+   for (ContentsContainerView* container :
+@@ -2432,8 +2437,9 @@ void BrowserView::UpdateBrowPageTint() {
+   // Light or dark text and icons: follows the page (dark text on a light
+   // site, light text on a dark one), like Safari. nullopt = the system's.
+   std::optional<ui::ColorProviderKey::ColorMode> mode;
+-  if (browser_->GetProfile()->GetPrefs()->GetBoolean(
+-          "brow.window.page_colour")) {
++  bool page_colour = browser_->GetProfile()->GetPrefs()->GetBoolean(
++      "brow.window.page_colour");
++  if (page_colour) {
+     const SkColor neutral = GetColorProvider()->GetColor(ui::kColorSysBase);
+     bool dark = color_utils::IsDark(neutral);
+     std::optional<SkColor> page;
+@@ -2446,6 +2452,10 @@ void BrowserView::UpdateBrowPageTint() {
+         tint_contents = most;
+       }
+     }
++    // A New Tab page has no colour: plain glass, all over the window.
++    if (brow::IsGlassNewTab(tint_contents)) {
++      page_colour = false;
++    }
+     // The website's own colour (declared, else read off the top of the
+     // page as drawn); the same rule as the split page bars.
+     page = brow::GetWebsiteColour(tint_contents);
+@@ -2457,13 +2467,15 @@ void BrowserView::UpdateBrowPageTint() {
+               },
+               base::Unretained(this)));
+     }
+-    if (page) {
++    if (page && page_colour) {
+       dark = color_utils::GetRelativeLuminance(SkColorSetA(*page, 0xFF)) <
+              0.4f;
+       mode = dark ? ui::ColorProviderKey::ColorMode::kDark
+                   : ui::ColorProviderKey::ColorMode::kLight;
+     }
+-    if (page) {
++    if (!page_colour) {
++      // Plain glass.
++    } else if (page) {
+       const SkColor first = *page;
+       // A neighbouring hue of the same colour, for a gentle gradient.
+       color_utils::HSL hsl;
+@@ -3438,6 +3450,12 @@ void BrowserView::SetFocusToLocationBar(
+     return;
+   }
+ #endif
++#if BUILDFLAG(IS_MAC)
++  // brow: a New Tab page has its own field, in the middle.
++  if (FocusBrowNewTab()) {
++    return;
++  }
++#endif
+   if (!IsLocationBarVisible()) {
+     return;
+   }
+@@ -6216,9 +6234,31 @@ void BrowserView::ViewHierarchyChanged(
+ }
+ 
+ #if BUILDFLAG(IS_MAC)
++void BrowserView::AddBrowNewTabs() {
++  if (!multi_contents_view_ || !GetIsNormalType()) {
++    return;
++  }
++  for (ContentsContainerView* container :
++       multi_contents_view_->contents_container_views()) {
++    if (!container->brow_new_tab()) {
++      container->SetBrowNewTab(std::make_unique<brow::NewTabView>(
++          this, container->contents_view()));
++    }
++  }
++}
++
++bool BrowserView::FocusBrowNewTab() {
++  if (!multi_contents_view_) {
++    return false;
++  }
++  auto* const new_tab = static_cast<brow::NewTabView*>(
++      multi_contents_view_->GetActiveContentsContainerView()->brow_new_tab());
++  return new_tab && new_tab->FocusSearch();
++}
++
+ void BrowserView::ShowBrowBarWhenReady(int tries) {
+   // The window takes a moment to appear: try again shortly until it can.
+-  if (brow::ShowCommandBar(browser()) || tries <= 0) {
++  if (brow::ShowCommandBar(browser()) || FocusBrowNewTab() || tries <= 0) {
+     return;
+   }
+   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1013,6 +1013,11 @@ class BrowserView : public BrowserWindow
+   void OnBrowFilmTintPaneChanged() { UpdateBrowPageTint(); }
+ #if BUILDFLAG(IS_MAC)
+   void ShowBrowBarWhenReady(int tries);
++  // brow: the glass New Tab page of each pane (brow/new_tab_view.h).
++  void AddBrowNewTabs();
++  // Puts the cursor in the search field of the New Tab page. False if the
++  // tab in front isn't one.
++  bool FocusBrowNewTab();
+ #endif
+   base::CallbackListSubscription brow_website_colour_subscription_;
+   // brow: the layout last seen, to notice leaving the Vertical layout.
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -378,14 +378,26 @@ void ContentsContainerView::SetBrowTopBa
+   InvalidateLayout();
+ }
+ 
++void ContentsContainerView::SetBrowNewTab(
++    std::unique_ptr<views::View> new_tab) {
++  CHECK(!brow_new_tab_);
++  new_tab->SetPaintToLayer();
++  new_tab->layer()->SetFillsBoundsOpaquely(false);
++  // Under a sleep card, over the page.
++  brow_new_tab_ = AddChildViewAt(std::move(new_tab),
++                                 GetIndexOf(contents_view_).value() + 1);
++  InvalidateLayout();
++}
++
+ void ContentsContainerView::SetBrowSleepCard(
+     std::unique_ptr<views::View> card) {
+   CHECK(!brow_sleep_card_);
+   // On its own layer: the page view under it has one.
+   card->SetPaintToLayer();
+   card->layer()->SetFillsBoundsOpaquely(false);
+-  brow_sleep_card_ = AddChildViewAt(std::move(card),
+-                                    GetIndexOf(contents_view_).value() + 1);
++  brow_sleep_card_ = AddChildViewAt(
++      std::move(card), GetIndexOf(contents_view_).value() +
++                           (brow_new_tab_ ? 2 : 1));
+   InvalidateLayout();
+ }
+ 
+@@ -607,6 +619,10 @@ views::ProposedLayout ContentsContainerV
+   const auto& contents_rect = GetMirroredRect(contents_view_bounds);
+   layouts.child_layouts.emplace_back(
+       contents_view_.get(), contents_view_->GetVisible(), contents_rect);
++  if (brow_new_tab_) {
++    layouts.child_layouts.emplace_back(
++        brow_new_tab_.get(), brow_new_tab_->GetVisible(), contents_rect);
++  }
+   if (brow_sleep_card_) {
+     layouts.child_layouts.emplace_back(brow_sleep_card_.get(),
+                                        brow_sleep_card_->GetVisible(),
+--- a/chrome/browser/ui/views/frame/contents_container_view.h
++++ b/chrome/browser/ui/views/frame/contents_container_view.h
+@@ -76,6 +76,9 @@ class ContentsContainerView : public vie
+   // address bar); the page starts below it while it's visible.
+   void SetBrowTopBar(std::unique_ptr<views::View> bar);
+   views::View* brow_top_bar() { return brow_top_bar_; }
++  // brow: the glass New Tab page (brow/new_tab_view.h), over the page area.
++  void SetBrowNewTab(std::unique_ptr<views::View> new_tab);
++  views::View* brow_new_tab() { return brow_new_tab_; }
+   // brow: a card over the page area for a hibernated page (see
+   // MultiContentsView::SetBrowSplitAsleep()). `brow_sleeping_tab` is the tab
+   // it stands for, or null.
+@@ -242,6 +245,7 @@ class ContentsContainerView : public vie
+ 
+   raw_ptr<ContentsContainerOutline> container_outline_ = nullptr;
+   raw_ptr<views::View> brow_top_bar_ = nullptr;
++  raw_ptr<views::View> brow_new_tab_ = nullptr;
+   raw_ptr<views::View> brow_sleep_card_ = nullptr;
+   tabs::TabHandle brow_sleeping_tab_ = tabs::TabHandle::Null();
+ 

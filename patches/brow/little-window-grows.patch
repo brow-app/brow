@@ -1,0 +1,148 @@
+--- a/chrome/browser/ui/views/brow/little_window.mm
++++ b/chrome/browser/ui/views/brow/little_window.mm
+@@ -4,7 +4,11 @@
+ 
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ 
++#import <AppKit/AppKit.h>
++#include <dlfcn.h>
++
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -12,6 +16,8 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -39,6 +45,7 @@
+ #include "ui/color/color_provider.h"
+ #include "ui/display/display.h"
+ #include "ui/display/screen.h"
++#include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -136,6 +143,102 @@ gfx::Rect BoundsForNewWindow() {
+   return bounds;
+ }
+ 
++// The window opens out of the pointer: the window server draws it small around
++// that point and lets it grow, shadow and all, while the window itself has its
++// final size from the start. Ported from Cra
++// (https://github.com/crabrowser/cra), LittleWindowGrowth.swift and
++// LittleWindowGrower.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++class WindowGrower {
++ public:
++  // To be called before the window shows. Null when it can't be done: the
++  // window then simply opens.
++  static WindowGrower* Create(NSWindow* window) {
++    if (gfx::Animation::PrefersReducedMotion() || window.windowNumber <= 0) {
++      return nullptr;
++    }
++    auto* const connection = reinterpret_cast<MainConnection>(
++        dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
++    auto* const set = reinterpret_cast<SetTransform>(
++        dlsym(RTLD_DEFAULT, "CGSSetWindowTransform"));
++    if (!connection || !set) {
++      return nullptr;
++    }
++    auto* const grower = new WindowGrower(window, connection(), set);
++    if (!grower->Draw(ScaleAt(kFirstFrame))) {
++      delete grower;
++      return nullptr;
++    }
++    return grower;
++  }
++
++  // Once it shows. Deletes itself when the window has its size.
++  void Grow() {
++    Draw(ScaleAt(kFirstFrame));  // Showing it may have undone that.
++    start_ = base::TimeTicks::Now();
++    timer_.Start(FROM_HERE, base::Milliseconds(4),
++                 base::BindRepeating(&WindowGrower::Step,
++                                     base::Unretained(this)));
++  }
++
++ private:
++  using MainConnection = int32_t (*)();
++  using SetTransform = int32_t (*)(int32_t, uint32_t, CGAffineTransform);
++
++  // A spring without a bounce, 0.14 s, starting a little on its way.
++  static constexpr double kOmega = 45.5;
++  static constexpr double kStartScale = 0.17;
++  static constexpr double kFirstFrame = 0.0095;
++
++  WindowGrower(NSWindow* window, int32_t connection, SetTransform set)
++      : window_(window), connection_(connection), set_(set) {
++    const NSRect frame = window.frame;
++    const NSPoint pointer = NSEvent.mouseLocation;
++    anchor_ = NSMakePoint(
++        std::clamp(pointer.x, NSMinX(frame), NSMaxX(frame)),
++        std::clamp(pointer.y, NSMinY(frame), NSMaxY(frame)));
++  }
++
++  static double ScaleAt(double t) {
++    const double x = kOmega * t;
++    const double scale = 1 - (1 - kStartScale) * (1 + x) * std::exp(-x);
++    return scale > 0.99 ? 1 : scale;
++  }
++
++  bool Draw(double scale) {
++    NSWindow* const window = window_;
++    if (!window || window.windowNumber <= 0) {
++      return false;
++    }
++    const NSRect frame = window.frame;
++    const CGFloat height = NSMaxY(NSScreen.screens.firstObject.frame);
++    // From the screen (origin at the top left) into the window; the anchor
++    // stays where it is.
++    const CGFloat out = 1 / scale;
++    return set_(connection_, static_cast<uint32_t>(window.windowNumber),
++                CGAffineTransformMake(
++                    out, 0, 0, out,
++                    anchor_.x * (1 - out) - NSMinX(frame),
++                    (height - anchor_.y) * (1 - out) -
++                        (height - NSMaxY(frame)))) == 0;
++  }
++
++  void Step() {
++    const double scale = ScaleAt(
++        kFirstFrame + (base::TimeTicks::Now() - start_).InSecondsF());
++    if (!Draw(scale) || scale >= 1) {
++      delete this;
++    }
++  }
++
++  NSWindow* __weak window_;
++  const int32_t connection_;
++  const SetTransform set_;
++  NSPoint anchor_;
++  base::TimeTicks start_;
++  base::RepeatingTimer timer_;
++};
++
+ void CreateLittleWindow(const GURL& url,
+                         base::OnceClosure otherwise,
+                         Profile* profile) {
+@@ -164,8 +267,13 @@ void CreateLittleWindow(const GURL& url,
+   NavigateParams navigate(browser, url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
+   navigate.disposition = WindowOpenDisposition::kNewForegroundTab;
+   Navigate(&navigate);
++  WindowGrower* const grower = WindowGrower::Create(
++      browser->GetWindow()->GetNativeWindow().GetNativeNSWindow());
+   browser->GetWindow()->Show();
+   browser->GetWindow()->Activate();
++  if (grower) {
++    grower->Grow();
++  }
+   if (content::WebContents* const contents =
+           browser->GetTabStripModel()->GetActiveWebContents()) {
+     contents->Focus();

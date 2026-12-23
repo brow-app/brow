@@ -122,7 +122,7 @@ The moving pictures are drawings of how each part works, not recordings.
 - Happy with another password manager? Turn brow's off in Settings.
 
 ### Settling in
-- A short welcome sets up the look, search and privacy, and brings bookmarks,
+- A short welcome sets up the look, search and privacy, and brings
   history and extensions from your other browsers. From Arc it can also bring
   your spaces, folders and pinned tabs.
 - brow's own Settings window (⌘,) has everything that is special to brow.
@@ -168,6 +168,10 @@ brow wouldn't exist without:
 - [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)
   and [ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos),
 - [Chromium](https://www.chromium.org/) by The Chromium Authors,
+- [Cra](https://github.com/crabrowser/cra) (MIT) and
+  [Ardia](https://github.com/ardia-browser/ardia) (Apache-2.0), two other
+  browsers for people who miss Arc: many of brow's animations are ported from
+  theirs,
 - and [Arc](https://arc.net), whose ideas inspired it.
 
 brow is an independent project and is not made by or connected to The Browser

@@ -1,0 +1,534 @@
+--- a/chrome/browser/ui/views/location_bar/BUILD.gn
++++ b/chrome/browser/ui/views/location_bar/BUILD.gn
+@@ -86,6 +86,8 @@ source_set("impl") {
+     public += [ "zoom_bubble_manager_views.h" ]
+     sources += [
+       "content_setting_image_view.cc",
++      "copied_tick.cc",
++      "copied_tick.h",
+       "custom_tab_bar_view.cc",
+       "extension_debugger_warning_view.cc",
+       "extension_debugger_warning_view.h",
+@@ -110,6 +112,7 @@ source_set("impl") {
+ 
+     deps += [
+       "//cc/paint",
++      "//third_party/ardia",
+       "//chrome/app:generated_resources",
+       "//chrome/app/vector_icons",
+       "//chrome/browser:primitives",
+--- /dev/null
++++ b/chrome/browser/ui/views/location_bar/copied_tick.cc
+@@ -0,0 +1,147 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Ardia (https://github.com/ardia-browser/ardia),
++// toast_motion.rs. Copyright 2026 Mantra Patel, Apache License 2.0: see
++// third_party/ardia/LICENSE. Changed: rewritten for Views, starts at once.
++
++#include "chrome/browser/ui/views/location_bar/copied_tick.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++
++namespace brow {
++
++namespace {
++
++// In milliseconds.
++constexpr double kDisc = 150;
++constexpr double kDotsAt = 200;
++constexpr double kDots = 200;
++constexpr double kCheckAt = 240;
++constexpr double kCheck = 200;
++constexpr double kLength = kCheckAt + kCheck;
++
++constexpr int kDotCount = 8;
++constexpr float kRadius = 8;
++// The dots' ring, in parts of the disc's size.
++constexpr double kDotsFrom = 0.62;
++constexpr double kDotsTravel = 0.22;
++constexpr float kDotRadius = 0.72f;
++
++double Part(double now, double at, double length) {
++  return std::clamp((now - at) / length, 0.0, 1.0);
++}
++
++}  // namespace
++
++CopiedTick::CopiedTick() : views::AnimationDelegateViews(this) {
++  SetCanProcessEventsWithinSubtree(false);
++  SetVisible(false);
++  animation_.SetDuration(base::Milliseconds(kLength));
++}
++
++CopiedTick::~CopiedTick() = default;
++
++void CopiedTick::Play() {
++  SetVisible(true);
++  animation_.Stop();
++  if (!gfx::Animation::PrefersReducedMotion()) {
++    animation_.Start();
++  }
++  SchedulePaint();
++}
++
++void CopiedTick::Clear() {
++  animation_.Stop();
++  SetVisible(false);
++}
++
++void CopiedTick::OnPaint(gfx::Canvas* canvas) {
++  const double now = animation_.is_animating()
++                         ? animation_.GetCurrentValue() * kLength
++                         : kLength;
++  const gfx::PointF middle(width() / 2.0f, height() / 2.0f);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
++
++  const double burst = Part(now, kDotsAt, kDots);
++  if (burst > 0 && burst < 1) {
++    const double alpha =
++        (1 - gfx::Tween::CalculateValue(gfx::Tween::EASE_IN, burst)) *
++        std::min(burst * 6, 1.0);
++    const double out =
++        2 * kRadius *
++        (kDotsFrom + kDotsTravel * gfx::Tween::CalculateValue(
++                                       gfx::Tween::EASE_OUT_3, burst));
++    flags.setColor(SkColorSetA(
++        ink,
++        static_cast<U8CPU>(SkColorGetA(ink) * std::clamp(alpha, 0.0, 1.0))));
++    for (int i = 0; i < kDotCount; ++i) {
++      const double angle = 2 * std::numbers::pi * i / kDotCount;
++      canvas->DrawCircle(
++          gfx::PointF(middle.x() + static_cast<float>(out * std::sin(angle)),
++                      middle.y() - static_cast<float>(out * std::cos(angle))),
++          kDotRadius, flags);
++    }
++  }
++
++  const double disc = 1 - std::pow(1 - Part(now, 0, kDisc), 2);
++  flags.setColor(ink);
++  canvas->DrawCircle(middle, kRadius * static_cast<float>(disc), flags);
++
++  // The tick, drawn from its short end.
++  const double check = Part(now, kCheckAt, kCheck);
++  if (check <= 0) {
++    return;
++  }
++  const SkPoint start = {middle.x() - 3.4f, middle.y() + 0.3f};
++  const SkPoint corner = {middle.x() - 1.1f, middle.y() + 2.7f};
++  const SkPoint end = {middle.x() + 3.5f, middle.y() - 2.7f};
++  const float first = SkPoint::Distance(start, corner);
++  const float second = SkPoint::Distance(corner, end);
++  const float drawn = static_cast<float>(check) * (first + second);
++  auto between = [](SkPoint a, SkPoint b, float part) {
++    return SkPoint::Make(a.x() + (b.x() - a.x()) * part,
++                         a.y() + (b.y() - a.y()) * part);
++  };
++  SkPathBuilder tick;
++  tick.moveTo(start);
++  tick.lineTo(between(start, corner, std::min(1.0f, drawn / first)));
++  if (drawn > first) {
++    tick.lineTo(between(corner, end, (drawn - first) / second));
++  }
++  flags.setBlendMode(SkBlendMode::kDstOut);
++  flags.setColor(SK_ColorBLACK);
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(1.6f);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  flags.setStrokeJoin(cc::PaintFlags::kRound_Join);
++  canvas->DrawPath(tick.detach(), flags);
++}
++
++void CopiedTick::AnimationProgressed(const gfx::Animation* animation) {
++  SchedulePaint();
++}
++
++void CopiedTick::AnimationEnded(const gfx::Animation* animation) {
++  SchedulePaint();
++}
++
++BEGIN_METADATA(CopiedTick)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/location_bar/copied_tick.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Ardia (https://github.com/ardia-browser/ardia),
++// toast_motion.rs. Copyright 2026 Mantra Patel, Apache License 2.0: see
++// third_party/ardia/LICENSE. Changed: rewritten for Views, starts at once.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_LOCATION_BAR_COPIED_TICK_H_
++#define CHROME_BROWSER_UI_VIEWS_LOCATION_BAR_COPIED_TICK_H_
++
++#include "ui/gfx/animation/linear_animation.h"
++#include "ui/views/animation/animation_delegate_views.h"
++#include "ui/views/view.h"
++
++namespace brow {
++
++// Says that something was copied: a disc grows, a tick is drawn in it and a
++// ring of dots bursts out. Lies over its parent, which needs a see-through
++// layer of its own (the tick is cut out of the disc).
++class CopiedTick : public views::View, public views::AnimationDelegateViews {
++  METADATA_HEADER(CopiedTick, views::View)
++
++ public:
++  CopiedTick();
++  CopiedTick(const CopiedTick&) = delete;
++  CopiedTick& operator=(const CopiedTick&) = delete;
++  ~CopiedTick() override;
++
++  void Play();
++  void Clear();
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override;
++
++  // views::AnimationDelegateViews:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++ private:
++  gfx::LinearAnimation animation_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_LOCATION_BAR_COPIED_TICK_H_
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -64,6 +64,7 @@
+ #include "chrome/browser/ui/views/chrome_typography.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/location_bar/content_setting_image_view.h"
++#include "chrome/browser/ui/views/location_bar/copied_tick.h"
+ #include "chrome/browser/ui/views/location_bar/extension_debugger_warning_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_layout.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_progress_view.h"
+@@ -178,6 +179,7 @@
+ #include "ui/views/style/typography.h"
+ #include "ui/views/style/typography_provider.h"
+ #include "ui/views/view.h"
++#include "ui/views/layout/fill_layout.h"
+ #include "ui/views/view_class_properties.h"
+ #include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+@@ -616,6 +618,9 @@ void LocationBarView::Init() {
+   copy_button->layer()->SetFillsBoundsOpaquely(false);
+   views::InstallCircleHighlightPathGenerator(copy_button.get());
+   brow_copy_button_ = AddChildView(std::move(copy_button));
++  brow_copy_button_->SetLayoutManager(std::make_unique<views::FillLayout>());
++  brow_copied_tick_ =
++      brow_copy_button_->AddChildView(std::make_unique<brow::CopiedTick>());
+ #endif
+ 
+   loading_progress_view_ = AddChildView(
+@@ -2643,11 +2648,19 @@ void LocationBarView::SetBrowHover(bool
+ 
+ void LocationBarView::SetBrowCopyIcon(bool copied) {
+   constexpr int kCopyIconSize = 16;
+-  views::SetImageFromVectorIconWithColor(
+-      brow_copy_button_,
+-      copied ? kCheckIcon : vector_icons::kLinkIcon,
+-      kCopyIconSize,
+-      {kColorToolbarButtonIcon, kColorToolbarButtonIconInactive});
++  if (copied) {
++    // The tick takes the icon's place.
++    brow_copy_button_->SetImageModel(views::Button::STATE_NORMAL,
++                                     ui::ImageModel());
++    brow_copy_button_->SetImageModel(views::Button::STATE_DISABLED,
++                                     ui::ImageModel());
++    brow_copied_tick_->Play();
++  } else {
++    brow_copied_tick_->Clear();
++    views::SetImageFromVectorIconWithColor(
++        brow_copy_button_, vector_icons::kLinkIcon, kCopyIconSize,
++        {kColorToolbarButtonIcon, kColorToolbarButtonIconInactive});
++  }
+   brow_copy_button_->SetTooltipText(copied ? u"Copied" : u"Copy Link");
+ }
+ 
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -56,6 +56,9 @@
+ #endif  // BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)
+ 
+ class BrowserWindowInterface;
++namespace brow {
++class CopiedTick;
++}
+ class CommandUpdater;
+ class ContentSettingBubbleModelDelegate;
+ class LocationBarProgressView;
+@@ -670,6 +673,7 @@ class LocationBarView
+   // The checkmark is showing by itself, without the pointer over the field.
+   bool brow_copy_flash_ = false;
+   raw_ptr<views::ImageButton> brow_copy_button_ = nullptr;
++  raw_ptr<brow::CopiedTick> brow_copied_tick_ = nullptr;
+   base::OneShotTimer brow_copied_timer_;
+   bool brow_look_ = false;
+   bool brow_hovered_ = false;
+--- /dev/null
++++ b/third_party/ardia/BUILD.gn
+@@ -0,0 +1,8 @@
++# Copyright 2026 The brow Authors
++# You can use, redistribute, and/or modify this source code under
++# the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++# No code here: the ported files live with the rest of brow's. Depending on
++# this puts Ardia's licence into chrome://credits.
++group("ardia") {
++}
+--- /dev/null
++++ b/third_party/ardia/LICENSE
+@@ -0,0 +1,202 @@
++
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright [yyyy] [name of copyright owner]
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+--- /dev/null
++++ b/third_party/ardia/NOTICE
+@@ -0,0 +1,5 @@
++Ardia
++Copyright 2026 Mantra Patel
++
++The files ported from Ardia are its own source files, licensed under the
++Apache License, Version 2.0 (see LICENSE).
+--- /dev/null
++++ b/third_party/ardia/README.chromium
+@@ -0,0 +1,16 @@
++Name: Ardia
++Short Name: ardia
++URL: https://github.com/ardia-browser/ardia
++Version: N/A
++Revision: f574d9eee94333902e99d126b1b6cbf042d0dda1
++License: Apache-2.0
++License File: LICENSE
++Shipped: yes
++Security Critical: no
++
++Description:
++The motion of the "copied" tick, ported from Rust to C++ in
++chrome/browser/ui/views/location_bar/copied_tick.
++
++Local Modifications:
++Rewritten for Chromium's Views and Skia; it starts at once.

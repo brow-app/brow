@@ -1,0 +1,299 @@
+--- a/chrome/browser/ui/brow_new_tab_hook.h
++++ b/chrome/browser/ui/brow_new_tab_hook.h
+@@ -9,12 +9,23 @@ class BrowserWindowInterface;
+ 
+ namespace brow {
+ 
+-// brow: in the sidebar view there is no empty New Tab page. ⌘T, File > New Tab and every New
+-// Tab button open the search pop-up instead (like Arc's); a tab only opens
+-// once something is typed and chosen there. Set by the browser window; it
+-// returns false when the pop-up can't show in that window (tabs on top, for
+-// one), and Chromium's New Tab runs instead.
+-using NewTabHook = bool (*)(BrowserWindowInterface* browser);
++// brow: ⌘T (and File > New Tab) and the New Tab button each open either the
++// search pop-up (like Arc's), where a tab only opens once something is chosen,
++// or a New Tab page: as chosen in brow Settings. Set by the browser window; it
++// returns false when a New Tab page is to be opened.
++enum class NewTabSource { kShortcut, kButton };
++using NewTabHook = bool (*)(BrowserWindowInterface* browser,
++                            NewTabSource source);
++// Integer prefs (shared by all profiles) with a NewTabChoice.
++inline constexpr char kNewTabShortcutPref[] = "brow.new_tab.shortcut";
++inline constexpr char kNewTabButtonPref[] = "brow.new_tab.button";
++enum NewTabChoice {
++  // The pop-up with the sidebar, a tab with tabs on top.
++  kNewTabUsual = 0,
++  kNewTabPopUp = 1,
++  kNewTabPage = 2,
++};
++
+ // Defined in browser_command_controller.cc.
+ extern NewTabHook g_new_tab_hook;
+ 
+--- a/chrome/browser/ui/browser_actions.cc
++++ b/chrome/browser/ui/browser_actions.cc
+@@ -1277,8 +1277,9 @@ void BrowserActions::InitializeChromeMen
+                             chrome::ActionInvocationSource::kViewButton
+                         ? NewTabTypes::kNewTabButton
+                         : NewTabTypes::kNewTabCommand;
+-                // brow: the search pop-up instead of an empty tab.
+-                if (brow::g_new_tab_hook && brow::g_new_tab_hook(bwi)) {
++                // brow: the search pop-up instead, if chosen.
++                if (brow::g_new_tab_hook &&
++                    brow::g_new_tab_hook(bwi, brow::NewTabSource::kButton)) {
+                   return;
+                 }
+                 chrome::NewTab(bwi, new_tab_type);
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -845,8 +845,8 @@ void BrowserCommandController::HandleCom
+       CloseWindow(browser_);
+       break;
+     case IDC_NEW_TAB: {
+-      // brow: the search pop-up instead of an empty tab.
+-      if (brow::g_new_tab_hook && brow::g_new_tab_hook(browser_)) {
++      // brow: the search pop-up instead, if chosen.
++      if (brow::g_new_tab_hook && brow::g_new_tab_hook(browser_, brow::NewTabSource::kShortcut)) {
+         break;
+       }
+       NewTab(browser_, NewTabTypes::kNewTabCommand);
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -157,6 +157,9 @@ void RegisterBrowserUserPrefs(user_prefs
+   // brow: the rest of brow Settings.
+   registry->RegisterBooleanPref("brow.command_bar.open_tabs", true);
+   registry->RegisterBooleanPref("brow.film.enabled", true);
++  // What ⌘T and the New Tab button open (brow_new_tab_hook.h).
++  registry->RegisterIntegerPref("brow.new_tab.shortcut", 0);
++  registry->RegisterIntegerPref("brow.new_tab.button", 0);
+   registry->RegisterIntegerPref("brow.film.default_percent", 50);
+   registry->RegisterBooleanPref("brow.saved.close_removes", false);
+   registry->RegisterBooleanPref("brow.now_playing.enabled", true);
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -1052,11 +1052,6 @@ bool ShowCommandBar(BrowserWindowInterfa
+   if (browser_view->FocusBrowNewTab()) {
+     return true;
+   }
+-  // With tabs on top, New Tab opens a tab: the pop-up belongs to the sidebar
+-  // view.
+-  if (!IsFilmAllowed(browser)) {
+-    return false;
+-  }
+   if (views::Widget* const open = OpenBar().get(); open && !open->IsClosed()) {
+     if (open->parent() == browser_view->GetWidget()) {
+       open->Activate();
+@@ -1077,4 +1072,14 @@ bool ShowCommandBar(BrowserWindowInterfa
+   return true;
+ }
+ 
++bool OpenNewTabPopUp(BrowserWindowInterface* browser, NewTabSource source) {
++  int choice = browser->GetProfile()->GetPrefs()->GetInteger(
++      source == NewTabSource::kShortcut ? kNewTabShortcutPref
++                                        : kNewTabButtonPref);
++  if (choice != kNewTabPopUp && choice != kNewTabPage) {
++    choice = IsFilmAllowed(browser) ? kNewTabPopUp : kNewTabPage;
++  }
++  return choice == kNewTabPopUp && ShowCommandBar(browser);
++}
++
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/command_bar.h
++++ b/chrome/browser/ui/views/brow/command_bar.h
+@@ -6,6 +6,7 @@
+ #include <memory>
+ 
+ #include "base/functional/callback.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/view.h"
+ 
+@@ -25,6 +26,9 @@ namespace brow {
+ // Returns false if it can't show in that window.
+ bool ShowCommandBar(BrowserWindowInterface* browser);
+ 
++// The same if `source` is set to open the pop-up (brow Settings).
++bool OpenNewTabPopUp(BrowserWindowInterface* browser, NewTabSource source);
++
+ // The same field and suggestions, to be put into a page (new_tab_view.h).
+ // Shows nothing but the field until something is typed.
+ class SearchView : public views::View {
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -50,6 +50,8 @@ constexpr const char* kSharedNames[] = {
+     "brow.little_window.enabled",
+     "brow.little_window.handoff",
+     "brow.little_window.place",
++    "brow.new_tab.button",
++    "brow.new_tab.shortcut",
+     "brow.now_playing.enabled",
+     "brow.passwords.enabled",
+     "brow.saved.close_removes",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -43,6 +43,7 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/shell_integration.h"
+ #include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/chrome_pages.h"
+@@ -789,9 +790,34 @@ class SettingsWindow : public ProfileObs
+ 
+   // ---- Tabs.
+ 
++  void AddNewTabChoice(BrowSettingsForm* form,
++                       NSString* title,
++                       std::string name) {
++    int choice = main_prefs()->GetInteger(name);
++    if (choice != kNewTabPopUp && choice != kNewTabPage) {
++      choice = main_prefs()->GetInteger(prefs::kHeliumLayout) == 2
++                   ? kNewTabPopUp
++                   : kNewTabPage;
++    }
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form addChoice:title
++             detail:nil
++              items:@[ @"Search pop-up", @"New tab" ]
++           selected:choice == kNewTabPopUp ? 0 : 1
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetInteger(
++                     name, index == 0 ? kNewTabPopUp : kNewTabPage);
++               }
++             }];
++  }
++
+   void FillTabs(BrowSettingsForm* form) {
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    [form beginGroup:nil];
++    [form beginGroup:@"New tabs"];
++    AddNewTabChoice(form, @"⌘T opens", kNewTabShortcutPref);
++    AddNewTabChoice(form, @"The New Tab button opens", kNewTabButtonPref);
++    [form beginGroup:@"Open tabs"];
+     AddNumbers(form, @"Archive tabs after",
+                @"Tabs you haven't looked at for this long close and go to the "
+                @"Library. Pinned and saved tabs stay.",
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -37,6 +37,7 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/shell_integration.h"
+ #include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
+@@ -84,6 +85,7 @@ enum Page {
+   kThings,
+   kPasswords,
+   kSearch,
++  kNewTabs,
+   kTour,
+   kDone,
+   kPages
+@@ -404,6 +406,9 @@ class WelcomeWindow : public ProfileObse
+       case kSearch:
+         FillSearch(form);
+         break;
++      case kNewTabs:
++        FillNewTabs(form);
++        break;
+       case kTour:
+         FillTour(form);
+         break;
+@@ -1079,6 +1084,46 @@ class WelcomeWindow : public ProfileObse
+     form.canContinue = suggest_ >= 0;
+   }
+ 
++  // ---- New tabs.
++
++  void AddNewTabCards(BrowWelcomePage* form,
++                      NSString* heading,
++                      std::string name) {
++    int choice = prefs()->GetInteger(name);
++    if (choice != kNewTabPopUp && choice != kNewTabPage) {
++      choice = prefs()->GetInteger(prefs::kHeliumLayout) == kInSidebar
++                   ? kNewTabPopUp
++                   : kNewTabPage;
++    }
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form heading:heading];
++    [form addCards:@[
++      [BrowWelcomeCard cardWithTitle:@"Search pop-up"
++                              detail:@"Over the page you're on"
++                              symbol:@"magnifyingglass"],
++      [BrowWelcomeCard cardWithTitle:@"New tab"
++                              detail:@"Clear glass, with search"
++                              symbol:@"plus.square"]
++    ]
++            across:YES
++          selected:choice == kNewTabPopUp ? 0 : 1
++            action:^(NSInteger index) {
++              if (weak && weak->profile_) {
++                weak->prefs()->SetInteger(
++                    name, index == 0 ? kNewTabPopUp : kNewTabPage);
++              }
++            }];
++  }
++
++  void FillNewTabs(BrowWelcomePage* form) {
++    shell_.stage.scene = BrowWelcomeSceneSearch;
++    [form title:@"Where does a new tab start?"
++           text:@"The pop-up only opens a tab once you've picked something. "
++                @"You can have one of each."];
++    AddNewTabCards(form, @"⌘T opens", kNewTabShortcutPref);
++    AddNewTabCards(form, @"The New Tab button opens", kNewTabButtonPref);
++  }
++
+   void UseEngine(const std::string& guid) {
+     TemplateURLService* const engines =
+         TemplateURLServiceFactory::GetForProfile(profile_);
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1079,8 +1079,8 @@ BrowserView::BrowserView(BrowserWindowIn
+           std::make_unique<ExclusiveAccessContextImpl>(*this)),
+       browser_(browser) {
+ #if BUILDFLAG(IS_MAC)
+-  // brow: New Tab opens the search pop-up.
+-  brow::g_new_tab_hook = &brow::ShowCommandBar;
++  // brow: New Tab may open the search pop-up.
++  brow::g_new_tab_hook = &brow::OpenNewTabPopUp;
+   // brow: a link from another app opens in a little window.
+   brow::g_open_little_window_hook = &brow::OpenLittleWindow;
+   brow::g_little_window_to_space_hook = &brow::PutLittleWindowInCurrentSpace;
+@@ -6258,7 +6258,9 @@ bool BrowserView::FocusBrowNewTab() {
+ 
+ void BrowserView::ShowBrowBarWhenReady(int tries) {
+   // The window takes a moment to appear: try again shortly until it can.
+-  if (brow::ShowCommandBar(browser()) || FocusBrowNewTab() || tries <= 0) {
++  // With tabs on top, incognito windows keep Chromium's New Tab page.
++  if (FocusBrowNewTab() || tries <= 0 || !brow::IsFilmAllowed(browser()) ||
++      brow::ShowCommandBar(browser())) {
+     return;
+   }
+   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+--- a/chrome/browser/ui/views/tabs/browser_tab_strip_controller.cc
++++ b/chrome/browser/ui/views/tabs/browser_tab_strip_controller.cc
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ #include "base/feature_list.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+@@ -466,6 +467,12 @@ void BrowserTabStripController::OnDropIn
+ }
+ 
+ void BrowserTabStripController::CreateNewTab(NewTabTypes context) {
++  // brow: the search pop-up instead, if chosen.
++  if (brow::g_new_tab_hook &&
++      brow::g_new_tab_hook(browser_view_->browser(),
++                           brow::NewTabSource::kButton)) {
++    return;
++  }
+   chrome::NewTab(browser_view_->browser(), context);
+ }
+ 

@@ -1,0 +1,406 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/new_space_pull.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Cra (https://github.com/crabrowser/cra), NewSpaceSwipe.swift and
++// NewSpacePlusView.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_NEW_SPACE_PULL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_NEW_SPACE_PULL_H_
++
++#include "base/time/time.h"
++#include "chrome/browser/ui/views/brow/motion_clock.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/view.h"
++
++namespace brow {
++
++// Swiping on past the last space: a "+" comes in from the sidebar's right edge
++// and a ring around it fills. Letting go with the ring full starts a new
++// space.
++class NewSpacePull : public views::View {
++  METADATA_HEADER(NewSpacePull, views::View)
++
++ public:
++  // As wide as this, against the sidebar's right edge.
++  static constexpr int kWidth = 82;
++  // How far the list goes along once the fingers have gone `travel` points
++  // past the last space, in a sidebar of that width.
++  static double Overscroll(double travel, double width);
++
++  NewSpacePull();
++  NewSpacePull(const NewSpacePull&) = delete;
++  NewSpacePull& operator=(const NewSpacePull&) = delete;
++  ~NewSpacePull() override;
++
++  // Another swipe: from the start.
++  void Reset();
++  // Follows the list, held or springing back.
++  void Pull(double overscroll);
++  // The fingers let go. True: start a new space.
++  bool Release();
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override;
++
++ private:
++  void OnShown(double value);
++
++  // How far out the disc is, and how full the ring, 0 to 1.
++  double shown_ = 0;
++  double ring_ = 0;
++  bool released_ = false;
++  bool full_ = false;
++  base::TimeTicks full_since_;
++  views::BrowSpringAnimation leave_;
++  // The disc turning over as the ring fills up.
++  MotionClock turn_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_NEW_SPACE_PULL_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/new_space_pull.mm
+@@ -0,0 +1,208 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Cra (https://github.com/crabrowser/cra), NewSpaceSwipe.swift and
++// NewSpacePlusView.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/new_space_pull.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++#include "base/functional/bind.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "third_party/skia/include/core/SkMatrix.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/views/view_class_properties.h"
++
++namespace brow {
++
++namespace {
++
++// Of the list's way past the end: here the disc is out, here the ring is full.
++constexpr double kShown = 15;
++constexpr double kFull = 22.5;
++// The ring must have been full for this long.
++constexpr base::TimeDelta kHold = base::Milliseconds(100);
++
++constexpr float kDisc = 30;
++// The disc rests this far inside the edge, and starts this far past it.
++constexpr float kRestGap = 12;
++constexpr float kStartPast = 5;
++constexpr float kRing = 2.5f;
++constexpr float kArm = 6;
++constexpr float kArmStroke = 1.5f;
++constexpr float kBulge = 0.22f;
++constexpr double kPop = 1.14;
++constexpr base::TimeDelta kTurn = base::Milliseconds(200);
++
++double Unit(double value) {
++  return std::clamp(value, 0.0, 1.0);
++}
++
++}  // namespace
++
++// static
++double NewSpacePull::Overscroll(double travel, double width) {
++  return width * (1 - 1 / (0.15 * (travel / 2) / width + 1));
++}
++
++NewSpacePull::NewSpacePull()
++    : leave_(
++          this,
++          /*response=*/0.4,
++          /*damping=*/0.8,
++          base::BindRepeating(&NewSpacePull::OnShown, base::Unretained(this))),
++      turn_(this, kTurn) {
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  SetCanProcessEventsWithinSubtree(false);
++  SetProperty(views::kViewIgnoredByLayoutKey, true);
++  SetVisible(false);
++}
++
++NewSpacePull::~NewSpacePull() = default;
++
++void NewSpacePull::Reset() {
++  leave_.Reset(0);
++  turn_.Stop();
++  shown_ = 0;
++  ring_ = 0;
++  released_ = false;
++  full_ = false;
++  SetVisible(false);
++}
++
++void NewSpacePull::Pull(double overscroll) {
++  ring_ = Unit(overscroll / kFull);
++  if (!released_) {
++    shown_ = Unit(overscroll / kShown);
++    SetVisible(shown_ > 0);
++    const bool full = overscroll >= kFull;
++    if (full != full_) {
++      full_ = full;
++      if (full) {
++        full_since_ = base::TimeTicks::Now();
++        turn_.Start();
++        [NSHapticFeedbackManager.defaultPerformer
++            performFeedbackPattern:NSHapticFeedbackPatternLevelChange
++                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
++      }
++    }
++  }
++  SchedulePaint();
++}
++
++bool NewSpacePull::Release() {
++  const bool start = full_ && base::TimeTicks::Now() - full_since_ > kHold;
++  released_ = true;
++  full_ = full_ && start;
++  leave_.Reset(shown_);
++  leave_.AnimateTo(0);
++  return start;
++}
++
++void NewSpacePull::OnShown(double value) {
++  shown_ = value;
++  if (!leave_.is_animating()) {
++    SetVisible(false);
++  }
++  SchedulePaint();
++}
++
++void NewSpacePull::OnPaint(gfx::Canvas* canvas) {
++  const float shown = static_cast<float>(Unit(shown_));
++  if (shown <= 0) {
++    return;
++  }
++  // In the sidebar's own ink, light on dark or dark on light.
++  const SkColor4f ink = SkColor4f::FromColor(
++      SkColorSetA(GetColorProvider()->GetColor(kColorToolbarButtonIcon), 0xFF));
++  const bool dark = !color_utils::IsDark(ink.toSkColor());
++  const auto tone = [](SkColor4f colour, float alpha) {
++    colour.fA = alpha;
++    return colour;
++  };
++  cc::PaintCanvas* const sk = canvas->sk_canvas();
++  const float w = width();
++  const float h = height();
++
++  // A soft bulge of it at the edge, widest at the disc.
++  {
++    const float x = w + (w - 10) * (1 - shown);
++    const SkColor4f colours[2] = {
++        tone(ink, kBulge * static_cast<float>(Unit(2 * shown))), tone(ink, 0)};
++    SkMatrix matrix = SkMatrix::Translate(x, h / 2);
++    matrix.preScale(w, h / 2);
++    cc::PaintFlags flags;
++    flags.setShader(cc::PaintShader::MakeRadialGradient(
++        SkPoint::Make(0, 0), 1, colours, nullptr, 2, SkTileMode::kClamp,
++        SkGradient::Interpolation(), 0, &matrix));
++    sk->drawRect(SkRect::MakeWH(w, h), flags);
++  }
++
++  const float start = w + kStartPast + kDisc / 2;
++  const float rest = w - kRestGap - kDisc / 2;
++  const float strength = static_cast<float>(Unit(shown / 0.2));
++  const double turned = !full_            ? 0
++                        : turn_.running() ? turn_.seconds() / kTurn.InSecondsF()
++                                          : 1;
++  const float pop =
++      static_cast<float>(1 + (kPop - 1) * std::sin(std::numbers::pi * turned));
++  sk->save();
++  sk->translate(start + (rest - start) * shown, h / 2);
++  sk->scale(pop, pop);
++  const SkRect disc = SkRect::MakeXYWH(-kDisc / 2, -kDisc / 2, kDisc, kDisc);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  // The disc, and the ring that fills it: at the end its line grows inwards
++  // until they meet in the middle.
++  flags.setColor(tone(dark ? SkColors::kBlack : SkColors::kWhite,
++                      (dark ? 0.22f : 0.5f) * strength));
++  sk->drawOval(disc, flags);
++  flags.setColor(tone(ink, 0.93f * strength));
++  if (turned >= 1) {
++    sk->drawOval(disc, flags);
++  } else if (ring_ > 0) {
++    const float line = kRing + (kDisc / 2 - kRing) * static_cast<float>(turned);
++    const float radius = (kDisc - line) / 2;
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(line);
++    flags.setStrokeCap(turned > 0 ? cc::PaintFlags::kButt_Cap
++                                  : cc::PaintFlags::kRound_Cap);
++    const SkRect box = SkRect::MakeLTRB(-radius, -radius, radius, radius);
++    if (full_ || ring_ >= 1) {
++      sk->drawOval(box, flags);
++    } else {
++      sk->drawArc(box, -90, -360 * static_cast<float>(ring_), flags);
++    }
++  }
++  // The plus, which comes back in the other colour.
++  const SkColor4f other = dark ? SkColors::kBlack : SkColors::kWhite;
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(kArmStroke);
++  flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++  flags.setColor(full_ ? tone(other, (dark ? 0.68f : 1.0f) * strength *
++                                         static_cast<float>(turned * turned))
++                       : tone(ink, 0.8f * strength));
++  sk->drawLine(-kArm, 0, kArm, 0, flags);
++  sk->drawLine(0, -kArm, 0, kArm, flags);
++  sk->restore();
++}
++
++BEGIN_METADATA(NewSpacePull)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/views/brow/new_space_pull.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -287,6 +288,12 @@ class SpaceSwipeMonitorImpl : public Spa
+       side.id = GetNeighbourSpace(browser_, side.step);
+     }
+     width_ = list->width();
++    if (!pull_) {
++      pull_ = area_->AddChildView(std::make_unique<NewSpacePull>());
++    }
++    pull_->Reset();
++    pull_->SetBounds(area_->width() - NewSpacePull::kWidth, 0,
++                     NewSpacePull::kWidth, area_->height());
+     return true;
+   }
+ 
+@@ -304,6 +311,10 @@ class SpaceSwipeMonitorImpl : public Spa
+   // Fingers moving left (negative) bring in the next space, from the right.
+   double FollowFingers(double moved) const {
+     const Side& side = SideOf(moved);
++    if (side.id.empty() && side.step > 0) {
++      // Past the last space: slowly, while the new space's ring fills.
++      return -NewSpacePull::Overscroll(-moved, width_);
++    }
+     if (side.id.empty()) {
+       // Nothing there: it gives a little, like the end of any list.
+       const double give = width_ * 0.16;
+@@ -320,6 +331,9 @@ class SpaceSwipeMonitorImpl : public Spa
+     }
+     offset_ = offset;
+     Place(list, offset);
++    if (pull_ && sides_.back().id.empty()) {
++      pull_->Pull(std::max(0.0, -offset));
++    }
+     for (Side& side : sides_) {
+       const bool shown = side.step > 0 ? offset < 0 : offset > 0;
+       if (shown && !side.picture && !side.id.empty()) {
+@@ -413,6 +427,8 @@ class SpaceSwipeMonitorImpl : public Spa
+         speed > -kFlickSpeed &&
+         (share >= kCommitShare ||
+          (share >= kFlickShare && speed > kFlickSpeed));
++    new_space_ = pull_ && offset_ < 0 && side.id.empty() &&
++                 pull_->Release() && !cancelled;
+     commit_to_ = commit ? side.id : std::string();
+     settle_to_ = commit ? (offset_ < 0 ? -width_ : width_) : 0;
+     const double distance = std::abs(settle_to_ - offset_) / width_;
+@@ -437,6 +453,18 @@ class SpaceSwipeMonitorImpl : public Spa
+     const std::string id = std::exchange(commit_to_, std::string());
+     if (id.empty()) {
+       CleanUp();
++      if (std::exchange(new_space_, false)) {
++        // Not from in here: it hides this window.
++        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++            FROM_HERE, base::BindOnce(
++                           [](base::WeakPtr<SpaceSwipeMonitorImpl> self) {
++                             if (self) {
++                               SpacesController::Get()->AddSpace(
++                                   self->browser_);
++                             }
++                           },
++                           weak_factory_.GetWeakPtr()));
++      }
+       return;
+     }
+     const bool open = SpacesController::Get()->GetWindowOf(id) != nullptr;
+@@ -480,6 +508,9 @@ class SpaceSwipeMonitorImpl : public Spa
+   raw_ptr<BrowserWindowInterface> browser_;
+   id __strong monitor_ = nil;
+   std::array<Side, 2> sides_ = {Side{-1}, Side{1}};
++  // Belongs to the sidebar, like the pictures.
++  raw_ptr<NewSpacePull> pull_ = nullptr;
++  bool new_space_ = false;
+   views::BrowSpringAnimation settle_;
+   double width_ = 1;
+   // Where the list is now, and how fast the fingers go (points, points/s).
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -115,15 +115,22 @@ class SpaceBadge : public views::Button
+ 
+   const std::string& id() const { return id_; }
+ 
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    hot_.SetOn(GetState() == STATE_HOVERED || GetState() == STATE_PRESSED,
++               /*animate=*/true);
++  }
++
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+     const SkColor ink = GetColorProvider()->GetColor(kColorToolbarButtonIcon);
+     const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+     if (!current_) {
++      const float on = static_cast<float>(hot_.value());
+       cc::PaintFlags dot;
+       dot.setAntiAlias(true);
+-      dot.setColor(SkColorSetA(ink, hot ? 0xCC : 0x73));
++      dot.setColor(SkColorSetA(ink, static_cast<int>(0x73 + 0x59 * on)));
+       canvas->DrawCircle(gfx::PointF(width() / 2.0f, height() / 2.0f),
+-                         hot ? 3.0f : 2.5f, dot);
++                         2.5f + 0.75f * on, dot);
+       return;
+     }
+     const gfx::Rect badge(
+@@ -150,6 +157,7 @@ class SpaceBadge : public views::Button
+   const bool current_;
+   std::u16string initial_;
+   gfx::ImageSkia glyph_;
++  views::BrowFade hot_{this, base::Milliseconds(150)};
+ };
+ 
+ BEGIN_METADATA(SpaceBadge)
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -592,6 +592,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/manage_profiles.mm",
+       "../brow/motion_clock.cc",
+       "../brow/motion_clock.h",
++      "../brow/new_space_pull.h",
++      "../brow/new_space_pull.mm",
+       "../brow/new_tab_view.cc",
+       "../brow/new_tab_view.h",
+       "../brow/new_profile.h",

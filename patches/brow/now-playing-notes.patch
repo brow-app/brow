@@ -1,0 +1,772 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/music_notes.h
+@@ -0,0 +1,68 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Cra (https://github.com/crabrowser/cra), MusicNotes.swift and
++// MusicNotesView.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MUSIC_NOTES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MUSIC_NOTES_H_
++
++#include <vector>
++
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/view.h"
++
++namespace brow {
++
++// Little notes that rise out of a picture's top edge while its tab makes
++// sound, grow and fade, like Arc's. Lies over whatever is above the picture;
++// clicks go through it. Rests while nobody can see it, in Low Power Mode and
++// with Reduce Motion.
++class MusicNotes : public views::View {
++  METADATA_HEADER(MusicNotes, views::View)
++
++ public:
++  MusicNotes();
++  MusicNotes(const MusicNotes&) = delete;
++  MusicNotes& operator=(const MusicNotes&) = delete;
++  ~MusicNotes() override;
++
++  // Where to put this view so that the notes come out of `picture`.
++  static gfx::Rect Over(const gfx::Rect& picture);
++
++  // Off: no new ones; those in the air finish.
++  void SetPlaying(bool playing);
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override;
++
++ private:
++  struct Note {
++    bool beamed = false;
++    base::TimeTicks born;
++    double x = 0;
++    double y = 0;
++    double speed_x = 0;
++    double speed_y = 0;
++    double scale = 0;
++    double alpha = 1;
++  };
++
++  void Step();
++  void Add(bool beamed, base::TimeTicks now);
++  bool CanBeSeen() const;
++  void Run(base::TimeDelta every);
++
++  bool playing_ = false;
++  std::vector<Note> notes_;
++  base::TimeTicks last_step_;
++  base::RepeatingTimer timer_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MUSIC_NOTES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/music_notes.mm
+@@ -0,0 +1,261 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Ported from Cra (https://github.com/crabrowser/cra), MusicNotes.swift and
++// MusicNotesView.swift. Copyright (c) 2026 Victor Kildahl, MIT License: see
++// third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/music_notes.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/rand_util.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_flags.h"
++#include "third_party/skia/include/core/SkMatrix.h"
++#include "third_party/skia/include/core/SkPaint.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "third_party/skia/include/core/SkPathUtils.h"
++#include "third_party/skia/include/pathops/SkPathOps.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++// Per second.
++constexpr double kSingleRate = 1.4;
++constexpr double kBeamedRate = 1;
++constexpr double kLifetime = 2;
++constexpr double kScaleRange = 0.2;
++constexpr double kScaleSpeed = 1;
++constexpr double kAlphaRange = 0.15;
++constexpr double kAlphaSpeed = -0.5;
++// Upwards, up to 30 degrees to either side.
++constexpr double kSpeed = 20;
++constexpr double kSpeedRange = 5;
++constexpr double kSpread = std::numbers::pi / 6;
++// They are born inside a circle of this radius, on the picture's top edge.
++constexpr double kBirthRadius = 6;
++
++// How far this view reaches from there.
++constexpr int kReachAcross = 34;
++constexpr int kReachUp = 70;
++constexpr int kReachDown = 14;
++
++// Slow enough for the battery, quick enough for things that drift.
++constexpr base::TimeDelta kFrame = base::Hertz(30);
++// Out of sight: only a look now and then whether that has changed.
++constexpr base::TimeDelta kRest = base::Seconds(1);
++
++constexpr double kBox = 12;
++
++double Around(double middle, double range) {
++  return middle + (base::RandDouble() * 2 - 1) * range;
++}
++
++// Everything in one outline, so that the parts don't show where they overlap.
++void Join(SkPath& path, const SkPath& part) {
++  path = Op(path, part, kUnion_SkPathOp).value_or(path);
++}
++
++SkPath Head(float x, float y) {
++  SkMatrix place = SkMatrix::Translate(x, y);
++  place.preRotate(20);  // 0.35 of a radian.
++  return SkPathBuilder()
++      .addOval(SkRect::MakeXYWH(-2.5f, -1.8f, 5, 3.6f))
++      .detach(&place);
++}
++
++SkPath Bar(float x, float y, float height, float width) {
++  return SkPathBuilder()
++      .addRect(SkRect::MakeXYWH(x, y, width, height))
++      .detach();
++}
++
++// Drawn in a 12 pt box, y upwards; the result is centred on 0, y downwards.
++SkPath Finish(const SkPath& path) {
++  SkMatrix flip = SkMatrix::Scale(1, -1);
++  flip.preTranslate(-kBox / 2, -kBox / 2);
++  return path.makeTransform(flip);
++}
++
++const SkPath& Single() {
++  static const base::NoDestructor<SkPath> note([] {
++    SkPath path = Head(4.4f, 2.8f);
++    Join(path, Bar(5.4f, 3, 8, 1.6f));
++    SkPaint pen;
++    pen.setStyle(SkPaint::kStroke_Style);
++    pen.setStrokeWidth(1.5f);
++    pen.setStrokeCap(SkPaint::kRound_Cap);
++    Join(path,
++         skpathutils::FillPathWithPaint(SkPathBuilder()
++                                            .moveTo(6.6f, 10.2f)
++                                            .quadTo(9.6f, 9.4f, 9.3f, 6.8f)
++                                            .detach(),
++                                        pen));
++    return Finish(path);
++  }());
++  return *note;
++}
++
++const SkPath& Beamed() {
++  static const base::NoDestructor<SkPath> notes([] {
++    SkPath path = Head(2.9f, 2.4f);
++    Join(path, Head(8.7f, 3.4f));
++    Join(path, Bar(3.9f, 2.6f, 7, 1.5f));
++    Join(path, Bar(9.7f, 3.6f, 7, 1.5f));
++    Join(path, SkPathBuilder()
++                   .moveTo(3.9f, 8.2f)
++                   .lineTo(11.2f, 9.2f)
++                   .lineTo(11.2f, 11.6f)
++                   .lineTo(3.9f, 10.6f)
++                   .close()
++                   .detach());
++    return Finish(path);
++  }());
++  return *notes;
++}
++
++}  // namespace
++
++MusicNotes::MusicNotes() {
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  SetCanProcessEventsWithinSubtree(false);
++}
++
++MusicNotes::~MusicNotes() = default;
++
++// static
++gfx::Rect MusicNotes::Over(const gfx::Rect& picture) {
++  return gfx::Rect(picture.CenterPoint().x() - kReachAcross,
++                   picture.y() - kReachUp, 2 * kReachAcross,
++                   kReachUp + kReachDown);
++}
++
++void MusicNotes::SetPlaying(bool playing) {
++  if (playing_ == playing) {
++    return;
++  }
++  playing_ = playing;
++  if (playing_ && !timer_.IsRunning() &&
++      !gfx::Animation::PrefersReducedMotion()) {
++    last_step_ = base::TimeTicks::Now();
++    Run(kFrame);
++  }
++}
++
++void MusicNotes::Run(base::TimeDelta every) {
++  if (!timer_.IsRunning() || timer_.GetCurrentDelay() != every) {
++    timer_.Start(
++        FROM_HERE, every,
++        base::BindRepeating(&MusicNotes::Step, base::Unretained(this)));
++  }
++}
++
++bool MusicNotes::CanBeSeen() const {
++  if (!parent() || !IsDrawn() || parent()->GetVisibleBounds().IsEmpty() ||
++      layer()->GetCombinedOpacity() < 0.05f || !GetWidget() ||
++      !GetWidget()->IsVisible()) {
++    return false;
++  }
++  NSWindow* const window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
++  return (window.occlusionState & NSWindowOcclusionStateVisible) &&
++         !NSProcessInfo.processInfo.lowPowerModeEnabled;
++}
++
++void MusicNotes::Step() {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  // A frame that comes late doesn't bring a crowd.
++  const double passed =
++      std::min((now - last_step_).InSecondsF(), 4 * kFrame.InSecondsF());
++  last_step_ = now;
++  const bool seen = CanBeSeen();
++  const bool had_notes = !notes_.empty();
++  std::erase_if(notes_, [&](const Note& note) {
++    return !seen || (now - note.born).InSecondsF() >= kLifetime;
++  });
++  if (playing_ && seen) {
++    if (base::RandDouble() < kSingleRate * passed) {
++      Add(/*beamed=*/false, now);
++    }
++    if (base::RandDouble() < kBeamedRate * passed) {
++      Add(/*beamed=*/true, now);
++    }
++  }
++  if (had_notes || !notes_.empty()) {
++    SchedulePaint();
++  }
++  if (!playing_ && notes_.empty()) {
++    timer_.Stop();
++    return;
++  }
++  Run(seen ? kFrame : kRest);
++}
++
++void MusicNotes::Add(bool beamed, base::TimeTicks now) {
++  const double place = base::RandDouble() * 2 * std::numbers::pi;
++  const double out = std::sqrt(base::RandDouble()) * kBirthRadius;
++  const double lean = Around(0, kSpread);
++  const double speed = Around(kSpeed, kSpeedRange);
++  notes_.push_back({.beamed = beamed,
++                    .born = now,
++                    .x = kReachAcross + out * std::cos(place),
++                    .y = kReachUp + out * std::sin(place),
++                    .speed_x = speed * std::sin(lean),
++                    .speed_y = -speed * std::cos(lean),
++                    .scale = Around(0, kScaleRange),
++                    .alpha = Around(1, kAlphaRange)});
++}
++
++void MusicNotes::OnPaint(gfx::Canvas* canvas) {
++  if (notes_.empty()) {
++    return;
++  }
++  const bool dark =
++      color_utils::IsDark(GetColorProvider()->GetColor(ui::kColorSysBase));
++  const SkColor ink = dark ? SK_ColorWHITE : SK_ColorBLACK;
++  const double strength = dark ? 0.8 : 0.3;
++  const base::TimeTicks now = base::TimeTicks::Now();
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  for (const Note& note : notes_) {
++    const double age = (now - note.born).InSecondsF();
++    const double scale = note.scale + kScaleSpeed * age;
++    const double alpha =
++        std::clamp(note.alpha + kAlphaSpeed * age, 0.0, 1.0) * strength;
++    if (scale <= 0 || alpha <= 0) {
++      continue;
++    }
++    gfx::ScopedCanvas scoped(canvas);
++    canvas->sk_canvas()->translate(
++        static_cast<float>(note.x + note.speed_x * age),
++        static_cast<float>(note.y + note.speed_y * age));
++    canvas->sk_canvas()->scale(static_cast<float>(scale),
++                               static_cast<float>(scale));
++    flags.setColor(SkColorSetA(ink, static_cast<U8CPU>(alpha * 255)));
++    canvas->DrawPath(note.beamed ? Beamed() : Single(), flags);
++  }
++}
++
++BEGIN_METADATA(MusicNotes)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
+@@ -16,6 +16,7 @@
+ #include "components/global_media_controls/public/media_dialog_delegate.h"
+ #include "components/global_media_controls/public/media_item_manager_observer.h"
+ #include "components/prefs/pref_member.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget.h"
+ #include "ui/views/widget/widget_observer.h"
+@@ -31,9 +32,11 @@ namespace brow {
+ class NowPlayingCard;
+ 
+ // Arc-style "now playing" in the sidebar, just above the bottom row: one
+-// card per playing tab (site icon, title, ✕; picture in picture, back,
+-// play/pause, forward, sound). With more than one, the cards sit one above
+-// the other, the newest lowest. Fed by Chromium's own media tracking (the global media controls,
++// card per playing tab. At rest it is one slim row: the picture, back,
++// play/pause, forward and sound. Under the pointer it grows upwards and the
++// title comes out, with picture in picture and ✕. Notes rise from the picture
++// while there is sound. With more than one, the cards sit one above the other,
++// the newest lowest. Fed by Chromium's own media tracking (the global media controls,
+ // whose toolbar button brow hides). Only the front window shows the cards.
+ class SidebarNowPlayingView : public views::View,
+                               public global_media_controls::MediaDialogDelegate,
+@@ -55,6 +58,8 @@ class SidebarNowPlayingView : public vie
+   void AddedToWidget() override;
+   void RemovedFromWidget() override;
+   void OnThemeChanged() override;
++  void OnMouseEntered(const ui::MouseEvent& event) override;
++  void OnMouseExited(const ui::MouseEvent& event) override;
+ 
+   // global_media_controls::MediaDialogDelegate:
+   global_media_controls::MediaItemUI* ShowMediaItem(
+@@ -82,6 +87,7 @@ class SidebarNowPlayingView : public vie
+   void Claim();
+   void Release();
+   void UpdateCards();
++  int CardHeight() const;
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   raw_ptr<global_media_controls::MediaItemManager> manager_ = nullptr;
+@@ -90,6 +96,8 @@ class SidebarNowPlayingView : public vie
+   std::map<std::string, raw_ptr<NowPlayingCard>> cards_;
+   // Front card first.
+   std::vector<std::string> order_;
++  // 0: every card a slim row, 1: all of them open.
++  views::BrowSpringAnimation open_;
+   base::ScopedObservation<views::Widget, views::WidgetObserver>
+       widget_observation_{this};
+   base::WeakPtrFactory<SidebarNowPlayingView> weak_factory_{this};
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_muted_utils.h"
++#include "chrome/browser/ui/views/brow/music_notes.h"
+ #include "content/public/browser/media_session.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -33,6 +34,8 @@
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/image/image.h"
+@@ -51,14 +54,27 @@ namespace {
+ 
+ using media_session::mojom::MediaSessionAction;
+ 
+-constexpr int kCardHeight = 74;
++// At rest, and under the pointer.
++constexpr int kRowHeight = 38;
++constexpr int kOpenHeight = 70;
+ constexpr int kCardRadius = 12;
+ constexpr int kPadding = 12;
+ constexpr int kIconSize = 18;
++constexpr int kPictureSize = 24;
++constexpr float kPictureRadius = 5;
++// The title's row, at the card's top.
++constexpr int kTitleTop = 8;
++constexpr int kTitleHeight = 20;
+ constexpr int kButtonSize = 28;
+ // Space between cards, and under the last one.
+ constexpr int kCardGap = 6;
+ constexpr int kBottomGap = 6;
++// Arc's card opens and folds in 0.2 s without a bounce. The figures and the
++// way the title comes and goes are ported from Cra
++// (https://github.com/crabrowser/cra), PlayerCardMotion.swift. Copyright (c)
++// 2026 Victor Kildahl, MIT License: see third_party/cra/LICENSE.
++constexpr double kOpenResponse = 0.19;
++constexpr double kOpenDamping = 1;
+ 
+ // The front window's view for each profile's media feed.
+ std::map<global_media_controls::MediaItemManager*, SidebarNowPlayingView*>&
+@@ -105,30 +121,35 @@ class NowPlayingCard : public media_mess
+                  base::WeakPtr<media_message_center::MediaNotificationItem>
+                      item)
+       : id_(id) {
++    // Behind the controls, which it comes out from.
++    header_ = AddChildView(std::make_unique<views::View>());
++    header_->SetPaintToLayer();
++    header_->layer()->SetFillsBoundsOpaquely(false);
++    header_->SetVisible(false);
+     icon_ = AddChildView(std::make_unique<views::ImageView>());
+-    icon_->SetImageSize(gfx::Size(kIconSize, kIconSize));
+     icon_->SetCanProcessEventsWithinSubtree(false);
+-    title_ = AddChildView(std::make_unique<views::Label>());
++    title_ = header_->AddChildView(std::make_unique<views::Label>());
+     title_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     title_->SetElideBehavior(gfx::ELIDE_TAIL);
+     title_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
+     title_->SetCanProcessEventsWithinSubtree(false);
+-    close_ = AddButton(u"Close", base::BindRepeating(
+-                                     &NowPlayingCard::Dismiss,
+-                                     base::Unretained(this)));
+-    pip_ = AddButton(u"Picture in Picture",
++    close_ = AddButton(header_, u"Close",
++                       base::BindRepeating(&NowPlayingCard::Dismiss,
++                                           base::Unretained(this)));
++    pip_ = AddButton(header_, u"Picture in Picture",
+                      base::BindRepeating(&NowPlayingCard::TogglePictureInPicture,
+                                          base::Unretained(this)));
+-    previous_ = AddButton(u"Previous",
++    previous_ = AddButton(this, u"Previous",
+                           base::BindRepeating(&NowPlayingCard::Previous,
+                                               base::Unretained(this)));
+-    play_pause_ = AddButton(u"Play or Pause",
++    play_pause_ = AddButton(this, u"Play or Pause",
+                             base::BindRepeating(&NowPlayingCard::PlayPause,
+                                                 base::Unretained(this)));
+-    next_ = AddButton(u"Next", base::BindRepeating(&NowPlayingCard::Next,
++    next_ = AddButton(this, u"Next", base::BindRepeating(&NowPlayingCard::Next,
+                                                    base::Unretained(this)));
+-    mute_ = AddButton(u"Mute", base::BindRepeating(&NowPlayingCard::ToggleMute,
++    mute_ = AddButton(this, u"Mute", base::BindRepeating(&NowPlayingCard::ToggleMute,
+                                                    base::Unretained(this)));
++    notes_ = AddChildView(std::make_unique<MusicNotes>());
+     GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
+     // The tab this media plays in: its mute (the tab's speaker) and ours are
+     // one and the same.
+@@ -156,27 +177,40 @@ class NowPlayingCard : public media_mess
+ 
+   // views::View:
+   void Layout(PassKey) override {
+-    const int top_row = kPadding - 2;
+-    icon_->SetBounds(kPadding, top_row + 1, kIconSize, kIconSize);
+-    close_->SetBounds(width() - kPadding - kButtonSize + 6, top_row - 4,
++    // The controls stay at the bottom, where they are at rest; the title's row
++    // rides on the top edge.
++    const gfx::Rect picture = PictureBounds();
++    icon_->SetBoundsRect(picture);
++    notes_->SetBoundsRect(MusicNotes::Over(picture));
++    header_->SetBounds(0, 0, width(), kTitleTop + kTitleHeight + 4);
++    const int button_y = kTitleTop + (kTitleHeight - kButtonSize) / 2;
++    close_->SetBounds(width() - kPadding + 6 - kButtonSize, button_y,
+                       kButtonSize, kButtonSize);
+-    // No site icon or artwork yet: the title starts at the edge.
+-    const bool has_icon = !artwork_.isNull() || !favicon_.isNull();
+-    icon_->SetVisible(has_icon);
+-    const int title_x = has_icon ? kPadding + kIconSize + 8 : kPadding;
+-    title_->SetBounds(title_x, top_row, close_->x() - title_x, 20);
+-    // Five controls spread across the card, the outer ones flush with the
+-    // text above.
+-    const std::array<views::View*, 5> row = {pip_, previous_, play_pause_,
+-                                             next_, mute_};
+-    const int row_y = height() - kPadding - kButtonSize + 4;
+-    const int span = width() - 2 * kPadding + 12 - kButtonSize;
++    pip_->SetBounds(close_->x() - kButtonSize, button_y, kButtonSize,
++                    kButtonSize);
++    title_->SetBounds(kPadding, kTitleTop,
++                      std::max(0, pip_->x() - 4 - kPadding), kTitleHeight);
++    // Four controls and the picture spread evenly across the card.
++    const std::array<views::View*, 4> row = {previous_, play_pause_, next_,
++                                             mute_};
++    const int row_y = picture.CenterPoint().y() - kButtonSize / 2;
++    const int first = picture.CenterPoint().x() - kButtonSize / 2;
++    const int span = width() - kPadding + 6 - kButtonSize - first;
+     for (size_t i = 0; i < row.size(); ++i) {
+-      row[i]->SetBounds(kPadding - 6 + span * static_cast<int>(i) / 4, row_y,
++      row[i]->SetBounds(first + span * static_cast<int>(i + 1) / 4, row_y,
+                         kButtonSize, kButtonSize);
+     }
+   }
+ 
++  // `progress` of the way open. The title follows the card on the way out, and
++  // is gone well before it on the way back.
++  void SetOpen(double progress, bool opening) {
++    const double from = opening ? 0.3 : 0.55;
++    const double shown = std::clamp((progress - from) / (1 - from), 0.0, 1.0);
++    header_->SetVisible(shown > 0);
++    header_->layer()->SetOpacity(static_cast<float>(shown));
++  }
++
+   void OnPaintBackground(gfx::Canvas* canvas) override {
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+@@ -188,12 +222,18 @@ class NowPlayingCard : public media_mess
+     media_message_center::MediaNotificationView::OnThemeChanged();
+     title_->SetEnabledColor(
+         GetColorProvider()->GetColor(ui::kColorLabelForeground));
++    UpdateIcon();
+     UpdateButtons();
+   }
+ 
+   bool OnMousePressed(const ui::MouseEvent& event) override {
+-    // The title (or icon) takes you to the tab.
+-    return event.IsOnlyLeftMouseButton() && event.y() < kPadding + 22;
++    // The picture and the title take you to the tab.
++    gfx::Rect picture = PictureBounds();
++    picture.Outset(4);
++    return event.IsOnlyLeftMouseButton() &&
++           (picture.Contains(event.location()) ||
++            (header_->GetVisible() &&
++             event.y() < kTitleTop + kTitleHeight + 2));
+   }
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+     if (HitTestPoint(event.location())) {
+@@ -216,8 +256,8 @@ class NowPlayingCard : public media_mess
+           session_info->picture_in_picture_state ==
+           media_session::mojom::MediaPictureInPictureState::kInPictureInPicture;
+     }
+-    UpdateTitle();
+     UpdateButtons();
++    UpdateNotes();
+   }
+   void UpdateWithMediaMetadata(
+       const media_session::MediaMetadata& metadata) override {
+@@ -246,19 +286,25 @@ class NowPlayingCard : public media_mess
+   void UpdateWithMuteStatus(bool mute) override {
+     session_muted_ = mute;
+     UpdateButtons();
++    UpdateNotes();
+   }
+ 
+   // content::WebContentsObserver: the tab was muted or unmuted (its speaker,
+   // a menu, or our button).
+-  void DidUpdateAudioMutingState(bool muted) override { UpdateButtons(); }
++  void DidUpdateAudioMutingState(bool muted) override {
++    UpdateButtons();
++    UpdateNotes();
++  }
++  void OnAudioStateChanged(bool audible) override { UpdateNotes(); }
+   void UpdateWithVolume(float volume) override {}
+   void UpdateDeviceSelectorVisibility(bool visible) override {}
+   void UpdateDeviceSelectorAvailability(bool has_devices) override {}
+ 
+  private:
+-  views::ImageButton* AddButton(const std::u16string& name,
++  views::ImageButton* AddButton(views::View* parent,
++                                const std::u16string& name,
+                                 views::Button::PressedCallback callback) {
+-    auto* button = AddChildView(
++    auto* button = parent->AddChildView(
+         std::make_unique<views::ImageButton>(std::move(callback)));
+     button->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
+     button->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
+@@ -320,20 +366,42 @@ class NowPlayingCard : public media_mess
+   }
+ 
+   void UpdateTitle() {
+-    title_->SetText((playing_ ? u"\u25B6 " : u"") + title_text_);
+-    title_->SetTooltipText(title_text_);
++    title_->SetText(title_text_);
++    // The slim row shows no title.
++    SetTooltipText(title_text_);
++    if (!title_text_.empty()) {
++      GetViewAccessibility().SetName(title_text_);
++    }
+   }
+ 
+   void UpdateIcon() {
+-    const gfx::ImageSkia& image = !artwork_.isNull() ? artwork_ : favicon_;
+-    InvalidateLayout();
+-    if (image.isNull()) {
+-      return;
++    if (!artwork_.isNull()) {
++      icon_->SetImage(ui::ImageModel::FromImageSkia(
++          gfx::ImageSkiaOperations::CreateCroppedCenteredRoundRectImage(
++              gfx::Size(kPictureSize, kPictureSize), kPictureRadius,
++              artwork_)));
++    } else if (!favicon_.isNull()) {
++      icon_->SetImage(ui::ImageModel::FromImageSkia(
++          gfx::ImageSkiaOperations::CreateResizedImage(
++              favicon_, skia::ImageOperations::RESIZE_BEST,
++              gfx::Size(kIconSize, kIconSize))));
++    } else if (GetColorProvider()) {
++      icon_->SetImage(ui::ImageModel::FromImageSkia(
++          Symbol(@"music.note", 15,
++                 GetColorProvider()->GetColor(ui::kColorLabelForeground))));
+     }
+-    icon_->SetImage(ui::ImageModel::FromImageSkia(
+-        gfx::ImageSkiaOperations::CreateResizedImage(
+-            image, skia::ImageOperations::RESIZE_BEST,
+-            gfx::Size(kIconSize, kIconSize))));
++  }
++
++  // Notes while it can be heard.
++  void UpdateNotes() {
++    notes_->SetPlaying(playing_ && !IsMuted() && web_contents() &&
++                       web_contents()->IsCurrentlyAudible());
++  }
++
++  gfx::Rect PictureBounds() const {
++    return gfx::Rect(kPadding - 4,
++                     height() - kRowHeight + (kRowHeight - kPictureSize) / 2,
++                     kPictureSize, kPictureSize);
+   }
+ 
+   void SetSymbol(views::ImageButton* button,
+@@ -354,8 +422,8 @@ class NowPlayingCard : public media_mess
+   }
+ 
+   void UpdateButtons() {
+-    SetSymbol(close_, @"xmark", 14, true);
+-    SetSymbol(pip_, in_picture_in_picture_ ? @"pip.exit" : @"pip.enter", 15,
++    SetSymbol(close_, @"xmark", 13, true);
++    SetSymbol(pip_, in_picture_in_picture_ ? @"pip.exit" : @"pip.enter", 14,
+               in_picture_in_picture_ ||
+                   Has(MediaSessionAction::kEnterPictureInPicture));
+     pip_->SetTooltipText(in_picture_in_picture_ ? u"Exit Picture in Picture"
+@@ -376,6 +444,7 @@ class NowPlayingCard : public media_mess
+ 
+   const std::string id_;
+   base::WeakPtr<media_message_center::MediaNotificationItem> item_;
++  raw_ptr<views::View> header_;
+   raw_ptr<views::ImageView> icon_;
+   raw_ptr<views::Label> title_;
+   raw_ptr<views::ImageButton> close_;
+@@ -384,6 +453,7 @@ class NowPlayingCard : public media_mess
+   raw_ptr<views::ImageButton> play_pause_;
+   raw_ptr<views::ImageButton> next_;
+   raw_ptr<views::ImageButton> mute_;
++  raw_ptr<MusicNotes> notes_;
+   std::u16string title_text_;
+   gfx::ImageSkia artwork_;
+   gfx::ImageSkia favicon_;
+@@ -398,7 +468,17 @@ END_METADATA
+ 
+ SidebarNowPlayingView::SidebarNowPlayingView(
+     BrowserWindowInterface* browser)
+-    : browser_(browser) {
++    : browser_(browser),
++      open_(this,
++            kOpenResponse,
++            kOpenDamping,
++            base::BindRepeating(
++                [](SidebarNowPlayingView* self, double) {
++                  self->UpdateCards();
++                },
++                base::Unretained(this))) {
++  // The buttons are part of it: going from one to the next isn't leaving.
++  SetNotifyEnterExitOnChild(true);
+   if (auto* service =
+           MediaNotificationServiceFactory::GetForProfile(browser->GetProfile())) {
+     manager_ = service->media_item_manager();
+@@ -528,7 +608,28 @@ void SidebarNowPlayingView::HideMediaDia
+ 
+ void SidebarNowPlayingView::Focus() {}
+ 
++void SidebarNowPlayingView::OnMouseEntered(const ui::MouseEvent& event) {
++  if (!order_.empty()) {
++    open_.AnimateTo(1);
++  }
++}
++
++void SidebarNowPlayingView::OnMouseExited(const ui::MouseEvent& event) {
++  open_.AnimateTo(0);
++}
++
++int SidebarNowPlayingView::CardHeight() const {
++  return gfx::Tween::IntValueBetween(std::clamp(open_.value(), 0.0, 1.0),
++                                     kRowHeight, kOpenHeight);
++}
++
+ void SidebarNowPlayingView::UpdateCards() {
++  if (order_.empty()) {
++    open_.Reset(0);
++  }
++  for (auto& [id, card] : cards_) {
++    card->SetOpen(open_.value(), open_.target() > 0.5);
++  }
+   PreferredSizeChanged();
+   InvalidateLayout();
+   SchedulePaint();
+@@ -539,18 +640,19 @@ gfx::Size SidebarNowPlayingView::Calcula
+   if (order_.empty()) {
+     return gfx::Size();
+   }
+-  // Every card in full, one above the other.
++  // One above the other.
+   const int count = static_cast<int>(order_.size());
+-  return gfx::Size(0, count * kCardHeight + (count - 1) * kCardGap +
++  return gfx::Size(0, count * CardHeight() + (count - 1) * kCardGap +
+                           kBottomGap);
+ }
+ 
+ void SidebarNowPlayingView::Layout(PassKey) {
+   // The newest card sits lowest, nearest the bottom row; older ones above.
++  const int card_height = CardHeight();
+   int y = 0;
+   for (auto it = order_.rbegin(); it != order_.rend(); ++it) {
+-    cards_[*it]->SetBounds(0, y, width(), kCardHeight);
+-    y += kCardHeight + kCardGap;
++    cards_[*it]->SetBounds(0, y, width(), card_height);
++    y += card_height + kCardGap;
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -592,6 +592,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/manage_profiles.mm",
+       "../brow/motion_clock.cc",
+       "../brow/motion_clock.h",
++      "../brow/music_notes.h",
++      "../brow/music_notes.mm",
+       "../brow/new_space_pull.h",
+       "../brow/new_space_pull.mm",
+       "../brow/new_tab_view.cc",
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -11,7 +11,9 @@ Security Critical: no
+ Description:
+ Motion figures and icon drawings from the Cra browser, ported from Swift to C++
+ in chrome/browser/ui/views/brow: library_glyph, library_icons, download_throw,
+-new_space_pull and the way little windows open (little_window.mm).
++new_space_pull, music_notes, the way the now-playing card opens
++(sidebar_now_playing_view.mm) and the way little windows open
++(little_window.mm).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.
