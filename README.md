@@ -123,8 +123,8 @@ The moving pictures are drawings of how each part works, not recordings.
 
 ### Settling in
 - A short welcome sets up the look, search and privacy, and brings
-  history and extensions from your other browsers. From Arc it can also bring
-  your spaces, folders and pinned tabs.
+  history, extensions and bookmarks (as saved tabs) from your other browsers.
+  From Arc it can also bring your spaces, folders and pinned tabs.
 - brow's own Settings window (⌘,) has everything that is special to brow.
 
 ### Feels like a Mac

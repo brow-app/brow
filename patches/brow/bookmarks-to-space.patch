@@ -1,0 +1,990 @@
+--- a/chrome/browser/ui/tabs/brow_folders.cc
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -226,6 +226,21 @@ struct RowBuilder {
+   std::vector<std::string> tab_folders;
+   std::vector<bool> on_screen;
+   std::vector<FolderRow> rows;
++  // The first tab of each folder, also when it is in a folder in there.
++  std::map<std::string, int> first_tabs;
++
++  void NoteFirstTabs() {
++    for (size_t i = 0; i < tabs.size(); ++i) {
++      std::string id = tab_folders[i];
++      for (int depth = 0; depth < kMaxDepth && !id.empty(); ++depth) {
++        if (!first_tabs.try_emplace(id, static_cast<int>(i)).second) {
++          break;  // The ones above have an earlier tab, too.
++        }
++        const Folder* const folder = Find(*list, id);
++        id = folder ? folder->parent : std::string();
++      }
++    }
++  }
+ 
+   int SpotOf(const Folder& folder) const {
+     if (const int first = FirstTabIn(folder.id); first >= 0) {
+@@ -240,12 +255,8 @@ struct RowBuilder {
+   }
+ 
+   int FirstTabIn(const std::string& id) const {
+-    for (size_t i = 0; i < tabs.size(); ++i) {
+-      if (!tab_folders[i].empty() && IsWithin(*list, tab_folders[i], id)) {
+-        return static_cast<int>(i);
+-      }
+-    }
+-    return -1;
++    const auto it = first_tabs.find(id);
++    return it == first_tabs.end() ? -1 : it->second;
+   }
+ 
+   // `shown_depth`: how far rows are indented here; less than the real depth
+@@ -299,7 +310,7 @@ struct RowBuilder {
+ 
+ std::vector<FolderRow> BuildRows(const TabStripModel& model,
+                                  FolderList& list) {
+-  RowBuilder builder{ToRawRef(model), ToRawRef(list), {}, {}, {}, {}};
++  RowBuilder builder{ToRawRef(model), ToRawRef(list), {}, {}, {}, {}, {}};
+   tabs::TabInterface* const active = model.GetActiveTab();
+   const std::vector<tabs::TabInterface*> shown =
+       active ? GetSplitUnit(model, active)
+@@ -317,6 +328,7 @@ std::vector<FolderRow> BuildRows(const T
+     builder.tab_folders.push_back(std::move(folder));
+     builder.on_screen.push_back(std::ranges::contains(shown, tab));
+   }
++  builder.NoteFirstTabs();
+   builder.Add(std::string(), 0, 0, false);
+   return std::move(builder.rows);
+ }
+@@ -780,6 +792,17 @@ void SetFoldersOfNewSpace(const std::str
+   }
+ }
+ 
++void AddFoldersToSpace(const std::string& space,
++                       const std::vector<Folder>& folders) {
++  FolderList* const list = GetList(space);
++  if (!list || folders.empty()) {
++    return;
++  }
++  list->insert(list->end(), folders.begin(), folders.end());
++  Save(space);
++  Callbacks().Notify();
++}
++
+ void ForgetFolders(const std::string& space) {
+   AllFolders().erase(space);
+   if (LocalState()) {
+--- a/chrome/browser/ui/tabs/brow_folders.h
++++ b/chrome/browser/ui/tabs/brow_folders.h
+@@ -129,6 +129,9 @@ void OnActiveTabChanged(BrowserWindowInt
+ // The folders of a space that is about to get its first window (from another
+ // browser). Their tabs come with folder marks.
+ void SetFoldersOfNewSpace(const std::string& space, std::vector<Folder> folders);
++// More folders, below the others. Their tabs come right after, with marks.
++void AddFoldersToSpace(const std::string& space,
++                       const std::vector<Folder>& folders);
+ // The space is gone.
+ void ForgetFolders(const std::string& space);
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/bookmarks_import.cc
+@@ -0,0 +1,142 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/bookmarks_import.h"
++
++#include <map>
++#include <memory>
++#include <utility>
++
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++#include "chrome/browser/bookmarks/bookmark_model_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/bookmarks/browser/bookmark_model.h"
++#include "components/bookmarks/browser/bookmark_node.h"
++
++namespace brow {
++
++namespace {
++
++using user_data_importer::ImportedBookmarkEntry;
++
++// Deeper folders are put into the one above: rows are indented.
++constexpr size_t kMaxFolders = 8;
++
++void ReadNode(const bookmarks::BookmarkNode& node,
++              bool in_toolbar,
++              const std::vector<std::u16string>& path,
++              Bookmarks& into) {
++  for (const auto& child : node.children()) {
++    if (child->is_folder()) {
++      std::vector<std::u16string> below = path;
++      below.push_back(child->GetTitle());
++      ReadNode(*child, in_toolbar, below, into);
++      continue;
++    }
++    ImportedBookmarkEntry entry;
++    entry.in_toolbar = in_toolbar;
++    entry.url = child->url();
++    entry.path = path;
++    entry.title = child->GetTitle();
++    into.push_back(std::move(entry));
++  }
++}
++
++}  // namespace
++
++BookmarksSpace MakeBookmarksSpace(const Bookmarks& bookmarks,
++                                  const std::u16string& name,
++                                  const std::u16string& into_folder) {
++  BookmarksSpace made;
++  ImportedSpace& space = made.space;
++  space.name = base::UTF16ToUTF8(name);
++  // The id of the folder everything is in, or "".
++  std::string root;
++  // The id of the folder with this path.
++  std::map<std::vector<std::u16string>, std::string> ids;
++  const auto add_folder = [&](const std::u16string& title,
++                              const std::string& parent) {
++    Folder folder;
++    folder.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++    folder.name = title.empty() ? u"Folder" : title;
++    folder.parent = parent;
++    folder.open = false;
++    folder.spot = static_cast<int>(space.tabs.size());
++    const std::string id = folder.id;
++    space.folders.push_back(std::move(folder));
++    return id;
++  };
++
++  // The bookmarks bar comes first: it's what was used most.
++  for (const bool in_toolbar : {true, false}) {
++    for (const ImportedBookmarkEntry& bookmark : bookmarks) {
++      // No empty folders, and nothing that isn't a website (bookmarklets, the
++      // other browser's own pages).
++      if (bookmark.in_toolbar != in_toolbar || bookmark.is_folder ||
++          !bookmark.url.is_valid() || !bookmark.url.SchemeIsHTTPOrHTTPS()) {
++        continue;
++      }
++      if (space.tabs.size() >= kMaxBookmarks) {
++        ++made.left_out;
++        continue;
++      }
++      if (!into_folder.empty() && space.folders.empty()) {
++        root = add_folder(into_folder, std::string());
++      }
++      std::string folder = root;
++      std::vector<std::u16string> path;
++      // The first name in the bar's paths is the bar itself.
++      for (size_t i = in_toolbar ? 1 : 0;
++           i < bookmark.path.size() && path.size() < kMaxFolders; ++i) {
++        path.push_back(bookmark.path[i]);
++        std::string& id = ids[path];
++        if (id.empty()) {
++          id = add_folder(bookmark.path[i] == u"com.apple.ReadingList"
++                              ? u"Reading List"
++                              : bookmark.path[i],
++                          folder);
++        }
++        folder = id;
++      }
++      space.tabs.push_back({bookmark.url,
++                            bookmark.title.empty()
++                                ? base::UTF8ToUTF16(bookmark.url.host())
++                                : bookmark.title,
++                            folder});
++    }
++  }
++  return made;
++}
++
++Bookmarks ReadOldBookmarks(Profile* profile) {
++  Bookmarks found;
++  const bookmarks::BookmarkModel* const model =
++      BookmarkModelFactory::GetForBrowserContext(profile);
++  if (!model || !model->loaded()) {
++    return found;
++  }
++  if (model->bookmark_bar_node()) {
++    ReadNode(*model->bookmark_bar_node(), true,
++             {model->bookmark_bar_node()->GetTitle()}, found);
++  }
++  if (model->other_node()) {
++    ReadNode(*model->other_node(), false, {model->other_node()->GetTitle()},
++             found);
++  }
++  return found;
++}
++
++BookmarksCatcher::BookmarksCatcher(Profile* profile, Callback callback)
++    : ProfileWriter(profile), callback_(std::move(callback)) {}
++
++BookmarksCatcher::~BookmarksCatcher() = default;
++
++void BookmarksCatcher::AddBookmarks(
++    const Bookmarks& bookmarks,
++    const std::u16string& top_level_folder_name) {
++  callback_.Run(bookmarks);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/bookmarks_import.h
+@@ -0,0 +1,62 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_BOOKMARKS_IMPORT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_BOOKMARKS_IMPORT_H_
++
++#include <cstddef>
++#include <string>
++#include <vector>
++
++#include "base/functional/callback.h"
++#include "chrome/browser/importer/profile_writer.h"
++#include "chrome/browser/ui/views/brow/arc_import.h"
++#include "components/user_data_importer/common/imported_bookmark_entry.h"
++
++class Profile;
++
++// brow: bookmarks from other browsers become saved tabs of a space, and their
++// folders brow's folders.
++namespace brow {
++
++using Bookmarks = std::vector<user_data_importer::ImportedBookmarkEntry>;
++
++// How many of one browser's bookmarks become tabs at most: each is a tab that
++// is there at every start, even asleep.
++inline constexpr size_t kMaxBookmarks = 500;
++
++struct BookmarksSpace {
++  ImportedSpace space;
++  // Beyond kMaxBookmarks.
++  size_t left_out = 0;
++};
++
++// `into_folder`: everything goes into one folder of this name; empty: none.
++BookmarksSpace MakeBookmarksSpace(const Bookmarks& bookmarks,
++                                  const std::u16string& name,
++                                  const std::u16string& into_folder);
++
++// What was bookmarked in brow itself while it still had bookmarks.
++Bookmarks ReadOldBookmarks(Profile* profile);
++
++// Writes what an importer finds into the profile, but hands over the bookmarks.
++class BookmarksCatcher : public ProfileWriter {
++ public:
++  using Callback = base::RepeatingCallback<void(const Bookmarks&)>;
++
++  BookmarksCatcher(Profile* profile, Callback callback);
++
++  // ProfileWriter:
++  void AddBookmarks(const Bookmarks& bookmarks,
++                    const std::u16string& top_level_folder_name) override;
++
++ private:
++  ~BookmarksCatcher() override;
++
++  const Callback callback_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_BOOKMARKS_IMPORT_H_
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -546,8 +546,14 @@ class SettingsWindow : public ProfileObs
+              }];
+ 
+     [form beginGroup:@"Set up"];
+-    AddLink(form, @"Import from another browser", nil,
+-            chrome::kImportDataSubPage);
++    const base::WeakPtr<SettingsWindow> importer = weak_factory_.GetWeakPtr();
++    [form addLink:@"Import from another browser"
++           detail:@"Bookmarks become saved tabs in a space."
++           action:^{
++             if (importer && importer->chosen_) {
++               ShowImportWindow(importer->chosen_);
++             }
++           }];
+     AddWelcomeLink(form, @"Welcome setup", nil);
+ 
+     AddProfiles(form);
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -651,6 +651,7 @@ std::vector<SpacesController::MovedTab>
+ void SpacesController::UnpackTabs(BrowserWindowInterface* browser,
+                                   std::vector<MovedTab> tabs) {
+   TabStripModel* const model = browser->GetTabStripModel();
++  const bool was_empty = model->empty();
+   std::map<int, std::vector<tabs::TabHandle>> splits;
+   std::map<int, split_tabs::SplitTabVisualData> looks;
+   for (const MovedTab& tab : tabs) {
+@@ -669,8 +670,12 @@ void SpacesController::UnpackTabs(Browse
+       looks.insert_or_assign(tab.split, *tab.split_look);
+     }
+   }
+-  // The page in front loads now, the others when you go to them.
+-  if (content::WebContents* const front = model->GetActiveWebContents()) {
++  // The page in front loads now, the others when you go to them. Tabs that only
++  // join a window don't wake the one in front.
++  if (content::WebContents* const front =
++          was_empty || std::ranges::any_of(tabs, &MovedTab::active)
++              ? model->GetActiveWebContents()
++              : nullptr) {
+     front->GetController().LoadIfNecessary();
+   }
+   for (const auto& [number, pair] : splits) {
+@@ -916,25 +921,9 @@ void SpacesController::MoveSpace(const s
+   SaveSpaces(spaces);
+ }
+ 
+-void SpacesController::AddImportedSpace(BrowserWindowInterface* from,
+-                                        const ImportedSpace& imported) {
+-  if (!IsSpaceWindow(from)) {
+-    return;
+-  }
+-  const std::string id = NewSpace(ProfileDirOf(from));
+-  RenameSpace(id, imported.name);
+-  SetSpaceIcon(id, imported.icon);
+-  SetFoldersOfNewSpace(id, imported.folders);
+-  if (PrefService* const local_state = LocalState();
+-      local_state && !imported.pins.empty()) {
+-    // The pin service pins these when the space's window opens.
+-    base::ListValue urls;
+-    for (const GURL& url : imported.pins) {
+-      urls.Append(url.spec());
+-    }
+-    ScopedDictPrefUpdate(local_state, kIncomingPinsPref)
+-        ->Set(id, std::move(urls));
+-  }
++// static
++std::vector<SpacesController::MovedTab> SpacesController::MakeSavedTabs(
++    const ImportedSpace& imported) {
+   std::vector<MovedTab> tabs;
+   for (const ImportedTab& tab : imported.tabs) {
+     sessions::SerializedNavigationEntry page;
+@@ -955,6 +944,47 @@ void SpacesController::AddImportedSpace(
+     moved.active = tabs.empty();
+     tabs.push_back(std::move(moved));
+   }
++  return tabs;
++}
++
++void SpacesController::AddImportedSpace(BrowserWindowInterface* from,
++                                        const ImportedSpace& imported) {
++  if (!IsSpaceWindow(from)) {
++    return;
++  }
++  const std::string id = NewSpace(ProfileDirOf(from));
++  RenameSpace(id, imported.name);
++  SetSpaceIcon(id, imported.icon);
++  SetFoldersOfNewSpace(id, imported.folders);
++  if (PrefService* const local_state = LocalState();
++      local_state && !imported.pins.empty()) {
++    // The pin service pins these when the space's window opens.
++    base::ListValue urls;
++    for (const GURL& url : imported.pins) {
++      urls.Append(url.spec());
++    }
++    ScopedDictPrefUpdate(local_state, kIncomingPinsPref)
++        ->Set(id, std::move(urls));
++  }
++  OpenWindow(id, from->GetWindow()->GetBounds(), MakeSavedTabs(imported),
++             /*show=*/false, nullptr);
++}
++
++void SpacesController::AddImportedTabs(BrowserWindowInterface* from,
++                                       const std::string& id,
++                                       const ImportedSpace& imported) {
++  if (!IsSpaceWindow(from) || !FindSpace(id) || imported.tabs.empty()) {
++    return;
++  }
++  AddFoldersToSpace(id, imported.folders);
++  std::vector<MovedTab> tabs = MakeSavedTabs(imported);
++  if (BrowserWindowInterface* const window = GetWindowOf(id)) {
++    // You stay where you are; they load when you go to them.
++    tabs.front().active = false;
++    UnpackTabs(window, std::move(tabs));
++    NotifyChanged();
++    return;
++  }
+   OpenWindow(id, from->GetWindow()->GetBounds(), std::move(tabs),
+              /*show=*/false, nullptr);
+ }
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -102,6 +102,10 @@ class SpacesController {
+   // uses `from`'s profile and waits in the background.
+   void AddImportedSpace(BrowserWindowInterface* from,
+                         const ImportedSpace& imported);
++  // Its saved tabs and folders go below those of a space that is there.
++  void AddImportedTabs(BrowserWindowInterface* from,
++                       const std::string& id,
++                       const ImportedSpace& imported);
+   // Puts the space at `index` in the order of the spaces.
+   void MoveSpace(const std::string& id, size_t index);
+   void RenameSpace(const std::string& id, const std::string& name);
+@@ -137,6 +141,7 @@ class SpacesController {
+   };
+   static std::vector<MovedTab> PackTabs(BrowserWindowInterface* browser,
+                                         bool with_pins);
++  static std::vector<MovedTab> MakeSavedTabs(const ImportedSpace& imported);
+   static void UnpackTabs(BrowserWindowInterface* browser,
+                          std::vector<MovedTab> tabs);
+ 
+--- a/chrome/browser/ui/views/brow/welcome_kit.h
++++ b/chrome/browser/ui/views/brow/welcome_kit.h
+@@ -62,6 +62,11 @@ typedef NS_ENUM(NSInteger, BrowWelcomePr
+ - (void)addNames:(NSArray<NSString*>*)names
+         selected:(NSInteger)selected
+           action:(void (^)(NSInteger index))action;
++// A name on the left, a menu to choose from on the right.
++- (void)addMenu:(NSString*)title
++          items:(NSArray<NSString*>*)items
++       selected:(NSInteger)selected
++         action:(void (^)(NSInteger index))action;
+ - (void)addSwitch:(NSString*)title
+            detail:(NSString*)detail
+              icon:(NSImage*)icon
+@@ -100,6 +105,8 @@ typedef NS_ENUM(NSInteger, BrowWelcomePr
+ - (instancetype)initWithPages:(NSInteger)count;
+ // Puts the window up with the opening.
+ - (void)open;
++// Puts it up with only this page: no opening, and Continue finishes.
++- (void)openOnly:(NSInteger)page;
+ - (void)showPage:(NSInteger)page;
+ // Fills the page anew soon (safe to call from a control on it).
+ - (void)reloadSoon;
+--- a/chrome/browser/ui/views/brow/welcome_kit.mm
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -1476,6 +1476,20 @@ CGFloat WidthOf(NSString* text, CGFloat
+ @property(nonatomic, readonly) NSScrollView* scroll;
+ @end
+ 
++// Runs a block with the chosen item.
++@interface BrowWelcomeMenu : NSPopUpButton
++@property(nonatomic, copy) void (^run)(NSInteger index);
++@end
++
++@implementation BrowWelcomeMenu
++@synthesize run = _run;
++- (void)choose:(id)sender {
++  if (_run) {
++    _run(self.indexOfSelectedItem);
++  }
++}
++@end
++
+ @implementation BrowWelcomePage {
+   BrowWelcomeColumn* _box;
+ }
+@@ -1691,6 +1705,42 @@ CGFloat WidthOf(NSString* text, CGFloat
+   [self add:row gap:14];
+ }
+ 
++- (void)addMenu:(NSString*)title
++          items:(NSArray<NSString*>*)items
++       selected:(NSInteger)selected
++         action:(void (^)(NSInteger))action {
++  NSTextField* name =
++      Label(title, [NSFont systemFontOfSize:13], NSColor.labelColor);
++  BrowWelcomeMenu* menu = [[BrowWelcomeMenu alloc] initWithFrame:NSZeroRect
++                                                       pullsDown:NO];
++  // By hand: addItemWithTitle: drops an item with the same name.
++  for (NSString* item in items) {
++    [menu.menu addItemWithTitle:item action:nil keyEquivalent:@""];
++  }
++  [menu selectItemAtIndex:selected];
++  menu.run = action;
++  menu.target = menu;
++  menu.action = @selector(choose:);
++  menu.accessibilityLabel = title;
++  NSView* row = [[NSView alloc] init];
++  for (NSView* view in @[ name, menu ]) {
++    view.translatesAutoresizingMaskIntoConstraints = NO;
++    [row addSubview:view];
++  }
++  [NSLayoutConstraint activateConstraints:@[
++    [row.heightAnchor constraintEqualToConstant:26],
++    [name.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
++    [name.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++    [menu.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
++    [menu.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
++    [menu.widthAnchor constraintLessThanOrEqualToConstant:190],
++    [menu.leadingAnchor
++        constraintGreaterThanOrEqualToAnchor:name.trailingAnchor
++                                    constant:12],
++  ]];
++  [self add:row gap:14];
++}
++
+ - (void)addSwitch:(NSString*)title
+            detail:(NSString*)detail
+              icon:(NSImage*)icon
+@@ -1869,6 +1919,7 @@ CGFloat WidthOf(NSString* text, CGFloat
+   NSTextField* _name;
+   NSTextField* _line;
+   BrowWelcomeButton* _start;
++  BOOL _only;
+   BOOL _reloadPosted;
+ }
+ @synthesize window = _window;
+@@ -2073,6 +2124,19 @@ CGFloat WidthOf(NSString* text, CGFloat
+   }
+ }
+ 
++- (void)openOnly:(NSInteger)page {
++  _only = YES;
++  [_opening removeFromSuperview];
++  _panel.hidden = NO;
++  _panelLeft.constant = 0;
++  _dots.hidden = YES;
++  [self showPage:page];
++  [_stage raiseMini];
++  [_window center];
++  [_window makeKeyAndOrderFront:nil];
++  [NSApp activateIgnoringOtherApps:YES];
++}
++
+ - (void)paintBrow {
+   [_window.effectiveAppearance performAsCurrentDrawingAppearance:^{
+     self->_brow.strokeColor = NSColor.labelColor.CGColor;
+@@ -2124,7 +2188,7 @@ CGFloat WidthOf(NSString* text, CGFloat
+   if (self.leavePage) {
+     self.leavePage(page);
+   }
+-  if (page + 1 < _count) {
++  if (!_only && page + 1 < _count) {
+     [self showPage:page + 1];
+   } else if (self.finished) {
+     self.finished();
+@@ -2169,7 +2233,7 @@ CGFloat WidthOf(NSString* text, CGFloat
+   [old removeFromSuperview];
+   _next.title = form.continueTitle;
+   _next.enabled = form.canContinue;
+-  _back.hidden = page == 0;
++  _back.hidden = _only || page == 0;
+   for (NSInteger i = 0; i < _count; ++i) {
+     NSView* const dot = _dots.arrangedSubviews[i];
+     [_window.effectiveAppearance performAsCurrentDrawingAppearance:^{
+--- a/chrome/browser/ui/views/brow/welcome_window.h
++++ b/chrome/browser/ui/views/brow/welcome_window.h
+@@ -14,6 +14,9 @@ namespace brow {
+ 
+ void ShowWelcomeWindow(Profile* profile);
+ 
++// Only its page for bringing things from other browsers.
++void ShowImportWindow(Profile* profile);
++
+ // A window of `profile` opened. The first time ever: shows the welcome. In a
+ // profile added later (for a space): the answers given then count there too.
+ void WelcomeIfNew(Profile* profile);
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -22,6 +22,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+@@ -42,6 +43,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
+ #include "chrome/browser/ui/views/brow/arc_import.h"
++#include "chrome/browser/ui/views/brow/bookmarks_import.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #import "chrome/browser/ui/views/brow/welcome_kit.h"
+@@ -136,9 +138,9 @@ const Exporter kExporters[] = {
+ // What fits on the page.
+ constexpr size_t kMaxExporters = 6;
+ 
+-// Bookmarks stay behind: brow has none.
+ constexpr auto kKinds = std::to_array<uint16_t>(
+-    {user_data_importer::HISTORY, user_data_importer::EXTENSIONS});
++    {user_data_importer::FAVORITES, user_data_importer::HISTORY,
++     user_data_importer::EXTENSIONS});
+ 
+ void Remember(const char* question, bool answer) {
+   ScopedDictPrefUpdate(g_browser_process->local_state(), kAnswersPref)
+@@ -233,7 +235,9 @@ bool CanReadSafari() {
+ class WelcomeWindow : public ProfileObserver,
+                       public importer::ImporterProgressObserver {
+  public:
+-  explicit WelcomeWindow(Profile* profile) : profile_(profile) {
++  // `only_things`: just the page for bringing things.
++  WelcomeWindow(Profile* profile, bool only_things)
++      : profile_(profile), only_things_(only_things) {
+     observation_.Observe(profile);
+     const PrefService* const prefs = profile->GetPrefs();
+     if (prefs->GetBoolean(prefs::kHeliumDidOnboarding) ||
+@@ -282,7 +286,13 @@ class WelcomeWindow : public ProfileObse
+     base::MakeRefCounted<shell_integration::DefaultBrowserWorker>()
+         ->StartCheckIsDefault(base::BindOnce(&WelcomeWindow::OnDefaultBrowser,
+                                              weak_factory_.GetWeakPtr()));
+-    [shell_ open];
++    if (only_things_) {
++      shell_.window.title = @"Import";
++      Look();
++      [shell_ openOnly:kThings];
++    } else {
++      [shell_ open];
++    }
+   }
+   WelcomeWindow(const WelcomeWindow&) = delete;
+   WelcomeWindow& operator=(const WelcomeWindow&) = delete;
+@@ -338,6 +348,8 @@ class WelcomeWindow : public ProfileObse
+     uint16_t items = 0;
+     NSString* __strong name = nil;
+     BrowWelcomeProgress state = BrowWelcomeProgressWaiting;
++    // There was no window to put the bookmarks in.
++    bool lost = false;
+   };
+   enum class Things { kAsk, kLooking, kPick, kRunning };
+ 
+@@ -541,11 +553,18 @@ class WelcomeWindow : public ProfileObse
+     if (things_ == Things::kRunning) {
+       [form title:busy_ ? @"On their way" : @"Moved in"
+              text:busy_ ? @"You can go on, this finishes by itself."
+-                        : @"Here is what came along."];
++                        : @"Here is what came along. Bookmarks are saved "
++                          @"tabs now."];
++      if (only_things_) {
++        form.continueTitle = @"Done";
++      }
+       [form beginBox];
+       if (spaces_state_ != BrowWelcomeProgressWaiting) {
+         [form addProgress:@"Spaces and folders from Arc" state:spaces_state_];
+       }
++      if (old_state_ != BrowWelcomeProgressWaiting) {
++        [form addProgress:@"brow's old bookmarks" state:old_state_];
++      }
+       for (const Job& job : jobs_) {
+         [form addProgress:job.name state:job.state];
+       }
+@@ -566,6 +585,14 @@ class WelcomeWindow : public ProfileObse
+         [form addNote:@"Something didn't come along. The other browser may "
+                       @"have to be quit first."];
+       }
++      if (!busy_ && left_out_ > 0) {
++        [form addNote:[NSString
++                          stringWithFormat:
++                              @"%zu bookmarks stayed behind: brow takes the "
++                              @"first %zu from each browser, since every tab "
++                              @"needs a little memory.",
++                              left_out_, kMaxBookmarks]];
++      }
+       if (!busy_) {
+         [form addLink:@"Bring More"
+                action:^{
+@@ -582,9 +609,10 @@ class WelcomeWindow : public ProfileObse
+            text:things_ == Things::kPick && !sources_.empty()
+                     ? @"Choose what comes along. Nothing changes in the other "
+                       @"browser."
+-                    : @"History and extensions can come along from your other "
+-                      @"browsers, and from Arc your spaces and folders too."];
+-    form.continueTitle = @"Skip";
++                    : @"Bookmarks, history and extensions can come along from "
++                      @"your other browsers, and from Arc your spaces and "
++                      @"folders too."];
++    form.continueTitle = only_things_ ? @"Cancel" : @"Skip";
+     if (things_ == Things::kAsk) {
+       [form addButton:@"Look for My Browsers"
+                symbol:@"magnifyingglass"
+@@ -600,7 +628,7 @@ class WelcomeWindow : public ProfileObse
+       [form addProgress:@"Looking…" state:BrowWelcomeProgressBusy];
+       return;
+     }
+-    if (sources_.empty() && arc_spaces_.empty()) {
++    if (sources_.empty() && arc_spaces_.empty() && old_bookmarks_.empty()) {
+       [form addNote:@"There is nothing to bring over from another browser on "
+                     @"this Mac."];
+       return;
+@@ -640,6 +668,21 @@ class WelcomeWindow : public ProfileObse
+                  }
+                }];
+     }
++    if (!old_bookmarks_.empty()) {
++      [form addSwitch:@"brow's old bookmarks"
++               detail:[NSString stringWithFormat:@"%zu, from before saved tabs "
++                                                 @"took their place",
++                                                 old_bookmarks_.size()]
++                 icon:NSApp.applicationIconImage
++                   on:old_chosen_
++              enabled:YES
++               action:^(BOOL on) {
++                 if (weak) {
++                   weak->old_chosen_ = on;
++                   weak->OnChoice();
++                 }
++               }];
++    }
+     [form endBox];
+     const bool can_extend =
+         prefs()->GetBoolean(prefs::kHeliumServicesConsented) &&
+@@ -651,8 +694,8 @@ class WelcomeWindow : public ProfileObse
+       }
+     }
+     NSArray<NSString*>* const names =
+-        @[ @"History", @"Extensions" ];
+-    [form addToggles:can_extend ? names : [names subarrayWithRange:{0, 1}]
++        @[ @"Bookmarks", @"History", @"Extensions" ];
++    [form addToggles:can_extend ? names : [names subarrayWithRange:{0, 2}]
+                   on:on
+               action:^(NSInteger index, BOOL chosen) {
+                 if (weak && index < static_cast<NSInteger>(std::size(kKinds))) {
+@@ -660,8 +703,14 @@ class WelcomeWindow : public ProfileObse
+                   weak->kinds_ =
+                       chosen ? weak->kinds_ | kind : weak->kinds_ & ~kind;
+                   weak->OnChoice();
++                  if (kind == user_data_importer::FAVORITES) {
++                    weak->Reload();  // The menu below comes or goes.
++                  }
+                 }
+               }];
++    if ((kinds_ & user_data_importer::FAVORITES) || !old_bookmarks_.empty()) {
++      AddSpaceMenu(form);
++    }
+     can_bring_ = CanBring();
+     if (can_bring_) {
+       [form addButton:@"Bring Them Over"
+@@ -674,6 +723,74 @@ class WelcomeWindow : public ProfileObse
+     }
+   }
+ 
++  // Which space the bookmarks go to, as saved tabs.
++  void AddSpaceMenu(BrowWelcomePage* form) {
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    std::vector<std::string> ids = {std::string()};
++    NSMutableArray<NSString*>* const items =
++        [NSMutableArray arrayWithObject:@"A new space"];
++    NSInteger selected = 0;
++    for (const Space& space : SpacesController::Get()->GetSpaces()) {
++      if (space.id == bookmarks_space_) {
++        selected = static_cast<NSInteger>(ids.size());
++      }
++      ids.push_back(space.id);
++      [items addObject:base::SysUTF8ToNSString(
++                           base::StrCat({space.icon, " ", space.name}))];
++    }
++    if (selected == 0) {
++      bookmarks_space_.clear();  // It's gone.
++    }
++    [form addMenu:@"Put the bookmarks in"
++            items:items
++         selected:selected
++           action:^(NSInteger index) {
++             if (weak && index >= 0) {
++               weak->bookmarks_space_ = ids.at(static_cast<size_t>(index));
++             }
++           }];
++  }
++
++  // Puts them into a new space, or into one folder of the chosen space. False:
++  // there is no window to do it from.
++  bool PlaceBookmarks(const Bookmarks& bookmarks,
++                      const std::u16string& space_name,
++                      const std::u16string& folder_name) {
++    const bool is_new =
++        bookmarks_space_.empty() ||
++        !SpacesController::Get()->FindSpace(bookmarks_space_);
++    const BookmarksSpace made = MakeBookmarksSpace(
++        bookmarks, space_name, is_new ? std::u16string() : folder_name);
++    left_out_ += made.left_out;
++    if (made.space.tabs.empty()) {
++      return true;
++    }
++    BrowserWindowInterface* const window =
++        profile_ ? FindWindow(profile_) : nullptr;
++    if (!window) {
++      return false;
++    }
++    if (is_new) {
++      SpacesController::Get()->AddImportedSpace(window, made.space);
++    } else {
++      SpacesController::Get()->AddImportedTabs(window, bookmarks_space_,
++                                               made.space);
++    }
++    return true;
++  }
++
++  // The browser that is being read has bookmarks.
++  void OnBookmarks(const Bookmarks& bookmarks) {
++    if (next_job_ >= jobs_.size()) {
++      return;
++    }
++    Job& job = jobs_[next_job_];
++    if (!PlaceBookmarks(bookmarks, job.source.importer_name,
++                        job.source.importer_name + u" Bookmarks")) {
++      job.lost = true;
++    }
++  }
++
+   // ---- Passwords.
+ 
+   void FillPasswords(BrowWelcomePage* form) {
+@@ -844,6 +961,8 @@ class WelcomeWindow : public ProfileObse
+   void OnArcRead(std::vector<ImportedSpace> spaces) {
+     arc_spaces_ = std::move(spaces);
+     arc_chosen_ = !arc_spaces_.empty();
++    old_bookmarks_ = profile_ ? ReadOldBookmarks(profile_) : Bookmarks();
++    old_chosen_ = false;
+     sources_.clear();
+     for (size_t i = 0; list_ && i < list_->count(); ++i) {
+       sources_.push_back({list_->GetSourceProfileAt(i), false});
+@@ -860,11 +979,15 @@ class WelcomeWindow : public ProfileObse
+         !prefs()->GetBoolean(prefs::kHeliumServicesEnabled)) {
+       items &= ~user_data_importer::EXTENSIONS;
+     }
++    // Its sidebar comes as spaces already.
++    if (source.importer_type == user_data_importer::TYPE_ARC && arc_chosen_) {
++      items &= ~user_data_importer::FAVORITES;
++    }
+     return items;
+   }
+ 
+   bool CanBring() {
+-    if (arc_chosen_) {
++    if (arc_chosen_ || old_chosen_) {
+       return true;
+     }
+     for (const Source& source : sources_) {
+@@ -887,7 +1010,8 @@ class WelcomeWindow : public ProfileObse
+         return true;
+       }
+     }
+-    return spaces_state_ == BrowWelcomeProgressFailed;
++    return spaces_state_ == BrowWelcomeProgressFailed ||
++           old_state_ == BrowWelcomeProgressFailed;
+   }
+ 
+   void Bring() {
+@@ -896,6 +1020,7 @@ class WelcomeWindow : public ProfileObse
+     }
+     jobs_.clear();
+     safari_closed_ = false;
++    left_out_ = 0;
+     for (Source& source : sources_) {
+       const uint16_t items = source.chosen ? ItemsOf(source.profile) : 0;
+       source.chosen = false;
+@@ -903,6 +1028,9 @@ class WelcomeWindow : public ProfileObse
+         continue;
+       }
+       NSMutableArray<NSString*>* const what = [NSMutableArray array];
++      if (items & user_data_importer::FAVORITES) {
++        [what addObject:@"bookmarks"];
++      }
+       if (items & user_data_importer::HISTORY) {
+         [what addObject:@"history"];
+       }
+@@ -931,6 +1059,14 @@ class WelcomeWindow : public ProfileObse
+           window ? BrowWelcomeProgressDone : BrowWelcomeProgressFailed;
+       arc_chosen_ = false;
+     }
++    old_state_ = BrowWelcomeProgressWaiting;
++    if (old_chosen_) {
++      old_state_ = PlaceBookmarks(old_bookmarks_, u"Bookmarks",
++                                  u"Old Bookmarks")
++                       ? BrowWelcomeProgressDone
++                       : BrowWelcomeProgressFailed;
++      old_chosen_ = false;
++    }
+     busy_ = !jobs_.empty();
+     things_ = Things::kRunning;
+     shell_.stage.arriving = NO;
+@@ -989,7 +1125,10 @@ class WelcomeWindow : public ProfileObse
+     // No question about a running Firefox: the job fails and the page says so.
+     host_->set_headless();
+     host_->StartImportSettings(job.source, profile_, job.items,
+-                               new ProfileWriter(profile_));
++                               new BookmarksCatcher(
++                                   profile_, base::BindRepeating(
++                                                 &WelcomeWindow::OnBookmarks,
++                                                 weak_factory_.GetWeakPtr())));
+   }
+ 
+   void OnJobDone(bool worked) {
+@@ -997,7 +1136,8 @@ class WelcomeWindow : public ProfileObse
+       return;
+     }
+     jobs_[next_job_].state =
+-        worked ? BrowWelcomeProgressDone : BrowWelcomeProgressFailed;
++        worked && !jobs_[next_job_].lost ? BrowWelcomeProgressDone
++                                         : BrowWelcomeProgressFailed;
+     ++next_job_;
+     StartNextJob();  // Can delete this.
+   }
+@@ -1214,6 +1354,7 @@ class WelcomeWindow : public ProfileObse
+ 
+   BrowWelcomeShell* __strong shell_;
+   raw_ptr<Profile> profile_;
++  const bool only_things_;
+   bool window_closed_ = false;
+ 
+   // The chosen card, or -1: not answered yet.
+@@ -1232,8 +1373,16 @@ class WelcomeWindow : public ProfileObse
+   std::vector<Source> sources_;
+   std::vector<ImportedSpace> arc_spaces_;
+   bool arc_chosen_ = false;
+-  uint16_t kinds_ =
+-      user_data_importer::HISTORY | user_data_importer::EXTENSIONS;
++  // The old ones of this profile, from when brow had bookmarks.
++  Bookmarks old_bookmarks_;
++  bool old_chosen_ = false;
++  BrowWelcomeProgress old_state_ = BrowWelcomeProgressWaiting;
++  // Where bookmarks go: the id of a space, or "" for a new one.
++  std::string bookmarks_space_;
++  size_t left_out_ = 0;
++  uint16_t kinds_ = user_data_importer::FAVORITES |
++                    user_data_importer::HISTORY |
++                    user_data_importer::EXTENSIONS;
+   std::vector<Job> jobs_;
+   size_t next_job_ = 0;
+   // How many came along so far.
+@@ -1260,7 +1409,18 @@ void ShowWelcomeWindow(Profile* profile)
+     open->BringForward();
+     return;
+   }
+-  WelcomeWindow::Instance() = new WelcomeWindow(profile);
++  WelcomeWindow::Instance() = new WelcomeWindow(profile, false);
++}
++
++void ShowImportWindow(Profile* profile) {
++  if (!profile || !profile->IsRegularProfile()) {
++    return;
++  }
++  if (WelcomeWindow* const open = WelcomeWindow::Instance()) {
++    open->BringForward();
++    return;
++  }
++  WelcomeWindow::Instance() = new WelcomeWindow(profile, true);
+ }
+ 
+ void WelcomeIfNew(Profile* profile) {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -586,6 +586,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/downloads_corner_button.mm",
+       "../brow/arc_import.cc",
+       "../brow/arc_import.h",
++      "../brow/bookmarks_import.cc",
++      "../brow/bookmarks_import.h",
+       "../brow/little_window.h",
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+@@ -659,7 +661,9 @@ source_set("vertical_tab_strip_region_vi
+       "//chrome/browser/ui/tabs:utils",
+       "//components/global_media_controls",
+       "//components/media_message_center",
++      "//chrome/browser/bookmarks",
+       "//chrome/browser/importer",
++      "//components/bookmarks/browser",
+       "//chrome/browser/affiliations",
+       "//chrome/browser/password_manager/factories",
+       "//components/affiliations/core/browser:affiliations",
