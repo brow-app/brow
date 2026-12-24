@@ -1,0 +1,469 @@
+--- a/chrome/browser/ui/views/brow/brow_notice.h
++++ b/chrome/browser/ui/views/brow/brow_notice.h
+@@ -7,6 +7,11 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++// A capsule: the accent colour, red, or quiet.
++@interface BrowNoticeButton : NSButton
++@property(nonatomic) NSInteger kind;  // 0 quiet, 1 the accent colour, 2 red
++@end
++
+ // brow: a question or a notice, in place of macOS's alert boxes and Chromium's
+ // bubbles: a glass card in the middle of its window, which dims behind it.
+ @interface BrowNotice : NSObject
+--- a/chrome/browser/ui/views/brow/brow_notice.mm
++++ b/chrome/browser/ui/views/brow/brow_notice.mm
+@@ -104,11 +104,6 @@ NSColor* Ink(CGFloat dark, CGFloat light
+ }
+ @end
+ 
+-// A capsule: the accent colour, red, or quiet.
+-@interface BrowNoticeButton : NSButton
+-@property(nonatomic) NSInteger kind;  // 0 quiet, 1 the accent colour, 2 red
+-@end
+-
+ @implementation BrowNoticeButton {
+   BOOL _hot;
+   NSTrackingArea* _area;
+--- a/chrome/browser/ui/views/brow/new_profile.mm
++++ b/chrome/browser/ui/views/brow/new_profile.mm
+@@ -18,15 +18,19 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/profiles/profile_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "ui/base/base_window.h"
++#include "ui/gfx/image/image.h"
+ 
+ namespace brow {
+ 
+@@ -59,15 +63,30 @@ void SayItFailed() {
+          answered:nil];
+ }
+ 
++void SetIcon(const base::FilePath& profile, int icon) {
++  ProfileAttributesEntry* const entry =
++      g_browser_process->profile_manager()
++          ->GetProfileAttributesStorage()
++          .GetProfileAttributesWithPath(profile);
++  if (entry && icon != entry->GetBrowIcon()) {
++    entry->SetBrowIcon(icon);
++  }
++}
++
+ }  // namespace
+ 
+ void ShowNewProfile(gfx::NativeWindow window,
+                     const std::u16string& note,
+                     base::OnceCallback<void(const base::FilePath&)> done) {
+   __block base::OnceCallback<void(const base::FilePath&)> run = std::move(done);
++  NSMutableArray<NSImage*>* const icons = [NSMutableArray array];
++  for (int i = 0; i < profiles::kBrowProfileIconCount; ++i) {
++    [icons addObject:BrowMarkIcon(
++                         profiles::GetBrowProfileIcon(i, 72).AsNSImage(), i)];
++  }
+   BrowShowNewProfilePanel(
+-      window.GetNativeNSWindow(), base::SysUTF16ToNSString(note),
+-      ^(NSString* name) {
++      window.GetNativeNSWindow(), base::SysUTF16ToNSString(note), icons,
++      BrowIconNames(), ^(NSString* name, NSInteger icon) {
+         if (!run) {
+           return;
+         }
+@@ -78,14 +97,15 @@ void ShowNewProfile(gfx::NativeWindow wi
+             /*is_hidden=*/false,
+             base::BindOnce(
+                 [](base::OnceCallback<void(const base::FilePath&)> done,
+-                   Profile* profile) {
++                   int icon, Profile* profile) {
+                   if (profile) {
++                    SetIcon(profile->GetPath(), icon);
+                     std::move(done).Run(profile->GetPath().BaseName());
+                   } else {
+                     SayItFailed();
+                   }
+                 },
+-                std::move(run)));
++                std::move(run), static_cast<int>(icon)));
+       });
+ }
+ 
+@@ -95,8 +115,7 @@ void ShowNewProfileInNewSpace() {
+   [NSApp activateIgnoringOtherApps:YES];
+   ShowNewProfile(
+       front ? front->GetWindow()->GetNativeWindow() : gfx::NativeWindow(),
+-      u"Its own sign-ins, cookies, passwords and extensions. It opens in a "
+-      u"new space.",
++      u"Its own sign-ins and cookies, in a new space",
+       base::BindOnce([](const base::FilePath& folder) {
+         // Asked again: windows come and go while the panel is open.
+         if (BrowserWindowInterface* const browser = FrontSpaceWindow()) {
+@@ -122,7 +141,7 @@ void ShowNewProfileForSpace(BrowserWindo
+   ShowNewProfile(
+       window,
+       base::StrCat({u"For the space \u201c", base::UTF8ToUTF16(space->name),
+-                    u"\u201d. Its tabs stay, but load again with the new "
++                    u"\u201d. Its tabs load again with the new "
+                     u"profile\u2019s sign-ins."}),
+       base::BindOnce(
+           [](base::WeakPtr<BrowserWindowInterface> browser,
+--- a/chrome/browser/ui/views/brow/space_drop_down.h
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -20,6 +20,9 @@
+ @property(nonatomic) BOOL browStaysOpen;
+ @property(nonatomic, weak) NSWindow* browOwner;
+ - (instancetype)initWithContent:(NSView*)content size:(NSSize)size;
++- (instancetype)initWithContent:(NSView*)content
++                           size:(NSSize)size
++                         radius:(CGFloat)radius;
+ - (void)showInMiddleOf:(NSWindow*)parent;
+ // Above `anchor` (in screen coordinates), their right edges in line.
+ - (void)showOver:(NSWindow*)parent anchor:(NSRect)anchor;
+@@ -54,11 +57,14 @@ void BrowShowNameDropDown(NSWindow* pare
+                           void (^done)(NSString* name),
+                           void (^closed)(void));
+ 
+-// A new profile: only its name. `note` says what happens with it. In the
+-// middle of `parent`, or of the screen without one.
++// A new profile: its icon and its name. `note` says what happens with it;
++// `icons` are marked (icon_melt.h), 72 pt. In the middle of `parent`, or of the
++// screen without one.
+ void BrowShowNewProfilePanel(NSWindow* parent,
+                              NSString* note,
+-                             void (^done)(NSString* name));
++                             NSArray<NSImage*>* icons,
++                             NSArray<NSString*>* names,
++                             void (^done)(NSString* name, NSInteger icon));
+ 
+ // Types right in a label: nothing but the cursor shows. `done` gets the new
+ // name, or nil if it stays as it was.
+--- a/chrome/browser/ui/views/brow/space_drop_down.mm
++++ b/chrome/browser/ui/views/brow/space_drop_down.mm
+@@ -10,6 +10,8 @@
+ #include <algorithm>
+ #include <cmath>
+ 
++#import "chrome/browser/ui/views/brow/brow_notice.h"
++#import "chrome/browser/ui/views/brow/icon_melt.h"
+ #import "chrome/browser/ui/views/brow/space_icons.h"
+ 
+ namespace {
+@@ -137,6 +139,12 @@ BrowDropDown* __strong g_open = nil;
+ @synthesize browOwner = _browOwner;
+ 
+ - (instancetype)initWithContent:(NSView*)content size:(NSSize)size {
++  return [self initWithContent:content size:size radius:kRadius];
++}
++
++- (instancetype)initWithContent:(NSView*)content
++                           size:(NSSize)size
++                         radius:(CGFloat)radius {
+   if ((self =
+            [super initWithContentRect:NSMakeRect(0, 0, size.width, size.height)
+                             styleMask:NSWindowStyleMaskBorderless
+@@ -152,13 +160,13 @@ BrowDropDown* __strong g_open = nil;
+     NSView* const root = [[NSView alloc] initWithFrame:self.frame];
+     root.wantsLayer = YES;
+     // macOS traces the shadow around what is drawn.
+-    root.layer.cornerRadius = kRadius;
++    root.layer.cornerRadius = radius;
+     root.layer.cornerCurve = kCACornerCurveContinuous;
+     root.layer.masksToBounds = YES;
+     NSView* back;
+     if (@available(macOS 26, *)) {
+       NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
+-      glass.cornerRadius = kRadius;
++      glass.cornerRadius = radius;
+       glass.contentView = content;
+       back = glass;
+     } else {
+@@ -1245,29 +1253,42 @@ void BrowShowNameDropDown(NSWindow* pare
+ // ---- A new profile.
+ 
+ namespace {
+-constexpr CGFloat kProfileWidth = 320;
+-constexpr CGFloat kProfileHeight = 196;
++constexpr CGFloat kProfileWidth = 340;
++constexpr CGFloat kProfileSide = 20;
++constexpr CGFloat kProfileIcon = 72;
++constexpr CGFloat kProfilePlace = 48;  // Of one icon to choose from.
++constexpr int kProfileInRow = 6;
+ }  // namespace
+ 
+-// Sunk in, like the address field.
+-@interface BrowSunkBox : NSView
++// A soft fill to put things on.
++@interface BrowSoftCard : NSView
++@property(nonatomic) CGFloat radius;
+ @end
+-@implementation BrowSunkBox
++@implementation BrowSoftCard
++@synthesize radius = _radius;
++- (BOOL)isFlipped {
++  return YES;
++}
+ - (void)drawRect:(NSRect)dirty {
+-  [[NSColor.labelColor colorWithAlphaComponent:0.08] setFill];
+-  [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9
+-                                   yRadius:9] fill];
++  [[NSColor.labelColor colorWithAlphaComponent:0.06] setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:self.radius
++                                   yRadius:self.radius] fill];
+ }
+ @end
+ 
+ @interface BrowNewProfile : NSView <NSTextFieldDelegate>
+-@property(nonatomic, copy) void (^create)(NSString* name);
++@property(nonatomic, copy) void (^create)(NSString* name, NSInteger icon);
+ @property(nonatomic, copy) void (^cancelled)(void);
+ @property(nonatomic, strong, readonly) NSTextField* name;
+ @end
+ 
+ @implementation BrowNewProfile {
+-  NSButton* _create;
++  BrowNoticeButton* _create;
++  BrowIconMelt* _melt;
++  NSArray<NSImage*>* _icons;
++  NSMutableArray<BrowPictureCell*>* _cells;
++  NSInteger _icon;
+ }
+ @synthesize create = _createBlock;
+ @synthesize cancelled = _cancelled;
+@@ -1277,55 +1298,140 @@ constexpr CGFloat kProfileHeight = 196;
+   return YES;
+ }
+ 
+-- (instancetype)initWithNote:(NSString*)note {
+-  if ((self = [super
+-           initWithFrame:NSMakeRect(0, 0, kProfileWidth, kProfileHeight)])) {
+-    NSTextField* const title = [NSTextField labelWithString:@"New Profile"];
+-    title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
+-    title.alignment = NSTextAlignmentCenter;
+-    title.frame = NSMakeRect(20, 20, kProfileWidth - 40, 20);
+-    [self addSubview:title];
+-
+-    NSTextField* const text = [NSTextField wrappingLabelWithString:note];
+-    text.font = [NSFont systemFontOfSize:12];
+-    text.textColor = NSColor.secondaryLabelColor;
+-    text.alignment = NSTextAlignmentCenter;
+-    text.selectable = NO;
+-    text.frame = NSMakeRect(20, 43, kProfileWidth - 40, 32);
+-    [self addSubview:text];
++- (instancetype)initWithNote:(NSString*)note
++                       icons:(NSArray<NSImage*>*)icons
++                       names:(NSArray<NSString*>*)names {
++  if (!(self = [super initWithFrame:NSMakeRect(0, 0, kProfileWidth, 100)])) {
++    return nil;
++  }
++  constexpr CGFloat inner = kProfileWidth - 2 * kProfileSide;
++  CGFloat y = 24;
++  // The chosen one, large, on a soft disc. It melts into the next one.
++  BrowSoftCard* const disc = [[BrowSoftCard alloc]
++      initWithFrame:NSMakeRect((kProfileWidth - kProfileIcon - 20) / 2, y,
++                               kProfileIcon + 20, kProfileIcon + 20)];
++  disc.radius = NSWidth(disc.frame) / 2;
++  [self addSubview:disc];
++  NSImageView* const large =
++      [[NSImageView alloc] initWithFrame:NSInsetRect(disc.frame, 10, 10)];
++  large.imageScaling = NSImageScaleProportionallyUpOrDown;
++  [self addSubview:large];
++  _icons = [icons copy];
++  _melt = [[BrowIconMelt alloc] init];
++  __weak NSImageView* const weakLarge = large;
++  _melt.show = ^(NSImage* image) {
++    weakLarge.image = image;
++  };
++  [_melt changeTo:icons.firstObject];
++  y = NSMaxY(disc.frame) + 12;
+ 
+-    BrowSunkBox* const box = [[BrowSunkBox alloc]
+-        initWithFrame:NSMakeRect(20, 90, kProfileWidth - 40, 34)];
+-    [self addSubview:box];
+-    _name = BareField(@"");
+-    _name.translatesAutoresizingMaskIntoConstraints = YES;
+-    _name.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
+-    _name.placeholderString = @"Name";
+-    _name.accessibilityLabel = @"Name";
+-    _name.delegate = self;
+-    _name.frame = NSMakeRect(30, 98.5, kProfileWidth - 60, 17);
+-    [self addSubview:_name];
+-
+-    _create = [NSButton buttonWithTitle:@"Create"
+-                                 target:self
+-                                 action:@selector(createProfile:)];
+-    _create.keyEquivalent = @"\r";
+-    _create.enabled = NO;
+-    NSButton* const cancel = [NSButton buttonWithTitle:@"Cancel"
+-                                                target:self
+-                                                action:@selector(cancel:)];
+-    const CGFloat half = (kProfileWidth - 40 - 10) / 2;
+-    cancel.controlSize = _create.controlSize = NSControlSizeLarge;
+-    cancel.frame = NSMakeRect(20, kProfileHeight - 20 - 32, half, 32);
+-    _create.frame = NSMakeRect(30 + half, kProfileHeight - 20 - 32, half, 32);
+-    [self addSubview:cancel];
+-    [self addSubview:_create];
++  // The name is typed right under it.
++  _name = BareField(@"");
++  _name.translatesAutoresizingMaskIntoConstraints = YES;
++  _name.font = [NSFont systemFontOfSize:22 weight:NSFontWeightSemibold];
++  _name.placeholderString = @"Name";
++  _name.accessibilityLabel = @"Name";
++  _name.delegate = self;
++  _name.frame = NSMakeRect(kProfileSide, y, inner, 28);
++  [self placeName];
++  [self addSubview:_name];
++  y += 28 + 3;
++
++  NSTextField* const text = [NSTextField wrappingLabelWithString:note];
++  text.font = [NSFont systemFontOfSize:12];
++  text.textColor = NSColor.secondaryLabelColor;
++  text.alignment = NSTextAlignmentCenter;
++  text.selectable = NO;
++  const CGFloat height = std::ceil(
++      [text.cell cellSizeForBounds:NSMakeRect(0, 0, inner, 200)].height);
++  text.frame = NSMakeRect(kProfileSide, y, inner, height);
++  [self addSubview:text];
++  y += height + 16;
++
++  const NSInteger rows = (icons.count + kProfileInRow - 1) / kProfileInRow;
++  constexpr CGFloat inset = (inner - kProfileInRow * kProfilePlace) / 2;
++  BrowSoftCard* const card = [[BrowSoftCard alloc]
++      initWithFrame:NSMakeRect(kProfileSide, y, inner,
++                               rows * kProfilePlace + 2 * inset)];
++  card.radius = 16;
++  [self addSubview:card];
++  _cells = [NSMutableArray array];
++  __weak BrowNewProfile* const weak = self;
++  for (NSUInteger i = 0; i < icons.count; ++i) {
++    BrowPictureCell* const cell = [[BrowPictureCell alloc]
++        initWithFrame:NSMakeRect(inset + (i % kProfileInRow) * kProfilePlace,
++                                 inset + (i / kProfileInRow) * kProfilePlace,
++                                 kProfilePlace, kProfilePlace)
++              picture:icons[i]];
++    cell.name = names[i];
++    cell.toolTip = names[i];
++    cell.chosen = i == 0;
++    const NSInteger index = i;
++    cell.picked = ^{
++      [weak pick:index];
++    };
++    [card addSubview:cell];
++    [_cells addObject:cell];
+   }
++  y = NSMaxY(card.frame) + 20;
++
++  constexpr CGFloat half = (inner - 10) / 2;
++  const auto button = [&](NSString* title, SEL action, CGFloat x) {
++    BrowNoticeButton* const made =
++        [[BrowNoticeButton alloc] initWithFrame:NSMakeRect(x, y, half, 34)];
++    made.title = title;
++    made.bordered = NO;
++    made.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
++    made.target = self;
++    made.action = action;
++    [self addSubview:made];
++    return made;
++  };
++  button(@"Cancel", @selector(cancel:), kProfileSide);
++  _create =
++      button(@"Create", @selector(createProfile:), kProfileSide + half + 10);
++  _create.kind = 1;
++  _create.enabled = NO;
++  y += 34 + kProfileSide;
++  self.frame = NSMakeRect(0, 0, kProfileWidth, y);
+   return self;
+ }
+ 
++- (void)pick:(NSInteger)icon {
++  if (icon == _icon) {
++    return;
++  }
++  _cells[_icon].chosen = NO;
++  _icon = icon;
++  _cells[_icon].chosen = YES;
++  [_melt changeTo:_icons[icon]];
++}
++
++// Centred once there is a name; until then the cursor stands in front of the
++// grey "Name", not in the middle of it.
++- (void)placeName {
++  const BOOL empty = _name.stringValue.length == 0;
++  const CGFloat width =
++      [_name.placeholderString
++          sizeWithAttributes:@{NSFontAttributeName : _name.font}]
++          .width;
++  const NSTextAlignment alignment =
++      empty ? NSTextAlignmentLeft : NSTextAlignmentCenter;
++  NSRect frame = _name.frame;
++  frame.origin.x =
++      empty ? std::floor((kProfileWidth - width) / 2) - 2 : kProfileSide;
++  frame.size.width = kProfileWidth - kProfileSide - frame.origin.x;
++  if (_name.alignment != alignment || !NSEqualRects(frame, _name.frame)) {
++    _name.alignment = alignment;
++    _name.currentEditor.alignment = alignment;
++    _name.frame = frame;
++  }
++}
++
+ - (void)controlTextDidChange:(NSNotification*)notification {
++  [self placeName];
+   _create.enabled = Trimmed(_name.stringValue).length > 0;
++  _create.needsDisplay = YES;
+ }
+ 
+ - (BOOL)control:(NSControl*)control
+@@ -1345,9 +1451,9 @@ constexpr CGFloat kProfileHeight = 196;
+ - (void)createProfile:(id)sender {
+   NSString* const name = Trimmed(_name.stringValue);
+   if (name.length > 0 && self.create) {
+-    void (^create)(NSString*) = self.create;
++    void (^create)(NSString*, NSInteger) = self.create;
+     self.create = nil;
+-    create(name);
++    create(name, _icon);
+   }
+ }
+ 
+@@ -1360,17 +1466,22 @@ constexpr CGFloat kProfileHeight = 196;
+ 
+ void BrowShowNewProfilePanel(NSWindow* parent,
+                              NSString* note,
+-                             void (^done)(NSString*)) {
+-  BrowNewProfile* const page = [[BrowNewProfile alloc] initWithNote:note];
+-  BrowDropDown* const panel = [[BrowDropDown alloc]
+-      initWithContent:page
+-                 size:NSMakeSize(kProfileWidth, kProfileHeight)];
++                             NSArray<NSImage*>* icons,
++                             NSArray<NSString*>* names,
++                             void (^done)(NSString*, NSInteger)) {
++  BrowNewProfile* const page = [[BrowNewProfile alloc] initWithNote:note
++                                                              icons:icons
++                                                              names:names];
++  BrowDropDown* const panel =
++      [[BrowDropDown alloc] initWithContent:page
++                                       size:page.frame.size
++                                     radius:24];
+   __weak BrowDropDown* weakPanel = panel;
+-  page.create = ^(NSString* name) {
++  page.create = ^(NSString* name, NSInteger icon) {
+     // Closing drops the page and this block with it.
+-    void (^run)(NSString*) = done;
++    void (^run)(NSString*, NSInteger) = done;
+     [weakPanel dismiss:YES];
+-    run(name);
++    run(name, icon);
+   };
+   page.cancelled = ^{
+     [weakPanel dismiss:YES];

@@ -1,0 +1,583 @@
+--- a/chrome/browser/ui/tabs/brow_folders.cc
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -441,8 +441,10 @@ void RestoreFolderMark(content::WebConte
+ 
+ void SetFolderMark(content::WebContents* contents, const std::string& id) {
+   if (contents && GetFolderOf(contents) != id) {
++    const SavedPlace before = GetSavedPlace(contents);
+     RestoreFolderMark(contents, id);
+     Persist(contents);
++    NoteSavedTabChanged(contents, before);
+   }
+ }
+ 
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -61,6 +61,7 @@
+ namespace brow {
+ 
+ SpaceTitleHook g_space_title_hook = nullptr;
++SavedTabHook g_saved_tab_hook = nullptr;
+ SpaceIconHook g_space_icon_hook = nullptr;
+ SpaceChangedHook g_space_changed_hook = nullptr;
+ 
+@@ -257,6 +258,7 @@ void NoteSavedPage(content::WebContents*
+     data->page = GetCurrentPageData(contents);
+     if (data->page.url.is_valid()) {
+       PersistMarks(contents->GetWeakPtr());
++      NoteSavedTabChanged(contents, SavedPlace());
+     }
+     return;
+   }
+@@ -302,11 +304,13 @@ void SetFlag(content::WebContents* conte
+   if (saved == IsSavedTab(contents)) {
+     return;
+   }
++  const SavedPlace before = GetSavedPlace(contents);
+   if (saved) {
+     SavedTabData::CreateForWebContents(contents);
+     NoteSavedPage(contents);
+   } else {
+     contents->RemoveUserData(SavedTabData::UserDataKey());
++    NoteSavedTabChanged(contents, before);
+   }
+   PersistSaved(contents, saved);
+   GetSavedPageCallbacks().Notify(contents);
+@@ -461,6 +465,46 @@ void Arrange(TabStripModel* model) {
+ 
+ }  // namespace
+ 
++SavedPlace GetSavedPlace(content::WebContents* contents) {
++  const SavedTabData* const data =
++      contents ? SavedTabData::FromWebContents(contents) : nullptr;
++  if (!data || !data->page.url.is_valid()) {
++    return SavedPlace();
++  }
++  return {data->page.url.spec(), GetFolderOf(contents)};
++}
++
++void SetSavedPlace(tabs::TabInterface* tab,
++                   const SavedPlace& place,
++                   const std::u16string& title) {
++  content::WebContents* const contents = tab->GetContents();
++  SavedTabData* const data = SavedTabData::FromWebContents(contents);
++  BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++  if (!data || !browser) {
++    return;
++  }
++  if (data->page.url.spec() != place.url) {
++    data->page = {GURL(place.url), title, gfx::Image()};
++    data->logo_requested = false;
++  }
++  SetFolderMark(contents, place.folder);
++  PersistMarks(contents->GetWeakPtr());
++  RedrawTab(contents);
++  Arrange(browser->GetTabStripModel());
++}
++
++void NoteSavedTabChanged(content::WebContents* contents,
++                         const SavedPlace& before) {
++  const SavedPlace after = GetSavedPlace(contents);
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::MaybeGetFromContents(contents);
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  if (g_saved_tab_hook && browser && before != after) {
++    g_saved_tab_hook(browser, contents, before, after, /*left=*/false);
++  }
++}
++
+ void MoveSplitUnit(TabStripModel* model,
+                    const std::vector<tabs::TabInterface*>& unit,
+                    int to) {
+@@ -542,8 +586,10 @@ void ReturnToSavedPage(tabs::TabInterfac
+ void UseAsSavedPage(tabs::TabInterface* tab) {
+   content::WebContents* const contents = tab ? tab->GetContents() : nullptr;
+   if (IsAwayFromSavedPage(contents)) {
++    const SavedPlace before = GetSavedPlace(contents);
+     SavedTabData::FromWebContents(contents)->page =
+         GetCurrentPageData(contents);
++    NoteSavedTabChanged(contents, before);
+     PersistMarks(contents->GetWeakPtr());
+     RedrawTab(contents);
+   }
+@@ -602,8 +648,10 @@ void KeepAsNewSavedTab(tabs::TabInterfac
+   PersistMarks(original->GetWeakPtr());
+   RedrawTab(original);
+ 
++  const SavedPlace before = GetSavedPlace(contents);
+   data->page = GetCurrentPageData(contents);
+   data->logo_requested = false;
++  NoteSavedTabChanged(contents, before);
+   PersistMarks(contents->GetWeakPtr());
+   RedrawTab(contents);
+ 
+@@ -622,7 +670,9 @@ void UndoKeepAsNewSavedTab() {
+       original->GetBrowserWindowInterface() != browser) {
+     return;
+   }
++  const SavedPlace before = GetSavedPlace(kept->GetContents());
+   data->page = last.page;
++  NoteSavedTabChanged(kept->GetContents(), before);
+   PersistMarks(kept->GetContents()->GetWeakPtr());
+   TabStripModel* const model = browser->GetTabStripModel();
+   if (model->GetActiveTab() == original) {
+@@ -1067,9 +1117,24 @@ void SavedTabsController::OnTabStripMode
+             FROM_HERE,
+             base::BindOnce(&PersistMarks, inserted.contents->GetWeakPtr()));
+       }
++      if (const SavedPlace place = GetSavedPlace(inserted.contents);
++          g_saved_tab_hook && !place.url.empty()) {
++        g_saved_tab_hook(browser_, inserted.contents, SavedPlace(), place,
++                         /*left=*/false);
++      }
+     }
+     PostNormalize();
+   }
++  if (change.type() == TabStripModelChange::kRemoved &&
++      !tab_strip_model->closing_all() && !tab_strip_model->empty()) {
++    for (const auto& removed : change.GetRemove()->contents) {
++      if (const SavedPlace place = GetSavedPlace(removed.contents);
++          g_saved_tab_hook && !place.url.empty()) {
++        g_saved_tab_hook(browser_, removed.contents, place, SavedPlace(),
++                         /*left=*/true);
++      }
++    }
++  }
+   if (selection.active_tab_changed()) {
+     OnActiveTabChanged(browser_);
+   }
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -67,6 +67,33 @@ inline constexpr char kSavedTabKey[] = "
+ inline constexpr char kSavedUrlKey[] = "brow.saved.url";
+ inline constexpr char kSavedTitleKey[] = "brow.saved.title";
+ 
++// Which saved tab it is, for the other windows of its space: the page it was
++// saved on, and its folder. No page = not a saved tab (yet).
++struct SavedPlace {
++  std::string url;
++  std::string folder;
++
++  friend bool operator==(const SavedPlace&, const SavedPlace&) = default;
++};
++SavedPlace GetSavedPlace(content::WebContents* contents);
++// Makes another window's copy the same saved tab again, without touching the
++// page it shows.
++void SetSavedPlace(tabs::TabInterface* tab,
++                   const SavedPlace& place,
++                   const std::u16string& title);
++
++// Set by the spaces code: a saved tab in `browser` was saved, changed or
++// removed. `left`: it went to another window, or is about to be gone.
++using SavedTabHook = void (*)(BrowserWindowInterface* browser,
++                              content::WebContents* contents,
++                              const SavedPlace& before,
++                              const SavedPlace& after,
++                              bool left);
++extern SavedTabHook g_saved_tab_hook;
++// Tells it that the tab was `before` until now.
++void NoteSavedTabChanged(content::WebContents* contents,
++                         const SavedPlace& before);
++
+ bool IsSavedTab(const tabs::TabInterface* tab);
+ bool IsSavedTab(content::WebContents* contents);
+ 
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -9,6 +9,7 @@
+ #include <set>
+ #include <utility>
+ 
++#include "base/auto_reset.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/no_destructor.h"
+@@ -30,6 +31,7 @@
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_attributes_storage_observer.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/sessions/session_restore.h"
+ #include "chrome/browser/sessions/session_service.h"
+ #include "chrome/browser/sessions/session_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -51,6 +53,7 @@
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
++#include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/sessions/content/content_serialized_navigation_builder.h"
+@@ -183,6 +186,42 @@ void WithProfile(const base::FilePath& p
+           std::move(callback)));
+ }
+ 
++// How long to wait when saved tabs can't be shared between windows right now.
++constexpr base::TimeDelta kShareRetry = base::Milliseconds(500);
++
++// The saved tab that is `place`, other than `except`.
++tabs::TabInterface* FindSavedTab(const TabStripModel& model,
++                                 const SavedPlace& place,
++                                 const tabs::TabInterface* except) {
++  if (place.url.empty()) {
++    return nullptr;
++  }
++  for (int index = 0; index < model.count(); ++index) {
++    tabs::TabInterface* const tab = model.GetTabAtIndex(index);
++    if (tab != except && GetSavedPlace(tab->GetContents()) == place) {
++      return tab;
++    }
++  }
++  return nullptr;
++}
++
++// Whether nothing is lost when it goes: it is asleep, on its saved page, not
++// the tab in front and not part of a split.
++bool CanDropCopy(const TabStripModel& model, tabs::TabInterface* tab) {
++  return model.count() > 1 && model.GetActiveTab() != tab &&
++         IsOffloadedTab(tab->GetContents()) &&
++         !IsAwayFromSavedPage(tab->GetContents()) &&
++         GetSplitUnit(model, tab).size() == 1;
++}
++
++std::u16string GetSavedTitle(content::WebContents* contents) {
++  const std::map<std::string, std::string> marks =
++      GetSavedTabExtraData(contents);
++  const auto title = marks.find(kSavedTitleKey);
++  return title == marks.end() ? std::u16string()
++                              : base::UTF8ToUTF16(title->second);
++}
++
+ bool IsOpen(BrowserWindowInterface* browser) {
+   bool open = false;
+   ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
+@@ -325,6 +364,13 @@ SpacesController::SpacesController() {
+                      kSpaceIconSize, ink);
+     }
+   };
++  g_saved_tab_hook = [](BrowserWindowInterface* browser,
++                        content::WebContents* contents,
++                        const SavedPlace& before, const SavedPlace& after,
++                        bool left) {
++    SpacesController::Get()->OnSavedTabChanged(browser, contents, before, after,
++                                               left);
++  };
+   g_space_changed_hook = [](base::RepeatingClosure callback) {
+     return SpacesController::Get()->AddChangedCallback(std::move(callback));
+   };
+@@ -449,6 +495,13 @@ std::string SpacesController::GetWorkspa
+ void SpacesController::Tag(BrowserWindowInterface* browser,
+                            const std::string& id) {
+   windows_[browser] = id;
++  if (FindWindow(id, browser)) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpacesController::FillNewWindow, base::Unretained(this),
++                       base::UnsafeDanglingUntriaged(browser), id),
++        base::Milliseconds(200));
++  }
+   // Chromium may be bringing back this window's last session; that is done by
+   // then.
+   BringParkedTabsBackSoon(id, base::Seconds(2));
+@@ -554,6 +607,8 @@ void SpacesController::HideRestoredWindo
+ }
+ 
+ void SpacesController::MergeSameSpaceWindows() {
++  merged_ = true;
++  base::AutoReset<bool> sharing(&sharing_, true);
+   // Space -> its open windows, most recently used first.
+   std::map<std::string, std::vector<BrowserWindowInterface*>> by_space;
+   ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
+@@ -578,6 +633,21 @@ void SpacesController::MergeSameSpaceWin
+         continue;
+       }
+       tabs::TabInterface* const keep_active = target_model->GetActiveTab();
++      // Both had the same saved tabs: one of each stays, rather the one that
++      // is awake.
++      for (int index = source_model->count() - 1; index >= 0; --index) {
++        tabs::TabInterface* const tab = source_model->GetTabAtIndex(index);
++        tabs::TabInterface* const twin = FindSavedTab(
++            *target_model, GetSavedPlace(tab->GetContents()), nullptr);
++        if (!twin) {
++          continue;
++        }
++        if (CanDropCopy(*source_model, tab)) {
++          DropSavedCopy(source, tab);
++        } else if (CanDropCopy(*target_model, twin)) {
++          DropSavedCopy(target, twin);
++        }
++      }
+       std::vector<int> indices(source_model->count());
+       for (int index = 0; index < source_model->count(); ++index) {
+         indices[index] = index;
+@@ -748,6 +818,194 @@ void SpacesController::BringParkedTabsBa
+   }
+ }
+ 
++std::vector<BrowserWindowInterface*> SpacesController::GetOtherWindows(
++    BrowserWindowInterface* browser,
++    const std::string& id) const {
++  std::vector<BrowserWindowInterface*> others;
++  for (const auto& [other, space_id] : windows_) {
++    if (other != browser && space_id == id && !closing_.contains(other) &&
++        IsOpen(other) && !other->GetTabStripModel()->empty()) {
++      others.push_back(other);
++    }
++  }
++  return others;
++}
++
++bool SpacesController::MustWaitToShare(BrowserWindowInterface* browser) const {
++  return TabDragController::IsActive() || (merge_posted_ && !merged_) ||
++         (IsOpen(browser) &&
++          SessionRestore::IsRestoring(browser->GetProfile()));
++}
++
++void SpacesController::OnSavedTabChanged(BrowserWindowInterface* browser,
++                                         content::WebContents* contents,
++                                         const SavedPlace& before,
++                                         const SavedPlace& after,
++                                         bool left) {
++  if (sharing_ || closing_.contains(browser) ||
++      browser_shutdown::IsTryingToQuit() ||
++      browser_shutdown::HasShutdownStarted()) {
++    return;
++  }
++  const std::string id = GetSpaceOf(browser);
++  if (id.empty() || !FindWindow(id, browser)) {
++    return;
++  }
++  // Later: tabs can't be moved while others are on the move.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      left ? base::BindOnce(&SpacesController::SettleMovedTab,
++                            base::Unretained(this),
++                            base::UnsafeDanglingUntriaged(browser), id,
++                            contents->GetWeakPtr(), before)
++           : base::BindOnce(&SpacesController::ShareSavedTab,
++                            base::Unretained(this),
++                            base::UnsafeDanglingUntriaged(browser), id, before,
++                            after));
++}
++
++void SpacesController::ShareSavedTab(BrowserWindowInterface* browser,
++                                     const std::string& id,
++                                     const SavedPlace& before,
++                                     const SavedPlace& after) {
++  if (MustWaitToShare(browser)) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpacesController::ShareSavedTab, base::Unretained(this),
++                       base::UnsafeDanglingUntriaged(browser), id, before,
++                       after),
++        kShareRetry);
++    return;
++  }
++  // The window is closing: its tabs stay in the others.
++  if (!IsOpen(browser) || closing_.contains(browser) ||
++      GetSpaceOf(browser) != id || browser->GetTabStripModel()->empty()) {
++    return;
++  }
++  const TabStripModel& here = *browser->GetTabStripModel();
++  tabs::TabInterface* const now = FindSavedTab(here, after, nullptr);
++  const bool gone = !FindSavedTab(here, before, nullptr);
++  base::AutoReset<bool> sharing(&sharing_, true);
++  for (BrowserWindowInterface* const other : GetOtherWindows(browser, id)) {
++    const TabStripModel& model = *other->GetTabStripModel();
++    tabs::TabInterface* const old =
++        gone ? FindSavedTab(model, before, nullptr) : nullptr;
++    const bool lacks = now && !FindSavedTab(model, after, nullptr);
++    if (old && lacks && !CanDropCopy(model, old)) {
++      // You have it open there: only what it is saved as changes.
++      SetSavedPlace(old, after, GetSavedTitle(now->GetContents()));
++      continue;
++    }
++    if (old) {
++      DropSavedCopy(other, old);
++    }
++    if (lacks) {
++      AddSavedCopy(other, now->GetContents());
++    }
++  }
++}
++
++void SpacesController::SettleMovedTab(
++    BrowserWindowInterface* from,
++    const std::string& id,
++    base::WeakPtr<content::WebContents> contents,
++    const SavedPlace& place) {
++  if (MustWaitToShare(from)) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpacesController::SettleMovedTab,
++                       base::Unretained(this),
++                       base::UnsafeDanglingUntriaged(from), id, contents,
++                       place),
++        kShareRetry);
++    return;
++  }
++  tabs::TabInterface* const tab =
++      contents ? tabs::TabInterface::MaybeGetFromContents(contents.get())
++               : nullptr;
++  BrowserWindowInterface* const to =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  if (!to || GetSpaceOf(to) != id) {
++    // Closed, or gone to another space.
++    ShareSavedTab(from, id, place, SavedPlace());
++    return;
++  }
++  // Dragged into another window of its space: the copy that was there goes.
++  // (The window it left gets one, as with any tab that arrives.)
++  base::AutoReset<bool> sharing(&sharing_, true);
++  if (tabs::TabInterface* const twin =
++          FindSavedTab(*to->GetTabStripModel(), place, tab)) {
++    DropSavedCopy(to, twin);
++  }
++}
++
++void SpacesController::FillNewWindow(BrowserWindowInterface* browser,
++                                     const std::string& id) {
++  if (!IsOpen(browser) || closing_.contains(browser) ||
++      GetSpaceOf(browser) != id) {
++    return;
++  }
++  if (MustWaitToShare(browser) || browser->GetTabStripModel()->empty()) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpacesController::FillNewWindow, base::Unretained(this),
++                       base::UnsafeDanglingUntriaged(browser), id),
++        kShareRetry);
++    return;
++  }
++  BrowserWindowInterface* const from = FindWindow(id, browser);
++  if (!from || closing_.contains(from)) {
++    return;
++  }
++  base::AutoReset<bool> sharing(&sharing_, true);
++  const TabStripModel& model = *from->GetTabStripModel();
++  for (int index = 0; index < model.count(); ++index) {
++    content::WebContents* const contents = model.GetWebContentsAt(index);
++    const SavedPlace place = GetSavedPlace(contents);
++    if (!place.url.empty() &&
++        !FindSavedTab(*browser->GetTabStripModel(), place, nullptr)) {
++      AddSavedCopy(browser, contents);
++    }
++  }
++}
++
++void SpacesController::AddSavedCopy(BrowserWindowInterface* browser,
++                                    content::WebContents* original) {
++  const std::map<std::string, std::string> marks =
++      GetSavedTabExtraData(original);
++  const auto url = marks.find(kSavedUrlKey);
++  if (url == marks.end()) {
++    return;
++  }
++  sessions::SerializedNavigationEntry page;
++  page.set_index(0);
++  page.set_virtual_url(GURL(url->second));
++  page.set_original_request_url(GURL(url->second));
++  page.set_title(GetSavedTitle(original));
++  page.set_timestamp(base::Time::Now());
++  MovedTab tab;
++  tab.pages.push_back(std::move(page));
++  tab.marks = marks;
++  tab.last_active = base::Time::Now();
++  std::vector<MovedTab> tabs;
++  tabs.push_back(std::move(tab));
++  UnpackTabs(browser, std::move(tabs));
++}
++
++void SpacesController::DropSavedCopy(BrowserWindowInterface* browser,
++                                     tabs::TabInterface* copy) {
++  base::AutoReset<bool> sharing(&sharing_, true);
++  TabStripModel* const model = browser->GetTabStripModel();
++  if (!CanDropCopy(*model, copy)) {
++    // You have it open there: it goes on as a normal tab.
++    SetSavedTab(copy, false);
++    return;
++  }
++  // Taken out rather than closed: it isn't archived.
++  std::unique_ptr<tabs::TabModel> gone =
++      model->DetachTabAtForInsertion(model->GetIndexOfTab(copy));
++}
++
+ void SpacesController::OnWindowDestroyed(BrowserWindowInterface* browser) {
+   away_.erase(browser);
+   closing_.erase(browser);
+@@ -1514,12 +1772,26 @@ void SpacesController::SetSpaceProfile(B
+   std::vector<MovedTab> moved;
+   bool visible = false;
+   gfx::Rect bounds = from->GetWindow()->GetBounds();
++  std::set<std::pair<std::string, std::string>> saved;
+   for (BrowserWindowInterface* browser : old_windows) {
++    std::set<std::pair<std::string, std::string>> here;
+     for (MovedTab& tab : PackTabs(browser, /*with_pins=*/!move_pins)) {
++      // Each window has the space's saved tabs; one of each goes along.
++      if (tab.marks.contains(kSavedUrlKey)) {
++        const auto folder = tab.marks.find(kFolderKey);
++        const std::pair<std::string, std::string> place(
++            tab.marks.at(kSavedUrlKey),
++            folder == tab.marks.end() ? std::string() : folder->second);
++        if (saved.contains(place)) {
++          continue;
++        }
++        here.insert(place);
++      }
+       // One tab is in front.
+       tab.active = tab.active && browser == old_windows.front();
+       moved.push_back(std::move(tab));
+     }
++    saved.merge(here);
+     if (browser->GetWindow()->IsVisible()) {
+       visible = true;
+       bounds = browser->GetWindow()->GetBounds();
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -18,6 +18,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/time/time.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/views/brow/arc_import.h"
+ #include "chrome/browser/ui/views/brow/space_colour_math.h"
+ #include "chrome/browser/ui/views/brow/window_cross_fade_mac.h"
+@@ -245,6 +246,37 @@ class SpacesController {
+   void MergeSameSpaceWindows();
+   void NotifyChanged();
+ 
++  // Every window of a space has all of its saved tabs. A window that lacks one
++  // gets a copy that sleeps until you click it; a tab you remove, move or
++  // change follows in the others. Closing a window changes nothing.
++  void OnSavedTabChanged(BrowserWindowInterface* browser,
++                         content::WebContents* contents,
++                         const SavedPlace& before,
++                         const SavedPlace& after,
++                         bool left);
++  // While tabs are being dragged or brought back, the windows are left alone.
++  bool MustWaitToShare(BrowserWindowInterface* browser) const;
++  void ShareSavedTab(BrowserWindowInterface* browser,
++                     const std::string& id,
++                     const SavedPlace& before,
++                     const SavedPlace& after);
++  void SettleMovedTab(BrowserWindowInterface* from,
++                      const std::string& id,
++                      base::WeakPtr<content::WebContents> contents,
++                      const SavedPlace& place);
++  void FillNewWindow(BrowserWindowInterface* browser, const std::string& id);
++  // The other open windows of the space.
++  std::vector<BrowserWindowInterface*> GetOtherWindows(
++      BrowserWindowInterface* browser,
++      const std::string& id) const;
++  void AddSavedCopy(BrowserWindowInterface* browser,
++                    content::WebContents* original);
++  void DropSavedCopy(BrowserWindowInterface* browser, tabs::TabInterface* copy);
++
++  // Set while it changes windows itself.
++  bool sharing_ = false;
++  bool merged_ = false;
++
+   std::map<BrowserWindowInterface*, std::string> windows_;
+   bool merge_posted_ = false;
+   std::set<raw_ptr<BrowserWindowInterface>> away_;

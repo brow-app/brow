@@ -1,0 +1,270 @@
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -20,6 +20,7 @@
+ #include "base/command_line.h"
+ #include "base/files/file.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -27,6 +28,7 @@
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+@@ -61,6 +63,7 @@
+ #include "chrome/browser/ui/views/brow/welcome_pins.h"
+ #import "chrome/browser/ui/views/brow/welcome_scenery.h"
+ #include "chrome/common/chrome_switches.h"
++#include "chrome/common/importer/chrome_importer_utils.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/helium_services/pref_names.h"
+ #include "components/helium_services/schema.h"
+@@ -228,7 +231,7 @@ BrowserWindowInterface* FindWindow(Profi
+   return found;
+ }
+ 
+-NSImage* IconOf(user_data_importer::ImporterType type) {
++NSString* AppOf(user_data_importer::ImporterType type) {
+   NSString* app = nil;
+   switch (type) {
+     case user_data_importer::TYPE_SAFARI:
+@@ -273,6 +276,42 @@ NSImage* IconOf(user_data_importer::Impo
+     default:
+       break;
+   }
++  return app;
++}
++
++// Browsers whose files are like Chrome's, by the folder they keep them in.
++// `name` is null for those the importer finds by itself.
++struct ChromeLike {
++  const char* folder;
++  const char* app;
++  const char* name;
++};
++constexpr ChromeLike kChromeLikes[] = {
++    {"Google/Chrome Beta", "com.google.Chrome.beta", nullptr},
++    {"Google/Chrome Dev", "com.google.Chrome.dev", nullptr},
++    {"Google/Chrome Canary", "com.google.Chrome.canary", nullptr},
++    {"Chromium", "org.chromium.Chromium", nullptr},
++    {"net.imput.helium", "net.imput.helium", "Helium"},
++    {"Aside", "at.studio.AsideBrowser", "Aside"},
++    {"com.ardia.browser/Chromium", "com.ardia.browser", "Ardia"},
++};
++
++base::FilePath FolderOf(const ChromeLike& browser) {
++  return base::apple::GetUserLibraryPath()
++      .Append("Application Support")
++      .Append(browser.folder);
++}
++
++NSString* AppOf(const user_data_importer::SourceProfile& source) {
++  for (const ChromeLike& browser : kChromeLikes) {
++    if (source.source_path.DirName() == FolderOf(browser)) {
++      return base::SysUTF8ToNSString(browser.app);
++    }
++  }
++  return AppOf(source.importer_type);
++}
++
++NSImage* IconOf(NSString* app) {
+   NSURL* const place = app ? [NSWorkspace.sharedWorkspace
+                                  URLForApplicationWithBundleIdentifier:app]
+                            : nil;
+@@ -281,6 +320,41 @@ NSImage* IconOf(user_data_importer::Impo
+                            accessibilityDescription:nil];
+ }
+ 
++bool IsRunning(NSString* app) {
++  return app && [NSRunningApplication runningApplicationsWithBundleIdentifier:app]
++                        .count > 0;
++}
++
++// The browsers like Chrome that Helium's importer doesn't look for.
++std::vector<user_data_importer::SourceProfile> FindMoreBrowsers() {
++  std::vector<user_data_importer::SourceProfile> found;
++  for (const ChromeLike& browser : kChromeLikes) {
++    const base::FilePath folder = FolderOf(browser);
++    if (!browser.name || !base::PathExists(folder.Append("Local State"))) {
++      continue;
++    }
++    for (const base::Value& value :
++         GetChromeSourceProfiles(folder.Append("Local State"))) {
++      const base::DictValue* const dict = value.GetIfDict();
++      const std::string* const id = dict ? dict->FindString("id") : nullptr;
++      const std::string* const name = dict ? dict->FindString("name") : nullptr;
++      user_data_importer::SourceProfile source;
++      if (!id || id->empty() || !name ||
++          !ChromeImporterCanImport(folder.Append(*id),
++                                   user_data_importer::TYPE_CHROME,
++                                   &source.services_supported)) {
++        continue;
++      }
++      source.importer_name = base::ASCIIToUTF16(browser.name);
++      source.importer_type = user_data_importer::TYPE_CHROME;
++      source.source_path = folder.Append(*id);
++      source.profile = base::UTF8ToUTF16(*name);
++      found.push_back(std::move(source));
++    }
++  }
++  return found;
++}
++
+ // macOS keeps Safari's files closed unless you allow it.
+ bool CanReadSafari() {
+   return base::File(
+@@ -1057,6 +1131,12 @@ class WelcomeWindow : public ProfileObse
+                                         @"preference.security?Privacy_"
+                                         @"AllFiles"]];
+                }];
++      } else if (!busy_ && extensions_left_) {
++        [form addNote:[NSString
++                          stringWithFormat:
++                              @"%@ is open, so its extensions stayed there. "
++                              @"Quit it, then bring them over once more.",
++                              extensions_left_]];
+       } else if (!busy_ && Failed()) {
+         [form addNote:@"Something didn't come along. The other browser may "
+                       @"have to be quit first."];
+@@ -1118,7 +1198,7 @@ class WelcomeWindow : public ProfileObse
+                                                  arc_spaces_.size() == 1
+                                                      ? @"space"
+                                                      : @"spaces"]
+-                 icon:IconOf(user_data_importer::TYPE_ARC)
++                 icon:IconOf(AppOf(user_data_importer::TYPE_ARC))
+                    on:arc_chosen_
+               enabled:YES
+                action:^(BOOL on) {
+@@ -1134,7 +1214,7 @@ class WelcomeWindow : public ProfileObse
+                detail:source.profile.empty()
+                           ? nil
+                           : base::SysUTF16ToNSString(source.profile)
+-                 icon:IconOf(source.importer_type)
++                 icon:IconOf(AppOf(source))
+                    on:sources_[i].chosen
+               enabled:YES
+                action:^(BOOL on) {
+@@ -1428,6 +1508,15 @@ class WelcomeWindow : public ProfileObse
+   void OnFound() {
+     base::ThreadPool::PostTaskAndReplyWithResult(
+         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&FindMoreBrowsers),
++        base::BindOnce(&WelcomeWindow::OnMoreFound,
++                       weak_factory_.GetWeakPtr()));
++  }
++
++  void OnMoreFound(std::vector<user_data_importer::SourceProfile> more) {
++    more_ = std::move(more);
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+         base::BindOnce(&ReadArcSidebar),
+         base::BindOnce(&WelcomeWindow::OnArcRead, weak_factory_.GetWeakPtr()));
+   }
+@@ -1442,6 +1531,10 @@ class WelcomeWindow : public ProfileObse
+       sources_.push_back({list_->GetSourceProfileAt(i), false});
+     }
+     list_.reset();
++    for (user_data_importer::SourceProfile& source : more_) {
++      sources_.push_back({std::move(source), false});
++    }
++    more_.clear();
+     things_ = Things::kPick;
+     Reload();
+   }
+@@ -1494,6 +1587,7 @@ class WelcomeWindow : public ProfileObse
+     }
+     jobs_.clear();
+     safari_closed_ = false;
++    extensions_left_ = nil;
+     left_out_ = 0;
+     for (Source& source : sources_) {
+       const uint16_t items = source.chosen ? ItemsOf(source.profile) : 0;
+@@ -1592,8 +1686,19 @@ class WelcomeWindow : public ProfileObse
+   }
+ 
+   void RunJob() {
+-    const Job& job = jobs_[next_job_];
++    Job& job = jobs_[next_job_];
+     got_something_ = false;
++    // A running browser keeps its extensions' settings to itself, and the
++    // importer would wait for an answer to a question nobody sees.
++    if ((job.items & user_data_importer::EXTENSIONS) &&
++        IsRunning(AppOf(job.source))) {
++      job.items &= ~user_data_importer::EXTENSIONS;
++      extensions_left_ = base::SysUTF16ToNSString(job.source.importer_name);
++      if (!job.items) {
++        OnJobDone(false);
++        return;
++      }
++    }
+     host_ = new BraveExternalProcessImporterHost();  // Deletes itself.
+     host_->set_observer(this);
+     // No question about a running Firefox: the job fails and the page says so.
+@@ -1856,6 +1961,8 @@ class WelcomeWindow : public ProfileObse
+   Things things_ = Things::kAsk;
+   std::unique_ptr<ImporterList> list_;
+   std::vector<Source> sources_;
++  // Browsers Helium's importer doesn't know.
++  std::vector<user_data_importer::SourceProfile> more_;
+   std::vector<ImportedSpace> arc_spaces_;
+   bool arc_chosen_ = false;
+   // The old ones of this profile, from when brow had bookmarks.
+@@ -1876,6 +1983,8 @@ class WelcomeWindow : public ProfileObse
+   bool busy_ = false;
+   bool got_something_ = false;
+   bool safari_closed_ = false;
++  // The browser that was open, so that its extensions stayed there.
++  NSString* __strong extensions_left_ = nil;
+   BrowWelcomeProgress spaces_state_ = BrowWelcomeProgressWaiting;
+   // Deletes itself after ImportEnded().
+   raw_ptr<BraveExternalProcessImporterHost> host_ = nullptr;
+--- a/chrome/browser/ui/views/brow/welcome_kit.h
++++ b/chrome/browser/ui/views/brow/welcome_kit.h
+@@ -113,7 +113,8 @@ typedef NS_ENUM(NSInteger, BrowWelcomePr
+                on:(BOOL)on
+           enabled:(BOOL)enabled
+            action:(void (^)(BOOL on))action;
+-// What the next switches are in: scrolls when it gets too long.
++// What the next switches are in: scrolls when it gets longer than `boxHeight`.
++@property(nonatomic) CGFloat boxHeight;
+ - (void)beginBox;
+ - (void)endBox;
+ - (void)addButton:(NSString*)title
+--- a/chrome/browser/ui/views/brow/welcome_kit.mm
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -1888,6 +1888,7 @@ CGFloat WidthOf(NSString* text, CGFloat
+ @synthesize canContinue = _canContinue;
+ @synthesize column = _column;
+ @synthesize scroll = _scroll;
++@synthesize boxHeight = _boxHeight;
+ 
+ - (instancetype)init {
+   if ((self = [super init])) {
+@@ -1897,6 +1898,7 @@ CGFloat WidthOf(NSString* text, CGFloat
+     _column.spacing = 10;
+     _column.translatesAutoresizingMaskIntoConstraints = NO;
+     _continueTitle = @"Continue";
++    _boxHeight = 190;
+     _canContinue = YES;
+   }
+   return self;
+@@ -2503,11 +2505,12 @@ CGFloat WidthOf(NSString* text, CGFloat
+     [box.leadingAnchor
+         constraintEqualToAnchor:scroll.contentView.leadingAnchor],
+     [box.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
+-    [scroll.heightAnchor constraintLessThanOrEqualToConstant:190],
++    [scroll.heightAnchor constraintLessThanOrEqualToConstant:_boxHeight],
+   ]];
+   NSLayoutConstraint* whole =
+       [scroll.heightAnchor constraintEqualToAnchor:box.heightAnchor];
+-  whole.priority = NSLayoutPriorityDefaultHigh;
++  // Less than what keeps the rows from being squeezed: a long list scrolls.
++  whole.priority = NSLayoutPriorityDefaultHigh - 150;
+   whole.active = YES;
+   [self add:scroll gap:16];
+ }

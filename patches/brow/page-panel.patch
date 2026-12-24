@@ -1,0 +1,1631 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -214,6 +214,7 @@
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
++#include "chrome/browser/ui/brow_dark_sites.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/login/http_auth_coordinator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+@@ -4179,6 +4180,11 @@ GetPreferredColorScheme(const WebPrefere
+           effective_page_colors.preferred_color_scheme);
+     }
+   }
++  // brow: a website you made dark gets to show its own dark look.
++  if (brow::IsDarkSite(*profile.GetPrefs(),
++                       web_contents->GetLastCommittedURL())) {
++    preferred_color_scheme = blink::mojom::PreferredColorScheme::kDark;
++  }
+   // Update the preferred root scrollbar color based on the lightness level of
+   // the toolbar's color.
+   preferred_root_scrollbar_color_scheme =
+@@ -4885,6 +4891,11 @@ void ChromeContentBrowserClient::Overrid
+ #endif
+   web_prefs->force_dark_mode_enabled =
+       prefs->GetBoolean(prefs::kWebKitForceDarkModeEnabled);
++  // brow: or only for this website.
++  if (web_contents &&
++      brow::IsDarkSite(*prefs, web_contents->GetLastCommittedURL())) {
++    web_prefs->force_dark_mode_enabled = true;
++  }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+   web_prefs->always_show_focus =
+@@ -5243,6 +5254,16 @@ bool ChromeContentBrowserClient::Overrid
+       web_prefs->preferred_root_scrollbar_color_scheme !=
+           old_preferred_root_scrollbar_color_scheme;
+ 
++  {
++    // brow: from a website you made dark to one you didn't, or back.
++    const PrefService& pref_service = *profile->GetPrefs();
++    const bool force_dark =
++        pref_service.GetBoolean(prefs::kWebKitForceDarkModeEnabled) ||
++        brow::IsDarkSite(pref_service, web_contents->GetLastCommittedURL());
++    prefs_changed |= web_prefs->force_dark_mode_enabled != force_dark;
++    web_prefs->force_dark_mode_enabled = force_dark;
++  }
++
+ #if BUILDFLAG(IS_ANDROID)
+   if (auto* theme_client =
+           night_mode::WebContentsThemeClient::FromWebContents(web_contents)) {
+--- /dev/null
++++ b/chrome/browser/ui/brow_dark_sites.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_DARK_SITES_H_
++#define CHROME_BROWSER_UI_BROW_DARK_SITES_H_
++
++#include <string>
++
++#include "base/values.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++// Profile pref: the websites (their hosts) that you made dark in the panel
++// about the page. Their own dark look if they have one, else Chromium turns
++// their colours around.
++inline constexpr char kDarkSitesPref[] = "brow.dark_sites";
++
++inline bool IsDarkSite(const PrefService& prefs, const GURL& url) {
++  return url.SchemeIsHTTPOrHTTPS() &&
++         prefs.GetList(kDarkSitesPref).contains(url.host());
++}
++
++inline void SetDarkSite(PrefService* prefs, const GURL& url, bool dark) {
++  if (!url.SchemeIsHTTPOrHTTPS() || IsDarkSite(*prefs, url) == dark) {
++    return;
++  }
++  ScopedListPrefUpdate update(prefs, kDarkSitesPref);
++  if (dark) {
++    update->Append(url.host());
++  } else {
++    update->EraseValue(base::Value(url.host()));
++  }
++}
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_DARK_SITES_H_
+--- /dev/null
++++ b/chrome/browser/ui/brow_page_panel_hook.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// brow: opens or closes the panel about the page in front (page_panel.h), for
++// code that can't depend on it. Set by the browser window; null until the
++// first one opens. Defined in browser_command_controller.cc.
++using TogglePagePanelHook = void (*)(BrowserWindowInterface* browser);
++extern TogglePagePanelHook g_toggle_page_panel_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
+ #include "chrome/browser/ui/brow_notice_hook.h"
++#include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
+@@ -27,6 +28,7 @@ brow::LittleWindowToSpaceHook brow::g_li
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_profile_settings_hook = nullptr;
+ brow::ShowPasswordsHook brow::g_show_passwords_hook = nullptr;
++brow::TogglePagePanelHook brow::g_toggle_page_panel_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
+ brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -160,6 +160,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.auto_pip.enabled", true);
+   // brow: sites that have offered their web app (each does it once).
+   registry->RegisterListPref("brow.web_app.offered");
++  // brow: websites you made dark (brow_dark_sites.h).
++  registry->RegisterListPref("brow.dark_sites");
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   // brow: the rest of brow Settings.
+   registry->RegisterBooleanPref("brow.command_bar.open_tabs", true);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/page_panel.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PAGE_PANEL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PAGE_PANEL_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// Everything about the page in front, on glass under the address bar's last
++// button (like Arc's Site Control Center): share it, your extensions (click =
++// run, pin = keep it in the address bar), what the website may do, and
++// whether the connection is safe. Closes the panel if it is open.
++void TogglePagePanel(BrowserWindowInterface* browser);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PAGE_PANEL_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -0,0 +1,950 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/page_panel.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_dark_sites.h"
++#include "chrome/browser/ui/browser_actions.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/ui/views/brow/search_commands.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/views/page_action/page_action_container_view.h"
++#include "chrome/browser/ui/views/page_action/page_action_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/content_settings/core/common/content_settings.h"
++#include "components/content_settings/core/common/content_settings_types.h"
++#include "components/omnibox/browser/location_bar_model.h"
++#include "components/prefs/pref_service.h"
++#include "components/security_state/core/security_state.h"
++#include "content/public/browser/web_contents.h"
++#include "extensions/common/extension_urls.h"
++#include "net/base/apple/url_conversions.h"
++#include "ui/actions/actions.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/box_layout_view.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/view_tracker.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kWidth = 272;
++constexpr int kMargin = 14;
++constexpr int kCornerRadius = 22;
++constexpr int kTileHeight = 34;
++constexpr int kTileRadius = 10;
++constexpr int kTileGap = 8;
++constexpr int kTilesPerRow = 4;
++constexpr int kTileWidth =
++    (kWidth - 2 * kMargin - (kTilesPerRow - 1) * kTileGap) / kTilesPerRow;
++constexpr int kRowHeight = 46;
++constexpr int kCircle = 32;
++constexpr int kExtensionIcon = 18;
++constexpr int kPin = 17;
++
++gfx::FontList MakeFont(int size, gfx::Font::Weight weight) {
++  const gfx::FontList base;
++  return base.Derive(size - base.GetFontSize(), gfx::Font::NORMAL, weight);
++}
++
++SkColor Ink(const views::View* view, double alpha) {
++  return SkColorSetA(
++      view->GetColorProvider()->GetColor(ui::kColorLabelForeground),
++      static_cast<U8CPU>(255 * alpha));
++}
++
++std::unique_ptr<views::Label> MakeLabel(const std::u16string& text,
++                                        int size,
++                                        gfx::Font::Weight weight) {
++  auto label = std::make_unique<views::Label>(text);
++  label->SetFontList(MakeFont(size, weight));
++  label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++  label->SetElideBehavior(gfx::ELIDE_TAIL);
++  label->SetAutoColorReadabilityEnabled(false);
++  label->SetCanProcessEventsWithinSubtree(false);
++  return label;
++}
++
++// The name of a group.
++class Heading : public views::View {
++  METADATA_HEADER(Heading, views::View)
++
++ public:
++  Heading(const std::u16string& text, int below) {
++    SetProperty(views::kMarginsKey, gfx::Insets::TLBR(13, 2, below, 0));
++    SetLayoutManager(std::make_unique<views::BoxLayout>());
++    label_ = AddChildView(MakeLabel(text, 12, gfx::Font::Weight::SEMIBOLD));
++    SetPreferredSize(gfx::Size(0, 16));
++  }
++
++  // views::View:
++  void OnThemeChanged() override {
++    views::View::OnThemeChanged();
++    label_->SetEnabledColor(Ink(this, 0.5));
++  }
++
++ private:
++  raw_ptr<views::Label> label_;
++};
++
++BEGIN_METADATA(Heading)
++END_METADATA
++
++// Something round-cornered to click, with an icon in its middle (or a text
++// after it).
++class Tile : public views::Button {
++  METADATA_HEADER(Tile, views::Button)
++
++ public:
++  Tile(PressedCallback on_press, const std::u16string& name, int radius)
++      : views::Button(std::move(on_press)), radius_(radius) {
++    SetTooltipText(name);
++    GetViewAccessibility().SetName(name);
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    layout_ = SetLayoutManager(std::make_unique<views::BoxLayout>());
++    layout_->set_main_axis_alignment(
++        views::BoxLayout::MainAxisAlignment::kCenter);
++    layout_->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetCanProcessEventsWithinSubtree(false);
++  }
++
++  void SetSymbol(const char* symbol, int size) {
++    symbol_ = &GetSymbolIcon(symbol);
++    symbol_size_ = size;
++    UpdateColours();
++  }
++  void SetPicture(const ui::ImageModel& picture) { icon_->SetImage(picture); }
++  void SetText(const std::u16string& text) {
++    layout_->set_inside_border_insets(gfx::Insets::TLBR(0, 10, 0, 14));
++    layout_->set_between_child_spacing(4);
++    label_ = AddChildView(MakeLabel(text, 13, gfx::Font::Weight::SEMIBOLD));
++    UpdateColours();
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void OnThemeChanged() override {
++    views::Button::OnThemeChanged();
++    UpdateColours();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    const bool dark = !color_utils::IsDark(Ink(this, 1));
++    const bool pressed = GetState() == STATE_PRESSED;
++    const bool hot = pressed || GetState() == STATE_HOVERED || IsPinHot();
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(Ink(this, (dark ? 0.09 : 0.055) + (hot ? 0.06 : 0) +
++                                 (pressed ? 0.04 : 0)));
++    canvas->DrawRoundRect(GetLocalBounds(), radius_, flags);
++  }
++
++ protected:
++  virtual bool IsPinHot() const { return false; }
++
++ private:
++  void UpdateColours() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    if (symbol_) {
++      icon_->SetImage(ui::ImageModel::FromVectorIcon(
++          *symbol_, Ink(this, 0.85), symbol_size_));
++    }
++    if (label_) {
++      label_->SetEnabledColor(Ink(this, 0.9));
++    }
++  }
++
++  const int radius_;
++  raw_ptr<views::BoxLayout> layout_;
++  raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> label_ = nullptr;
++  raw_ptr<const gfx::VectorIcon> symbol_ = nullptr;
++  int symbol_size_ = 0;
++};
++
++BEGIN_METADATA(Tile)
++END_METADATA
++
++// The little pin at an extension's corner: in the Mac's accent colour while
++// the extension stays in the address bar.
++class Pin : public views::Button {
++  METADATA_HEADER(Pin, views::Button)
++
++ public:
++  explicit Pin(PressedCallback on_press) : views::Button(std::move(on_press)) {
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    // Above its tile, whose edge it hangs over.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++  }
++
++  void SetPinned(bool pinned) {
++    pinned_ = pinned;
++    SetTooltipText(pinned ? u"Remove from Address Bar"
++                          : u"Keep in Address Bar");
++    GetViewAccessibility().SetName(GetTooltipText());
++    SchedulePaint();
++  }
++  bool pinned() const { return pinned_; }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++    if (parent()) {
++      parent()->SchedulePaint();
++    }
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const ui::ColorProvider& colours = *GetColorProvider();
++    const SkColor accent = colours.GetColor(ui::kColorAccent);
++    const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    const SkColor fill =
++        pinned_ ? accent
++                : color_utils::AlphaBlend(Ink(this, 1),
++                                          colours.GetColor(ui::kColorSysBase),
++                                          hot ? 0.30f : 0.18f);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(fill);
++    canvas->DrawCircle(gfx::RectF(GetLocalBounds()).CenterPoint(), kPin / 2.0f,
++                       flags);
++    constexpr int kIcon = 12;
++    canvas->Translate(gfx::Vector2d((width() - kIcon) / 2,
++                                    (height() - kIcon) / 2));
++    gfx::PaintVectorIcon(canvas, GetSymbolIcon("pin.fill"), kIcon,
++                         color_utils::GetColorWithMaxContrast(fill));
++  }
++
++ private:
++  bool pinned_ = false;
++};
++
++BEGIN_METADATA(Pin)
++END_METADATA
++
++// An extension. The pin shows while it is pinned, and under the pointer.
++class ExtensionTile : public Tile {
++  METADATA_HEADER(ExtensionTile, Tile)
++
++ public:
++  ExtensionTile(PressedCallback on_press,
++                PressedCallback on_pin,
++                const std::u16string& name,
++                const ui::ImageModel& picture)
++      : Tile(std::move(on_press), name, kTileRadius) {
++    SetPicture(picture);
++    SetNotifyEnterExitOnChild(true);
++    pin_ = AddChildView(std::make_unique<Pin>(std::move(on_pin)));
++    pin_->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    pin_->SetVisible(false);
++  }
++
++  void SetPinned(bool pinned) {
++    pin_->SetPinned(pinned);
++    UpdatePin();
++  }
++
++  // Tile:
++  void Layout(PassKey) override {
++    LayoutSuperclass<Tile>(this);
++    pin_->SetBounds(width() - kPin + 2, -2, kPin, kPin);
++  }
++  void StateChanged(ButtonState old_state) override {
++    Tile::StateChanged(old_state);
++    UpdatePin();
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    Tile::OnMouseEntered(event);
++    UpdatePin();
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    Tile::OnMouseExited(event);
++    UpdatePin();
++  }
++
++ protected:
++  bool IsPinHot() const override {
++    return pin_ && pin_->GetVisible() && pin_->IsMouseHovered();
++  }
++
++ private:
++  void UpdatePin() {
++    if (pin_) {
++      pin_->SetVisible(pin_->pinned() || IsMouseHovered());
++    }
++  }
++
++  raw_ptr<Pin> pin_ = nullptr;
++};
++
++BEGIN_METADATA(ExtensionTile)
++END_METADATA
++
++// One thing the website may do: a round icon, in the accent colour while it
++// is on, its name and how it stands. A click changes it.
++class SettingRow : public views::Button {
++  METADATA_HEADER(SettingRow, views::Button)
++
++ public:
++  struct State {
++    bool on = false;
++    std::u16string text;
++  };
++  using GetState_ = base::RepeatingCallback<State()>;
++
++  SettingRow(const char* symbol,
++             const std::u16string& name,
++             GetState_ get_state,
++             base::RepeatingCallback<void(bool)> set)
++      : views::Button(base::BindRepeating(&SettingRow::Change,
++                                          base::Unretained(this))),
++        symbol_(GetSymbolIcon(symbol)),
++        name_(name),
++        get_state_(std::move(get_state)),
++        set_(std::move(set)) {
++    SetPreferredSize(gfx::Size(0, kRowHeight));
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetCanProcessEventsWithinSubtree(false);
++    title_ = AddChildView(MakeLabel(name, 13, gfx::Font::Weight::SEMIBOLD));
++    text_ = AddChildView(
++        MakeLabel(std::u16string(), 11, gfx::Font::Weight::NORMAL));
++    state_ = get_state_.Run();
++  }
++
++  // views::Button:
++  void Layout(PassKey) override {
++    icon_->SetBounds(1, (height() - kCircle) / 2, kCircle, kCircle);
++    constexpr int kText = 44;
++    const int title = title_->GetPreferredSize().height();
++    const int text = text_->GetPreferredSize().height();
++    const int top = (height() - title - text) / 2;
++    title_->SetBounds(kText, top, width() - kText, title);
++    text_->SetBounds(kText, top + title, width() - kText, text);
++  }
++  void OnThemeChanged() override {
++    views::Button::OnThemeChanged();
++    Show();
++  }
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
++      flags.setColor(Ink(this, GetState() == STATE_PRESSED ? 0.1 : 0.06));
++      gfx::Rect plate = GetLocalBounds();
++      plate.Inset(gfx::Insets::TLBR(1, -6, 1, -6));
++      canvas->DrawRoundRect(plate, 11, flags);
++    }
++    const bool dark = !color_utils::IsDark(Ink(this, 1));
++    flags.setColor(state_.on ? GetColorProvider()->GetColor(ui::kColorAccent)
++                             : Ink(this, dark ? 0.14 : 0.09));
++    canvas->DrawCircle(gfx::RectF(icon_->bounds()).CenterPoint(),
++                       kCircle / 2.0f, flags);
++  }
++
++ private:
++  void Change() {
++    set_.Run(!state_.on);
++    state_ = get_state_.Run();
++    Show();
++    SchedulePaint();
++  }
++  void Show() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const SkColor accent = GetColorProvider()->GetColor(ui::kColorAccent);
++    icon_->SetImage(ui::ImageModel::FromVectorIcon(
++        *symbol_,
++        state_.on ? color_utils::GetColorWithMaxContrast(accent)
++                  : Ink(this, 0.6),
++        18));
++    title_->SetEnabledColor(Ink(this, 0.94));
++    text_->SetText(state_.text);
++    text_->SetEnabledColor(Ink(this, 0.55));
++    GetViewAccessibility().SetName(name_ + u", " + state_.text);
++  }
++
++  const raw_ref<const gfx::VectorIcon> symbol_;
++  const std::u16string name_;
++  const GetState_ get_state_;
++  const base::RepeatingCallback<void(bool)> set_;
++  State state_;
++  raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> title_;
++  raw_ptr<views::Label> text_;
++};
++
++BEGIN_METADATA(SettingRow)
++END_METADATA
++
++class Line : public views::View {
++  METADATA_HEADER(Line, views::View)
++
++ public:
++  Line() {
++    SetPreferredSize(gfx::Size(0, 1));
++    SetProperty(views::kMarginsKey, gfx::Insets::TLBR(9, 0, 13, 0));
++  }
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->FillRect(GetLocalBounds(), Ink(this, 0.14));
++  }
++};
++
++BEGIN_METADATA(Line)
++END_METADATA
++
++std::unique_ptr<views::BoxLayoutView> MakeTiles() {
++  auto row = std::make_unique<views::BoxLayoutView>();
++  row->SetBetweenChildSpacing(kTileGap);
++  return row;
++}
++
++base::WeakPtr<views::Widget>& OpenPanel() {
++  static base::NoDestructor<base::WeakPtr<views::Widget>> widget;
++  return *widget;
++}
++
++// When it last went away: the click on the button that closes the panel must
++// not open it again.
++base::TimeTicks g_closed_at;
++
++// macOS's own share menu, under `rect` (in the window's coordinates).
++void Share(NSView* view, NSRect rect, NSURL* url) {
++  // It has to stay alive while its menu is open.
++  static base::NoDestructor<NSSharingServicePicker*> picker;
++  *picker = [[NSSharingServicePicker alloc] initWithItems:@[ url ]];
++  [*picker showRelativeToRect:rect ofView:view preferredEdge:NSMinYEdge];
++}
++
++}  // namespace
++
++class PagePanel : public views::BubbleDialogDelegateView,
++                  public ui::SimpleMenuModel::Delegate,
++                  public ToolbarActionsModel::Observer {
++  METADATA_HEADER(PagePanel, views::BubbleDialogDelegateView)
++
++ public:
++  PagePanel(BrowserWindowInterface* browser,
++            BrowserView* browser_view,
++            views::View* anchor)
++      : views::BubbleDialogDelegateView(anchor, views::BubbleBorder::TOP_LEFT),
++        browser_(browser),
++        toolbar_(browser_view->toolbar()),
++        location_bar_(browser_view->toolbar()->location_bar_view()) {
++    if (content::WebContents* const contents =
++            browser->GetTabStripModel()->GetActiveWebContents()) {
++      contents_ = contents->GetWeakPtr();
++      url_ = contents->GetLastCommittedURL();
++    }
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowCloseButton(false);
++    SetShowTitle(false);
++    SetAccessibleTitle(u"About This Page");
++    set_margins(gfx::Insets());
++    set_corner_radius(kCornerRadius);
++    set_fixed_width(kWidth);
++    auto* const layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(kMargin)));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kStretch);
++
++    if (url_.SchemeIsHTTPOrHTTPS()) {
++      AddShare();
++    }
++    if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++      AddExtensions();
++    }
++    if (url_.SchemeIsHTTPOrHTTPS()) {
++      AddSettings();
++    }
++    AddFooter();
++  }
++
++  ~PagePanel() override {
++    g_closed_at = base::TimeTicks::Now();
++    if (auto* const toolbar =
++            views::AsViewClass<ToolbarView>(toolbar_.view())) {
++      toolbar->HoldBrowHover(false);
++    }
++  }
++
++  // views::BubbleDialogDelegateView: its left part under the button, over the
++  // page, but never past the window's edge.
++  gfx::Rect GetBubbleBounds() override {
++    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
++    const views::View* const anchor = GetAnchorView();
++    if (!anchor || !anchor->GetWidget()) {
++      return bounds;
++    }
++    constexpr int kBeforeButton = 40;
++    constexpr int kEdge = 8;
++    const gfx::Rect button = anchor->GetBoundsInScreen();
++    const gfx::Rect window = anchor->GetWidget()->GetWindowBoundsInScreen();
++    const int most =
++        std::max(window.x() + kEdge, window.right() - kEdge - bounds.width());
++    bounds.set_origin(gfx::Point(
++        std::clamp(button.CenterPoint().x() - kBeforeButton,
++                   window.x() + kEdge, most),
++        button.bottom() + kEdge));
++    return bounds;
++  }
++
++  // ToolbarActionsModel::Observer:
++  void OnToolbarActionAdded(const std::string& id) override {}
++  void OnToolbarActionRemoved(const std::string& id) override {}
++  void OnToolbarActionUpdated(const std::string& id) override {}
++  void OnToolbarModelInitialized() override {}
++  void OnToolbarPinnedActionsChanged() override { ShowPins(); }
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int id, int event_flags) override {
++    if (id >= kFirstAction) {
++      Leave(base::BindOnce(
++          [](LocationBarView* bar, actions::ActionId action) {
++            if (auto* const view =
++                    bar->page_action_container()->GetPageActionView(action);
++                view && view->GetVisible()) {
++              view->BrowRun();
++            }
++          },
++          bar(), put_away_[id - kFirstAction]));
++      return;
++    }
++    switch (id) {
++      case kFind:
++      case kPrint:
++        Leave(base::BindOnce(
++            [](BrowserWindowInterface* browser, int command) {
++              chrome::ExecuteCommand(browser, command);
++            },
++            browser_, id == kFind ? IDC_FIND : IDC_PRINT));
++        return;
++      case kSiteSettings:
++        Leave(base::BindOnce(
++            [](BrowserWindowInterface* browser, const GURL& url) {
++              chrome::ShowSiteSettings(browser, url);
++            },
++            browser_, url_));
++        return;
++      case kManageExtensions:
++        Leave(base::BindOnce(
++            [](BrowserWindowInterface* browser) {
++              chrome::ShowExtensions(browser);
++            },
++            browser_));
++        return;
++    }
++  }
++
++ private:
++  enum MenuCommand {
++    kFind = 1,
++    kPrint,
++    kSiteSettings,
++    kManageExtensions,
++    // One of Chromium's address bar icons is kFirstAction + i.
++    kFirstAction = 100,
++  };
++
++  LocationBarView* bar() {
++    return views::AsViewClass<LocationBarView>(location_bar_.view());
++  }
++
++  // Closes the panel, then does `next`: not while a button of the panel is
++  // still handling its click, and only as long as the window is there.
++  void Leave(base::OnceClosure next) {
++    GetWidget()->Close();
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::unique_ptr<views::ViewTracker> window,
++               base::OnceClosure next) {
++              if (window->view() && window->view()->GetWidget()) {
++                std::move(next).Run();
++              }
++            },
++            std::make_unique<views::ViewTracker>(location_bar_.view()),
++            std::move(next)));
++  }
++
++  void AddShare() {
++    auto* const row = AddChildView(MakeTiles());
++    auto* const share = row->AddChildView(std::make_unique<Tile>(
++        base::BindRepeating(
++            [](PagePanel* panel) {
++              panel->Leave(base::BindOnce(
++                  [](LocationBarView* bar, const GURL& url) {
++                    views::View* const from =
++                        bar->brow_page_button()->GetVisible()
++                            ? static_cast<views::View*>(bar->brow_page_button())
++                            : bar;
++                    NSWindow* const window = bar->GetWidget()
++                                                 ->GetNativeWindow()
++                                                 .GetNativeNSWindow();
++                    const NSRect rect = [window
++                        convertRectFromScreen:gfx::ScreenRectToNSRect(
++                                                  from->GetBoundsInScreen())];
++                    NSURL* const link = net::NSURLWithGURL(url);
++                    if (link) {
++                      NSView* const view = window.contentView;
++                      Share(view, [view convertRect:rect fromView:nil], link);
++                    }
++                  },
++                  panel->bar(), panel->url_));
++            },
++            base::Unretained(this)),
++        u"Share", kTileRadius));
++    share->SetSymbol("square.and.arrow.up", 19);
++    share->SetPreferredSize(gfx::Size(0, kTileHeight));
++    row->SetFlexForView(share, 1);
++  }
++
++  void AddExtensions() {
++    actions_model_ = ToolbarActionsModel::Get(browser_->GetProfile());
++    ExtensionsContainer* const container = ExtensionsContainer::From(*browser_);
++    if (!actions_model_ || !container) {
++      return;
++    }
++    pins_observation_.Observe(actions_model_);
++    struct Entry {
++      std::string id;
++      std::u16string name;
++      ui::ImageModel picture;
++    };
++    std::vector<Entry> entries;
++    for (const std::string& id : actions_model_->action_ids()) {
++      if (ToolbarActionViewModel* const action =
++              container->GetActionForId(id)) {
++        entries.push_back(
++            {id, action->GetActionName(),
++             action->GetIcon(contents_.get(),
++                             gfx::Size(kExtensionIcon, kExtensionIcon))});
++      }
++    }
++    std::ranges::sort(entries, {}, &Entry::name);
++
++    AddChildView(std::make_unique<Heading>(u"Extensions", 6));
++    auto* const grid = AddChildView(std::make_unique<views::BoxLayoutView>());
++    grid->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    grid->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kStart);
++    grid->SetBetweenChildSpacing(kTileGap);
++    views::BoxLayoutView* row = nullptr;
++    const auto add = [&](std::unique_ptr<Tile> tile) {
++      if (!row || row->children().size() == kTilesPerRow) {
++        row = grid->AddChildView(MakeTiles());
++      }
++      tile->SetPreferredSize(gfx::Size(kTileWidth, kTileHeight));
++      return row->AddChildView(std::move(tile));
++    };
++    for (const Entry& entry : entries) {
++      auto tile = std::make_unique<ExtensionTile>(
++          base::BindRepeating(&PagePanel::RunExtension, base::Unretained(this),
++                              entry.id),
++          base::BindRepeating(&PagePanel::ChangePin, base::Unretained(this),
++                              entry.id),
++          entry.name, entry.picture);
++      extensions_.emplace_back(entry.id, tile.get());
++      add(std::move(tile));
++    }
++    auto more = std::make_unique<Tile>(
++        base::BindRepeating(
++            [](PagePanel* panel) {
++              panel->Leave(base::BindOnce(
++                  [](BrowserWindowInterface* browser) {
++                    // Not chrome::ShowWebStore: that tells Google where you
++                    // clicked.
++                    chrome::AddSelectedTabWithURL(
++                        browser, extension_urls::GetNewWebstoreLaunchURL(),
++                        ui::PAGE_TRANSITION_LINK);
++                  },
++                  panel->browser_));
++            },
++            base::Unretained(this)),
++        u"Add Extension", kTileRadius);
++    more->SetSymbol("plus", 18);
++    add(std::move(more));
++    ShowPins();
++  }
++
++  void RunExtension(const std::string& id) {
++    Leave(base::BindOnce(
++        [](BrowserWindowInterface* browser, const std::string& id) {
++          ExtensionsContainer* const container =
++              ExtensionsContainer::From(*browser);
++          ToolbarActionViewModel* const action =
++              container ? container->GetActionForId(id) : nullptr;
++          if (action) {
++            action->ExecuteUserAction(
++                ToolbarActionViewModel::InvocationSource::kMenuEntry);
++          }
++        },
++        browser_, id));
++  }
++
++  void ChangePin(const std::string& id) {
++    actions_model_->SetActionVisibility(id,
++                                        !actions_model_->IsActionPinned(id));
++  }
++
++  void ShowPins() {
++    for (const auto& [id, tile] : extensions_) {
++      tile->SetPinned(actions_model_->IsActionPinned(id));
++    }
++  }
++
++  HostContentSettingsMap* settings() {
++    return HostContentSettingsMapFactory::GetForProfile(browser_->GetProfile());
++  }
++
++  // A row for one of Chromium's own settings for this website.
++  void AddSetting(const char* symbol,
++                  const std::u16string& name,
++                  ContentSettingsType type,
++                  bool on_unless_blocked,
++                  const std::u16string& on) {
++    AddChildView(std::make_unique<SettingRow>(
++        symbol, name,
++        base::BindRepeating(
++            [](PagePanel* panel, ContentSettingsType type,
++               bool on_unless_blocked, const std::u16string& on) {
++              const ContentSetting setting =
++                  panel->settings()->GetContentSetting(panel->url_,
++                                                       panel->url_, type);
++              SettingRow::State state;
++              state.on = on_unless_blocked ? setting != CONTENT_SETTING_BLOCK
++                                           : setting == CONTENT_SETTING_ALLOW;
++              state.text = state.on ? on : u"Off";
++              return state;
++            },
++            base::Unretained(this), type, on_unless_blocked, on),
++        base::BindRepeating(
++            [](PagePanel* panel, ContentSettingsType type, bool on) {
++              panel->settings()->SetContentSettingDefaultScope(
++                  panel->url_, GURL(), type,
++                  on ? CONTENT_SETTING_ALLOW : CONTENT_SETTING_BLOCK);
++            },
++            base::Unretained(this), type)));
++  }
++
++  void AddSettings() {
++    PrefService* const prefs = browser_->GetProfile()->GetPrefs();
++    AddChildView(std::make_unique<Heading>(u"This Website", 2));
++    if (prefs->GetBoolean("brow.auto_pip.enabled")) {
++      AddSetting("pip", u"Pop Videos Out",
++                 ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
++                 /*on_unless_blocked=*/true, u"When you leave the tab");
++    }
++    AddChildView(std::make_unique<SettingRow>(
++        "moon.fill", u"Dark Website",
++        base::BindRepeating(
++            [](PagePanel* panel, PrefService* prefs) {
++              SettingRow::State state;
++              state.on = IsDarkSite(*prefs, panel->url_);
++              state.text = state.on ? u"On" : u"Off";
++              return state;
++            },
++            base::Unretained(this), prefs),
++        base::BindRepeating(
++            [](PagePanel* panel, PrefService* prefs, bool on) {
++              SetDarkSite(prefs, panel->url_, on);
++              if (panel->contents_) {
++                panel->contents_->OnWebPreferencesChanged();
++              }
++            },
++            base::Unretained(this), prefs)));
++    AddSetting("bell.fill", u"Notifications",
++               ContentSettingsType::NOTIFICATIONS,
++               /*on_unless_blocked=*/false, u"On");
++    AddSetting("speaker.wave.2.fill", u"Sound", ContentSettingsType::SOUND,
++               /*on_unless_blocked=*/true, u"On");
++  }
++
++  void AddFooter() {
++    AddChildView(std::make_unique<Line>());
++    auto* const row = AddChildView(std::make_unique<views::BoxLayoutView>());
++    row->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    if (url_.SchemeIsHTTPOrHTTPS()) {
++      const security_state::SecurityLevel level =
++          LocationBarModel::From(browser_.get())->GetSecurityLevel();
++      const bool secure = level == security_state::SECURE;
++      const std::u16string name =
++          secure                               ? u"Secure"
++          : level == security_state::DANGEROUS ? u"Dangerous"
++                                               : u"Not Secure";
++      auto* const safe = row->AddChildView(std::make_unique<Tile>(
++          base::BindRepeating(
++              [](PagePanel* panel) {
++                panel->Leave(
++                    base::BindOnce(&LocationBarView::ShowBrowSiteInfo,
++                                   base::Unretained(panel->bar())));
++              },
++              base::Unretained(this)),
++          u"Connection, Cookies and Permissions", 16));
++      safe->SetSymbol(secure ? "lock.fill" : "exclamationmark.triangle.fill",
++                      15);
++      safe->SetText(name);
++      safe->SetPreferredSize(
++          gfx::Size(safe->GetPreferredSize().width(), kCircle));
++    }
++    auto* const space = row->AddChildView(std::make_unique<views::View>());
++    row->SetFlexForView(space, 1);
++    more_ = row->AddChildView(std::make_unique<Tile>(
++        base::BindRepeating(&PagePanel::ShowMore, base::Unretained(this)),
++        u"More", kCircle / 2));
++    more_->SetSymbol("ellipsis", 18);
++    more_->SetPreferredSize(gfx::Size(kCircle, kCircle));
++  }
++
++  // What Chromium keeps in the address bar for this page (zoom, translate,
++  // ...), then the rest.
++  void ShowMore() {
++    menu_ = std::make_unique<ui::SimpleMenuModel>(this);
++    put_away_.clear();
++    for (page_actions::PageActionView* view :
++         bar()->page_action_container()->GetBrowPutAway()) {
++      const actions::ActionItem* const action =
++          actions::ActionManager::Get().FindAction(
++              view->GetActionId(),
++              BrowserActions::From(browser_)->root_action_item());
++      if (action && !action->GetText().empty()) {
++        menu_->AddItem(kFirstAction + static_cast<int>(put_away_.size()),
++                       std::u16string(action->GetText()));
++        put_away_.push_back(view->GetActionId());
++      }
++    }
++    if (!put_away_.empty()) {
++      menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++    }
++    menu_->AddItem(kFind, u"Find in Page\u2026");
++    menu_->AddItem(kPrint, u"Print\u2026");
++    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++    if (url_.SchemeIsHTTPOrHTTPS()) {
++      menu_->AddItem(kSiteSettings, u"Website Settings\u2026");
++    }
++    menu_->AddItem(kManageExtensions, u"Manage Extensions\u2026");
++    runner_ = std::make_unique<views::MenuRunner>(
++        menu_.get(), views::MenuRunner::HAS_MNEMONICS |
++                         views::MenuRunner::BROW_NATIVE_DROPDOWN);
++    runner_->RunMenuAt(GetWidget(), /*button_controller=*/nullptr,
++                       more_->GetBoundsInScreen(),
++                       views::MenuAnchorPosition::kTopRight,
++                       ui::mojom::MenuSourceType::kMouse);
++  }
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  views::ViewTracker toolbar_;
++  views::ViewTracker location_bar_;
++  base::WeakPtr<content::WebContents> contents_;
++  GURL url_;
++  raw_ptr<ToolbarActionsModel> actions_model_ = nullptr;
++  std::vector<std::pair<std::string, raw_ptr<ExtensionTile>>> extensions_;
++  raw_ptr<Tile> more_ = nullptr;
++  std::vector<actions::ActionId> put_away_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_;
++  std::unique_ptr<views::MenuRunner> runner_;
++  base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
++      pins_observation_{this};
++};
++
++BEGIN_METADATA(PagePanel)
++END_METADATA
++
++void TogglePagePanel(BrowserWindowInterface* browser) {
++  if (views::Widget* const open = OpenPanel().get(); open) {
++    if (!open->IsClosed()) {
++      open->Close();
++    }
++    return;
++  }
++  if (base::TimeTicks::Now() - g_closed_at < base::Milliseconds(300)) {
++    return;
++  }
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!view || !view->toolbar() || !view->toolbar()->location_bar_view()) {
++    return;
++  }
++  // Shows the icons first (also when a key opened it), so the panel hangs from
++  // a button that is there.
++  view->toolbar()->HoldBrowHover(true);
++  view->toolbar()->GetWidget()->LayoutRootViewIfNecessary();
++  LocationBarView* const bar = view->toolbar()->location_bar_view();
++  views::View* const button = bar->brow_page_button();
++  views::Widget* const widget =
++      views::BubbleDialogDelegateView::CreateBubble(std::make_unique<PagePanel>(
++          browser, view,
++          button && button->GetVisible() ? button
++                                         : static_cast<views::View*>(bar)));
++  OpenPanel() = widget->GetWeakPtr();
++  widget->Show();
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/extensions/extension_action_view_model.h"
+ #include "chrome/browser/ui/extensions/extension_side_panel_coordinator.h"
+ #include "chrome/browser/ui/extensions/extensions_toolbar_view_model.h"
+@@ -1033,7 +1034,23 @@ bool ExtensionsToolbarDesktop::CanShowTo
+   return !popped_out_action_ && browser_->GetWindow()->IsActive();
+ }
+ 
++void ExtensionsToolbarDesktop::SetBrowPinnedOnly(bool pinned_only) {
++  if (brow_pinned_only_ == pinned_only) {
++    return;
++  }
++  brow_pinned_only_ = pinned_only;
++  extensions_button_->SetProperty(views::kViewIgnoredByLayoutKey, pinned_only);
++  if (pinned_only) {
++    extensions_button_->SetBoundsRect(gfx::Rect());
++  }
++  InvalidateLayout();
++}
++
+ void ExtensionsToolbarDesktop::ToggleExtensionsMenu() {
++  if (brow_pinned_only_ && brow::g_toggle_page_panel_hook) {
++    brow::g_toggle_page_panel_hook(browser_);
++    return;
++  }
+   GetExtensionsButton()->ToggleExtensionsMenu();
+ }
+ 
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h
+@@ -130,6 +130,10 @@ class ExtensionsToolbarDesktop : public
+     return extensions_button_;
+   }
+ 
++  // brow: only the pinned extensions, without the puzzle piece: all of them
++  // are in the panel about the page.
++  void SetBrowPinnedOnly(bool pinned_only);
++
+   // Get the request access button for the toolbar.
+   ExtensionsRequestAccessButton* GetRequestAccessButton() const {
+     return request_access_button_;
+@@ -348,6 +352,7 @@ class ExtensionsToolbarDesktop : public
+   const raw_ptr<ToolbarActionsModel> model_;
+ 
+   DisplayMode display_mode_;
++  bool brow_pinned_only_ = false;
+ 
+   // Controller for showing the toolbar action hover card.
+   std::unique_ptr<ToolbarActionHoverCardController>
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -607,6 +607,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/new_tab_view.h",
+       "../brow/new_profile.h",
+       "../brow/new_profile.mm",
++      "../brow/page_panel.h",
++      "../brow/page_panel.mm",
+       "../brow/passwords_page.h",
+       "../brow/passwords_page.mm",
+       "../brow/passwords_page_view.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -40,10 +40,12 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
++#include "chrome/browser/ui/views/brow/page_panel.h"
+ #include "chrome/browser/ui/views/brow/passwords_panel.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/site_previews.h"
+@@ -1093,6 +1095,8 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_show_profile_settings_hook = &brow::ShowProfileSettings;
+   // brow: the key in the address bar opens the passwords pop-up.
+   brow::g_show_passwords_hook = &brow::ShowPasswordsPanel;
++  // brow: the last button in the address bar opens the panel about the page.
++  brow::g_toggle_page_panel_hook = &brow::TogglePagePanel;
+   // brow: resting on a pinned or saved tab shows what's new there.
+   brow::g_site_preview_hook = &brow::OfferSitePreview;
+   brow::g_tile_countdown_hook = &brow::GetTileCountdown;
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -34,6 +34,7 @@
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
++#include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -621,6 +622,25 @@ void LocationBarView::Init() {
+   brow_copy_button_->SetLayoutManager(std::make_unique<views::FillLayout>());
+   brow_copied_tick_ =
+       brow_copy_button_->AddChildView(std::make_unique<brow::CopiedTick>());
++
++  // brow: and after it, everything else about the page.
++  auto page_button = views::CreateVectorImageButton(base::BindRepeating(
++      [](LocationBarView* view) {
++        if (brow::g_toggle_page_panel_hook && view->browser_) {
++          brow::g_toggle_page_panel_hook(view->browser_);
++        }
++      },
++      base::Unretained(this)));
++  page_button->SetTooltipText(u"About This Page");
++  page_button->GetViewAccessibility().SetName(u"About This Page");
++  page_button->SetVisible(false);
++  page_button->SetPaintToLayer();
++  page_button->layer()->SetFillsBoundsOpaquely(false);
++  views::InstallCircleHighlightPathGenerator(page_button.get());
++  views::SetImageFromVectorIconWithColor(
++      page_button.get(), vector_icons::kTuneIcon, 16,
++      {kColorToolbarButtonIcon, kColorToolbarButtonIconInactive});
++  brow_page_button_ = AddChildView(std::move(page_button));
+ #endif
+ 
+   loading_progress_view_ = AddChildView(
+@@ -1046,6 +1066,12 @@ void LocationBarView::Layout(PassKey) {
+     }
+   };
+ 
++  if (brow_page_button_ && brow_page_button_->GetVisible()) {
++    brow_page_button_->SetPreferredSize(
++        gfx::Size(location_height, location_height));
++    add_trailing_decoration(brow_page_button_, /*intra_item_padding=*/0,
++                            trailing_decorations_edge_padding);
++  }
+   if (brow_copy_button_ && brow_copy_button_->GetVisible()) {
+     brow_copy_button_->SetPreferredSize(
+         gfx::Size(location_height, location_height));
+@@ -1138,6 +1164,10 @@ void LocationBarView::Layout(PassKey) {
+                         ? brow_copy_button_->x()
+                         : width() - kEdge;
+     location_bounds.set_width(std::max(0, end - location_bounds.x()));
++  } else if (brow_look) {
++    // The pinned extensions stand between the name and the icons.
++    location_bounds.set_width(
++        std::max(0, location_bounds.width() - brow_extensions_room_));
+   }
+ 
+   // |omnibox_view_| has an opaque background, so ensure it doesn't paint atop
+@@ -2579,6 +2609,11 @@ void LocationBarView::UpdateBrowLook() {
+     page_action_container_->SetPaintToLayer();
+     page_action_container_->layer()->SetFillsBoundsOpaquely(false);
+   }
++  if (page_action_container_) {
++    page_action_container_->SetBrowOnly(
++        look ? std::optional<actions::ActionId>(kActionShowPasswordsBubbleOrPage)
++             : std::nullopt);
++  }
+   SetBrowHover(brow_hovered_, brow_hover_amount_);
+   if (GetWebContents()) {
+     Update(nullptr);
+@@ -2599,7 +2634,7 @@ void FadeBrowCopyButton(ui::Layer* layer
+ }  // namespace
+ 
+ void LocationBarView::UpdateBrowLogo() {
+-  if (!IsInitialized() || !IsBrowLook() || brow_hovered_) {
++  if (!IsInitialized() || !IsBrowLook()) {
+     return;
+   }
+   location_icon_view_->Update(/*suppress_animations=*/true,
+@@ -2637,15 +2672,44 @@ void LocationBarView::SetBrowHover(bool
+       SetBrowCopyIcon(false);
+     }
+   }
+-  if (look && swap_icon) {
+-    location_icon_view_->Update(/*suppress_animations=*/true,
+-                                ShouldUsePopupOpenAppearance());
++  if (brow_page_button_) {
++    brow_page_button_->SetVisible(look && !resting && !IsEditingOrEmpty());
++    brow_page_button_->layer()->SetOpacity(amount);
+   }
+   if (was_resting != resting) {
+     InvalidateLayout();
+   }
+ }
+ 
++void LocationBarView::SetBrowExtensionsRoom(int width) {
++  if (brow_extensions_room_ != width) {
++    brow_extensions_room_ = width;
++    InvalidateLayout();
++  }
++}
++
++int LocationBarView::GetBrowIconsWidth() const {
++  int left = width();
++  const auto count = [&left](const views::View* view) {
++    if (view && view->GetVisible() && view->width() > 0) {
++      left = std::min(left, view->x());
++    }
++  };
++  count(brow_page_button_);
++  count(brow_copy_button_);
++  count(page_action_container_);
++  count(clear_all_button_);
++  for (const ContentSettingImageView* view : content_setting_views_) {
++    count(view);
++  }
++  return width() - left;
++}
++
++void LocationBarView::ShowBrowSiteInfo() {
++  base::AutoReset<bool> site_info(&brow_site_info_, true);
++  ShowPageInfoDialog();
++}
++
+ void LocationBarView::SetBrowCopyIcon(bool copied) {
+   constexpr int kCopyIconSize = 16;
+   if (copied) {
+@@ -2904,6 +2968,16 @@ bool LocationBarView::ShowPageInfoDialog
+ 
+   DCHECK(GetWidget());
+ 
++  // brow: a click on the site's logo opens the panel with everything about the
++  // page, unless something is wrong with the site.
++  if (const security_state::SecurityLevel level =
++          GetLocationBarModel()->GetSecurityLevel();
++      IsBrowLook() && !brow_site_info_ && brow::g_toggle_page_panel_hook &&
++      (level == security_state::SECURE || level == security_state::NONE)) {
++    brow::g_toggle_page_panel_hook(browser_);
++    return true;
++  }
++
+   std::unique_ptr<PageInfoBubbleSpecification> specification =
+       PageInfoBubbleSpecification::Builder(views::BubbleAnchor(this),
+                                            GetWidget()->GetNativeWindow(),
+@@ -2936,9 +3010,9 @@ ui::ImageModel LocationBarView::GetLocat
+   }
+   const int dip_size = GetLayoutConstant(LayoutConstant::kLocationBarIconSize);
+ 
+-  // brow: at rest the site's own logo (a small grey globe if it has none);
+-  // under the pointer it turns into the site settings icon. Security warnings keep their own icon at all times.
+-  if (IsBrowLook() && !brow_hovered_ && !IsEditingOrEmpty() &&
++  // brow: the site's own logo (a small grey globe if it has none). Security
++  // warnings keep their own icon at all times.
++  if (IsBrowLook() && !IsEditingOrEmpty() &&
+       location_icon_view_ && !location_icon_view_->GetShowText()) {
+     const security_state::SecurityLevel level =
+         GetLocationBarModel()->GetSecurityLevel();
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -313,6 +313,14 @@ class LocationBarView
+   // brow: the pointer is over the field (`hovered`), and how far the icons
+   // have faded in (0 to 1).
+   void SetBrowHover(bool hovered, double amount);
++  // brow: the button that opens the panel about the page.
++  views::ImageButton* brow_page_button() { return brow_page_button_; }
++  // brow: room for the pinned extensions, which ToolbarView puts in front of
++  // the icons; and how much the icons take.
++  void SetBrowExtensionsRoom(int width);
++  int GetBrowIconsWidth() const;
++  // brow: Chromium's own pop-up about the site (certificate, permissions).
++  void ShowBrowSiteInfo();
+   // brow: tells the toolbar that typing in the field started or stopped.
+   void NotifyBrowEditing(bool editing);
+ 
+@@ -673,6 +681,9 @@ class LocationBarView
+   // The checkmark is showing by itself, without the pointer over the field.
+   bool brow_copy_flash_ = false;
+   raw_ptr<views::ImageButton> brow_copy_button_ = nullptr;
++  raw_ptr<views::ImageButton> brow_page_button_ = nullptr;
++  int brow_extensions_room_ = 0;
++  bool brow_site_info_ = false;
+   raw_ptr<brow::CopiedTick> brow_copied_tick_ = nullptr;
+   base::OneShotTimer brow_copied_timer_;
+   bool brow_look_ = false;
+--- a/chrome/browser/ui/views/page_action/page_action_container_view.cc
++++ b/chrome/browser/ui/views/page_action/page_action_container_view.cc
+@@ -108,6 +108,36 @@ PageActionView* PageActionContainerView:
+   return id_to_view != page_action_views_.end() ? id_to_view->second : nullptr;
+ }
+ 
++void PageActionContainerView::SetBrowOnly(
++    std::optional<actions::ActionId> action_id) {
++  if (brow_only_ == action_id) {
++    return;
++  }
++  brow_only_ = action_id;
++  for (auto& [id, view] : page_action_views_) {
++    const bool put_away = brow_only_ && id != *brow_only_;
++    // Still "visible", so its pop-ups work as before; it just has no size.
++    view->SetProperty(views::kViewIgnoredByLayoutKey, put_away);
++    if (put_away) {
++      view->SetBoundsRect(gfx::Rect());
++    }
++  }
++  InvalidateLayout();
++}
++
++std::vector<PageActionView*> PageActionContainerView::GetBrowPutAway() {
++  std::vector<PageActionView*> views;
++  if (brow_only_) {
++    for (views::View* child : children()) {
++      auto* const view = views::AsViewClass<PageActionView>(child);
++      if (view && view->GetVisible() && view->GetActionId() != *brow_only_) {
++        views.push_back(view);
++      }
++    }
++  }
++  return views;
++}
++
+ void PageActionContainerView::OnPageActionStateChanged(PageActionView* view) {
+   NormalizePageActionViewOrder();
+ }
+--- a/chrome/browser/ui/views/page_action/page_action_container_view.h
++++ b/chrome/browser/ui/views/page_action/page_action_container_view.h
+@@ -55,6 +55,12 @@ class PageActionContainerView : public v
+   // Returns true if the elevated capsule background is currently active.
+   bool IsCapsuleActive() const { return is_capsule_active_; }
+ 
++  // brow: only the icon of this action keeps its place; the others are in the
++  // panel about the page. nullopt: all of them are here, as in Chromium.
++  void SetBrowOnly(std::optional<actions::ActionId> action_id);
++  // brow: the ones the page offers now that have no place here.
++  std::vector<PageActionView*> GetBrowPutAway();
++
+   // views::View:
+   void ChildVisibilityChanged(views::View* child) override;
+ 
+@@ -74,6 +80,7 @@ class PageActionContainerView : public v
+   raw_ptr<views::FlexLayout> layout_ = nullptr;
+   bool is_capsule_active_ = false;
+   int between_icon_spacing_ = 0;
++  std::optional<actions::ActionId> brow_only_;
+ 
+   std::map<actions::ActionId, raw_ptr<PageActionView>> page_action_views_;
+   std::map<actions::ActionId, size_t> page_action_view_initial_indices_;
+--- a/chrome/browser/ui/views/page_action/page_action_view.cc
++++ b/chrome/browser/ui/views/page_action/page_action_view.cc
+@@ -419,6 +419,11 @@ void PageActionView::NotifyClick(const u
+   action_item_->InvokeAction(std::move(builder).Build());
+ }
+ 
++void PageActionView::BrowRun() {
++  NotifyClick(ui::KeyEvent(ui::EventType::kKeyPressed, ui::VKEY_RETURN,
++                           ui::EF_NONE));
++}
++
+ void PageActionView::AnimationEnded(const gfx::Animation* animation) {
+   IconLabelBubbleView::AnimationEnded(animation);
+   NotifyIsChipShowingChange();
+--- a/chrome/browser/ui/views/page_action/page_action_view.h
++++ b/chrome/browser/ui/views/page_action/page_action_view.h
+@@ -146,6 +146,9 @@ class PageActionView : public IconLabelB
+ 
+   actions::ActionId GetActionId() const;
+ 
++  // brow: the same as a click on it, from the menu in the panel about the page.
++  void BrowRun();
++
+   views::View* GetLabelForTesting();
+   gfx::SlideAnimation& GetSlideAnimationForTesting();
+   AnchoredMessageBubbleView* GetAnchoredMessageForTesting();
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1842,6 +1842,8 @@ void ToolbarView::Layout(PassKey) {
+     const bool was_overflow_button_visible =
+         toolbar_controller_->overflow_button()->GetVisible();
+     const bool show_overflow_button =
++        // brow: never in brow's address bar; nothing is left out there.
++        !brow_address_look_ &&
+         toolbar_controller_->ShouldShowOverflowButton(size());
+     if (was_overflow_button_visible != show_overflow_button) {
+       views::ManualLayoutUtil(layout_manager_)
+@@ -1863,6 +1865,36 @@ void ToolbarView::Layout(PassKey) {
+       (!brow_hovered_ || brow_editing_) &&
+       brow_hover_.GetCurrentValue() == 0.0) {
+     location_bar_view_->SetBoundsRect(GetLocalBounds());
++  } else if (brow_address_look_ && location_bar_view_) {
++    PlaceBrowExtensions();
++  }
++}
++
++void ToolbarView::PlaceBrowExtensions() {
++  // The row is one field: name, pinned extensions, key, link, page. The
++  // location bar has all but the extensions, so they go on top of it, into a
++  // gap it leaves for them.
++  int right = width();
++  for (const views::View* child : children()) {
++    if (child != location_bar_view_ && child != extensions_container_ &&
++        child != overflow_button_ && child->GetVisible() &&
++        child->width() > 0 && child->x() >= location_bar_view_->bounds().right()) {
++      right = std::min(right, child->x());
++    }
++  }
++  constexpr int kLeastName = 60;
++  const int room =
++      extensions_container_ && extensions_container_->GetVisible()
++          ? std::min(extensions_container_->GetPreferredSize().width(),
++                     std::max(0, right - 4 * height() - kLeastName))
++          : 0;
++  location_bar_view_->SetBrowExtensionsRoom(room);
++  location_bar_view_->SetBoundsRect(gfx::Rect(0, 0, right, height()));
++  location_bar_view_->DeprecatedLayoutImmediately();
++  if (extensions_container_ && extensions_container_->GetVisible()) {
++    extensions_container_->SetBounds(
++        right - location_bar_view_->GetBrowIconsWidth() - room,
++        extensions_container_->y(), room, extensions_container_->height());
+   }
+ }
+ 
+@@ -1905,13 +1937,27 @@ void ToolbarView::OnMouseEntered(const u
+ 
+ void ToolbarView::OnMouseExited(const ui::MouseEvent& event) {
+   views::AccessiblePaneView::OnMouseExited(event);
++  if (brow_hover_held_) {
++    return;
++  }
+   brow_hovered_ = false;
+   brow_hover_.Hide();
+   ApplyBrowHover();
+ }
+ 
++void ToolbarView::HoldBrowHover(bool hold) {
++  brow_hover_held_ = hold;
++  if (hold && !brow_hovered_) {
++    brow_hovered_ = true;
++    brow_hover_.Show();
++    ApplyBrowHover();
++  } else {
++    UpdateBrowHover();
++  }
++}
++
+ void ToolbarView::UpdateBrowHover() {
+-  if (!brow_hovered_ || IsMouseHovered()) {
++  if (!brow_hovered_ || brow_hover_held_ || IsMouseHovered()) {
+     return;
+   }
+   brow_hovered_ = false;
+@@ -1978,6 +2024,9 @@ void ToolbarView::UpdateBrowAddressLook(
+   if (location_bar_view_) {
+     location_bar_view_->UpdateBrowLook();
+   }
++  if (extensions_container_) {
++    extensions_container_->SetBrowPinnedOnly(look);
++  }
+   if (changed) {
+     ApplyBrowHover();
+     SchedulePaint();
+@@ -2649,6 +2698,9 @@ gfx::Size ToolbarView::GetToolbarButtonS
+ }
+ 
+ views::BubbleAnchor ToolbarView::GetDefaultExtensionDialogAnchor() {
++  if (brow_address_look_ && location_bar_view_) {
++    return views::BubbleAnchor(location_bar_view_);
++  }
+   ExtensionsContainerViews* extensions_container =
+       GetExtensionsContainerViews();
+   if (extensions_container && extensions_container->IsVisible()) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -283,6 +283,9 @@ class ToolbarView : public views::Access
+   // brow: whether the pointer is really here. A pop-up that opened under it
+   // can swallow the news that it left.
+   void UpdateBrowHover();
++  // brow: keeps the address bar's icons on show while the panel that hangs
++  // from one of them is open.
++  void HoldBrowHover(bool hold);
+ 
+   // brow: the address is being typed in (or not any more).
+   void SetBrowEditing(bool editing);
+@@ -356,6 +359,8 @@ class ToolbarView : public views::Access
+   // extensions fade in inside it while the pointer is over it.
+   void UpdateBrowAddressLook();
+   void ApplyBrowHover();
++  // Puts the pinned extensions between the page's name and the icons.
++  void PlaceBrowExtensions();
+   void OnBrowAddressPrefChanged();
+ 
+   // Returns whether the Helium layout is Compact.
+@@ -476,6 +481,7 @@ class ToolbarView : public views::Access
+   gfx::SlideAnimation size_animation_{this};
+   gfx::SlideAnimation brow_hover_{this};
+   bool brow_hovered_ = false;
++  bool brow_hover_held_ = false;
+   bool brow_editing_ = false;
+   bool brow_address_look_ = false;
+   BooleanPrefMember brow_address_original_;
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -49,6 +49,7 @@
+ class AccountChooserDialogView;
+ namespace brow {
+ class CommandBar;  // brow: the search pop-up that replaces New Tab.
++class PagePanel;  // brow: everything about the page in front.
+ class PasswordsPanel;  // brow: the passwords pop-up behind the key.
+ }
+ class AppDialogView;
+@@ -916,6 +917,7 @@ class VIEWS_EXPORT BubbleDialogDelegateV
+   // See comments atop class.
+   friend class ::AccountChooserDialogView;
+   friend class ::brow::CommandBar;
++  friend class ::brow::PagePanel;
+   friend class ::brow::PasswordsPanel;
+   friend class ::AnnouncementView;
+   friend class ::AppDialogView;

@@ -1,0 +1,300 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -45,6 +45,7 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   // brow: the spaces list and the last space used (all profiles share them).
+   registry->RegisterListPref("brow.spaces.list");
+   registry->RegisterStringPref("brow.spaces.current", std::string());
++  registry->RegisterDictionaryPref("brow.spaces.parked");
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
+   // brow: notes about what only the sidebar has (film_notice.h).
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -5,6 +5,8 @@
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ 
+ #include <algorithm>
++#include <map>
++#include <set>
+ #include <utility>
+ 
+ #include "base/files/file_util.h"
+@@ -18,8 +20,10 @@
+ #include "base/uuid.h"
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.h"
++#include "chrome/browser/prefs/session_startup_pref.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+@@ -74,6 +78,13 @@ namespace {
+ constexpr char kSpacesPref[] = "brow.spaces.list";
+ constexpr char kCurrentSpacePref[] = "brow.spaces.current";
+ constexpr char kWorkspacePrefix[] = "brow-space:";
++// Space id -> the saved tabs it had when its window closed.
++constexpr char kParkedPref[] = "brow.spaces.parked";
++constexpr char kParkedUrl[] = "url";
++constexpr char kParkedTitle[] = "title";
++constexpr char kParkedMarks[] = "marks";
++constexpr char kParkedSplit[] = "split";
++constexpr char kParkedActive[] = "active";
+ 
+ // Icons new spaces start with, in turn (see space_icons.h).
+ constexpr const char* kDefaultIcons[] = {
+@@ -352,6 +363,9 @@ std::string SpacesController::GetWorkspa
+ void SpacesController::Tag(BrowserWindowInterface* browser,
+                            const std::string& id) {
+   windows_[browser] = id;
++  // Chromium may be bringing back this window's last session; that is done by
++  // then.
++  BringParkedTabsBackSoon(id, base::Seconds(2));
+   // Saved with the window, so the space comes back after a restart.
+   if (SessionService* session =
+           SessionServiceFactory::GetForProfile(browser->GetProfile())) {
+@@ -495,8 +509,162 @@ void SpacesController::MergeSameSpaceWin
+   }
+ }
+ 
++void SpacesController::OnWindowClosing(BrowserWindowInterface* browser) {
++  // Windows of a deleted space, or whose tabs moved elsewhere, aren't in
++  // `windows_` any more.
++  const auto it = windows_.find(browser);
++  if (it == windows_.end() || !closing_.insert(browser).second ||
++      !FindSpace(it->second)) {
++    return;
++  }
++  // Chromium keeps the windows that are open when you quit, if it is to bring
++  // them back.
++  if ((browser_shutdown::IsTryingToQuit() ||
++       browser_shutdown::HasShutdownStarted()) &&
++      SessionStartupPref::GetStartupPref(browser->GetProfile())
++          .ShouldRestoreLastSession()) {
++    return;
++  }
++  std::vector<MovedTab> tabs = PackTabs(browser, /*with_pins=*/false);
++  std::erase_if(tabs, [](const MovedTab& tab) {
++    return !tab.marks.contains(kSavedTabKey);
++  });
++  if (tabs.empty()) {
++    return;
++  }
++  const std::string id = it->second;
++  ParkTabs(id, tabs);
++  if (FindWindow(id, browser)) {
++    BringParkedTabsBackSoon(id, base::Milliseconds(300));
++  }
++}
++
++// static
++void SpacesController::ParkTabs(const std::string& id,
++                                const std::vector<MovedTab>& tabs) {
++  PrefService* const prefs = LocalState();
++  if (!prefs) {
++    return;
++  }
++  base::ListValue list;
++  for (const MovedTab& tab : tabs) {
++    const sessions::SerializedNavigationEntry& page =
++        tab.pages.at(static_cast<size_t>(tab.current_page));
++    base::DictValue marks;
++    for (const auto& [key, value] : tab.marks) {
++      marks.Set(key, value);
++    }
++    list.Append(base::DictValue()
++                    .Set(kParkedUrl, page.virtual_url().spec())
++                    .Set(kParkedTitle, page.title())
++                    .Set(kParkedMarks, std::move(marks))
++                    .Set(kParkedSplit, tab.split)
++                    .Set(kParkedActive, tab.active));
++  }
++  ScopedDictPrefUpdate(prefs, kParkedPref)->Set(id, std::move(list));
++}
++
++// static
++std::vector<SpacesController::MovedTab> SpacesController::TakeParkedTabs(
++    const std::string& id) {
++  std::vector<MovedTab> tabs;
++  PrefService* const prefs = LocalState();
++  if (!prefs || !prefs->GetDict(kParkedPref).contains(id)) {
++    return tabs;
++  }
++  const std::optional<base::Value> parked =
++      ScopedDictPrefUpdate(prefs, kParkedPref)->Extract(id);
++  if (!parked || !parked->is_list()) {
++    return tabs;
++  }
++  for (const base::Value& value : parked->GetList()) {
++    const base::DictValue* const dict = value.GetIfDict();
++    const std::string* const url = dict ? dict->FindString(kParkedUrl) : nullptr;
++    if (!url || !GURL(*url).is_valid()) {
++      continue;
++    }
++    sessions::SerializedNavigationEntry page;
++    page.set_index(0);
++    page.set_virtual_url(GURL(*url));
++    page.set_original_request_url(GURL(*url));
++    if (const std::string* const title = dict->FindString(kParkedTitle)) {
++      page.set_title(base::UTF8ToUTF16(*title));
++    }
++    page.set_timestamp(base::Time::Now());
++    MovedTab tab;
++    tab.pages.push_back(std::move(page));
++    tab.last_active = base::Time::Now();
++    if (const base::DictValue* const marks = dict->FindDict(kParkedMarks)) {
++      for (const auto [key, mark] : *marks) {
++        if (mark.is_string()) {
++          tab.marks[key] = mark.GetString();
++        }
++      }
++    }
++    tab.split = dict->FindInt(kParkedSplit).value_or(0);
++    if (tab.split) {
++      tab.split_look.emplace();
++    }
++    tab.active = dict->FindBool(kParkedActive).value_or(false);
++    tabs.push_back(std::move(tab));
++  }
++  return tabs;
++}
++
++void SpacesController::BringParkedTabsBackSoon(const std::string& id,
++                                               base::TimeDelta delay) {
++  PrefService* const prefs = LocalState();
++  if (prefs && prefs->GetDict(kParkedPref).contains(id)) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&SpacesController::BringParkedTabsBack,
++                       base::Unretained(this), id),
++        delay);
++  }
++}
++
++void SpacesController::BringParkedTabsBack(const std::string& id) {
++  BrowserWindowInterface* const browser = FindWindow(id, nullptr);
++  if (!browser || closing_.contains(browser) ||
++      browser->GetTabStripModel()->empty()) {
++    return;
++  }
++  // The page a tab was saved on, and its folder.
++  const auto place = [](const std::map<std::string, std::string>& marks) {
++    const auto find = [&](const char* key) {
++      const auto it = marks.find(key);
++      return it == marks.end() ? std::string() : it->second;
++    };
++    return std::make_pair(find(kSavedUrlKey), find(kFolderKey));
++  };
++  std::multiset<std::pair<std::string, std::string>> there;
++  TabStripModel* const model = browser->GetTabStripModel();
++  for (int i = 0; i < model->count(); ++i) {
++    content::WebContents* const contents = model->GetWebContentsAt(i);
++    if (IsSavedTab(contents)) {
++      there.insert(place(GetSavedTabExtraData(contents)));
++    }
++  }
++  std::vector<MovedTab> tabs = TakeParkedTabs(id);
++  std::erase_if(tabs, [&](MovedTab& tab) {
++    // You stay on the tab you're on.
++    tab.active = false;
++    const auto it = there.find(place(tab.marks));
++    if (it == there.end()) {
++      return false;
++    }
++    there.erase(it);
++    return true;
++  });
++  if (!tabs.empty()) {
++    UnpackTabs(browser, std::move(tabs));
++    NotifyChanged();
++  }
++}
++
+ void SpacesController::OnWindowDestroyed(BrowserWindowInterface* browser) {
+   away_.erase(browser);
++  closing_.erase(browser);
+   if (windows_.erase(browser)) {
+     NotifyChanged();
+   }
+@@ -712,6 +880,20 @@ void SpacesController::OpenWindow(const
+   if (!space || !manager) {
+     return;
+   }
++  if (tabs.empty()) {
++    // If this is going to be the profile's only window, Chromium brings back
++    // the profile's last session first, and they follow (see Tag()).
++    const bool has_window = std::ranges::any_of(windows_, [&](const auto& it) {
++      return !closing_.contains(it.first) &&
++             ProfileDirOf(it.first) == space->profile_dir;
++    });
++    if (has_window) {
++      tabs = TakeParkedTabs(id);
++      if (!tabs.empty() && std::ranges::none_of(tabs, &MovedTab::active)) {
++        tabs.front().active = true;
++      }
++    }
++  }
+   const base::FilePath path =
+       manager->user_data_dir().Append(space->profile_dir);
+   manager->LoadProfileByPath(
+@@ -1179,6 +1361,9 @@ void SpacesController::DeleteSpace(Brows
+   }
+   std::erase_if(spaces, [&](const Space& s) { return s.id == id; });
+   ForgetFolders(id);
++  if (PrefService* const prefs = LocalState()) {
++    ScopedDictPrefUpdate(prefs, kParkedPref)->Remove(id);
++  }
+   if (from && GetSpaceOf(from) == id) {
+     // Move to another space first, so a window stays on screen.
+     SwitchTo(from, spaces.front().id);
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -85,6 +85,9 @@ class SpacesController {
+   // focused.
+   void OnWindowCreated(BrowserWindowInterface* browser);
+   void OnWindowDestroyed(BrowserWindowInterface* browser);
++  // The window closes now, with all its tabs. Its saved tabs stay with the
++  // space, and are there again in the space's next window.
++  void OnWindowClosing(BrowserWindowInterface* browser);
+   void OnWindowActivated(BrowserWindowInterface* browser);
+ 
+   // `list_in_place`: the swipe already slid the tab list into place, so it
+@@ -160,6 +163,15 @@ class SpacesController {
+   static void UnpackTabs(BrowserWindowInterface* browser,
+                          std::vector<MovedTab> tabs);
+ 
++  // The saved tabs of a space without a window (Local State).
++  static void ParkTabs(const std::string& id,
++                       const std::vector<MovedTab>& tabs);
++  static std::vector<MovedTab> TakeParkedTabs(const std::string& id);
++  // Puts them into the space's window that is open now, leaving out those that
++  // came back some other way.
++  void BringParkedTabsBack(const std::string& id);
++  void BringParkedTabsBackSoon(const std::string& id, base::TimeDelta delay);
++
+   // Watches for profiles that go away or get another name.
+   class ProfileWatcher;
+   // Spaces of a profile that is gone get another one.
+@@ -204,6 +216,8 @@ class SpacesController {
+   std::map<BrowserWindowInterface*, std::string> windows_;
+   bool merge_posted_ = false;
+   std::set<raw_ptr<BrowserWindowInterface>> away_;
++  // Windows that are closing: their tabs have been looked after.
++  std::set<raw_ptr<BrowserWindowInterface>> closing_;
+   WindowCrossFade fade_;
+   std::unique_ptr<ProfileWatcher> watcher_;
+   base::RepeatingClosureList callbacks_;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5826,6 +5826,10 @@ views::CloseRequestResult BrowserView::O
+ 
+   views::CloseRequestResult result = views::CloseRequestResult::kCanClose;
+   if (!browser_->GetTabStripModel()->empty()) {
++#if BUILDFLAG(IS_MAC)
++    // brow: the saved tabs outlive the window.
++    brow::SpacesController::Get()->OnWindowClosing(browser_.get());
++#endif
+     // Tab strip isn't empty.  Hide the frame (so it appears to have closed
+     // immediately) and close all the tabs, allowing the renderers to shut
+     // down. When the tab strip is empty we'll be called back again.

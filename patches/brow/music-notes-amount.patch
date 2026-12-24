@@ -1,0 +1,244 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -166,6 +166,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterIntegerPref("brow.film.default_percent", 50);
+   registry->RegisterBooleanPref("brow.saved.close_removes", false);
+   registry->RegisterBooleanPref("brow.now_playing.enabled", true);
++  // MusicNotes::Amount.
++  registry->RegisterIntegerPref("brow.now_playing.notes", 2);
+   // Links from other apps open in a little window (little_window.h); what
+   // Handoff passes over goes to the main window unless asked for.
+   registry->RegisterBooleanPref("brow.little_window.enabled", true);
+--- a/chrome/browser/ui/views/brow/music_notes.h
++++ b/chrome/browser/ui/views/brow/music_notes.h
+@@ -20,12 +20,15 @@ namespace brow {
+ 
+ // Little notes that rise out of a picture's top edge while its tab makes
+ // sound, grow and fade, like Arc's. Lies over whatever is above the picture;
+-// clicks go through it. Rests while nobody can see it, in Low Power Mode and
+-// with Reduce Motion.
++// clicks go through it. Rests while nobody can see it, while Energy Saver or
++// Low Power Mode is on, and with Reduce Motion.
+ class MusicNotes : public views::View {
+   METADATA_HEADER(MusicNotes, views::View)
+ 
+  public:
++  // The numbers are stored (brow.now_playing.notes): don't change them.
++  enum class Amount { kNone = 0, kFew = 1, kModerate = 2, kLots = 3 };
++
+   MusicNotes();
+   MusicNotes(const MusicNotes&) = delete;
+   MusicNotes& operator=(const MusicNotes&) = delete;
+@@ -36,6 +39,7 @@ class MusicNotes : public views::View {
+ 
+   // Off: no new ones; those in the air finish.
+   void SetPlaying(bool playing);
++  void SetAmount(Amount amount);
+ 
+   // views::View:
+   void OnPaint(gfx::Canvas* canvas) override;
+@@ -52,12 +56,14 @@ class MusicNotes : public views::View {
+     double alpha = 1;
+   };
+ 
++  void Start();
+   void Step();
+   void Add(bool beamed, base::TimeTicks now);
+   bool CanBeSeen() const;
+   void Run(base::TimeDelta every);
+ 
+   bool playing_ = false;
++  Amount amount_ = Amount::kModerate;
+   std::vector<Note> notes_;
+   base::TimeTicks last_step_;
+   base::RepeatingTimer timer_;
+--- a/chrome/browser/ui/views/brow/music_notes.mm
++++ b/chrome/browser/ui/views/brow/music_notes.mm
+@@ -19,6 +19,7 @@
+ #include "base/rand_util.h"
+ #include "cc/paint/paint_canvas.h"
+ #include "cc/paint/paint_flags.h"
++#include "chrome/browser/performance_manager/public/user_tuning/battery_saver_mode_manager.h"
+ #include "third_party/skia/include/core/SkMatrix.h"
+ #include "third_party/skia/include/core/SkPaint.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -39,7 +40,7 @@ namespace brow {
+ 
+ namespace {
+ 
+-// Per second.
++// Per second, for a moderate amount.
+ constexpr double kSingleRate = 1.4;
+ constexpr double kBeamedRate = 1;
+ constexpr double kLifetime = 2;
+@@ -66,6 +67,26 @@ constexpr base::TimeDelta kRest = base::
+ 
+ constexpr double kBox = 12;
+ 
++double HowMany(MusicNotes::Amount amount) {
++  switch (amount) {
++    case MusicNotes::Amount::kNone:
++      return 0;
++    case MusicNotes::Amount::kFew:
++      return 0.35;
++    case MusicNotes::Amount::kModerate:
++      return 1;
++    case MusicNotes::Amount::kLots:
++      return 2.5;
++  }
++}
++
++bool IsSavingEnergy() {
++  using performance_manager::user_tuning::BatterySaverModeManager;
++  return NSProcessInfo.processInfo.lowPowerModeEnabled ||
++         (BatterySaverModeManager::HasInstance() &&
++          BatterySaverModeManager::GetInstance()->IsBatterySaverActive());
++}
++
+ double Around(double middle, double range) {
+   return middle + (base::RandDouble() * 2 - 1) * range;
+ }
+@@ -155,7 +176,16 @@ void MusicNotes::SetPlaying(bool playing
+     return;
+   }
+   playing_ = playing;
+-  if (playing_ && !timer_.IsRunning() &&
++  Start();
++}
++
++void MusicNotes::SetAmount(Amount amount) {
++  amount_ = amount;
++  Start();
++}
++
++void MusicNotes::Start() {
++  if (playing_ && amount_ != Amount::kNone && !timer_.IsRunning() &&
+       !gfx::Animation::PrefersReducedMotion()) {
+     last_step_ = base::TimeTicks::Now();
+     Run(kFrame);
+@@ -178,7 +208,7 @@ bool MusicNotes::CanBeSeen() const {
+   }
+   NSWindow* const window = GetWidget()->GetNativeWindow().GetNativeNSWindow();
+   return (window.occlusionState & NSWindowOcclusionStateVisible) &&
+-         !NSProcessInfo.processInfo.lowPowerModeEnabled;
++         !IsSavingEnergy();
+ }
+ 
+ void MusicNotes::Step() {
+@@ -192,18 +222,19 @@ void MusicNotes::Step() {
+   std::erase_if(notes_, [&](const Note& note) {
+     return !seen || (now - note.born).InSecondsF() >= kLifetime;
+   });
+-  if (playing_ && seen) {
+-    if (base::RandDouble() < kSingleRate * passed) {
++  const double many = playing_ ? HowMany(amount_) : 0;
++  if (many > 0 && seen) {
++    if (base::RandDouble() < many * kSingleRate * passed) {
+       Add(/*beamed=*/false, now);
+     }
+-    if (base::RandDouble() < kBeamedRate * passed) {
++    if (base::RandDouble() < many * kBeamedRate * passed) {
+       Add(/*beamed=*/true, now);
+     }
+   }
+   if (had_notes || !notes_.empty()) {
+     SchedulePaint();
+   }
+-  if (!playing_ && notes_.empty()) {
++  if (many <= 0 && notes_.empty()) {
+     timer_.Stop();
+     return;
+   }
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -57,6 +57,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.new_tab.button",
+     "brow.new_tab.shortcut",
+     "brow.now_playing.enabled",
++    "brow.now_playing.notes",
+     "brow.passwords.enabled",
+     "brow.previews.calendar",
+     "brow.previews.countdown",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -54,6 +54,7 @@
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
++#include "chrome/browser/ui/views/brow/music_notes.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/passwords_page.h"
+@@ -1791,6 +1792,15 @@ class SettingsWindow : public ProfileObs
+     AddSwitch(form, @"Show what's playing",
+               @"The player at the bottom of the sidebar.",
+               "brow.now_playing.enabled");
++    AddNumbers(form, @"Music notes",
++               @"They rise from the player while there is sound, and rest while "
++               @"Energy Saver is on.",
++               "brow.now_playing.notes",
++               @[ @"A lot", @"Moderate", @"A little", @"None" ],
++               {static_cast<int>(MusicNotes::Amount::kLots),
++                static_cast<int>(MusicNotes::Amount::kModerate),
++                static_cast<int>(MusicNotes::Amount::kFew),
++                static_cast<int>(MusicNotes::Amount::kNone)});
+   }
+ 
+   // ---- Privacy.
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
+@@ -83,6 +83,7 @@ class SidebarNowPlayingView : public vie
+   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
+ 
+  private:
++  void UpdateNotes();
+   // Takes the media feed for this window (only one window has it).
+   void Claim();
+   void Release();
+@@ -93,6 +94,8 @@ class SidebarNowPlayingView : public vie
+   raw_ptr<global_media_controls::MediaItemManager> manager_ = nullptr;
+   // brow Settings: whether the card shows at all.
+   BooleanPrefMember enabled_;
++  // MusicNotes::Amount.
++  IntegerPrefMember notes_;
+   std::map<std::string, raw_ptr<NowPlayingCard>> cards_;
+   // Front card first.
+   std::vector<std::string> order_;
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
+@@ -165,6 +165,8 @@ class NowPlayingCard : public media_mess
+ 
+   const std::string& id() const { return id_; }
+ 
++  void SetNotes(MusicNotes::Amount amount) { notes_->SetAmount(amount); }
++
+   void SetItem(base::WeakPtr<media_message_center::MediaNotificationItem> item) {
+     if (item_ && item_.get() != item.get()) {
+       item_->SetView(nullptr);
+@@ -498,6 +500,18 @@ SidebarNowPlayingView::SidebarNowPlaying
+                       }
+                     },
+                     base::Unretained(this)));
++  notes_.Init("brow.now_playing.notes", browser->GetProfile()->GetPrefs(),
++              base::BindRepeating(&SidebarNowPlayingView::UpdateNotes,
++                                  base::Unretained(this)));
++}
++
++void SidebarNowPlayingView::UpdateNotes() {
++  const auto amount = static_cast<MusicNotes::Amount>(std::clamp(
++      notes_.GetValue(), static_cast<int>(MusicNotes::Amount::kNone),
++      static_cast<int>(MusicNotes::Amount::kLots)));
++  for (const auto& [id, card] : cards_) {
++    card->SetNotes(amount);
++  }
+ }
+ 
+ SidebarNowPlayingView::~SidebarNowPlayingView() {
+@@ -576,6 +590,7 @@ global_media_controls::MediaItemUI* Side
+     it->second->SetItem(item);
+   } else {
+     cards_[id] = AddChildView(std::make_unique<NowPlayingCard>(id, item));
++    UpdateNotes();
+   }
+   std::erase(order_, id);
+   order_.insert(order_.begin(), id);  // The newest goes in front.

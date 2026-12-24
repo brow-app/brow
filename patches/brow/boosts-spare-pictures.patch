@@ -1,0 +1,852 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -215,6 +215,7 @@
+ #include "chrome/browser/ui/blocked_content/blocked_window_params.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
+ #include "chrome/browser/ui/brow_dark_sites.h"
++#include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/login/http_auth_coordinator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+@@ -4950,6 +4951,10 @@ void ChromeContentBrowserClient::Overrid
+     web_prefs->strict_mixed_content_checking = true;
+   }
+ 
++  if (brow::g_boost_colours_hook && web_contents) {
++    web_prefs->brow_boost = brow::g_boost_colours_hook(web_contents);
++  }
++
+   web_prefs->data_saver_enabled = IsDataSaverEnabled(profile);
+   web_prefs->battery_saver_enabled = battery::IsBatterySaverEnabled();
+   web_prefs->preloading_disabled = prefetch::GetPreloadPagesState(*prefs) ==
+--- a/chrome/browser/ui/brow_page_panel_hook.h
++++ b/chrome/browser/ui/brow_page_panel_hook.h
+@@ -5,8 +5,14 @@
+ #ifndef CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+ #define CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+ 
++#include <string>
++
+ class BrowserWindowInterface;
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace brow {
+ 
+ // brow: opens or closes the panel about the page in front (page_panel.h), for
+@@ -24,6 +30,11 @@ extern ScreenshotHook g_screenshot_hook;
+ using DeveloperModeHook = void (*)(BrowserWindowInterface* browser);
+ extern DeveloperModeHook g_developer_mode_hook;
+ 
++// brow: the colours of the boost on a page (boosts.h), as the engine wants them
++// (brow_boost.h in Blink); "" if there are none.
++using BoostColoursHook = std::string (*)(content::WebContents* contents);
++extern BoostColoursHook g_boost_colours_hook;
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -39,6 +39,7 @@ brow::ShowPasswordsHook brow::g_show_pas
+ brow::TogglePagePanelHook brow::g_toggle_page_panel_hook = nullptr;
+ brow::ScreenshotHook brow::g_screenshot_hook = nullptr;
+ brow::DeveloperModeHook brow::g_developer_mode_hook = nullptr;
++brow::BoostColoursHook brow::g_boost_colours_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
+ brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+--- a/chrome/browser/ui/views/brow/boosts.mm
++++ b/chrome/browser/ui/views/brow/boosts.mm
+@@ -30,6 +30,7 @@
+ #include "base/timer/timer.h"
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+@@ -178,6 +179,21 @@ std::string Number(double value) {
+   return base::NumberToString(std::round(value * 100) / 100);
+ }
+ 
++// The colours, which the engine draws the page with, all but its pictures
++// (brow_boost.h in Blink). The steps and their order follow Cra's Boosts
++// (Boost.swift in github.com/crabrowser/cra, MIT, see third_party/cra).
++std::string MakeColours(const Boost& boost) {
++  if (boost.tint == 0 && !boost.invert && boost.contrast == 1 &&
++      boost.colour == 1) {
++    return std::string();
++  }
++  return base::JoinString(
++      {boost.invert ? "1" : "0", base::NumberToString(boost.tint),
++       base::NumberToString(boost.hue), base::NumberToString(boost.contrast),
++       base::NumberToString(boost.colour)},
++      ",");
++}
++
+ std::string MakeCss(const Boost& boost) {
+   std::string css;
+   if (boost.font > 0) {
+@@ -188,32 +204,6 @@ std::string MakeCss(const Boost& boost)
+          "[aria-hidden='true']) { font-family: ",
+          kFonts[static_cast<size_t>(boost.font)].css, " !important; }\n"});
+   }
+-  // The steps of the filter and their order follow Cra's Boosts (Boost.swift in
+-  // github.com/crabrowser/cra, MIT, see third_party/cra).
+-  std::string filter;
+-  if (boost.invert) {
+-    filter += " invert(1) hue-rotate(180deg)";
+-  }
+-  if (boost.tint > 0) {
+-    filter += base::StrCat({" sepia(", Number(boost.tint), ") hue-rotate(",
+-                            Number(boost.hue * 360 - 38), "deg) saturate(",
+-                            Number(1 + boost.tint * 2), ")"});
+-  }
+-  if (boost.contrast != 1) {
+-    filter += base::StrCat({" contrast(", Number(boost.contrast), ")"});
+-  }
+-  if (boost.colour != 1) {
+-    filter += base::StrCat({" saturate(", Number(boost.colour), ")"});
+-  }
+-  if (!filter.empty()) {
+-    css += base::StrCat({"html { filter:", filter, " !important; }\n"});
+-    if (boost.invert) {
+-      // Photos and videos stay as they are.
+-      css +=
+-          "img, video, picture, canvas, iframe, svg image { filter: invert(1) "
+-          "hue-rotate(180deg) !important; }\n";
+-    }
+-  }
+   if (boost.size != 1) {
+     css +=
+         base::StrCat({"html { zoom: ", Number(boost.size), " !important; }\n"});
+@@ -226,31 +216,10 @@ std::string MakeCss(const Boost& boost)
+   return css;
+ }
+ 
+-// $1: the CSS as a string, $2: how strong the colour is. Its own style sheet,
+-// so nothing is added to the page that the page could trip over. White stays
+-// white under a filter, black black: a thin layer of grey gives it something to
+-// colour. The layer needs a background to work on, which some pages leave to
+-// the browser.
++// $1: the CSS as a string. Its own style sheet, so nothing is added to the page
++// that the page could trip over.
+ constexpr char kApply[] = R"js((() => {
+-  const name = '__browBoost', tint = $2;
+-  let css = $1;
+-  if (css && tint > 0 && document.body) {
+-    const clear = c => c === 'transparent' || c === 'rgba(0, 0, 0, 0)';
+-    const colour = el => getComputedStyle(el).backgroundColor;
+-    let paper = colour(document.body);
+-    if (clear(paper)) paper = colour(document.documentElement);
+-    if (clear(paper)) {
+-      paper = getComputedStyle(document.documentElement).colorScheme === 'dark'
+-          ? 'rgb(18, 18, 18)' : 'rgb(255, 255, 255)';
+-      css += 'html { background: ' + paper + ' !important; }\n';
+-    }
+-    const [r, g, b] = (paper.match(/[\d.]+/g) || [255, 255, 255]).map(Number);
+-    const dark = r * .3 + g * .6 + b * .1 < 110;
+-    const wash = 'hsl(0 0% ' + (dark ? 14 * tint : 100 - 20 * tint) + '%)';
+-    css += 'html::after { content: ""; position: fixed; inset: 0; ' +
+-        'z-index: 2147483646; pointer-events: none; background: ' + wash +
+-        '; mix-blend-mode: ' + (dark ? 'screen' : 'multiply') + '; }\n';
+-  }
++  const name = '__browBoost', css = $1;
+   let sheet = globalThis[name];
+   if (!sheet) {
+     if (!css) return;
+@@ -374,6 +343,8 @@ class BoostHelper : public content::WebC
+  public:
+   ~BoostHelper() override = default;
+ 
++  const std::string& colours() const { return colours_; }
++
+   void StartHiding() {
+     content::RenderFrameHost* const frame = LiveFrame();
+     if (!frame) {
+@@ -435,17 +406,21 @@ class BoostHelper : public content::WebC
+     }
+     const std::optional<Boost> boost = FindBoost(
+         *PrefsOf(web_contents()), HostOf(frame->GetLastCommittedURL()));
+-    const std::string css =
+-        boost && boost->on ? MakeCss(*boost) : std::string();
++    const bool on = boost && boost->on;
++    std::string colours = on ? MakeColours(*boost) : std::string();
++    if (colours != colours_) {
++      colours_ = std::move(colours);
++      // Has the engine ask for them.
++      web_contents()->NotifyPreferencesChanged();
++    }
++    const std::string css = on ? MakeCss(*boost) : std::string();
+     if (css.empty() && !applied_) {
+       return;
+     }
+     applied_ = true;
+     frame->ExecuteJavaScriptInIsolatedWorld(
+         base::UTF8ToUTF16(base::ReplaceStringPlaceholders(
+-            kApply,
+-            {base::GetQuotedJSONString(css), Number(boost ? boost->tint : 0)},
+-            nullptr)),
++            kApply, {base::GetQuotedJSONString(css)}, nullptr)),
+         base::DoNothing(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
+   }
+ 
+@@ -491,6 +466,8 @@ class BoostHelper : public content::WebC
+   base::RepeatingTimer ask_;
+   // This page has had a boost on it.
+   bool applied_ = false;
++  // What the engine was told.
++  std::string colours_;
+   base::WeakPtrFactory<BoostHelper> weak_factory_{this};
+ 
+   WEB_CONTENTS_USER_DATA_KEY_DECL();
+@@ -992,6 +969,10 @@ namespace brow {
+ 
+ void WatchForBoosts(content::WebContents* contents) {
+   if (contents) {
++    g_boost_colours_hook = [](content::WebContents* page) {
++      const BoostHelper* const helper = BoostHelper::FromWebContents(page);
++      return helper ? helper->colours() : std::string();
++    };
+     BoostHelper::CreateForWebContents(contents);
+   }
+ }
+--- a/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
++++ b/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
+@@ -43,6 +43,7 @@ bool StructTraits<blink::mojom::WebPrefe
+           &out->low_priority_iframes_threshold) ||
+       !data.ReadNetworkQualityEstimatorWebHoldback(
+           &out->network_quality_estimator_web_holdback) ||
++      !data.ReadBrowBoost(&out->brow_boost) ||
+       !data.ReadWebAppScope(&out->web_app_scope) ||
+       !data.ReadWebAppCustomManifestUrl(&out->web_app_custom_manifest_url) ||
+       !data.ReadRootScrollbarThemeColor(&out->root_scrollbar_theme_color)
+--- a/third_party/blink/public/common/web_preferences/web_preferences.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences.h
+@@ -113,6 +113,8 @@ struct BLINK_COMMON_EXPORT WebPreference
+   bool allow_running_insecure_content = false;
+   // If true, taints all <canvas> elements, regardless of origin.
+   bool disable_reading_from_canvas = false;
++  // brow: the colours of the boost on this page (brow_boost.h in Blink), or "".
++  std::string brow_boost;
+   // Strict mixed content checking disables both displaying and running insecure
+   // mixed content, and disables embedder notifications that such content was
+   // requested (thereby preventing user override).
+--- a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
+@@ -263,6 +263,11 @@ struct BLINK_COMMON_EXPORT StructTraits<
+     return r.disable_reading_from_canvas;
+   }
+ 
++  static const std::string& brow_boost(
++      const blink::web_pref::WebPreferences& r) {
++    return r.brow_boost;
++  }
++
+   static bool strict_mixed_content_checking(
+       const blink::web_pref::WebPreferences& r) {
+     return r.strict_mixed_content_checking;
+--- a/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
++++ b/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
+@@ -173,6 +173,8 @@ struct WebPreferences {
+   bool allow_running_insecure_content;
+   // If true, taint32s all <canvas> elements, regardless of origin.
+   bool disable_reading_from_canvas;
++  // brow: the colours of the boost on this page (brow_boost.h in Blink), or "".
++  string brow_boost;
+   // Strict mixed content checking disables both displaying and running insecure
+   // mixed content, and disables embedder notifications that such content was
+   // requested (thereby preventing user override).
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -1770,6 +1770,8 @@ void WebView::ApplyWebPreferences(const
+   settings->SetAllowRunningOfInsecureContent(
+       prefs.allow_running_insecure_content);
+   settings->SetDisableReadingFromCanvas(prefs.disable_reading_from_canvas);
++  web_view_impl->GetPage()->GetSettings().SetBrowBoost(
++      String::FromUtf8(prefs.brow_boost));
+   settings->SetStrictMixedContentChecking(prefs.strict_mixed_content_checking);
+ 
+   settings->SetStrictlyBlockBlockableMixedContent(
+--- a/third_party/blink/renderer/core/frame/local_frame_view.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_view.cc
+@@ -181,6 +181,7 @@
+ #include "third_party/blink/renderer/core/view_transition/view_transition_utils.h"
+ #include "third_party/blink/renderer/platform/bindings/script_forbidden_scope.h"
+ #include "third_party/blink/renderer/platform/fonts/font_performance.h"
++#include "third_party/blink/renderer/platform/graphics/brow_boost.h"
+ #include "third_party/blink/renderer/platform/graphics/compositing/paint_artifact_compositor.h"
+ #include "third_party/blink/renderer/platform/graphics/dark_mode_settings_builder.h"
+ #include "third_party/blink/renderer/platform/graphics/graphics_context.h"
+@@ -3521,12 +3522,30 @@ void LocalFrameView::PaintTree(
+       !paint_controller_persistent_data_ ||
+       GetLayoutView()->Layer()->SelfOrDescendantNeedsRepaint() ||
+       visual_viewport_or_overlay_needs_repaint_) {
++    // brow: the colours of a boost. In another website's frame black and white
++    // stay as they are: it is mostly a video.
++    std::optional<BrowBoost> brow_boost;
++    if (const String& numbers = GetPage()->GetSettings().GetBrowBoost();
++        !numbers.empty()) {
++      const SkColor4f paper = DocumentBackgroundColor().toSkColor4f();
++      const bool dark =
++          paper.fA > 0.5f &&
++          paper.fR * 0.3f + paper.fG * 0.6f + paper.fB * 0.1f < 0.43f;
++      if (dark != brow_boost_dark_) {
++        // It decides how everything is coloured, so nothing drawn before fits.
++        brow_boost_dark_ = dark;
++        EnsurePaintControllerPersistentData().InvalidateAllForTesting();
++      }
++      brow_boost = BrowBoost::Create(numbers, dark, frame_->IsMainFrame());
++    }
++
+     const PaintArtifact& previous_artifact =
+         EnsurePaintControllerPersistentData().GetPaintArtifact();
+     paint_controller.emplace(PaintDebugInfoEnabled(),
+                              paint_controller_persistent_data_.Get(),
+                              benchmark_mode);
+     GraphicsContext graphics_context(*paint_controller);
++    graphics_context.SetBrowBoost(std::move(brow_boost));
+ 
+     // Draw the WebXR DOM overlay if present.
+     if (PaintLayer* full_screen_layer = GetXROverlayLayer()) {
+--- a/third_party/blink/renderer/core/frame/local_frame_view.h
++++ b/third_party/blink/renderer/core/frame/local_frame_view.h
+@@ -1380,6 +1380,8 @@ class CORE_EXPORT LocalFrameView final
+   // passed to the compositor. It caches display items and subsequences across
+   // frame updates and repaints.
+   Member<PaintControllerPersistentData> paint_controller_persistent_data_;
++  // brow: the page's background was dark when a boost last coloured it.
++  bool brow_boost_dark_ = false;
+   Member<PaintArtifactCompositor> paint_artifact_compositor_;
+ 
+   scoped_refptr<LocalFrameMetricsAggregator> metrics_aggregator_;
+--- a/third_party/blink/renderer/core/frame/settings.json5
++++ b/third_party/blink/renderer/core/frame/settings.json5
+@@ -850,6 +850,12 @@
+       name: "disableReadingFromCanvas",
+       initial: false,
+     },
++    // brow: the colours of a boost (platform/graphics/brow_boost.h), or "".
++    {
++      name: "browBoost",
++      type: "String",
++      invalidate: ["Paint"],
++    },
+     {
+       name: "strictMixedContentChecking",
+       initial: false,
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -955,6 +955,8 @@ component("platform") {
+     "graphics/blend_mode.h",
+     "graphics/box_reflection.cc",
+     "graphics/box_reflection.h",
++    "graphics/brow_boost.cc",
++    "graphics/brow_boost.h",
+     "graphics/canvas_2d_color_params.cc",
+     "graphics/canvas_2d_color_params.h",
+     "graphics/canvas_2d_resource_provider.cc",
+--- /dev/null
++++ b/third_party/blink/renderer/platform/graphics/brow_boost.cc
+@@ -0,0 +1,163 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "third_party/blink/renderer/platform/graphics/brow_boost.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++#include "base/check_op.h"
++#include "cc/paint/color_filter.h"
++#include "third_party/blink/renderer/platform/wtf/text/string_to_number.h"
++#include "third_party/blink/renderer/platform/wtf/text/wtf_string.h"
++#include "third_party/blink/renderer/platform/wtf/vector.h"
++
++namespace blink {
++
++namespace {
++
++using Row = std::array<float, 4>;
++using Step = std::array<Row, 3>;
++
++// How much a colour weighs in its brightness, as CSS filters have it.
++constexpr float kRed = 0.213f;
++constexpr float kGreen = 0.715f;
++constexpr float kBlue = 0.072f;
++
++// All three alike.
++Step Scale(float by, float plus) {
++  return {Row{by, 0, 0, plus}, Row{0, by, 0, plus}, Row{0, 0, by, plus}};
++}
++
++// The rest are CSS's filter functions of these names.
++Step Saturate(float s) {
++  const float r = kRed * (1 - s);
++  const float g = kGreen * (1 - s);
++  const float b = kBlue * (1 - s);
++  return {Row{r + s, g, b, 0}, Row{r, g + s, b, 0}, Row{r, g, b + s, 0}};
++}
++
++Step HueRotate(float degrees) {
++  const float angle = degrees * std::numbers::pi_v<float> / 180;
++  const float c = std::cos(angle);
++  const float s = std::sin(angle);
++  return {
++      Row{kRed + c * (1 - kRed) - s * kRed, kGreen - c * kGreen - s * kGreen,
++          kBlue - c * kBlue + s * (1 - kBlue), 0},
++      Row{kRed - c * kRed + s * 0.143f, kGreen + c * (1 - kGreen) + s * 0.140f,
++          kBlue - c * kBlue - s * 0.283f, 0},
++      Row{kRed - c * kRed - s * (1 - kRed), kGreen - c * kGreen + s * kGreen,
++          kBlue + c * (1 - kBlue) + s * kBlue, 0}};
++}
++
++Step Sepia(float amount) {
++  const float rest = 1 - amount;
++  return {Row{0.393f + 0.607f * rest, 0.769f * amount, 0.189f * amount, 0},
++          Row{0.349f * amount, 0.686f + 0.314f * rest, 0.168f * amount, 0},
++          Row{0.272f * amount, 0.534f * amount, 0.131f + 0.869f * rest, 0}};
++}
++
++}  // namespace
++
++std::optional<BrowBoost> BrowBoost::Create(const String& numbers,
++                                           bool dark,
++                                           bool may_invert) {
++  if (numbers.empty()) {
++    return std::nullopt;
++  }
++  const Vector<String> parts = numbers.Split(',');
++  std::array<float, 5> values = {};
++  if (parts.size() != values.size()) {
++    return std::nullopt;
++  }
++  for (wtf_size_t i = 0; i < parts.size(); ++i) {
++    const std::optional<float> value = StringToFloat(parts[i]);
++    if (!value || !std::isfinite(*value)) {
++      return std::nullopt;
++    }
++    values[i] = *value;
++  }
++  const bool invert = may_invert && values[0] > 0;
++  const float tint = std::clamp(values[1], 0.0f, 1.0f);
++  const float hue = values[2];
++  const float contrast = std::clamp(values[3], 0.0f, 4.0f);
++  const float colour = std::clamp(values[4], 0.0f, 4.0f);
++
++  BrowBoost boost;
++  if (tint > 0) {
++    // White stays white and black black, whatever comes next: a little grey
++    // gives it something to colour.
++    boost.Add(dark ? Scale(1 - 0.14f * tint, 0.14f * tint)
++                   : Scale(1 - 0.2f * tint, 0));
++  }
++  if (invert) {
++    boost.Add(Scale(-1, 1));
++    boost.Add(HueRotate(180));
++  }
++  if (tint > 0) {
++    boost.Add(Sepia(tint));
++    boost.Add(HueRotate(hue * 360 - 38));
++    boost.Add(Saturate(1 + tint * 2));
++  }
++  if (contrast != 1) {
++    boost.Add(Scale(contrast, 0.5f - 0.5f * contrast));
++  }
++  if (colour != 1) {
++    boost.Add(Saturate(colour));
++  }
++  if (boost.count_ == 0) {
++    return std::nullopt;
++  }
++  return boost;
++}
++
++void BrowBoost::Add(const Step& step) {
++  CHECK_LT(count_, steps_.size());
++  steps_[count_++] = step;
++}
++
++SkColor4f BrowBoost::Apply(const SkColor4f& color) const {
++  std::array<float, 3> rgb = {std::clamp(color.fR, 0.0f, 1.0f),
++                              std::clamp(color.fG, 0.0f, 1.0f),
++                              std::clamp(color.fB, 0.0f, 1.0f)};
++  for (size_t i = 0; i < count_; ++i) {
++    std::array<float, 3> next = {};
++    for (size_t to = 0; to < 3; ++to) {
++      const Row& row = steps_[i][to];
++      next[to] = std::clamp(
++          row[0] * rgb[0] + row[1] * rgb[1] + row[2] * rgb[2] + row[3], 0.0f,
++          1.0f);
++    }
++    rgb = next;
++  }
++  return {rgb[0], rgb[1], rgb[2], color.fA};
++}
++
++sk_sp<cc::ColorFilter> BrowBoost::MakeFilter() const {
++  Step all = Scale(1, 0);
++  for (size_t i = 0; i < count_; ++i) {
++    Step next = {};
++    for (size_t to = 0; to < 3; ++to) {
++      const Row& row = steps_[i][to];
++      for (size_t from = 0; from < 4; ++from) {
++        next[to][from] = row[0] * all[0][from] + row[1] * all[1][from] +
++                         row[2] * all[2][from];
++      }
++      next[to][3] += row[3];
++    }
++    all = next;
++  }
++  std::array<float, 20> matrix = {};
++  for (size_t to = 0; to < 3; ++to) {
++    matrix[to * 5] = all[to][0];
++    matrix[to * 5 + 1] = all[to][1];
++    matrix[to * 5 + 2] = all[to][2];
++    matrix[to * 5 + 4] = all[to][3];
++  }
++  matrix[18] = 1;
++  return cc::ColorFilter::MakeMatrix(matrix.data());
++}
++
++}  // namespace blink
+--- /dev/null
++++ b/third_party/blink/renderer/platform/graphics/brow_boost.h
+@@ -0,0 +1,60 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_BROW_BOOST_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_BROW_BOOST_H_
++
++#include <array>
++#include <optional>
++
++#include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/blink/renderer/platform/wtf/allocator/allocator.h"
++#include "third_party/blink/renderer/platform/wtf/forward.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkRefCnt.h"
++
++namespace cc {
++class ColorFilter;
++}
++
++namespace blink {
++
++// brow: the colours of a boost (chrome/browser/ui/views/brow/boosts.mm). Text,
++// backgrounds, borders, shapes and gradients go through it as they are drawn;
++// pictures and videos don't. That engine-side way is Cra's
++// (cra-boost-tint.patch in github.com/crabrowser/cra, MIT, see
++// third_party/cra).
++class PLATFORM_EXPORT BrowBoost {
++  DISALLOW_NEW();
++
++ public:
++  // `numbers`: "invert,tint,hue,contrast,colour". Nothing if that isn't what
++  // they are. `dark`: the page's background is.
++  static std::optional<BrowBoost> Create(const String& numbers,
++                                         bool dark,
++                                         bool may_invert);
++
++  SkColor4f Apply(const SkColor4f& color) const;
++  // The same in one step, for what isn't one colour. A little off for very
++  // bright ones.
++  sk_sp<cc::ColorFilter> MakeFilter() const;
++
++  friend bool operator==(const BrowBoost&, const BrowBoost&) = default;
++
++ private:
++  // Red, green and blue, each from red, green, blue and 1.
++  using Row = std::array<float, 4>;
++  using Step = std::array<Row, 3>;
++
++  BrowBoost() = default;
++
++  void Add(const Step& step);
++
++  std::array<Step, 8> steps_ = {};
++  size_t count_ = 0;
++};
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_BROW_BOOST_H_
+--- a/third_party/blink/renderer/platform/graphics/gradient.cc
++++ b/third_party/blink/renderer/platform/graphics/gradient.cc
+@@ -335,6 +335,11 @@ sk_sp<PaintShader> Gradient::CreateShade
+           color, DarkModeFilter::ElementRole::kBackground);
+     }
+   }
++  if (brow_boost_) {
++    for (auto& color : colors) {
++      color = brow_boost_->Apply(color);
++    }
++  }
+   sk_sp<PaintShader> shader = CreateShader(
+       colors, pos, tile, ResolveSkInterpolation(), local_matrix, colors.back());
+   DCHECK(shader);
+@@ -349,6 +354,13 @@ void Gradient::ApplyToFlags(cc::PaintFla
+     is_dark_mode_enabled_ = draw_options.apply_dark_mode;
+     cached_shader_.reset();
+   }
++  if (draw_options.brow_boost ? brow_boost_ != *draw_options.brow_boost
++                              : brow_boost_.has_value()) {
++    brow_boost_ = draw_options.brow_boost
++                      ? std::make_optional(*draw_options.brow_boost)
++                      : std::nullopt;
++    cached_shader_.reset();
++  }
+   if (!cached_shader_ || local_matrix != cached_shader_->GetLocalMatrix() ||
+       flags.getColorFilter().get() != color_filter_.get()) {
+     color_filter_ = flags.getColorFilter();
+--- a/third_party/blink/renderer/platform/graphics/gradient.h
++++ b/third_party/blink/renderer/platform/graphics/gradient.h
+@@ -30,8 +30,10 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_GRADIENT_H_
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "cc/paint/paint_flags.h"
++#include "third_party/blink/renderer/platform/graphics/brow_boost.h"
+ #include "third_party/blink/renderer/platform/graphics/color.h"
+ #include "third_party/blink/renderer/platform/graphics/paint/paint_shader.h"
+ #include "third_party/blink/renderer/platform/platform_export.h"
+@@ -180,6 +182,7 @@ class PLATFORM_EXPORT Gradient {
+ 
+   mutable bool stops_sorted_ = true;
+   bool is_dark_mode_enabled_ = false;
++  std::optional<BrowBoost> brow_boost_;
+ };
+ 
+ }  // namespace blink
+--- a/third_party/blink/renderer/platform/graphics/gradient_generated_image.h
++++ b/third_party/blink/renderer/platform/graphics/gradient_generated_image.h
+@@ -45,6 +45,8 @@ class PLATFORM_EXPORT GradientGeneratedI
+ 
+   ~GradientGeneratedImage() override = default;
+ 
++  bool IsGradientGeneratedImage() const override { return true; }
++
+   bool ApplyShader(cc::PaintFlags&,
+                    const SkMatrix&,
+                    const gfx::RectF& src_rect,
+--- a/third_party/blink/renderer/platform/graphics/graphics_context.cc
++++ b/third_party/blink/renderer/platform/graphics/graphics_context.cc
+@@ -29,6 +29,7 @@
+ #include <memory>
+ #include <optional>
+ 
++#include "base/auto_reset.h"
+ #include "base/logging.h"
+ #include "build/build_config.h"
+ #include "cc/paint/color_filter.h"
+@@ -78,12 +79,16 @@ namespace {
+ SkColor4f DarkModeColor(GraphicsContext& context,
+                         const SkColor4f& color,
+                         const AutoDarkMode& auto_dark_mode) {
++  SkColor4f result = color;
+   if (auto_dark_mode.enabled && !context.IsAutoDarkModePaused()) {
+-    return context.GetDarkModeFilter()->InvertColorIfNeeded(
++    result = context.GetDarkModeFilter()->InvertColorIfNeeded(
+         color, auto_dark_mode.role,
+         SkColor4f::FromColor(auto_dark_mode.contrast_color));
+   }
+-  return color;
++  if (const BrowBoost* const boost = context.GetBrowBoost()) {
++    result = boost->Apply(result);
++  }
++  return result;
+ }
+ 
+ InterpolationQuality ComputeInterpolationQuality(const gfx::SizeF& src,
+@@ -195,10 +200,17 @@ class GraphicsContext::DarkModeFlags fin
+           flags, auto_dark_mode.role,
+           SkColor4f::FromColor(auto_dark_mode.contrast_color));
+       if (dark_mode_flags_) {
++        ApplyBrowBoost(context, dark_mode_flags_.value());
+         flags_ = &dark_mode_flags_.value();
+         return;
+       }
+     }
++    if (context->GetBrowBoost()) {
++      dark_mode_flags_ = flags;
++      ApplyBrowBoost(context, dark_mode_flags_.value());
++      flags_ = &dark_mode_flags_.value();
++      return;
++    }
+     flags_ = &flags;
+   }
+ 
+@@ -206,6 +218,18 @@ class GraphicsContext::DarkModeFlags fin
+   operator const cc::PaintFlags&() const { return *flags_; }
+ 
+  private:
++  static void ApplyBrowBoost(GraphicsContext* context, cc::PaintFlags& flags) {
++    const BrowBoost* const boost = context->GetBrowBoost();
++    if (!boost || context->brow_tiling_) {
++      return;
++    }
++    if (!flags.HasShader()) {
++      flags.setColor(boost->Apply(flags.getColor4f()));
++    } else if (!flags.getColorFilter()) {
++      flags.setColorFilter(boost->MakeFilter());
++    }
++  }
++
+   const cc::PaintFlags* flags_;
+   std::optional<cc::PaintFlags> dark_mode_flags_;
+ };
+@@ -235,6 +259,11 @@ void GraphicsContext::CopyConfigFrom(Gra
+   SetPrinting(other.printing_);
+   SetPrintingInternalHeadersAndFooters(
+       other.printing_internal_headers_and_footers_);
++  SetBrowBoost(other.brow_boost_);
++}
++
++void GraphicsContext::SetBrowBoost(std::optional<BrowBoost> boost) {
++  brow_boost_ = std::move(boost);
+ }
+ 
+ DarkModeFilter* GraphicsContext::GetDarkModeFilter() {
+@@ -538,6 +567,9 @@ void GraphicsContext::DrawImage(
+                                 should_respect_image_orientation, clamping_mode,
+                                 decode_mode, auto_dark_mode.enabled,
+                                 image_node_animation_info);
++  if (image.IsGradientGeneratedImage()) {
++    draw_options.brow_boost = GetBrowBoost();
++  }
+   image.Draw(canvas_, image_flags, dest, src, draw_options);
+   SetImagePainted(report_paint_timing);
+ }
+@@ -576,6 +608,9 @@ void GraphicsContext::DrawImageRRect(
+   ImageDrawOptions draw_options(
+       dark_mode_filter, sampling, respect_orientation, clamping_mode,
+       decode_mode, auto_dark_mode.enabled, image_node_animation_info);
++  if (image.IsGradientGeneratedImage()) {
++    draw_options.brow_boost = GetBrowBoost();
++  }
+ 
+   bool use_shader = (visible_src == src_rect) &&
+                     (respect_orientation == kDoNotRespectImageOrientation ||
+@@ -654,6 +689,10 @@ void GraphicsContext::DrawImageTiled(
+                                 Image::kClampImageToSourceRect,
+                                 Image::kSyncDecode, auto_dark_mode.enabled,
+                                 image_node_animation_info);
++  if (image.IsGradientGeneratedImage()) {
++    draw_options.brow_boost = GetBrowBoost();
++  }
++  base::AutoReset<bool> tiling(&brow_tiling_, true);
+   image.DrawPattern(*this, image_flags, dest_rect, tiling_info, draw_options);
+   SetImagePainted(report_paint_timing);
+ }
+--- a/third_party/blink/renderer/platform/graphics/graphics_context.h
++++ b/third_party/blink/renderer/platform/graphics/graphics_context.h
+@@ -29,11 +29,13 @@
+ #define THIRD_PARTY_BLINK_RENDERER_PLATFORM_GRAPHICS_GRAPHICS_CONTEXT_H_
+ 
+ #include <memory>
++#include <optional>
+ 
+ #include "base/dcheck_is_on.h"
+ #include "cc/paint/paint_flags.h"
+ #include "third_party/blink/renderer/platform/fonts/font.h"
+ #include "third_party/blink/renderer/platform/geometry/dash_array.h"
++#include "third_party/blink/renderer/platform/graphics/brow_boost.h"
+ #include "third_party/blink/renderer/platform/graphics/dark_mode_filter.h"
+ #include "third_party/blink/renderer/platform/graphics/dom_node_id.h"
+ #include "third_party/blink/renderer/platform/graphics/graphics_context_state.h"
+@@ -117,6 +119,8 @@ struct ImageDrawOptions {
+   Image::ImageDecodingMode decode_mode = Image::kSyncDecode;
+   bool apply_dark_mode = false;
+   const ImageNodeAnimationInfo* image_node_animation_info = nullptr;
++  // brow: for gradients only.
++  const BrowBoost* brow_boost = nullptr;
+ };
+ 
+ struct AutoDarkMode {
+@@ -200,6 +204,12 @@ class PLATFORM_EXPORT GraphicsContext {
+   DarkModeFilter* GetDarkModeFilterForImage(
+       const ImageAutoDarkMode& auto_dark_mode);
+ 
++  // brow: the colours of the page's boost, for everything but pictures.
++  void SetBrowBoost(std::optional<BrowBoost> boost);
++  const BrowBoost* GetBrowBoost() const {
++    return brow_boost_ ? &*brow_boost_ : nullptr;
++  }
++
+   // Pushes a dark mode inversion pause state on construction and pops it on
+   // destruction, guaranteeing pushes and pops are always balanced. See the
+   // comment on IsAutoDarkModePaused() for the semantics of the pause states.
+@@ -593,6 +603,9 @@ class PLATFORM_EXPORT GraphicsContext {
+ #endif
+ 
+   std::unique_ptr<DarkModeFilter> dark_mode_filter_;
++  std::optional<BrowBoost> brow_boost_;
++  // brow: what is drawn is a picture that repeats.
++  bool brow_tiling_ = false;
+ 
+   Vector<bool> auto_dark_mode_states_;
+   bool printing_ = false;
+--- a/third_party/blink/renderer/platform/graphics/image.h
++++ b/third_party/blink/renderer/platform/graphics/image.h
+@@ -108,6 +108,8 @@ class PLATFORM_EXPORT Image : public Thr
+   virtual bool IsSVGImage() const { return false; }
+   virtual bool IsBitmapImage() const { return false; }
+   virtual bool IsStaticBitmapImage() const { return false; }
++  // brow: a CSS gradient, which is no picture.
++  virtual bool IsGradientGeneratedImage() const { return false; }
+ 
+   virtual bool IsOpaque() = 0;
+ 
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -22,7 +22,8 @@ and of Create a Space (space_creation.mm
+ tool takes, and how the tool goes together (screenshot_view.mm,
+ screenshot_tool.mm). Where a dragged tab has to be held to go to the next space
+ (tab_drag_handler.cc). How a folder reads your own pull requests from GitHub
+-(live_folders.mm) and how a boost colours a page (boosts.mm).
++(live_folders.mm) and how a boost colours a page (boosts.mm)
++without its pictures (brow_boost.h in Blink).
+ Which websites start in developer mode, what its bar says and the
+ stripes behind it (developer_mode.cc).
+ 
+--- a/third_party/blink/renderer/core/exported/web_settings_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_settings_impl.cc
+@@ -521,6 +521,10 @@ void WebSettingsImpl::SetAllowRunningOfI
+   settings_->SetAllowRunningOfInsecureContent(enabled);
+ }
+ 
++void WebSettingsImpl::SetBrowBoost(const String& numbers) {
++  settings_->SetBrowBoost(numbers);
++}
++
+ void WebSettingsImpl::SetDisableReadingFromCanvas(bool enabled) {
+   settings_->SetDisableReadingFromCanvas(enabled);
+ }
+--- a/third_party/blink/renderer/core/exported/web_settings_impl.h
++++ b/third_party/blink/renderer/core/exported/web_settings_impl.h
+@@ -39,6 +39,7 @@
+ #include "third_party/blink/renderer/core/core_export.h"
+ #include "third_party/blink/renderer/core/frame/settings.h"
+ #include "third_party/blink/renderer/platform/heap/persistent.h"
++#include "third_party/blink/renderer/platform/wtf/forward.h"
+ 
+ namespace blink {
+ 
+@@ -84,6 +85,8 @@ class CORE_EXPORT WebSettingsImpl final
+   void SetDefaultVideoPosterURL(const WebString&) override;
+ 
+   void SetDisableReadingFromCanvas(bool) override;
++  // brow: SetFromStrings() wants one for every setting.
++  void SetBrowBoost(const String& numbers);
+   void SetDontSendKeyEventsToJavascript(bool) override;
+   void SetDoubleTapToZoomEnabled(bool) override;
+   void SetDownloadableBinaryFontsEnabled(bool) override;

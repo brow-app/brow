@@ -1,0 +1,3124 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -127,6 +127,7 @@
+ #define IDC_BROW_NEW_FOLDER             34096
+ #define IDC_BROW_NEXT_SPACE             34097
+ #define IDC_BROW_PREVIOUS_SPACE         34098
++#define IDC_BROW_SCREENSHOT             34099
+ 
+ // Tab group Commands
+ #define IDC_ADD_NEW_TAB_TO_GROUP      34100
+--- a/chrome/browser/global_keyboard_shortcuts_mac.mm
++++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
+@@ -162,6 +162,7 @@ const std::vector<KeyboardShortcutData>&
+       {true,  true,  false, true,  kVK_ANSI_A,            IDC_FOCUS_INACTIVE_POPUP_FOR_ACCESSIBILITY},
+       {true,  true,  false, false, kVK_ANSI_K,            IDC_BROW_CLEAR_TABS},
+       {true,  false, false, false, kVK_ANSI_D,            IDC_BROW_SAVE_TAB},
++      {true,  true,  false, false, kVK_ANSI_2,            IDC_BROW_SCREENSHOT},
+     });
+     // clang-format on
+ 
+--- a/chrome/browser/ui/brow_page_panel_hook.h
++++ b/chrome/browser/ui/brow_page_panel_hook.h
+@@ -15,6 +15,11 @@ namespace brow {
+ using TogglePagePanelHook = void (*)(BrowserWindowInterface* browser);
+ extern TogglePagePanelHook g_toggle_page_panel_hook;
+ 
++// brow: opens the screenshot tool (screenshot_tool.h), or puts it away.
++using ScreenshotHook = void (*)(BrowserWindowInterface* browser,
++                                bool whole_page);
++extern ScreenshotHook g_screenshot_hook;
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+--- a/chrome/browser/ui/brow_shortcuts/browser_shortcut_metadata.cc
++++ b/chrome/browser/ui/brow_shortcuts/browser_shortcut_metadata.cc
+@@ -92,6 +92,8 @@ std::optional<BrowserShortcutCommandLabe
+       return Name(u"Save Tab");
+     case IDC_BROW_HIBERNATE_TAB:
+       return Name(u"Hibernate Tab");
++    case IDC_BROW_SCREENSHOT:
++      return Name(u"Take Screenshot");
+     case IDC_BROW_NEXT_SPACE:
+       return Name(u"Next Space");
+     case IDC_BROW_PREVIOUS_SPACE:
+@@ -329,6 +331,7 @@ std::vector<int> GetBrowserShortcutComma
+   std::vector<int> commands = {
+       IDC_BROW_CLEAR_TABS, IDC_BROW_SAVE_TAB,       IDC_BROW_HIBERNATE_TAB,
+       IDC_BROW_NEXT_SPACE, IDC_BROW_PREVIOUS_SPACE, IDC_BROW_NEW_FOLDER,
++      IDC_BROW_SCREENSHOT,
+   };
+   if (ShouldUseVerticalCollapseLabel(prefs)) {
+     commands.push_back(IDC_SAVE_PAGE);
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -31,6 +31,7 @@ brow::ShowSettingsHook brow::g_show_sett
+ brow::ShowSettingsHook brow::g_show_profile_settings_hook = nullptr;
+ brow::ShowPasswordsHook brow::g_show_passwords_hook = nullptr;
+ brow::TogglePagePanelHook brow::g_toggle_page_panel_hook = nullptr;
++brow::ScreenshotHook brow::g_screenshot_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
+ brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+@@ -1655,6 +1656,11 @@ void BrowserCommandController::HandleCom
+       brow::HibernateTab(browser_->GetTabStripModel(),
+                          browser_->GetTabStripModel()->GetActiveTab());
+       break;
++    case IDC_BROW_SCREENSHOT:
++      if (brow::g_screenshot_hook) {
++        brow::g_screenshot_hook(&*browser_, /*whole_page=*/false);
++      }
++      break;
+     case IDC_BROW_NEXT_SPACE:
+       SwitchBrowSpace(browser_, 1);
+       break;
+@@ -2058,6 +2064,7 @@ void BrowserCommandController::InitComma
+   command_updater_->UpdateCommandEnabled(IDC_BROW_CLEAR_TABS, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_SAVE_TAB, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_HIBERNATE_TAB, brow_window);
++  command_updater_->UpdateCommandEnabled(IDC_BROW_SCREENSHOT, true);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_NEXT_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_PREVIOUS_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_TAB, true);
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.h
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.h
+@@ -80,6 +80,14 @@ class DownloadsCornerButton
+   void OnDownloadRemoved(content::DownloadManager* manager,
+                          download::DownloadItem* item) override;
+ 
++  // A picture is on its way here (the screenshot tool sends it): the box opens.
++  void ExpectPicture();
++  // It has got here, as the file at `path`: shown on the button for a while.
++  void TakeInPicture(const base::FilePath& path);
++  base::WeakPtr<DownloadsCornerButton> GetWeakPtr() {
++    return weak_factory_.GetWeakPtr();
++  }
++
+   // Opens the archive panel (brow's history). False if not drawn.
+   bool ShowArchive();
+ 
+@@ -137,6 +145,9 @@ class DownloadsCornerButton
+   LibraryGlyph glyph_{this};
+   base::FilePath preview_path_;
+   gfx::ImageSkia preview_;
++  // The last screenshot taken in, and when.
++  base::FilePath taken_path_;
++  base::Time taken_at_;
+   // Files finished before this don't come (back) to the button.
+   base::Time preview_seen_;
+   base::OneShotTimer tuck_timer_;
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -47,6 +47,7 @@
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/chrome_pages.h"
+ #include "chrome/browser/ui/views/brow/archive_panel.h"
++#include "chrome/browser/ui/views/brow/mac_files.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -516,6 +517,21 @@ void DownloadsCornerButton::ThrowNewDown
+           weak_factory_.GetWeakPtr(), ++flight_));
+ }
+ 
++void DownloadsCornerButton::ExpectPicture() {
++  // The box itself, not what was on it.
++  TuckPreview();
++  glyph_.SetHovered(true);
++}
++
++void DownloadsCornerButton::TakeInPicture(const base::FilePath& path) {
++  glyph_.SetHovered(IsMouseHovered());
++  taken_path_ = path;
++  taken_at_ = base::Time::Now();
++  landing_.Start();
++  RefreshPreview();
++  MacFiles::Get()->Read();
++}
++
+ void DownloadsCornerButton::OnThrowLanded() {
+   late_timer_.Stop();
+   in_flight_ = false;
+@@ -594,16 +610,20 @@ void DownloadsCornerButton::RefreshPrevi
+       latest = item;
+     }
+   }
+-  const base::FilePath path =
+-      latest ? latest->GetTargetFilePath() : base::FilePath();
++  base::FilePath path = latest ? latest->GetTargetFilePath() : base::FilePath();
++  base::Time came_at = latest ? latest->GetEndTime() : base::Time();
++  if (!taken_path_.empty() && taken_at_ > std::max(cutoff, came_at)) {
++    path = taken_path_;
++    came_at = taken_at_;
++  }
+   if (path == preview_path_ || (path.empty() && tuck_.running())) {
+     return;
+   }
+   tuck_.Stop();
+   tuck_timer_.Stop();
+-  if (latest) {
++  if (!path.empty()) {
+     tuck_timer_.Start(FROM_HERE,
+-                      std::clamp(latest->GetEndTime() + kPreviewStays - now,
++                      std::clamp(came_at + kPreviewStays - now,
+                                  base::TimeDelta(), kPreviewStays),
+                       base::BindOnce(&DownloadsCornerButton::TuckPreview,
+                                      base::Unretained(this)));
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -34,6 +34,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+@@ -665,6 +666,23 @@ class PagePanel : public views::BubbleDi
+     share->SetSymbol("square.and.arrow.up", 19);
+     share->SetPreferredSize(gfx::Size(0, kTileHeight));
+     row->SetFlexForView(share, 1);
++    const auto add = [&](const char* symbol, const std::u16string& name,
++                         bool whole_page) {
++      auto* const tile = row->AddChildView(std::make_unique<Tile>(
++          base::BindRepeating(
++              [](PagePanel* panel, bool whole) {
++                panel->Leave(base::BindOnce(&ToggleScreenshotTool,
++                                            panel->browser_, whole));
++              },
++              base::Unretained(this), whole_page),
++          name, kTileRadius));
++      tile->SetSymbol(symbol, 19);
++      tile->SetPreferredSize(gfx::Size(0, kTileHeight));
++      row->SetFlexForView(tile, 1);
++    };
++    add("camera", u"Take a Screenshot", /*whole_page=*/false);
++    add("arrow.up.and.down.text.horizontal", u"Screenshot the Whole Page",
++        /*whole_page=*/true);
+   }
+ 
+   void AddExtensions() {
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/screenshot_tool.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SCREENSHOT_TOOL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SCREENSHOT_TOOL_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// Takes a picture of the page in front: an element, what you drag over, what
++// you see, or (`whole_page`: right away) the page from top to bottom. Then it
++// can be copied, drawn on, sent or saved to the Library (as a file in the
++// Downloads folder). Puts the tool away if it is open. See screenshot_view.h.
++void ToggleScreenshotTool(BrowserWindowInterface* browser, bool whole_page);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SCREENSHOT_TOOL_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/screenshot_tool.mm
+@@ -0,0 +1,945 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/screenshot_tool.h"
++
++#import <AppKit/AppKit.h>
++#import <ImageIO/ImageIO.h>
++#import <QuartzCore/QuartzCore.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++#import <Vision/Vision.h>
++#include <sys/xattr.h>
++
++#include <algorithm>
++#include <cmath>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/apple/bridging.h"
++#include "base/apple/foundation_util.h"
++#include "base/apple/scoped_cftyperef.h"
++#include "base/base64.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/json/json_writer.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/brow/downloads_corner_button.h"
++#import "chrome/browser/ui/views/brow/screenshot_view.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "components/tabs/public/tab_interface.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/devtools_agent_host_client.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/visibility.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/utils/mac/SkCGUtils.h"
++#include "ui/gfx/animation/animation.h"
++#import "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++class ScreenshotTool;
++}  // namespace
++
++}  // namespace brow
++
++// A window without a frame that can be typed in.
++@interface BrowScreenshotPanel : NSPanel
++@end
++
++@implementation BrowScreenshotPanel
++- (BOOL)canBecomeKeyWindow {
++  return YES;
++}
++- (BOOL)canBecomeMainWindow {
++  return NO;
++}
++@end
++
++@interface BrowScreenshotBridge : NSObject <BrowScreenshotDelegate>
++- (instancetype)initWithTool:(base::WeakPtr<brow::ScreenshotTool>)tool;
++@end
++
++namespace brow {
++
++namespace {
++
++using base::apple::ScopedCFTypeRef;
++
++// Everything under the point, topmost first, in the page's own pixels (so that
++// zoom comes out right), and which of them a click would take. Listing and
++// scoring are Cra's (which measured Arc's): pictures score up; small ones, ones
++// as wide or as high as the page and text in a line score down.
++constexpr char16_t kFindElement[] = uR"js((() => {
++  const vv = visualViewport, dpr = devicePixelRatio, k = vv.scale;
++  const x = $1 / dpr / k + vv.offsetLeft, y = $2 / dpr / k + vv.offsetTop;
++  let best = null, most = -1;
++  for (const el of document.elementsFromPoint(x, y).slice(0, 96)) {
++    const r = el.getBoundingClientRect(), w = r.width, h = r.height;
++    let s = (w + h) / 1000;
++    if (Math.min(w, h) < 100) s -= 5;
++    if (w >= innerWidth) s -= 5;
++    if (h >= innerHeight) s -= 5;
++    if (w * h > innerWidth * innerHeight * 0.7) s -= 5;
++    if (['IMG', 'PICTURE', 'OBJECT'].includes(el.tagName)) s += 5;
++    if (getComputedStyle(el).display === 'inline') s -= 10;
++    if (s >= 0 && s > most) { most = s; best = r; }
++  }
++  return best && [(best.left - vv.offsetLeft) * k * dpr,
++                  (best.top - vv.offsetTop) * k * dpr,
++                  best.width * k * dpr, best.height * k * dpr];
++})())js";
++
++constexpr char16_t kMeasurePage[] = uR"js((() => {
++  const e = document.documentElement, b = document.body || e;
++  return [Math.max(e.clientWidth, 1),
++          Math.max(e.scrollHeight, b.scrollHeight, innerHeight),
++          devicePixelRatio];
++})())js";
++
++// What a picture can be high, in pixels: the most a graphics chip draws at once.
++constexpr double kHighest = 16000;
++
++// ---- Files.
++
++std::string MakePng(CGImageRef image, double scale) {
++  NSMutableData* const data = [NSMutableData data];
++  ScopedCFTypeRef<CGImageDestinationRef> file(CGImageDestinationCreateWithData(
++      base::apple::NSToCFPtrCast(data),
++      base::apple::NSToCFPtrCast(UTTypePNG.identifier), 1, nullptr));
++  if (!file || !image) {
++    return std::string();
++  }
++  // So that it opens at the size it had on the screen.
++  NSNumber* const dpi = @(72 * scale);
++  CGImageDestinationAddImage(
++      file.get(), image,
++      base::apple::NSToCFPtrCast(@{
++        base::apple::CFToNSPtrCast(kCGImagePropertyDPIWidth) : dpi,
++        base::apple::CFToNSPtrCast(kCGImagePropertyDPIHeight) : dpi
++      }));
++  if (!CGImageDestinationFinalize(file.get())) {
++    return std::string();
++  }
++  return std::string(base::as_string_view(base::apple::NSDataToSpan(data)));
++}
++
++std::string GetFileName() {
++  // Like the Mac names its own.
++  NSDateFormatter* const format = [[NSDateFormatter alloc] init];
++  format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
++  format.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
++  return "Screenshot " +
++         base::SysNSStringToUTF8([format stringFromDate:[NSDate date]]) +
++         ".png";
++}
++
++// Marks the file as a screenshot, as macOS does with its own.
++void MarkAsScreenshot(const base::FilePath& path) {
++  NSData* const yes = [NSPropertyListSerialization
++      dataWithPropertyList:@YES
++                    format:NSPropertyListBinaryFormat_v1_0
++                   options:0
++                     error:nil];
++  setxattr(path.value().c_str(), "com.apple.metadata:kMDItemIsScreenCapture",
++           yes.bytes, yes.length, 0, 0);
++}
++
++// Off the main thread. The path it got, or none.
++base::FilePath WriteScreenshot(ScopedCFTypeRef<CGImageRef> image,
++                               double scale,
++                               base::FilePath path,
++                               bool pick_free_name) {
++  const std::string png = MakePng(image.get(), scale);
++  if (png.empty()) {
++    return base::FilePath();
++  }
++  if (pick_free_name) {
++    path = base::GetUniquePath(path);
++  }
++  if (path.empty() || !base::WriteFile(path, png)) {
++    return base::FilePath();
++  }
++  MarkAsScreenshot(path);
++  return path;
++}
++
++base::FilePath GetDownloadsFolder() {
++  // Where the Library looks.
++  return base::apple::NSURLToFilePath(
++      [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory
++                                           inDomains:NSUserDomainMask]
++          .firstObject);
++}
++
++ScopedCFTypeRef<CGImageRef> DecodePng(std::string base64) {
++  std::string png;
++  if (!base::Base64Decode(base64, &png)) {
++    return ScopedCFTypeRef<CGImageRef>();
++  }
++  NSData* const data = [NSData dataWithBytes:png.data() length:png.size()];
++  ScopedCFTypeRef<CGImageSourceRef> source(CGImageSourceCreateWithData(
++      base::apple::NSToCFPtrCast(data), nullptr));
++  return ScopedCFTypeRef<CGImageRef>(
++      source ? CGImageSourceCreateImageAtIndex(source.get(), 0, nullptr)
++             : nullptr);
++}
++
++std::string ReadText(ScopedCFTypeRef<CGImageRef> image) {
++  VNRecognizeTextRequest* const request = [[VNRecognizeTextRequest alloc] init];
++  request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
++  request.usesLanguageCorrection = YES;
++  request.automaticallyDetectsLanguage = YES;
++  VNImageRequestHandler* const handler =
++      [[VNImageRequestHandler alloc] initWithCGImage:image.get() options:@{}];
++  if (![handler performRequests:@[ request ] error:nil]) {
++    return std::string();
++  }
++  NSMutableArray<NSString*>* const lines = [NSMutableArray array];
++  for (VNRecognizedTextObservation* found in request.results) {
++    NSString* const line = [found topCandidates:1].firstObject.string;
++    if (line.length) {
++      [lines addObject:line];
++    }
++  }
++  return base::SysNSStringToUTF8([lines componentsJoinedByString:@"\n"]);
++}
++
++void CopyPicture(CGImageRef image, double scale) {
++  const std::string png = MakePng(image, scale);
++  NSData* const data = [NSData dataWithBytes:png.data() length:png.size()];
++  NSBitmapImageRep* const rep = [[NSBitmapImageRep alloc] initWithData:data];
++  NSPasteboard* const board = NSPasteboard.generalPasteboard;
++  [board clearContents];
++  [board setData:data forType:NSPasteboardTypePNG];
++  [board setData:rep.TIFFRepresentation forType:NSPasteboardTypeTIFF];
++}
++
++// ---- The picture on its way into the Library's box.
++
++// From `from` to `to` (screen, from the bottom left) over `window`, in a bow
++// and ever smaller. `landed` runs as it gets there.
++void FlyPicture(NSWindow* window,
++                CGImageRef image,
++                NSRect from,
++                NSPoint to,
++                base::OnceClosure landed) {
++  constexpr CFTimeInterval kFlight = 0.52;
++  NSPanel* const panel =
++      [[NSPanel alloc] initWithContentRect:window.frame
++                                 styleMask:NSWindowStyleMaskBorderless |
++                                           NSWindowStyleMaskNonactivatingPanel
++                                   backing:NSBackingStoreBuffered
++                                     defer:NO];
++  panel.opaque = NO;
++  panel.backgroundColor = NSColor.clearColor;
++  panel.hasShadow = NO;
++  panel.ignoresMouseEvents = YES;
++  panel.releasedWhenClosed = NO;
++  panel.animationBehavior = NSWindowAnimationBehaviorNone;
++  NSView* const view = panel.contentView;
++  view.wantsLayer = YES;
++
++  const NSPoint origin = window.frame.origin;
++  const CGPoint start =
++      CGPointMake(NSMidX(from) - origin.x, NSMidY(from) - origin.y);
++  const CGPoint end = CGPointMake(to.x - origin.x, to.y - origin.y);
++  CALayer* const shadow = [CALayer layer];
++  CALayer* const picture = [CALayer layer];
++  shadow.bounds = CGRectMake(0, 0, NSWidth(from), NSHeight(from));
++  shadow.position = start;
++  shadow.shadowOpacity = 0.4;
++  shadow.shadowRadius = 14;
++  shadow.shadowOffset = CGSizeMake(0, -9);
++  picture.frame = shadow.bounds;
++  picture.contents = (__bridge id)image;
++  picture.contentsGravity = kCAGravityResizeAspectFill;
++  picture.minificationFilter = kCAFilterTrilinear;
++  picture.cornerRadius = 10;
++  picture.masksToBounds = YES;
++  [shadow addSublayer:picture];
++  [view.layer addSublayer:shadow];
++  [window addChildWindow:panel ordered:NSWindowAbove];
++
++  const CGFloat small = 24 / std::max(NSWidth(from), NSHeight(from));
++  CGMutablePathRef path = CGPathCreateMutable();
++  CGPathMoveToPoint(path, nullptr, start.x, start.y);
++  // Up a little first, then down into the box from above.
++  const CGFloat rise = std::min<CGFloat>(90, 30 + (start.x - end.x) * 0.12);
++  CGPathAddCurveToPoint(path, nullptr, start.x + (end.x - start.x) * 0.35,
++                        start.y + rise, end.x + 6, end.y + rise + 90, end.x,
++                        end.y);
++  CAKeyframeAnimation* const move =
++      [CAKeyframeAnimation animationWithKeyPath:@"position"];
++  move.path = path;
++  CGPathRelease(path);
++  move.calculationMode = kCAAnimationPaced;
++  move.timingFunction =
++      [CAMediaTimingFunction functionWithControlPoints:0.45:0.05:0.65:1];
++  CAKeyframeAnimation* const shrink =
++      [CAKeyframeAnimation animationWithKeyPath:@"transform.scale"];
++  shrink.values = @[ @1, @1.03, @(small) ];
++  shrink.keyTimes = @[ @0, @0.14, @1 ];
++  shrink.timingFunctions = @[
++    [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut],
++    [CAMediaTimingFunction functionWithControlPoints:0.4:0:0.5:1]
++  ];
++  CAKeyframeAnimation* const turn =
++      [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
++  turn.values = @[ @0, @0.14, @0 ];
++  CAKeyframeAnimation* const fade =
++      [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
++  fade.values = @[ @1, @1, @0 ];
++  fade.keyTimes = @[ @0, @0.92, @1 ];
++  CAAnimationGroup* const all = [CAAnimationGroup animation];
++  all.animations = @[ move, shrink, turn, fade ];
++  all.duration = kFlight;
++  all.fillMode = kCAFillModeForwards;
++  all.removedOnCompletion = NO;
++  [shadow addAnimation:all forKey:nil];
++  // Kept until then by the task itself.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce(
++                     [](NSPanel* flown, base::OnceClosure done) {
++                       [flown.parentWindow removeChildWindow:flown];
++                       [flown orderOut:nil];
++                       std::move(done).Run();
++                     },
++                     panel, std::move(landed)),
++      base::Seconds(kFlight));
++}
++
++// ---- The tool.
++
++class ScreenshotTool : public content::WebContentsObserver,
++                       public content::DevToolsAgentHostClient {
++ public:
++  ScreenshotTool(BrowserView* browser_view,
++                 content::WebContents* page,
++                 bool whole_page)
++      : content::WebContentsObserver(page),
++        browser_view_(browser_view->GetAsWeakPtr()),
++        whole_page_(whole_page) {}
++  ScreenshotTool(const ScreenshotTool&) = delete;
++  ScreenshotTool& operator=(const ScreenshotTool&) = delete;
++  ~ScreenshotTool() override {
++    LeaveDevTools();
++    for (id watcher in watchers_) {
++      [NSNotificationCenter.defaultCenter removeObserver:watcher];
++    }
++    if (panel_) {
++      [panel_.parentWindow removeChildWindow:panel_];
++      [panel_ orderOut:nil];
++    }
++  }
++
++  // At most one is open.
++  static std::unique_ptr<ScreenshotTool>& Open() {
++    static base::NoDestructor<std::unique_ptr<ScreenshotTool>> tool;
++    return *tool;
++  }
++
++  // False if there's nothing to take a picture of.
++  bool Start() {
++    content::RenderWidgetHostView* const view =
++        web_contents()->GetRenderWidgetHostView();
++    if (!view || !view->IsSurfaceAvailableForCopy()) {
++      return false;
++    }
++    view->CopyFromSurface(gfx::Rect(), gfx::Size(), base::Seconds(2),
++                          base::BindOnce(&ScreenshotTool::OnPage,
++                                         weak_factory_.GetWeakPtr()));
++    return true;
++  }
++
++  // Soon: whoever asks may be part of it.
++  void End() {
++    if (ending_) {
++      return;
++    }
++    ending_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&ScreenshotTool::Remove, weak_factory_.GetWeakPtr()));
++  }
++
++  void FindElement(NSPoint point) {
++    content::RenderFrameHost* const frame =
++        web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
++    if (!frame || !frame->IsRenderFrameLive()) {
++      [view_ showElement:NSZeroRect];
++      return;
++    }
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        base::ReplaceStringPlaceholders(
++            kFindElement,
++            {base::NumberToString16(point.x * scale_ + offset_.x() * scale_),
++             base::NumberToString16(point.y * scale_ + offset_.y() * scale_)},
++            nullptr),
++        base::BindOnce(&ScreenshotTool::OnElement, weak_factory_.GetWeakPtr()),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void TakeWholePage() {
++    content::RenderFrameHost* const frame =
++        web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
++    if (!frame || !frame->IsRenderFrameLive()) {
++      [view_ showWholePage:nullptr];
++      return;
++    }
++    // In case the page never answers.
++    late_.Start(FROM_HERE, base::Seconds(20),
++                base::BindOnce(&ScreenshotTool::OnWholePage,
++                               base::Unretained(this),
++                               ScopedCFTypeRef<CGImageRef>()));
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        kMeasurePage,
++        base::BindOnce(&ScreenshotTool::OnMeasured, weak_factory_.GetWeakPtr()),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void Do(BrowShotAction action, CGImageRef picture) {
++    if (ending_ || busy_) {
++      return;
++    }
++    ScopedCFTypeRef<CGImageRef> image(picture, base::scoped_policy::RETAIN);
++    switch (action) {
++      case BrowShotAction::kCopy:
++        CopyPicture(picture, scale_);
++        Say(@"Copied");
++        return;
++      case BrowShotAction::kSaveToLibrary:
++        busy_ = true;
++        Write(image, GetDownloadsFolder().Append(GetFileName()),
++              /*pick_free_name=*/true,
++              base::BindOnce(&ScreenshotTool::OnInLibrary,
++                             weak_factory_.GetWeakPtr(), image));
++        return;
++      case BrowShotAction::kSaveAs:
++        SaveAs(image);
++        return;
++      case BrowShotAction::kCopyText:
++        busy_ = true;
++        base::ThreadPool::PostTaskAndReplyWithResult(
++            FROM_HERE,
++            {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++            base::BindOnce(&ReadText, image),
++            base::BindOnce(&ScreenshotTool::OnText,
++                           weak_factory_.GetWeakPtr()));
++        return;
++      case BrowShotAction::kMessages:
++        SendWith(NSSharingServiceNameComposeMessage, image);
++        return;
++      case BrowShotAction::kMail:
++        SendWith(NSSharingServiceNameComposeEmail, image);
++        return;
++      case BrowShotAction::kAirDrop:
++        SendWith(NSSharingServiceNameSendViaAirDrop, image);
++        return;
++      case BrowShotAction::kNotes:
++        SendWith(@"com.apple.Notes.SharingExtension", image);
++        return;
++    }
++  }
++
++  // content::WebContentsObserver:
++  void OnVisibilityChanged(content::Visibility visibility) override {
++    if (visibility == content::Visibility::HIDDEN && !busy_) {
++      End();
++    }
++  }
++  void PrimaryPageChanged(content::Page& page) override {
++    if (!busy_) {
++      End();
++    }
++  }
++  void WebContentsDestroyed() override { End(); }
++
++  // content::DevToolsAgentHostClient:
++  void DispatchProtocolMessage(content::DevToolsAgentHost* host,
++                               base::span<const uint8_t> message) override {
++    std::optional<base::DictValue> dict = base::JSONReader::ReadDict(
++        base::as_string_view(message), base::JSON_PARSE_RFC);
++    if (!dict || dict->FindInt("id") != kMessageId) {
++      return;
++    }
++    std::string* const data = dict->FindStringByDottedPath("result.data");
++    if (!data) {
++      OnWholePage(ScopedCFTypeRef<CGImageRef>());
++      return;
++    }
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&DecodePng, std::move(*data)),
++        base::BindOnce(&ScreenshotTool::OnWholePage,
++                       weak_factory_.GetWeakPtr()));
++  }
++  void AgentHostClosed(content::DevToolsAgentHost* host) override {
++    attached_ = false;
++    host_ = nullptr;
++  }
++
++ private:
++  static constexpr int kMessageId = 1;
++
++  void Remove() { Open().reset(); }
++
++  void LeaveDevTools() {
++    if (attached_) {
++      attached_ = false;
++      host_->DetachClient(this);
++    }
++    host_ = nullptr;
++  }
++
++  void OnPage(const content::CopyFromSurfaceResult& result) {
++    if (!result.has_value() || result->bitmap.drawsNothing() ||
++        !browser_view_ || !browser_view_->GetWidget() || !web_contents()) {
++      End();
++      return;
++    }
++    ScopedCFTypeRef<CGImageRef> picture(SkCreateCGImageRef(result->bitmap));
++    NSWindow* const window =
++        browser_view_->GetWidget()->GetNativeWindow().GetNativeNSWindow();
++    const gfx::Rect page = web_contents()->GetContainerBounds();
++    // Only what's in the window: a page of a strip can stick out.
++    const gfx::Rect seen = gfx::IntersectRects(
++        page, browser_view_->GetWidget()->GetWindowBoundsInScreen());
++    if (!picture || page.IsEmpty() || seen.width() < 60 || seen.height() < 60) {
++      End();
++      return;
++    }
++    scale_ = static_cast<double>(result->bitmap.width()) / page.width();
++    offset_ = seen.origin() - page.origin();
++    if (seen != page) {
++      picture.reset(CGImageCreateWithImageInRect(
++          picture.get(),
++          CGRectMake(offset_.x() * scale_, offset_.y() * scale_,
++                     seen.width() * scale_, seen.height() * scale_)));
++    }
++    if (!picture) {
++      End();
++      return;
++    }
++
++    const NSRect frame = gfx::ScreenRectToNSRect(seen);
++    panel_ = [[BrowScreenshotPanel alloc]
++        initWithContentRect:frame
++                  styleMask:NSWindowStyleMaskBorderless |
++                            NSWindowStyleMaskNonactivatingPanel
++                    backing:NSBackingStoreBuffered
++                      defer:NO];
++    panel_.opaque = NO;
++    panel_.backgroundColor = NSColor.clearColor;
++    panel_.hasShadow = NO;
++    panel_.hidesOnDeactivate = NO;
++    panel_.releasedWhenClosed = NO;
++    panel_.animationBehavior = NSWindowAnimationBehaviorNone;
++    panel_.acceptsMouseMovedEvents = YES;
++    panel_.becomesKeyOnlyIfNeeded = NO;
++    bridge_ = [[BrowScreenshotBridge alloc]
++        initWithTool:weak_factory_.GetWeakPtr()];
++    view_ = [[BrowScreenshotView alloc]
++        initWithFrame:NSMakeRect(0, 0, NSWidth(frame), NSHeight(frame))
++              picture:picture.get()
++             delegate:bridge_];
++    panel_.contentView = view_;
++    RoundCorners(window, frame);
++    [window addChildWindow:panel_ ordered:NSWindowAbove];
++    Watch(window);
++    [panel_ makeKeyAndOrderFront:nil];
++    [view_ startWithWholePage:whole_page_];
++  }
++
++  // Where the page fills a corner of the window, so must its picture.
++  void RoundCorners(NSWindow* window, NSRect frame) {
++    if (window.styleMask & NSWindowStyleMaskFullScreen) {
++      return;
++    }
++    constexpr CGFloat kWindowRadius = 16;
++    const NSRect all = window.frame;
++    const bool left = NSMinX(frame) - NSMinX(all) < 1;
++    const bool right = NSMaxX(all) - NSMaxX(frame) < 1;
++    const bool bottom = NSMinY(frame) - NSMinY(all) < 1;
++    const bool top = NSMaxY(all) - NSMaxY(frame) < 1;
++    CACornerMask corners = 0;
++    // The view counts from its top.
++    if (left && top) {
++      corners |= kCALayerMinXMinYCorner;
++    }
++    if (right && top) {
++      corners |= kCALayerMaxXMinYCorner;
++    }
++    if (left && bottom) {
++      corners |= kCALayerMinXMaxYCorner;
++    }
++    if (right && bottom) {
++      corners |= kCALayerMaxXMaxYCorner;
++    }
++    if (corners) {
++      view_.layer.cornerRadius = kWindowRadius;
++      view_.layer.maskedCorners = corners;
++      view_.layer.masksToBounds = YES;
++    }
++  }
++
++  void Watch(NSWindow* window) {
++    const base::WeakPtr<ScreenshotTool> weak = weak_factory_.GetWeakPtr();
++    NSNotificationCenter* const center = NSNotificationCenter.defaultCenter;
++    void (^const end)(NSNotification*) = ^(NSNotification*) {
++      if (weak) {
++        weak->End();
++      }
++    };
++    watchers_ = [NSMutableArray array];
++    for (NSNotificationName name in @[
++           NSWindowDidResizeNotification, NSWindowWillCloseNotification,
++           NSWindowWillMiniaturizeNotification
++         ]) {
++      [watchers_ addObject:[center addObserverForName:name
++                                               object:window
++                                                queue:nil
++                                           usingBlock:end]];
++    }
++    // You went on elsewhere: in the sidebar, in another window or app.
++    [watchers_
++        addObject:[center addObserverForName:NSWindowDidResignKeyNotification
++                                      object:panel_
++                                       queue:nil
++                                  usingBlock:^(NSNotification*) {
++                                    if (weak && !weak->busy_) {
++                                      weak->End();
++                                    }
++                                  }]];
++  }
++
++  void OnElement(base::Value value) {
++    const base::ListValue* const list = value.GetIfList();
++    if (!list || list->size() != 4) {
++      [view_ showElement:NSZeroRect];
++      return;
++    }
++    const auto at = [&](size_t i) {
++      return (*list)[i].GetIfDouble().value_or(0) / scale_;
++    };
++    [view_ showElement:NSMakeRect(at(0) - offset_.x(), at(1) - offset_.y(),
++                                  at(2), at(3))];
++  }
++
++  void OnMeasured(base::Value value) {
++    const base::ListValue* const list = value.GetIfList();
++    if (!list || list->size() != 3 || !web_contents()) {
++      OnWholePage(ScopedCFTypeRef<CGImageRef>());
++      return;
++    }
++    const double width = (*list)[0].GetIfDouble().value_or(0);
++    double height = (*list)[1].GetIfDouble().value_or(0);
++    const double ratio = (*list)[2].GetIfDouble().value_or(1);
++    if (width < 1 || height < 1 || ratio <= 0) {
++      OnWholePage(ScopedCFTypeRef<CGImageRef>());
++      return;
++    }
++    // Less sharp if that makes it fit; cut off at the bottom if not.
++    double sharpness = std::min(1.0, kHighest / (height * ratio));
++    sharpness = std::max(sharpness, std::min(1.0, 1 / ratio));
++    height = std::min(height, kHighest / (ratio * sharpness));
++    whole_scale_ = scale_ * sharpness;
++    host_ = content::DevToolsAgentHost::GetOrCreateFor(web_contents());
++    attached_ = host_ && host_->AttachClient(this);
++    if (!attached_) {
++      OnWholePage(ScopedCFTypeRef<CGImageRef>());
++      return;
++    }
++    const std::string message =
++        base::WriteJson(
++            base::DictValue()
++                .Set("id", kMessageId)
++                .Set("method", "Page.captureScreenshot")
++                .Set("params", base::DictValue()
++                                   .Set("format", "png")
++                                   .Set("captureBeyondViewport", true)
++                                   .Set("optimizeForSpeed", true)
++                                   .Set("clip", base::DictValue()
++                                                    .Set("x", 0)
++                                                    .Set("y", 0)
++                                                    .Set("width", width)
++                                                    .Set("height", height)
++                                                    .Set("scale", sharpness))))
++            .value_or(std::string());
++    host_->DispatchProtocolMessage(this, base::as_byte_span(message));
++  }
++
++  void OnWholePage(ScopedCFTypeRef<CGImageRef> picture) {
++    if (!late_.IsRunning()) {
++      return;  // It has been given up already.
++    }
++    late_.Stop();
++    // Not from within one of its own messages.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<ScreenshotTool> tool,
++                          ScopedCFTypeRef<CGImageRef> image) {
++                         if (tool) {
++                           tool->LeaveDevTools();
++                           if (image) {
++                             tool->whole_taken_ = true;
++                           }
++                           [tool->view_ showWholePage:image.get()];
++                         }
++                       },
++                       weak_factory_.GetWeakPtr(), std::move(picture)));
++  }
++
++  void Say(NSString* text) {
++    busy_ = true;
++    const base::WeakPtr<ScreenshotTool> weak = weak_factory_.GetWeakPtr();
++    [view_ finishSaying:text
++                   then:^{
++                     if (weak) {
++                       weak->End();
++                     }
++                   }];
++  }
++
++  double SharpnessOf(CGImageRef image) const {
++    // What the picture has of pixels to a point.
++    return whole_taken_ ? whole_scale_ : scale_;
++  }
++
++  void Write(ScopedCFTypeRef<CGImageRef> image,
++             const base::FilePath& path,
++             bool pick_free_name,
++             base::OnceCallback<void(base::FilePath)> done) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE,
++        {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++         base::TaskShutdownBehavior::BLOCK_SHUTDOWN},
++        base::BindOnce(&WriteScreenshot, image, SharpnessOf(image.get()), path,
++                       pick_free_name),
++        std::move(done));
++  }
++
++  void OnInLibrary(ScopedCFTypeRef<CGImageRef> image, base::FilePath path) {
++    busy_ = false;
++    if (path.empty()) {
++      [view_ complain:@"It couldn\u2019t be saved to your Downloads folder."];
++      return;
++    }
++    DownloadsCornerButton* const box = GetBox();
++    if (!box || gfx::Animation::PrefersReducedMotion()) {
++      if (box) {
++        box->TakeInPicture(path);
++      }
++      Say(@"Saved to Library");
++      return;
++    }
++    busy_ = true;
++    box->ExpectPicture();
++    const NSRect from = [panel_
++        convertRectToScreen:[view_ convertRect:view_.pictureFrame toView:nil]];
++    NSWindow* const window = panel_.parentWindow;
++    FlyPicture(window, image.get(), from,
++               gfx::ScreenPointToNSPoint(box->GetBoundsInScreen().CenterPoint()),
++               base::BindOnce(&DownloadsCornerButton::TakeInPicture,
++                              box->GetWeakPtr(), path));
++    const base::WeakPtr<ScreenshotTool> weak = weak_factory_.GetWeakPtr();
++    [view_ leaveThen:^{
++      if (weak) {
++        weak->End();
++      }
++    }];
++  }
++
++  // The box at the bottom of the sidebar (or in the bar on top), if it shows.
++  DownloadsCornerButton* GetBox() {
++    if (!browser_view_ || !browser_view_->brow_sidebar()) {
++      return nullptr;
++    }
++    DownloadsCornerButton* const box =
++        browser_view_->brow_sidebar()->brow_corner_button();
++    return box && box->IsDrawn() && !box->GetVisibleBounds().IsEmpty()
++               ? box
++               : nullptr;
++  }
++
++  void SaveAs(ScopedCFTypeRef<CGImageRef> image) {
++    busy_ = true;
++    NSSavePanel* const save = [NSSavePanel savePanel];
++    save.allowedContentTypes = @[ UTTypePNG ];
++    save.nameFieldStringValue = base::SysUTF8ToNSString(GetFileName());
++    const base::WeakPtr<ScreenshotTool> weak = weak_factory_.GetWeakPtr();
++    [save beginSheetModalForWindow:panel_
++                 completionHandler:^(NSModalResponse response) {
++                   if (weak) {
++                     weak->OnPlaceChosen(
++                         image, response == NSModalResponseOK
++                                    ? base::apple::NSURLToFilePath(save.URL)
++                                    : base::FilePath());
++                   }
++                 }];
++  }
++  void OnPlaceChosen(ScopedCFTypeRef<CGImageRef> image, base::FilePath path) {
++    if (path.empty()) {
++      busy_ = false;
++      [panel_ makeKeyAndOrderFront:nil];
++      return;
++    }
++    Write(image, path, /*pick_free_name=*/false,
++          base::BindOnce(&ScreenshotTool::OnSavedAs,
++                         weak_factory_.GetWeakPtr()));
++  }
++  void OnSavedAs(base::FilePath path) {
++    if (path.empty()) {
++      busy_ = false;
++      [panel_ makeKeyAndOrderFront:nil];
++      [view_ complain:@"It couldn\u2019t be saved there."];
++      return;
++    }
++    Say(@"Saved");
++  }
++
++  void OnText(std::string text) {
++    if (text.empty()) {
++      busy_ = false;
++      [view_ complain:@"There\u2019s no text in it."];
++      return;
++    }
++    NSPasteboard* const board = NSPasteboard.generalPasteboard;
++    [board clearContents];
++    [board setString:base::SysUTF8ToNSString(text)
++             forType:NSPasteboardTypeString];
++    Say(@"Text copied");
++  }
++
++  void SendWith(NSString* name, ScopedCFTypeRef<CGImageRef> image) {
++    base::FilePath folder;
++    NSSharingService* const service =
++        [NSSharingService sharingServiceNamed:name];
++    if (!service || !base::GetTempDir(&folder)) {
++      [view_ complain:@"That isn\u2019t set up on this Mac."];
++      return;
++    }
++    busy_ = true;
++    Write(image, folder.Append(GetFileName()), /*pick_free_name=*/true,
++          base::BindOnce(
++              [](base::WeakPtr<ScreenshotTool> tool, NSSharingService* with,
++                 base::FilePath path) {
++                if (!tool) {
++                  return;
++                }
++                NSArray* const items =
++                    path.empty()
++                        ? nil
++                        : @[ base::apple::FilePathToNSURL(path) ];
++                if (!items || ![with canPerformWithItems:items]) {
++                  tool->busy_ = false;
++                  [tool->view_
++                      complain:@"That isn\u2019t set up on this Mac."];
++                  return;
++                }
++                // It has a window of its own; this one is done.
++                [with performWithItems:items];
++                tool->End();
++              },
++              weak_factory_.GetWeakPtr(), service));
++  }
++
++  const base::WeakPtr<BrowserView> browser_view_;
++  const bool whole_page_;
++  // Pixels to a point of the picture, and where in the page it begins.
++  double scale_ = 1;
++  gfx::Vector2d offset_;
++  bool whole_taken_ = false;
++  double whole_scale_ = 1;
++  // Something is being done with the picture: other windows may come in front.
++  bool busy_ = false;
++  bool ending_ = false;
++  BrowScreenshotPanel* __strong panel_;
++  BrowScreenshotView* __strong view_;
++  BrowScreenshotBridge* __strong bridge_;
++  NSMutableArray* __strong watchers_;
++  scoped_refptr<content::DevToolsAgentHost> host_;
++  bool attached_ = false;
++  base::OneShotTimer late_;
++  base::WeakPtrFactory<ScreenshotTool> weak_factory_{this};
++};
++
++}  // namespace
++
++void ToggleScreenshotTool(BrowserWindowInterface* browser, bool whole_page) {
++  std::unique_ptr<ScreenshotTool>& open = ScreenshotTool::Open();
++  if (open) {
++    open->End();
++    return;
++  }
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  tabs::TabInterface* const tab = browser->GetActiveTabInterface();
++  if (!view || !tab || !tab->GetContents()) {
++    return;
++  }
++  open = std::make_unique<ScreenshotTool>(view, tab->GetContents(), whole_page);
++  if (!open->Start()) {
++    open.reset();
++  }
++}
++
++}  // namespace brow
++
++@implementation BrowScreenshotBridge {
++  base::WeakPtr<brow::ScreenshotTool> _tool;
++}
++- (instancetype)initWithTool:(base::WeakPtr<brow::ScreenshotTool>)tool {
++  if ((self = [super init])) {
++    _tool = tool;
++  }
++  return self;
++}
++- (void)screenshotFindsElementAt:(NSPoint)point {
++  if (_tool) {
++    _tool->FindElement(point);
++  }
++}
++- (void)screenshotTakesWholePage {
++  if (_tool) {
++    _tool->TakeWholePage();
++  }
++}
++- (void)screenshotDo:(BrowShotAction)action picture:(CGImageRef)picture {
++  if (_tool) {
++    _tool->Do(action, picture);
++  }
++}
++- (void)screenshotEnds {
++  if (_tool) {
++    _tool->End();
++  }
++}
++@end
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/screenshot_view.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SCREENSHOT_VIEW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SCREENSHOT_VIEW_H_
++
++#import <AppKit/AppKit.h>
++
++// What can be done with a screenshot.
++enum class BrowShotAction {
++  kCopy,
++  kSaveToLibrary,
++  kSaveAs,
++  kMessages,
++  kMail,
++  kAirDrop,
++  kNotes,
++  kCopyText,
++};
++
++@protocol BrowScreenshotDelegate <NSObject>
++// Which element is at `point` (from the page's top left)? The answer goes to
++// -showElement:.
++- (void)screenshotFindsElementAt:(NSPoint)point;
++// The answer goes to -showWholePage:.
++- (void)screenshotTakesWholePage;
++- (void)screenshotDo:(BrowShotAction)action picture:(CGImageRef)picture;
++- (void)screenshotEnds;
++@end
++
++// brow: the screenshot tool, drawn over a picture of the page: it goes dark but
++// for what you're about to take (an element, or what you drag over), then the
++// picture lifts off with a menu beside it, or can be drawn on. Plain AppKit; the
++// work is done by its delegate (screenshot_tool.mm). Which element is taken and
++// how it all goes together is ported from Cra (MIT, third_party/cra).
++@interface BrowScreenshotView : NSView
++
++- (instancetype)initWithFrame:(NSRect)frame
++                      picture:(CGImageRef)picture
++                     delegate:(id<BrowScreenshotDelegate>)delegate;
++- (instancetype)initWithFrame:(NSRect)frame NS_UNAVAILABLE;
++- (instancetype)initWithCoder:(NSCoder*)coder NS_UNAVAILABLE;
++
++// Shows itself; `wholePage` takes that right away.
++- (void)startWithWholePage:(BOOL)wholePage;
++// NSZeroRect: there's nothing at that point.
++- (void)showElement:(NSRect)rect;
++// Null: it couldn't be taken.
++- (void)showWholePage:(CGImageRef)picture;
++// Says it on the picture, with a tick, then goes away and runs `then`.
++- (void)finishSaying:(NSString*)text then:(void (^)(void))then;
++// Says it under the picture; the menu stays.
++- (void)complain:(NSString*)text;
++// The picture is gone at once (it flies off in a window of its own), and the
++// page comes back.
++- (void)leaveThen:(void (^)(void))then;
++
++// Where the picture is, in this view; empty before one is taken.
++@property(nonatomic, readonly) NSRect pictureFrame;
++@property(nonatomic, readonly) CGImageRef picture;
++
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SCREENSHOT_VIEW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/screenshot_view.mm
+@@ -0,0 +1,1768 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/screenshot_view.h"
++
++#import <CoreText/CoreText.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <array>
++#include <algorithm>
++#include <cmath>
++#include <iterator>
++#include <utility>
++#include <vector>
++
++namespace {
++
++// How dark the page gets: while choosing, beside the menu, while drawing.
++constexpr CGFloat kChoosing = 0.42;
++constexpr CGFloat kTaken = 0.5;
++constexpr CGFloat kDrawing = 0.62;
++// A press that moves less is a click; what's smaller isn't a picture (Cra's).
++constexpr CGFloat kDragStarts = 4;
++constexpr CGFloat kSmallest = 8;
++constexpr CGFloat kRadius = 10;
++constexpr CGFloat kEdge = 16;
++constexpr CGFloat kMenuWidth = 246;
++constexpr CGFloat kMenuGap = 10;
++constexpr CGFloat kRow = 36;
++constexpr CGFloat kFieldTop = 10;
++constexpr CGFloat kFieldHeight = 34;
++constexpr CGFloat kRowsTop = 50;
++constexpr CGFloat kLine = 11;
++constexpr CGFloat kMenuBottom = 7;
++
++bool Moves() {
++  return !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++}
++
++bool IsDark(NSView* view) {
++  return [[view.effectiveAppearance bestMatchFromAppearancesWithNames:@[
++    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++  ]] isEqualToString:NSAppearanceNameDarkAqua];
++}
++
++NSColor* Ink(NSView* view, CGFloat alpha) {
++  return IsDark(view) ? [NSColor colorWithWhite:0.96 alpha:alpha]
++                      : [NSColor colorWithWhite:0.1 alpha:alpha];
++}
++
++NSDictionary* TextStyle(CGFloat size, NSFontWeight weight, NSColor* colour) {
++  return @{
++    NSFontAttributeName : [NSFont systemFontOfSize:size weight:weight],
++    NSForegroundColorAttributeName : colour
++  };
++}
++
++// Draws `text` with its middle at `y`, from `x` or (`right`) up to it.
++CGFloat DrawText(NSString* text,
++                 CGFloat x,
++                 CGFloat y,
++                 NSDictionary* style,
++                 bool right = false) {
++  const NSSize size = [text sizeWithAttributes:style];
++  [text drawAtPoint:NSMakePoint(right ? x - size.width : x,
++                                y - size.height / 2)
++      withAttributes:style];
++  return size.width;
++}
++
++void DrawSymbol(NSString* name,
++                NSPoint middle,
++                CGFloat size,
++                NSColor* colour) {
++  NSImageSymbolConfiguration* const look = [[NSImageSymbolConfiguration
++      configurationWithPointSize:size
++                          weight:NSFontWeightMedium]
++      configurationByApplyingConfiguration:
++          [NSImageSymbolConfiguration
++              configurationWithPaletteColors:@[ colour ]]];
++  NSImage* const image = [[NSImage imageWithSystemSymbolName:name
++                                    accessibilityDescription:nil]
++      imageWithSymbolConfiguration:look];
++  const NSSize full = image.size;
++  [image drawInRect:NSMakeRect(middle.x - full.width / 2,
++                               middle.y - full.height / 2, full.width,
++                               full.height)
++           fromRect:NSZeroRect
++          operation:NSCompositingOperationSourceOver
++           fraction:1
++     respectFlipped:YES
++              hints:nil];
++}
++
++void FillRound(NSRect rect, CGFloat radius, NSColor* colour) {
++  [colour setFill];
++  [[NSBezierPath bezierPathWithRoundedRect:rect
++                                   xRadius:radius
++                                   yRadius:radius] fill];
++}
++
++// `inside` on the glass of a menu.
++NSView* OnGlass(NSView* inside, CGFloat radius) {
++  NSView* const card = [[NSView alloc] initWithFrame:inside.frame];
++  card.wantsLayer = YES;
++  card.shadow = [[NSShadow alloc] init];
++  card.layer.shadowOpacity = 0.28;
++  card.layer.shadowRadius = 22;
++  card.layer.shadowOffset = CGSizeMake(0, -10);
++  NSView* back;
++  if (@available(macOS 26, *)) {
++    NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++    glass.cornerRadius = radius;
++    glass.tintColor = [NSColor
++          colorWithName:nil
++        dynamicProvider:^(NSAppearance* appearance) {
++          const BOOL dark = [[appearance bestMatchFromAppearancesWithNames:@[
++            NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++          ]] isEqualToString:NSAppearanceNameDarkAqua];
++          return dark ? [NSColor colorWithWhite:0.2 alpha:0.72]
++                      : [NSColor colorWithWhite:1 alpha:0.66];
++        }];
++    glass.contentView = inside;
++    back = glass;
++  } else {
++    NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++    blur.material = NSVisualEffectMaterialMenu;
++    blur.blendingMode = NSVisualEffectBlendingModeWithinWindow;
++    blur.state = NSVisualEffectStateActive;
++    blur.wantsLayer = YES;
++    blur.layer.cornerRadius = radius;
++    blur.layer.masksToBounds = YES;
++    [blur addSubview:inside];
++    back = blur;
++  }
++  inside.autoresizingMask = back.autoresizingMask =
++      NSViewWidthSizable | NSViewHeightSizable;
++  back.frame = card.bounds;
++  inside.frame = back.bounds;
++  [card addSubview:back];
++  return card;
++}
++
++CGPathRef MakeHole(NSRect bounds, NSRect hole, CGFloat radius) {
++  CGMutablePathRef path = CGPathCreateMutable();
++  CGPathAddRect(path, nullptr, bounds);
++  radius = std::min({radius, NSWidth(hole) / 2, NSHeight(hole) / 2});
++  CGPathAddRoundedRect(path, nullptr, hole, radius, radius);
++  return path;
++}
++
++CGPathRef MakeRound(NSRect rect, CGFloat radius) {
++  radius = std::max<CGFloat>(
++      0, std::min({radius, NSWidth(rect) / 2, NSHeight(rect) / 2}));
++  return CGPathCreateWithRoundedRect(rect, radius, radius, nullptr);
++}
++
++// From where it is on the screen now to `path`.
++void SetPath(CAShapeLayer* layer, CGPathRef path, bool animate) {
++  if (animate && layer.path) {
++    CASpringAnimation* const move =
++        [CASpringAnimation animationWithKeyPath:@"path"];
++    CAShapeLayer* const now = layer.presentationLayer ?: layer;
++    move.fromValue = (__bridge id)now.path;
++    move.mass = 1;
++    // Settles in about a quarter of a second, without going too far.
++    move.stiffness = 620;
++    move.damping = 46;
++    move.duration = move.settlingDuration;
++    [layer addAnimation:move forKey:@"path"];
++  } else {
++    [layer removeAnimationForKey:@"path"];
++  }
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  layer.path = path;
++  [CATransaction commit];
++  CGPathRelease(path);
++}
++
++// ---- What's drawn on a picture.
++
++enum class Tool { kPen, kArrow, kBox, kText, kBlur };
++
++struct Mark {
++  Tool tool = Tool::kPen;
++  NSColor* colour = nil;
++  // In points of the picture, from its top left.
++  std::vector<NSPoint> points;
++  CGFloat width = 4;
++  NSString* text = nil;
++  // For the squares that hide something: that part, and how big they are.
++  CGFloat square = 10;
++};
++
++NSRect Between(NSPoint a, NSPoint b) {
++  return NSMakeRect(std::min(a.x, b.x), std::min(a.y, b.y),
++                    std::abs(a.x - b.x), std::abs(a.y - b.y));
++}
++
++// Fills `rect` with the average colours of what is there in `picture`.
++void DrawSquares(CGImageRef picture, NSRect rect, NSSize size, CGFloat square) {
++  rect = NSIntersectionRect(rect, NSMakeRect(0, 0, size.width, size.height));
++  if (NSWidth(rect) < 1 || NSHeight(rect) < 1) {
++    return;
++  }
++  const CGFloat scale = CGImageGetWidth(picture) / size.width;
++  CGImageRef part = CGImageCreateWithImageInRect(
++      picture,
++      CGRectIntegral(CGRectMake(NSMinX(rect) * scale, NSMinY(rect) * scale,
++                                NSWidth(rect) * scale, NSHeight(rect) * scale)));
++  if (!part) {
++    return;
++  }
++  const size_t across = std::max(1.0, std::round(NSWidth(rect) / square));
++  const size_t down = std::max(1.0, std::round(NSHeight(rect) / square));
++  CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  // Halved until it's nearly there, so that every pixel counts.
++  size_t w = CGImageGetWidth(part);
++  size_t h = CGImageGetHeight(part);
++  while (part && (w > across || h > down)) {
++    w = std::max(across, w / 2);
++    h = std::max(down, h / 2);
++    CGContextRef context = CGBitmapContextCreate(
++        nullptr, w, h, 8, 0, space,
++        static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
++            static_cast<uint32_t>(kCGBitmapByteOrder32Host));
++    CGContextSetInterpolationQuality(context, kCGInterpolationMedium);
++    CGContextDrawImage(context, CGRectMake(0, 0, w, h), part);
++    CGImageRelease(part);
++    part = CGBitmapContextCreateImage(context);
++    CGContextRelease(context);
++  }
++  CGColorSpaceRelease(space);
++  if (!part) {
++    return;
++  }
++  NSImage* const image = [[NSImage alloc] initWithCGImage:part size:rect.size];
++  CGImageRelease(part);
++  [image drawInRect:rect
++            fromRect:NSZeroRect
++           operation:NSCompositingOperationSourceOver
++            fraction:1
++      respectFlipped:YES
++               hints:@{
++                 NSImageHintInterpolation : @(NSImageInterpolationNone)
++               }];
++}
++
++void DrawMark(const Mark& mark, CGImageRef picture, NSSize size) {
++  if (mark.points.empty()) {
++    return;
++  }
++  const NSPoint a = mark.points.front();
++  const NSPoint b = mark.points.back();
++  if (mark.tool == Tool::kText) {
++    [mark.text drawAtPoint:a
++            withAttributes:TextStyle(mark.width, NSFontWeightBold,
++                                     mark.colour)];
++    return;
++  }
++  if (mark.tool == Tool::kBlur) {
++    DrawSquares(picture, Between(a, b), size, mark.square);
++    return;
++  }
++  NSBezierPath* const path = [NSBezierPath bezierPath];
++  path.lineWidth = mark.width;
++  path.lineCapStyle = NSLineCapStyleRound;
++  path.lineJoinStyle = NSLineJoinStyleRound;
++  if (mark.tool == Tool::kBox) {
++    const CGFloat radius =
++        std::min({mark.width * 1.6, NSWidth(Between(a, b)) / 2,
++                  NSHeight(Between(a, b)) / 2});
++    [path appendBezierPathWithRoundedRect:Between(a, b)
++                                  xRadius:radius
++                                  yRadius:radius];
++  } else if (mark.tool == Tool::kPen) {
++    [path moveToPoint:a];
++    if (mark.points.size() < 3) {
++      [path lineToPoint:b];
++    }
++    // Through the middles, bent towards the points: no corners.
++    for (size_t i = 1; i + 1 < mark.points.size(); ++i) {
++      const NSPoint bend = mark.points[i];
++      const NSPoint next = mark.points[i + 1];
++      const NSPoint to = NSMakePoint((bend.x + next.x) / 2,
++                                     (bend.y + next.y) / 2);
++      const NSPoint from = path.currentPoint;
++      [path curveToPoint:to
++           controlPoint1:NSMakePoint(from.x + (bend.x - from.x) * 2 / 3,
++                                     from.y + (bend.y - from.y) * 2 / 3)
++           controlPoint2:NSMakePoint(to.x + (bend.x - to.x) * 2 / 3,
++                                     to.y + (bend.y - to.y) * 2 / 3)];
++    }
++  } else {
++    // An arrow with a slight bow, as if by hand.
++    const CGFloat length = std::hypot(b.x - a.x, b.y - a.y);
++    if (length < 2) {
++      return;
++    }
++    const NSPoint bend =
++        NSMakePoint((a.x + b.x) / 2 + (b.y - a.y) * 0.14,
++                    (a.y + b.y) / 2 - (b.x - a.x) * 0.14);
++    [path moveToPoint:a];
++    [path curveToPoint:b
++         controlPoint1:NSMakePoint(a.x + (bend.x - a.x) * 2 / 3,
++                                   a.y + (bend.y - a.y) * 2 / 3)
++         controlPoint2:NSMakePoint(b.x + (bend.x - b.x) * 2 / 3,
++                                   b.y + (bend.y - b.y) * 2 / 3)];
++    const CGFloat way = std::atan2(b.y - bend.y, b.x - bend.x);
++    const CGFloat head = std::min<CGFloat>(mark.width * 4.4, length * 0.5);
++    for (const CGFloat side : {-0.62, 0.62}) {
++      [path moveToPoint:NSMakePoint(b.x - std::cos(way + side) * head,
++                                    b.y - std::sin(way + side) * head)];
++      [path lineToPoint:b];
++    }
++  }
++  [mark.colour setStroke];
++  [path stroke];
++}
++
++// `picture` (`size` points) with `marks` on it.
++CGImageRef MakeDrawnOn(CGImageRef picture,
++                       NSSize size,
++                       const std::vector<Mark>& marks) CF_RETURNS_RETAINED {
++  const size_t w = CGImageGetWidth(picture);
++  const size_t h = CGImageGetHeight(picture);
++  CGColorSpaceRef space = CGImageGetColorSpace(picture);
++  CGColorSpaceRef own = nullptr;
++  if (!space || CGColorSpaceGetModel(space) != kCGColorSpaceModelRGB) {
++    space = own = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  }
++  CGContextRef context = CGBitmapContextCreate(
++      nullptr, w, h, 8, 0, space,
++      static_cast<uint32_t>(kCGImageAlphaPremultipliedFirst) |
++          static_cast<uint32_t>(kCGBitmapByteOrder32Host));
++  if (own) {
++    CGColorSpaceRelease(own);
++  }
++  if (!context) {
++    return CGImageRetain(picture);
++  }
++  CGContextDrawImage(context, CGRectMake(0, 0, w, h), picture);
++  CGContextTranslateCTM(context, 0, h);
++  CGContextScaleCTM(context, w / size.width, -(h / size.height));
++  NSGraphicsContext* const before = NSGraphicsContext.currentContext;
++  NSGraphicsContext.currentContext =
++      [NSGraphicsContext graphicsContextWithCGContext:context flipped:YES];
++  for (const Mark& mark : marks) {
++    DrawMark(mark, picture, size);
++  }
++  NSGraphicsContext.currentContext = before;
++  CGImageRef drawn = CGBitmapContextCreateImage(context);
++  CGContextRelease(context);
++  return drawn;
++}
++
++}  // namespace
++
++// ---- Click or drag | This view | Whole page.
++
++@interface BrowShotChoices : NSView
++@property(nonatomic, copy) void (^onPick)(int choice);
++@property(nonatomic, copy) void (^onHover)(int choice);  // -1: none
++@property(nonatomic) BOOL busy;
++@end
++
++@implementation BrowShotChoices {
++  int _hover;
++}
++@synthesize onPick = _onPick;
++@synthesize onHover = _onHover;
++@synthesize busy = _busy;
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  if ((self = [super initWithFrame:frame])) {
++    _hover = -1;
++    [self addTrackingArea:[[NSTrackingArea alloc]
++                              initWithRect:NSZeroRect
++                                   options:NSTrackingMouseMoved |
++                                           NSTrackingMouseEnteredAndExited |
++                                           NSTrackingActiveAlways |
++                                           NSTrackingInVisibleRect
++                                     owner:self
++                                  userInfo:nil]];
++  }
++  return self;
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)setBusy:(BOOL)busy {
++  _busy = busy;
++  self.needsDisplay = YES;
++}
++
++- (NSRect)rectOf:(int)choice {
++  constexpr auto kLefts = std::to_array<CGFloat>({6, 130, 229});
++  constexpr auto kWidths = std::to_array<CGFloat>({122, 97, 117});
++  const size_t index = static_cast<size_t>(choice);
++  return NSMakeRect(kLefts[index], 6, kWidths[index], 30);
++}
++
++- (void)drawRect:(NSRect)dirty {
++  NSArray<NSString*>* const names = @[
++    @"Click or drag", @"This view", _busy ? @"Taking it\u2026" : @"Whole page"
++  ];
++  NSArray<NSString*>* const symbols = @[
++    @"cursorarrow.rays", @"macwindow", @"arrow.up.and.down.text.horizontal"
++  ];
++  for (int i = 0; i < 3; ++i) {
++    const NSRect rect = [self rectOf:i];
++    const bool on = _busy ? i == 2 : i == 0;
++    if (on || i == _hover) {
++      FillRound(rect, 15, Ink(self, on ? (IsDark(self) ? 0.18 : 0.11) : 0.06));
++    }
++    NSColor* const ink = Ink(self, on || i == _hover ? 0.95 : 0.65);
++    DrawSymbol(symbols[i], NSMakePoint(NSMinX(rect) + 17, NSMidY(rect)), 12,
++               ink);
++    DrawText(names[i], NSMinX(rect) + 30, NSMidY(rect),
++             TextStyle(12.5, on ? NSFontWeightSemibold : NSFontWeightMedium,
++                       ink));
++  }
++}
++
++- (void)hover:(int)choice {
++  if (choice != _hover) {
++    _hover = choice;
++    self.needsDisplay = YES;
++    if (_onHover) {
++      _onHover(choice);
++    }
++  }
++}
++- (int)choiceAt:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  for (int i = 0; i < 3; ++i) {
++    if (NSPointInRect(point, [self rectOf:i])) {
++      return i;
++    }
++  }
++  return -1;
++}
++- (void)mouseMoved:(NSEvent*)event {
++  [NSCursor.arrowCursor set];
++  [self hover:[self choiceAt:event]];
++}
++- (void)mouseExited:(NSEvent*)event {
++  [self hover:-1];
++}
++- (void)mouseDown:(NSEvent*)event {
++}
++- (void)mouseUp:(NSEvent*)event {
++  const int choice = [self choiceAt:event];
++  if (choice >= 0 && !_busy && _onPick) {
++    _onPick(choice);
++  }
++}
++@end
++
++// ---- The menu beside the picture.
++
++namespace {
++
++// Above what can be handed out, there are two of the view's own.
++enum MenuPick { kDrawOnIt = 100, kTakeAgain };
++
++struct MenuRow {
++  int pick = 0;
++  NSString* symbol = nil;
++  NSString* title = nil;
++  NSString* keys = nil;
++  // A line goes above it.
++  bool new_group = false;
++};
++
++const std::vector<MenuRow>& AllRows() {
++  // Left alone at exit, like every list of its kind.
++  static const std::vector<MenuRow>* const rows = new std::vector<MenuRow>{
++      {static_cast<int>(BrowShotAction::kCopy), @"doc.on.doc", @"Copy",
++       @"\u2318C"},
++      {static_cast<int>(BrowShotAction::kSaveToLibrary),
++       @"photo.on.rectangle", @"Save to Library", @"\u2318S"},
++      {static_cast<int>(BrowShotAction::kSaveAs), @"folder",
++       @"Save As\u2026", @"\u21E7\u2318S"},
++      {static_cast<int>(BrowShotAction::kMessages), @"message", @"Messages"},
++      // Only once you type.
++      {static_cast<int>(BrowShotAction::kMail), @"envelope", @"Mail"},
++      {static_cast<int>(BrowShotAction::kAirDrop), @"dot.radiowaves.up.forward",
++       @"AirDrop"},
++      {static_cast<int>(BrowShotAction::kNotes), @"note.text", @"Notes"},
++      {kDrawOnIt, @"pencil.tip.crop.circle", @"Draw on It", nil, true},
++      {static_cast<int>(BrowShotAction::kCopyText), @"text.viewfinder",
++       @"Copy Its Text"},
++      {kTakeAgain, @"arrow.counterclockwise", @"Take Again"},
++  };
++  return *rows;
++}
++
++std::vector<MenuRow> RowsFor(NSString* typed) {
++  NSString* const wanted =
++      [typed stringByTrimmingCharactersInSet:NSCharacterSet
++                                                 .whitespaceCharacterSet];
++  std::vector<MenuRow> rows;
++  for (const MenuRow& row : AllRows()) {
++    const bool hidden = row.pick == static_cast<int>(BrowShotAction::kMail) ||
++                        row.pick == static_cast<int>(BrowShotAction::kAirDrop) ||
++                        row.pick == static_cast<int>(BrowShotAction::kNotes);
++    if (wanted.length == 0
++            ? !hidden
++            : [row.title rangeOfString:wanted
++                               options:NSCaseInsensitiveSearch |
++                                       NSDiacriticInsensitiveSearch]
++                      .location != NSNotFound) {
++      rows.push_back(row);
++    }
++  }
++  return rows;
++}
++
++}  // namespace
++
++@interface BrowShotMenu : NSView <NSTextFieldDelegate>
++@property(nonatomic, copy) void (^onPick)(int pick);
++@property(nonatomic, copy) void (^onEscape)(void);
++@property(nonatomic, copy) void (^onResize)(void);
++- (CGFloat)wantedHeight;
++- (void)focusField;
++@end
++
++@implementation BrowShotMenu {
++  std::vector<MenuRow> _rows;
++  int _chosen;
++  NSTextField* _field;
++}
++@synthesize onPick = _onPick;
++@synthesize onEscape = _onEscape;
++@synthesize onResize = _onResize;
++
++- (instancetype)initWithFrame:(NSRect)frame {
++  if ((self = [super initWithFrame:frame])) {
++    _rows = RowsFor(@"");
++    _field = [NSTextField textFieldWithString:@""];
++    _field.placeholderString = @"Send to\u2026";
++    _field.font = [NSFont systemFontOfSize:13.5 weight:NSFontWeightMedium];
++    _field.bordered = NO;
++    _field.bezeled = NO;
++    _field.drawsBackground = NO;
++    _field.focusRingType = NSFocusRingTypeNone;
++    _field.usesSingleLineMode = YES;
++    _field.cell.scrollable = YES;
++    _field.delegate = self;
++    [_field sizeToFit];
++    const CGFloat high = NSHeight(_field.frame);
++    _field.frame =
++        NSMakeRect(19, kFieldTop + (kFieldHeight - high) / 2,
++                   kMenuWidth - 38, high);
++    [self addSubview:_field];
++    [self addTrackingArea:[[NSTrackingArea alloc]
++                              initWithRect:NSZeroRect
++                                   options:NSTrackingMouseMoved |
++                                           NSTrackingActiveAlways |
++                                           NSTrackingInVisibleRect
++                                     owner:self
++                                  userInfo:nil]];
++  }
++  return self;
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)focusField {
++  [self.window makeFirstResponder:_field];
++}
++
++- (CGFloat)wantedHeight {
++  CGFloat height = kRowsTop + kMenuBottom;
++  for (size_t i = 0; i < _rows.size(); ++i) {
++    height += kRow + (i && _rows[i].new_group ? kLine : 0);
++  }
++  return height;
++}
++- (CGFloat)topOf:(size_t)row {
++  CGFloat top = kRowsTop;
++  for (size_t i = 0; i <= row && i < _rows.size(); ++i) {
++    top += (i ? kRow : 0) + (i && _rows[i].new_group ? kLine : 0);
++  }
++  return top;
++}
++
++- (void)drawRect:(NSRect)dirty {
++  const CGFloat width = NSWidth(self.bounds);
++  FillRound(NSMakeRect(10, kFieldTop, width - 20, kFieldHeight), 10,
++            Ink(self, IsDark(self) ? 0.10 : 0.06));
++  for (size_t i = 0; i < _rows.size(); ++i) {
++    const MenuRow& row = _rows[i];
++    const CGFloat top = [self topOf:i];
++    if (i && row.new_group) {
++      [Ink(self, 0.16) setFill];
++      NSRectFillUsingOperation(NSMakeRect(14, top - kLine / 2 - 0.5, width - 28,
++                                          0.5),
++                               NSCompositingOperationSourceOver);
++    }
++    const bool on = static_cast<int>(i) == _chosen;
++    if (on) {
++      FillRound(NSMakeRect(6, top + 1, width - 12, kRow - 2), 10,
++                NSColor.controlAccentColor);
++    }
++    NSColor* const white = NSColor.whiteColor;
++    const CGFloat middle = top + kRow / 2;
++    DrawSymbol(row.symbol, NSMakePoint(25, middle), 13.5,
++               on ? white : Ink(self, 0.7));
++    DrawText(row.title, 44, middle,
++             TextStyle(13, NSFontWeightMedium, on ? white : Ink(self, 0.92)));
++    if (row.keys) {
++      DrawText(row.keys, width - 18, middle,
++               TextStyle(12, NSFontWeightRegular,
++                         on ? [white colorWithAlphaComponent:0.8]
++                            : Ink(self, 0.4)),
++               /*right=*/true);
++    }
++  }
++}
++
++- (int)rowAt:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  for (size_t i = 0; i < _rows.size(); ++i) {
++    const CGFloat top = [self topOf:i];
++    if (point.y >= top && point.y < top + kRow && point.x > 0 &&
++        point.x < NSWidth(self.bounds)) {
++      return static_cast<int>(i);
++    }
++  }
++  return -1;
++}
++- (void)choose:(int)row {
++  if (row >= 0 && row != _chosen) {
++    _chosen = row;
++    self.needsDisplay = YES;
++  }
++}
++- (void)mouseMoved:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  if (point.y > kFieldTop + kFieldHeight) {
++    [NSCursor.arrowCursor set];
++  }
++  [self choose:[self rowAt:event]];
++}
++- (void)mouseDown:(NSEvent*)event {
++  [self choose:[self rowAt:event]];
++}
++- (void)mouseUp:(NSEvent*)event {
++  const int row = [self rowAt:event];
++  if (row >= 0 && row == _chosen) {
++    [self run];
++  }
++}
++- (void)run {
++  if (_chosen >= 0 && _chosen < static_cast<int>(_rows.size()) && _onPick) {
++    _onPick(_rows[_chosen].pick);
++  }
++}
++
++- (void)controlTextDidChange:(NSNotification*)notification {
++  _rows = RowsFor(_field.stringValue);
++  _chosen = 0;
++  self.needsDisplay = YES;
++  if (_onResize) {
++    _onResize();
++  }
++}
++- (BOOL)control:(NSControl*)control
++               textView:(NSTextView*)view
++    doCommandBySelector:(SEL)command {
++  const int count = static_cast<int>(_rows.size());
++  if (command == @selector(moveDown:) && count) {
++    [self choose:(_chosen + 1) % count];
++  } else if (command == @selector(moveUp:) && count) {
++    [self choose:(_chosen + count - 1) % count];
++  } else if (command == @selector(insertNewline:)) {
++    [self run];
++  } else if (command == @selector(cancelOperation:)) {
++    if (_onEscape) {
++      _onEscape();
++    }
++  } else {
++    return NO;
++  }
++  return YES;
++}
++@end
++
++// ---- The tools under a picture that is drawn on.
++
++@interface BrowShotBar : NSView
++@property(nonatomic) int tool;
++@property(nonatomic) int colour;
++@property(nonatomic) BOOL canUndo;
++@property(nonatomic, copy) void (^onUndo)(void);
++@property(nonatomic, copy) void (^onDone)(void);
++@end
++
++namespace {
++constexpr CGFloat kBarWidth = 430;
++constexpr CGFloat kBarHeight = 46;
++
++NSColor* MarkColour(int index) {
++  switch (index) {
++    case 0:
++      return [NSColor colorWithSRGBRed:1 green:0.353 blue:0.31 alpha:1];
++    case 1:
++      return [NSColor colorWithSRGBRed:1 green:0.773 blue:0.259 alpha:1];
++    default:
++      return [NSColor colorWithSRGBRed:0.039 green:0.518 blue:1 alpha:1];
++  }
++}
++}  // namespace
++
++@implementation BrowShotBar
++@synthesize tool = _tool;
++@synthesize colour = _colour;
++@synthesize canUndo = _canUndo;
++@synthesize onUndo = _onUndo;
++@synthesize onDone = _onDone;
++
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)setCanUndo:(BOOL)canUndo {
++  _canUndo = canUndo;
++  self.needsDisplay = YES;
++}
++- (NSPoint)middleOfTool:(int)tool {
++  return NSMakePoint(23 + 36 * tool, kBarHeight / 2);
++}
++- (NSPoint)middleOfColour:(int)colour {
++  return NSMakePoint(215 + 26 * colour, kBarHeight / 2);
++}
++- (NSRect)doneRect {
++  return NSMakeRect(kBarWidth - 8 - 62, 8, 62, 30);
++}
++- (void)drawRect:(NSRect)dirty {
++  NSArray<NSString*>* const symbols = @[
++    @"scribble", @"arrow.up.right", @"rectangle", @"textformat",
++    @"square.grid.3x3.fill"
++  ];
++  for (int i = 0; i < 5; ++i) {
++    const NSPoint at = [self middleOfTool:i];
++    if (i == _tool) {
++      FillRound(NSMakeRect(at.x - 15, at.y - 15, 30, 30), 15,
++                Ink(self, IsDark(self) ? 0.2 : 0.12));
++    }
++    DrawSymbol(symbols[i], at, 14,
++               i == _tool ? NSColor.controlAccentColor : Ink(self, 0.75));
++  }
++  [Ink(self, 0.2) setFill];
++  NSRectFillUsingOperation(NSMakeRect(191, kBarHeight / 2 - 11, 0.5, 22),
++                           NSCompositingOperationSourceOver);
++  for (int i = 0; i < 3; ++i) {
++    const NSPoint at = [self middleOfColour:i];
++    FillRound(NSMakeRect(at.x - 8.5, at.y - 8.5, 17, 17), 8.5, MarkColour(i));
++    if (i == _colour) {
++      NSBezierPath* const ring = [NSBezierPath
++          bezierPathWithOvalInRect:NSMakeRect(at.x - 11.5, at.y - 11.5, 23,
++                                              23)];
++      ring.lineWidth = 1.5;
++      [Ink(self, 0.5) setStroke];
++      [ring stroke];
++    }
++  }
++  DrawSymbol(@"arrow.uturn.backward", NSMakePoint(303, kBarHeight / 2), 13,
++             Ink(self, _canUndo ? 0.75 : 0.28));
++  const NSRect done = [self doneRect];
++  FillRound(done, 15, NSColor.controlAccentColor);
++  NSDictionary* const style =
++      TextStyle(13, NSFontWeightSemibold, NSColor.whiteColor);
++  DrawText(@"Done",
++           NSMidX(done) - [@"Done" sizeWithAttributes:style].width / 2,
++           NSMidY(done), style);
++}
++- (void)mouseDown:(NSEvent*)event {
++}
++- (void)mouseUp:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  const auto near = [point](NSPoint at, CGFloat reach) {
++    return std::abs(point.x - at.x) <= reach &&
++           std::abs(point.y - at.y) <= kBarHeight / 2;
++  };
++  for (int i = 0; i < 5; ++i) {
++    if (near([self middleOfTool:i], 18)) {
++      _tool = i;
++    }
++  }
++  for (int i = 0; i < 3; ++i) {
++    if (near([self middleOfColour:i], 13)) {
++      _colour = i;
++    }
++  }
++  self.needsDisplay = YES;
++  if (near(NSMakePoint(303, kBarHeight / 2), 18) && _canUndo && _onUndo) {
++    _onUndo();
++  } else if (NSPointInRect(point, [self doneRect]) && _onDone) {
++    _onDone();
++  }
++}
++@end
++
++// ---- The picture that is drawn on.
++
++@interface BrowShotCanvas : NSView <NSTextFieldDelegate>
++- (instancetype)initWithFrame:(NSRect)frame
++                      picture:(CGImageRef)picture
++                         size:(NSSize)size
++                          bar:(BrowShotBar*)bar;
++- (void)undo;
++- (void)endText;
++- (CGImageRef)copyResult CF_RETURNS_RETAINED;
++@end
++
++@implementation BrowShotCanvas {
++  CGImageRef _picture;
++  NSSize _size;
++  CGFloat _zoom;
++  BrowShotBar* _bar;
++  std::vector<Mark> _marks;
++  BOOL _drawing;
++  NSTextField* _text;
++  NSPoint _textAt;
++}
++
++- (instancetype)initWithFrame:(NSRect)frame
++                      picture:(CGImageRef)picture
++                         size:(NSSize)size
++                          bar:(BrowShotBar*)bar {
++  if ((self = [super initWithFrame:frame])) {
++    _picture = CGImageRetain(picture);
++    _size = size;
++    _zoom = NSWidth(frame) / size.width;
++    _bar = bar;
++    self.wantsLayer = YES;
++    self.layer.cornerRadius = kRadius + 4;
++    self.layer.masksToBounds = YES;
++  }
++  return self;
++}
++- (void)dealloc {
++  CGImageRelease(_picture);
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)resetCursorRects {
++  [self addCursorRect:self.bounds cursor:NSCursor.crosshairCursor];
++}
++- (void)drawRect:(NSRect)dirty {
++  CGContextRef context = NSGraphicsContext.currentContext.CGContext;
++  CGContextScaleCTM(context, _zoom, _zoom);
++  for (const Mark& mark : _marks) {
++    DrawMark(mark, _picture, _size);
++  }
++}
++- (NSPoint)pointOf:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  return NSMakePoint(point.x / _zoom, point.y / _zoom);
++}
++- (void)mouseDown:(NSEvent*)event {
++  [self endText];
++  const NSPoint point = [self pointOf:event];
++  const Tool tool = static_cast<Tool>(_bar.tool);
++  if (tool == Tool::kText) {
++    [self typeAt:point];
++    return;
++  }
++  Mark mark;
++  mark.tool = tool;
++  mark.colour = MarkColour(_bar.colour);
++  mark.points = {point, point};
++  mark.width = 4.5 / _zoom;
++  mark.square = std::max(6.0, 11 / _zoom);
++  _marks.push_back(std::move(mark));
++  _drawing = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseDragged:(NSEvent*)event {
++  if (!_drawing) {
++    return;
++  }
++  Mark& mark = _marks.back();
++  const NSPoint point = [self pointOf:event];
++  if (mark.tool == Tool::kPen) {
++    const NSPoint last = mark.points.back();
++    if (std::hypot(point.x - last.x, point.y - last.y) * _zoom >= 2) {
++      mark.points.push_back(point);
++    }
++  } else {
++    mark.points.back() = point;
++  }
++  self.needsDisplay = YES;
++}
++- (void)mouseUp:(NSEvent*)event {
++  if (!_drawing) {
++    return;
++  }
++  _drawing = NO;
++  // A click is a dot with the pen, and nothing with the others.
++  const Mark& mark = _marks.back();
++  const NSRect rect = Between(mark.points.front(), mark.points.back());
++  if (mark.tool != Tool::kPen &&
++      std::max(NSWidth(rect), NSHeight(rect)) * _zoom < 4) {
++    _marks.pop_back();
++  }
++  _bar.canUndo = !_marks.empty();
++  self.needsDisplay = YES;
++}
++
++- (void)typeAt:(NSPoint)point {
++  constexpr CGFloat kSize = 22;
++  _text = [NSTextField textFieldWithString:@""];
++  _text.font = [NSFont systemFontOfSize:kSize weight:NSFontWeightBold];
++  _text.textColor = MarkColour(_bar.colour);
++  _text.bordered = NO;
++  _text.bezeled = NO;
++  _text.drawsBackground = NO;
++  _text.focusRingType = NSFocusRingTypeNone;
++  _text.usesSingleLineMode = YES;
++  _text.delegate = self;
++  const CGFloat high = _text.fittingSize.height;
++  const NSPoint at = NSMakePoint(point.x * _zoom, point.y * _zoom - high / 2);
++  // A text field keeps 2 points free on the left.
++  _text.frame = NSMakeRect(at.x - 2, at.y,
++                           std::max<CGFloat>(40, NSWidth(self.bounds) - at.x),
++                           high);
++  _textAt = NSMakePoint(at.x / _zoom, at.y / _zoom);
++  [self addSubview:_text];
++  [self.window makeFirstResponder:_text];
++}
++- (void)endText {
++  NSTextField* const field = _text;
++  if (!field) {
++    return;
++  }
++  _text = nil;
++  NSString* const text = [field.stringValue
++      stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++  if (text.length) {
++    Mark mark;
++    mark.tool = Tool::kText;
++    mark.colour = field.textColor;
++    mark.points = {_textAt};
++    mark.text = text;
++    mark.width = field.font.pointSize / _zoom;
++    _marks.push_back(std::move(mark));
++  }
++  field.delegate = nil;
++  [self.window makeFirstResponder:self.superview];
++  [field removeFromSuperview];
++  _bar.canUndo = !_marks.empty();
++  self.needsDisplay = YES;
++}
++- (BOOL)control:(NSControl*)control
++               textView:(NSTextView*)view
++    doCommandBySelector:(SEL)command {
++  if (command == @selector(cancelOperation:)) {
++    _text.stringValue = @"";
++  } else if (command != @selector(insertNewline:)) {
++    return NO;
++  }
++  // Not while the field is still busy with this key.
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [self endText];
++  });
++  return YES;
++}
++- (void)undo {
++  [self endText];
++  if (!_marks.empty()) {
++    _marks.pop_back();
++  }
++  _bar.canUndo = !_marks.empty();
++  self.needsDisplay = YES;
++}
++- (CGImageRef)copyResult {
++  [self endText];
++  return _marks.empty() ? CGImageRetain(_picture)
++                        : MakeDrawnOn(_picture, _size, _marks);
++}
++@end
++
++// ---- All of it.
++
++namespace {
++enum class Stage { kChoosing, kWaiting, kTaken, kDrawing, kLeaving };
++}  // namespace
++
++@implementation BrowScreenshotView {
++  id<BrowScreenshotDelegate> __weak _delegate;
++  Stage _stage;
++  // The page as it was, and what was taken from it.
++  CGImageRef _page;
++  CGImageRef _picture;
++  // The picture's size in points, and where it is.
++  NSSize _pictureSize;
++  NSRect _pictureFrame;
++
++  CALayer* _pageLayer;
++  CAShapeLayer* _dark;
++  CAShapeLayer* _ring;
++  CALayer* _shadow;
++  CALayer* _card;
++
++  // What a click takes now.
++  NSRect _lit;
++  BOOL _asking;
++  BOOL _askAgain;
++  NSPoint _pointer;
++  BOOL _pressed;
++  BOOL _dragging;
++  NSPoint _start;
++
++  BrowShotChoices* _choices;
++  NSView* _choicesCard;
++  BrowShotMenu* _menu;
++  NSView* _menuCard;
++  BrowShotBar* _bar;
++  NSView* _barCard;
++  BrowShotCanvas* _canvas;
++  NSTextField* _complaint;
++}
++@synthesize pictureFrame = _pictureFrame;
++@synthesize picture = _picture;
++
++- (instancetype)initWithFrame:(NSRect)frame
++                      picture:(CGImageRef)picture
++                     delegate:(id<BrowScreenshotDelegate>)delegate {
++  if ((self = [super initWithFrame:frame])) {
++    _delegate = delegate;
++    _page = CGImageRetain(picture);
++    self.wantsLayer = YES;
++    [CATransaction begin];
++    CATransaction.disableActions = YES;
++    _pageLayer = [CALayer layer];
++    _pageLayer.contents = (__bridge id)picture;
++    _pageLayer.contentsGravity = kCAGravityResize;
++    _dark = [CAShapeLayer layer];
++    _dark.fillRule = kCAFillRuleEvenOdd;
++    _dark.fillColor = NSColor.blackColor.CGColor;
++    _dark.opacity = 0;
++    _ring = [CAShapeLayer layer];
++    _ring.fillColor = nil;
++    _ring.strokeColor = NSColor.whiteColor.CGColor;
++    _ring.lineWidth = 3;
++    _ring.shadowOpacity = 0.5;
++    _ring.shadowRadius = 8;
++    _ring.shadowOffset = CGSizeZero;
++    _ring.opacity = 0;
++    for (CALayer* layer in @[ _pageLayer, _dark, _ring ]) {
++      layer.frame = self.bounds;
++      [self.layer addSublayer:layer];
++    }
++    [CATransaction commit];
++    SetPath(_dark, MakeHole(self.bounds, [self nowhere], 0), false);
++
++    _choices =
++        [[BrowShotChoices alloc] initWithFrame:NSMakeRect(0, 0, 352, 42)];
++    _choicesCard = OnGlass(_choices, 21);
++    BrowScreenshotView* __weak weak = self;
++    _choices.onPick = ^(int choice) {
++      [weak pick:choice];
++    };
++    _choices.onHover = ^(int choice) {
++      [weak hoverChoice:choice];
++    };
++    [self addTrackingArea:[[NSTrackingArea alloc]
++                              initWithRect:NSZeroRect
++                                   options:NSTrackingMouseMoved |
++                                           NSTrackingMouseEnteredAndExited |
++                                           NSTrackingActiveAlways |
++                                           NSTrackingInVisibleRect
++                                     owner:self
++                                  userInfo:nil]];
++  }
++  return self;
++}
++- (void)dealloc {
++  CGImageRelease(_page);
++  CGImageRelease(_picture);
++}
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstResponder {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++
++// No hole: a tiny one in the middle, so that it can grow and shrink.
++- (NSRect)nowhere {
++  return NSMakeRect(NSMidX(self.bounds), NSMidY(self.bounds), 0, 0);
++}
++
++- (void)startWithWholePage:(BOOL)wholePage {
++  _stage = Stage::kChoosing;
++  _dark.opacity = kChoosing;
++  [self showChoices];
++  [self.window makeFirstResponder:self];
++  if (wholePage) {
++    [self pick:2];
++    return;
++  }
++  const NSPoint point =
++      [self convertPoint:self.window.mouseLocationOutsideOfEventStream
++                fromView:nil];
++  if (NSPointInRect(point, self.bounds)) {
++    [self pointerAt:point];
++  }
++}
++
++- (void)showChoices {
++  _choices.busy = NO;
++  const NSSize size = _choicesCard.frame.size;
++  _choicesCard.frame =
++      NSMakeRect(std::round((NSWidth(self.bounds) - size.width) / 2),
++                 NSHeight(self.bounds) - 19 - size.height, size.width,
++                 size.height);
++  [self addSubview:_choicesCard];
++  [self bringIn:_choicesCard];
++}
++
++- (void)bringIn:(NSView*)view {
++  view.alphaValue = Moves() ? 0 : 1;
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = 0.14;
++    view.animator.alphaValue = 1;
++  }];
++}
++- (void)takeOut:(NSView*)view {
++  if (!view.superview) {
++    return;
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.1;
++        view.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        [view removeFromSuperview];
++      }];
++}
++
++// ---- Choosing.
++
++- (void)lightUp:(NSRect)rect at:(CGFloat)radius ring:(BOOL)ring {
++  const bool had = !NSIsEmptyRect(_lit);
++  _lit = rect;
++  const bool has = !NSIsEmptyRect(rect);
++  if (has) {
++    // Slides from one to the next, but just appears after nothing.
++    const bool slide = had && !_dragging && Moves();
++    SetPath(_dark, MakeHole(self.bounds, rect, radius), slide);
++    SetPath(_ring, MakeRound(NSInsetRect(rect, -2, -2), radius + 2), slide);
++  } else {
++    SetPath(_dark, MakeHole(self.bounds, [self nowhere], 0), false);
++  }
++  _ring.opacity = has && ring ? 1 : 0;
++}
++
++- (void)pointerAt:(NSPoint)point {
++  _pointer = point;
++  if (_stage != Stage::kChoosing || _pressed) {
++    return;
++  }
++  [NSCursor.crosshairCursor set];
++  if (_asking) {
++    _askAgain = YES;
++    return;
++  }
++  _asking = YES;
++  [_delegate screenshotFindsElementAt:point];
++}
++- (void)showElement:(NSRect)rect {
++  _asking = NO;
++  if (_stage != Stage::kChoosing || _pressed) {
++    _askAgain = NO;
++    return;
++  }
++  if (_askAgain) {
++    _askAgain = NO;
++    [self pointerAt:_pointer];
++  }
++  // Still over the page?
++  if (!NSPointInRect(_pointer, self.bounds) ||
++      NSPointInRect(_pointer, _choicesCard.frame)) {
++    return;
++  }
++  if (!NSIsEmptyRect(rect)) {
++    rect = NSIntersectionRect(NSInsetRect(rect, -2, -2),
++                              NSInsetRect(self.bounds, 3, 3));
++  }
++  if (!NSEqualRects(rect, _lit)) {
++    [self lightUp:rect at:6 ring:YES];
++  }
++}
++
++- (void)mouseMoved:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  if (NSPointInRect(point, _choicesCard.frame)) {
++    _pointer = point;
++    return;
++  }
++  [self pointerAt:point];
++}
++- (void)mouseExited:(NSEvent*)event {
++  _pointer = NSMakePoint(-1, -1);
++  if (_stage == Stage::kChoosing && !_pressed) {
++    [self lightUp:NSZeroRect at:0 ring:NO];
++  }
++}
++- (void)mouseDown:(NSEvent*)event {
++  if (_stage == Stage::kChoosing) {
++    _pressed = YES;
++    _dragging = NO;
++    _start = [self convertPoint:event.locationInWindow fromView:nil];
++  } else if (_stage == Stage::kDrawing) {
++    [_canvas endText];
++  }
++}
++- (void)mouseDragged:(NSEvent*)event {
++  if (!_pressed) {
++    return;
++  }
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  if (!_dragging &&
++      std::hypot(point.x - _start.x, point.y - _start.y) >= kDragStarts) {
++    _dragging = YES;
++    _choicesCard.animator.alphaValue = 0;
++  }
++  if (_dragging) {
++    const NSRect rect =
++        NSIntersectionRect(Between(_start, point), self.bounds);
++    [self lightUp:rect at:3 ring:YES];
++  }
++}
++- (void)mouseUp:(NSEvent*)event {
++  if (_stage == Stage::kTaken) {
++    // Beside the picture and its menu: never mind.
++    const NSPoint point =
++        [self convertPoint:event.locationInWindow fromView:nil];
++    if (!NSPointInRect(point, _pictureFrame)) {
++      [_delegate screenshotEnds];
++    }
++    return;
++  }
++  if (!_pressed) {
++    return;
++  }
++  _pressed = NO;
++  const BOOL dragged = _dragging;
++  _dragging = NO;
++  if (NSWidth(_lit) >= kSmallest && NSHeight(_lit) >= kSmallest) {
++    [self take:_lit];
++  } else if (dragged) {
++    [self lightUp:NSZeroRect at:0 ring:NO];
++    _choicesCard.animator.alphaValue = 1;
++  }
++}
++
++- (void)hoverChoice:(int)choice {
++  if (_stage != Stage::kChoosing) {
++    return;
++  }
++  // The whole view lights up under "This view".
++  [self lightUp:choice == 1 ? self.bounds : NSZeroRect at:0 ring:NO];
++}
++- (void)pick:(int)choice {
++  if (_stage != Stage::kChoosing) {
++    return;
++  }
++  if (choice == 1) {
++    [self take:self.bounds];
++  } else if (choice == 2) {
++    _stage = Stage::kWaiting;
++    [self lightUp:NSZeroRect at:0 ring:NO];
++    _choices.busy = YES;
++    [_delegate screenshotTakesWholePage];
++  }
++}
++
++- (void)take:(NSRect)rect {
++  const CGFloat scale = CGImageGetWidth(_page) / NSWidth(self.bounds);
++  CGImageRef part = CGImageCreateWithImageInRect(
++      _page, CGRectIntegral(CGRectMake(
++                 NSMinX(rect) * scale, NSMinY(rect) * scale,
++                 NSWidth(rect) * scale, NSHeight(rect) * scale)));
++  if (!part) {
++    [_delegate screenshotEnds];
++    return;
++  }
++  [self setPicture:part size:rect.size];
++  CGImageRelease(part);
++  [self liftFrom:rect];
++}
++- (void)showWholePage:(CGImageRef)picture {
++  if (_stage != Stage::kWaiting) {
++    return;
++  }
++  if (!picture) {
++    _stage = Stage::kChoosing;
++    _choices.busy = NO;
++    [self complain:@"This page can\u2019t be taken as a whole."];
++    return;
++  }
++  const CGFloat scale = CGImageGetWidth(_page) / NSWidth(self.bounds);
++  [self setPicture:picture
++              size:NSMakeSize(CGImageGetWidth(picture) / scale,
++                              CGImageGetHeight(picture) / scale)];
++  [self liftFrom:self.bounds];
++}
++
++- (void)setPicture:(CGImageRef)picture size:(NSSize)size {
++  CGImageRetain(picture);
++  CGImageRelease(_picture);
++  _picture = picture;
++  _pictureSize = size;
++}
++
++// ---- Taken: the picture and its menu.
++
++// How big the picture is shown in `room`, at most `most` times its size. Of a
++// very long page only the top shows.
++- (NSSize)sizeIn:(NSSize)room atMost:(CGFloat)most {
++  const CGFloat fit = std::min({most, room.width / _pictureSize.width,
++                                room.height / _pictureSize.height});
++  NSSize size = NSMakeSize(std::round(_pictureSize.width * fit),
++                           std::round(_pictureSize.height * fit));
++  size.width = std::max(size.width,
++                        std::min({200.0, room.width, _pictureSize.width}));
++  size.height = std::max(size.height,
++                         std::min({24.0, room.height, _pictureSize.height}));
++  return size;
++}
++
++- (void)fillCard {
++  _card.contents = (__bridge id)_picture;
++  // As much of its top as the card has room for.
++  const CGFloat wide = _pictureSize.width / NSWidth(_pictureFrame);
++  const CGFloat shown =
++      std::min(1.0, NSHeight(_pictureFrame) * wide / _pictureSize.height);
++  _card.contentsRect = CGRectMake(0, 0, 1, shown);
++}
++
++- (void)moveCardTo:(NSRect)rect from:(NSRect)from {
++  const bool animate = Moves() && !NSIsEmptyRect(from);
++  if (animate) {
++    [CATransaction begin];
++    CATransaction.disableActions = YES;
++    _shadow.frame = from;
++    _card.frame = _shadow.bounds;
++    [CATransaction commit];
++    [CATransaction flush];
++  }
++  [CATransaction begin];
++  CATransaction.disableActions = !animate;
++  CATransaction.animationDuration = 0.34;
++  CATransaction.animationTimingFunction =
++      [CAMediaTimingFunction functionWithControlPoints:0.2:0.9:0.25:1];
++  _shadow.frame = rect;
++  _card.frame = NSMakeRect(0, 0, NSWidth(rect), NSHeight(rect));
++  [CATransaction commit];
++}
++
++- (void)liftFrom:(NSRect)from {
++  _stage = Stage::kTaken;
++  [NSCursor.arrowCursor set];
++  [self takeOut:_choicesCard];
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  if (!_shadow) {
++    _shadow = [CALayer layer];
++    _shadow.backgroundColor = NSColor.whiteColor.CGColor;
++    _shadow.shadowOpacity = 0.55;
++    _shadow.shadowRadius = 15;
++    _shadow.shadowOffset = CGSizeMake(0, 12);
++    _card = [CALayer layer];
++    _card.masksToBounds = YES;
++    _card.contentsGravity = kCAGravityResize;
++    _card.minificationFilter = kCAFilterTrilinear;
++    [_shadow addSublayer:_card];
++    [self.layer addSublayer:_shadow];
++  }
++  _shadow.opacity = 1;
++  _shadow.cornerRadius = _card.cornerRadius = kRadius;
++  [CATransaction commit];
++  [self lightUp:NSZeroRect at:0 ring:NO];
++  _dark.opacity = kTaken;
++
++  if (!_menu) {
++    _menu = [[BrowShotMenu alloc]
++        initWithFrame:NSMakeRect(0, 0, kMenuWidth, 320)];
++    _menuCard = OnGlass(_menu, 20);
++    BrowScreenshotView* __weak weak = self;
++    _menu.onPick = ^(int pick) {
++      [weak run:pick];
++    };
++    _menu.onEscape = ^{
++      [weak cancel];
++    };
++    _menu.onResize = ^{
++      [weak placeMenu];
++    };
++  }
++
++  // Beside each other if there's room, else the menu lies over the picture.
++  const CGFloat width = NSWidth(self.bounds);
++  const CGFloat height = NSHeight(self.bounds);
++  CGFloat room = width - 2 * kEdge - kMenuGap - kMenuWidth;
++  if (room < 160) {
++    room = width - 2 * kEdge;
++  }
++  const NSSize size =
++      [self sizeIn:NSMakeSize(room, height - 2 * kEdge) atMost:1];
++  // As near to where it was as it can be.
++  const CGFloat right =
++      std::max(kEdge, width - kEdge - kMenuWidth - kMenuGap - size.width);
++  const CGFloat bottom = std::max(kEdge, height - kEdge - size.height);
++  _pictureFrame = NSMakeRect(
++      std::round(std::clamp(NSMidX(from) - size.width / 2, kEdge, right)),
++      std::round(std::clamp(NSMidY(from) - size.height / 2, kEdge, bottom)),
++      size.width, size.height);
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  [self fillCard];
++  [CATransaction commit];
++  [self moveCardTo:_pictureFrame from:from];
++
++  [self addSubview:_menuCard];
++  [self placeMenu];
++  [self bringIn:_menuCard];
++  [_menu focusField];
++}
++
++- (void)placeMenu {
++  const CGFloat height = [_menu wantedHeight];
++  const CGFloat full = 320;
++  // Its top stays while you type, whatever is left of the rows.
++  const CGFloat x =
++      std::min(NSMaxX(_pictureFrame) + kMenuGap,
++               NSWidth(self.bounds) - kEdge - kMenuWidth);
++  const CGFloat y = std::clamp(
++      NSMidY(_pictureFrame) - full / 2, 8.0,
++      std::max(8.0, NSHeight(self.bounds) - 8 - full));
++  _menuCard.frame = NSMakeRect(std::max(8.0, std::round(x)), std::round(y),
++                               kMenuWidth, height);
++  _menu.needsDisplay = YES;
++}
++
++- (void)run:(int)pick {
++  if (_stage != Stage::kTaken) {
++    return;
++  }
++  [self hideComplaint];
++  if (pick == kDrawOnIt) {
++    [self startDrawing];
++  } else if (pick == kTakeAgain) {
++    [self takeAgain];
++  } else {
++    [_delegate screenshotDo:static_cast<BrowShotAction>(pick)
++                    picture:_picture];
++  }
++}
++
++- (void)takeAgain {
++  _stage = Stage::kChoosing;
++  [self takeOut:_menuCard];
++  _menuCard = nil;
++  _menu = nil;
++  _shadow.opacity = 0;
++  _dark.opacity = kChoosing;
++  _pictureFrame = NSZeroRect;
++  [self showChoices];
++  [self.window makeFirstResponder:self];
++}
++
++// ---- Drawing on it.
++
++- (void)startDrawing {
++  _stage = Stage::kDrawing;
++  [self takeOut:_menuCard];
++  _dark.opacity = kDrawing;
++  const CGFloat width = NSWidth(self.bounds);
++  const CGFloat height = NSHeight(self.bounds);
++  const NSSize size = [self
++      sizeIn:NSMakeSize(width - 68, height - 24 - kBarHeight - 40 - 34)
++      atMost:2];
++  const NSRect from = _pictureFrame;
++  const CGFloat space = height - 34 - kBarHeight;
++  // All of it has to show here, however small.
++  const CGFloat zoom =
++      std::min({size.width / _pictureSize.width,
++                size.height / _pictureSize.height});
++  const NSSize whole = NSMakeSize(std::round(_pictureSize.width * zoom),
++                                  std::round(_pictureSize.height * zoom));
++  _pictureFrame = NSMakeRect(std::round((width - whole.width) / 2),
++                             std::round((space - whole.height) / 2),
++                             whole.width, whole.height);
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  [self fillCard];
++  _shadow.cornerRadius = _card.cornerRadius = kRadius + 4;
++  [CATransaction commit];
++  [self moveCardTo:_pictureFrame from:from];
++
++  _bar = [[BrowShotBar alloc]
++      initWithFrame:NSMakeRect(0, 0, kBarWidth, kBarHeight)];
++  _bar.tool = static_cast<int>(Tool::kArrow);
++  _barCard = OnGlass(_bar, kBarHeight / 2);
++  _barCard.frame = NSMakeRect(std::round((width - kBarWidth) / 2),
++                              height - 34 - kBarHeight, kBarWidth, kBarHeight);
++  _canvas = [[BrowShotCanvas alloc] initWithFrame:_pictureFrame
++                                          picture:_picture
++                                             size:_pictureSize
++                                              bar:_bar];
++  BrowScreenshotView* __weak weak = self;
++  BrowShotCanvas* __weak canvas = _canvas;
++  _bar.onUndo = ^{
++    [canvas undo];
++  };
++  _bar.onDone = ^{
++    [weak endDrawing:YES];
++  };
++  [self addSubview:_canvas];
++  [self addSubview:_barCard];
++  [self bringIn:_barCard];
++  [self.window makeFirstResponder:self];
++}
++
++- (void)endDrawing:(BOOL)keep {
++  if (_stage != Stage::kDrawing) {
++    return;
++  }
++  if (keep) {
++    CGImageRef drawn = [_canvas copyResult];
++    [self setPicture:drawn size:_pictureSize];
++    CGImageRelease(drawn);
++  }
++  [_canvas removeFromSuperview];
++  _canvas = nil;
++  [self takeOut:_barCard];
++  _barCard = nil;
++  _bar = nil;
++  _menu = nil;
++  _menuCard = nil;
++  [self liftFrom:_pictureFrame];
++}
++
++// ---- Keys.
++
++- (void)cancel {
++  if (_stage == Stage::kDrawing) {
++    [self endDrawing:NO];
++  } else if (_stage != Stage::kLeaving) {
++    [_delegate screenshotEnds];
++  }
++}
++- (void)cancelOperation:(id)sender {
++  [self cancel];
++}
++- (void)keyDown:(NSEvent*)event {
++  if (event.keyCode == 53) {
++    [self cancel];
++  } else if (_stage == Stage::kChoosing && event.keyCode == 36) {
++    [self pick:1];
++  }
++}
++- (BOOL)performKeyEquivalent:(NSEvent*)event {
++  const NSEventModifierFlags held =
++      event.modifierFlags & (NSEventModifierFlagCommand |
++                             NSEventModifierFlagShift |
++                             NSEventModifierFlagOption |
++                             NSEventModifierFlagControl);
++  const bool shift =
++      held == (NSEventModifierFlagCommand | NSEventModifierFlagShift);
++  if (held != NSEventModifierFlagCommand && !shift) {
++    return [super performKeyEquivalent:event];
++  }
++  NSString* const key = event.charactersIgnoringModifiers.lowercaseString;
++  if (!shift && [key isEqualToString:@"w"]) {
++    [_delegate screenshotEnds];
++    return YES;
++  }
++  if (_stage == Stage::kDrawing) {
++    if (!shift && [key isEqualToString:@"z"] &&
++        ![self.window.firstResponder isKindOfClass:[NSTextView class]]) {
++      [_canvas undo];
++      return YES;
++    }
++  } else if (_stage == Stage::kTaken) {
++    if (!shift && [key isEqualToString:@"c"]) {
++      NSResponder* const typing = self.window.firstResponder;
++      if ([typing isKindOfClass:[NSTextView class]] &&
++          static_cast<NSTextView*>(typing).selectedRange.length) {
++        return [super performKeyEquivalent:event];
++      }
++      [self run:static_cast<int>(BrowShotAction::kCopy)];
++      return YES;
++    }
++    if ([key isEqualToString:@"s"]) {
++      [self run:static_cast<int>(shift ? BrowShotAction::kSaveAs
++                                       : BrowShotAction::kSaveToLibrary)];
++      return YES;
++    }
++  }
++  return [super performKeyEquivalent:event];
++}
++
++// ---- And away.
++
++- (void)hideComplaint {
++  [_complaint removeFromSuperview];
++  _complaint = nil;
++}
++- (void)complain:(NSString*)text {
++  [self hideComplaint];
++  _complaint = [NSTextField labelWithString:text];
++  _complaint.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++  _complaint.textColor = NSColor.whiteColor;
++  [_complaint sizeToFit];
++  const NSSize size = _complaint.frame.size;
++  const bool taken = _stage == Stage::kTaken;
++  const CGFloat middle =
++      taken ? NSMidX(_pictureFrame) : NSMidX(self.bounds);
++  const CGFloat below = taken ? NSMaxY(_pictureFrame) + 14
++                              : NSMinY(_choicesCard.frame) - 14 - size.height;
++  _complaint.frame = NSMakeRect(
++      std::round(std::clamp(middle - size.width / 2, 8.0,
++                            std::max(8.0, NSWidth(self.bounds) - size.width -
++                                              8))),
++      std::min(below, NSHeight(self.bounds) - size.height - 8), size.width,
++      size.height);
++  [self addSubview:_complaint];
++  [self bringIn:_complaint];
++}
++
++- (void)finishSaying:(NSString*)text then:(void (^)(void))then {
++  _stage = Stage::kLeaving;
++  [self hideComplaint];
++  const bool moves = Moves();
++  const CGFloat scale = self.window.backingScaleFactor;
++  const NSPoint middle =
++      NSMakePoint(NSWidth(_pictureFrame) / 2, NSHeight(_pictureFrame) / 2);
++  // On a flat picture there's room for the tick alone.
++  const bool tall = NSHeight(_pictureFrame) >= 100;
++  const CGFloat y = tall ? middle.y - 12 : middle.y;
++  const CGFloat size =
++      std::clamp(NSHeight(_pictureFrame) * 0.7, 18.0, 48.0);
++
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  CALayer* const shade = [CALayer layer];
++  shade.frame = _card.bounds;
++  shade.backgroundColor = [NSColor colorWithWhite:0 alpha:0.34].CGColor;
++  [_card addSublayer:shade];
++  CALayer* const disc = [CALayer layer];
++  disc.bounds = CGRectMake(0, 0, size, size);
++  disc.position = CGPointMake(middle.x, y);
++  disc.cornerRadius = size / 2;
++  disc.backgroundColor = NSColor.whiteColor.CGColor;
++  [_card addSublayer:disc];
++  CAShapeLayer* const tick = [CAShapeLayer layer];
++  CGMutablePathRef path = CGPathCreateMutable();
++  CGPathMoveToPoint(path, nullptr, size * 0.31, size * 0.51);
++  CGPathAddLineToPoint(path, nullptr, size * 0.44, size * 0.645);
++  CGPathAddLineToPoint(path, nullptr, size * 0.7, size * 0.36);
++  tick.path = path;
++  CGPathRelease(path);
++  tick.fillColor = nil;
++  tick.strokeColor = [NSColor colorWithWhite:0.11 alpha:1].CGColor;
++  tick.lineWidth = size * 0.075;
++  tick.lineCap = kCALineCapRound;
++  tick.lineJoin = kCALineJoinRound;
++  [disc addSublayer:tick];
++  CATextLayer* const label = [CATextLayer layer];
++  if (tall) {
++    label.contentsScale = scale;
++    label.string = [[NSAttributedString alloc]
++        initWithString:text
++            attributes:TextStyle(13, NSFontWeightSemibold,
++                                 NSColor.whiteColor)];
++    label.alignmentMode = kCAAlignmentCenter;
++    label.frame = CGRectMake(0, y + size / 2 + 10, NSWidth(_pictureFrame), 18);
++    [_card addSublayer:label];
++  }
++  if (moves) {
++    CABasicAnimation* const appear =
++        [CABasicAnimation animationWithKeyPath:@"opacity"];
++    appear.fromValue = @0;
++    appear.duration = 0.14;
++    [shade addAnimation:appear forKey:nil];
++    [label addAnimation:appear forKey:nil];
++    CASpringAnimation* const pop =
++        [CASpringAnimation animationWithKeyPath:@"transform.scale"];
++    pop.fromValue = @0.01;
++    pop.toValue = @1;
++    pop.stiffness = 440;
++    pop.damping = 25;
++    pop.duration = pop.settlingDuration;
++    [disc addAnimation:pop forKey:nil];
++    CABasicAnimation* const draw =
++        [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
++    draw.fromValue = @0;
++    draw.duration = 0.2;
++    draw.beginTime = CACurrentMediaTime() + 0.1;
++    draw.fillMode = kCAFillModeBackwards;
++    draw.timingFunction = [CAMediaTimingFunction
++        functionWithName:kCAMediaTimingFunctionEaseOut];
++    [tick addAnimation:draw forKey:nil];
++  }
++  [CATransaction commit];
++  [self takeOut:_menuCard];
++  void (^const after)(void) = [then copy];
++  dispatch_after(
++      dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(0.85 * NSEC_PER_SEC)),
++      dispatch_get_main_queue(), ^{
++        [self fadeThen:after];
++      });
++}
++
++- (void)leaveThen:(void (^)(void))then {
++  _stage = Stage::kLeaving;
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  _shadow.hidden = YES;
++  [CATransaction commit];
++  [self fadeThen:then];
++}
++
++- (void)fadeThen:(void (^)(void))then {
++  void (^const after)(void) = [then copy];
++  NSWindow* const window = self.window;
++  if (!window || !Moves()) {
++    after();
++    return;
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.2;
++        window.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        after();
++      }];
++}
++
++@end
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -40,6 +40,7 @@
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #include "chrome/browser/ui/views/brow/space_creation.h"
++#include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -325,6 +326,15 @@ class Collector {
+             UseAsSavedPage(browser->GetTabStripModel()->GetActiveTab());
+           }));
+     }
++    if (contents) {
++      AddNumberedOne(IDC_BROW_SCREENSHOT, u"Take Screenshot", "camera",
++                     {u"capture", u"picture of the page"});
++      Add("screenshot_whole", u"Take Screenshot of the Whole Page",
++          "arrow.up.and.down.text.horizontal", {u"capture full page"},
++          base::BindRepeating([](Browser* browser) {
++            ToggleScreenshotTool(browser, /*whole_page=*/true);
++          }));
++    }
+     if (tab && CanHibernateTab(*model, tab)) {
+       AddNumberedOne(IDC_BROW_HIBERNATE_TAB, u"Hibernate Tab", "moon.zzz",
+                      {u"sleep", u"unload tab"});
+--- a/chrome/browser/ui/views/brow/shortcuts_page.mm
++++ b/chrome/browser/ui/views/brow/shortcuts_page.mm
+@@ -78,6 +78,7 @@ const std::vector<Group>& GetGroups() {
+       {u"Page",
+        {{IDC_FOCUS_LOCATION, u"Edit Address"},
+         {IDC_COPY_OR_INSPECT_SHORTCUT, u"Copy Link"},
++        {IDC_BROW_SCREENSHOT, u"Take Screenshot"},
+         {IDC_BACK, u"Back"},
+         {IDC_FORWARD, u"Forward"},
+         {IDC_RELOAD, u"Reload"},
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -609,6 +609,10 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/new_profile.mm",
+       "../brow/page_panel.h",
+       "../brow/page_panel.mm",
++      "../brow/screenshot_tool.h",
++      "../brow/screenshot_tool.mm",
++      "../brow/screenshot_view.h",
++      "../brow/screenshot_view.mm",
+       "../brow/passwords_page.h",
+       "../brow/passwords_page.mm",
+       "../brow/passwords_page_view.h",
+@@ -758,6 +762,7 @@ source_set("vertical_tab_strip_region_vi
+       "AppKit.framework",
+       "QuickLookThumbnailing.framework",
+       "UniformTypeIdentifiers.framework",
++      "Vision.framework",
+     ]
+ 
+     # Moving SF Symbols; macOS 14.
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -46,6 +46,7 @@
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/page_panel.h"
++#include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/passwords_panel.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/site_previews.h"
+@@ -1103,6 +1104,7 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_show_passwords_hook = &brow::ShowPasswordsPanel;
+   // brow: the last button in the address bar opens the panel about the page.
+   brow::g_toggle_page_panel_hook = &brow::TogglePagePanel;
++  brow::g_screenshot_hook = &brow::ToggleScreenshotTool;
+   // brow: resting on a pinned or saved tab shows what's new there.
+   brow::g_site_preview_hook = &brow::OfferSitePreview;
+   brow::g_tile_countdown_hook = &brow::GetTileCountdown;
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -293,6 +293,9 @@ class BrowserView : public BrowserWindow
+   // browsers even if it is not the active TabStrip. Prefer to use
+   // VerticalTabsBrowserTestMixin or VerticalTabsInteractiveTestMixin to be
+   // automatically placed into VerticalTabs mode.
++  VerticalTabStripRegionView* brow_sidebar() const {
++    return vertical_tab_strip_region_view_.get();
++  }
+   VerticalTabStripRegionView* vertical_tab_strip_region_view_for_testing()
+       const {
+     return vertical_tab_strip_region_view_.get();
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -103,6 +103,10 @@ class VerticalTabStripRegionView final
+   // brow: the archive/downloads button moves to the top toolbar when the
+   // sidebar isn't shown (tabs on top), and comes back.
+   std::unique_ptr<views::View> TakeBrowCornerButton();
++  // Wherever it is: the sidebar's corner, or the bar on top.
++  brow::DownloadsCornerButton* brow_corner_button() {
++    return brow_corner_button_;
++  }
+   void RestoreBrowCornerButton(std::unique_ptr<views::View> button);
+   // brow: the Library slides in over the sidebar and pushes the page aside.
+   // Toggle closes it if it's open on that page (or on any, without one).
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -18,7 +18,9 @@ the measures of those cards (preview_dat
+ space's colours are mixed and laid over its window (space_colour_math.h) and the
+ swatches and handles of its palette (space_palette.mm). The measures of the menu
+ under the address (command_bar.cc), of the panel about a page (page_panel.mm)
+-and of Create a Space (space_creation.mm).
++and of Create a Space (space_creation.mm). Which element of a page the screenshot
++tool takes, and how the tool goes together (screenshot_view.mm,
++screenshot_tool.mm).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.

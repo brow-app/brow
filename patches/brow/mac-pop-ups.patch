@@ -1,0 +1,2441 @@
+--- a/chrome/browser/ui/brow_nav_icons.h
++++ b/chrome/browser/ui/brow_nav_icons.h
+@@ -30,6 +30,12 @@ BROW_NAV_ICON(NavReloadIcon, vector_icon
+ BROW_NAV_ICON(NavStopIcon, vector_icons::kCloseChromeRefreshOldIcon,
+               "kBrowNavStopIcon")
+ BROW_NAV_ICON(NavSidebarIcon, views::kSidebarLeftIcon, "kBrowNavSidebarIcon")
++// Small signs at the end of a row in a pop-up: opens a page inside it, or
++// leaves it for a tab.
++BROW_NAV_ICON(RowOpensIcon, vector_icons::kKeyboardArrowRightFlippableIcon,
++              "kBrowRowOpensIcon")
++BROW_NAV_ICON(RowLeavesIcon, vector_icons::kOpenInNewFlippableIcon,
++              "kBrowRowLeavesIcon")
+ 
+ #undef BROW_NAV_ICON
+ 
+--- a/chrome/browser/ui/views/controls/BUILD.gn
++++ b/chrome/browser/ui/views/controls/BUILD.gn
+@@ -8,6 +8,7 @@ assert(toolkit_views)
+ 
+ source_set("controls") {
+   public = [
++    "brow_row_group.h",
+     "hover_button.h",
+     "hover_button_controller.h",
+     "page_switcher_view.h",
+@@ -17,6 +18,7 @@ source_set("controls") {
+     "subpage_view.h",
+   ]
+   sources = [
++    "brow_row_group.cc",
+     "hover_button.cc",
+     "hover_button_controller.cc",
+     "page_switcher_view.cc",
+--- /dev/null
++++ b/chrome/browser/ui/views/controls/brow_row_group.cc
+@@ -0,0 +1,321 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/no_destructor.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/views/controls/rich_controls_container_view.h"
++#include "chrome/browser/ui/views/controls/rich_hover_button.h"
++#include "components/vector_icons/vector_icons.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/image/image_skia_operations.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/md_text_button.h"
++#include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/separator.h"
++#include "ui/views/controls/styled_label.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/style/typography.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
++
++namespace brow {
++
++DEFINE_UI_CLASS_PROPERTY_KEY(bool, kRowContainerKey, false)
++
++namespace {
++
++constexpr int kRadius = 12;
++// Rows with an icon, a name and an arrow; rows with a second line and a
++// switch are taller.
++constexpr int kRowPadding = 9;
++constexpr int kSwitchRowPadding = 5;
++constexpr int kSwitchRowHeight = 48;
++// Where a row's text starts: the lines do too.
++constexpr int kTextStart = 40;
++constexpr int kHighlightInset = 3;
++// Chromium's own margin beside a row or a text in these pop-ups.
++constexpr int kChromiumSide = 20;
++constexpr int kMinWidth = 320 - 2 * RowGroup::kSide;
++
++bool IsDarkMode(const views::View* view) {
++  return !color_utils::IsDark(
++      view->GetColorProvider()->GetColor(ui::kColorSysOnSurface));
++}
++
++SkColor Ink(const views::View* view, float alpha) {
++  return SkColorSetA(view->GetColorProvider()->GetColor(ui::kColorSysOnSurface),
++                     static_cast<SkAlpha>(alpha * 255));
++}
++
++// Gives `view` and everything in it the margins a group's rows have.
++void StyleRows(views::View* view) {
++  if (auto* button = views::AsViewClass<RichHoverButton>(view)) {
++    button->SetBorder(views::CreateEmptyBorder(
++        gfx::Insets::VH(kRowPadding, RowGroup::kInset)));
++    views::InstallRoundRectHighlightPathGenerator(
++        button, gfx::Insets(kHighlightInset), kRadius - kHighlightInset);
++    return;
++  }
++  if (auto* row = views::AsViewClass<RichControlsContainerView>(view)) {
++    row->SetInteriorMargin(
++        gfx::Insets::VH(kSwitchRowPadding, RowGroup::kInset));
++    row->SetCrossAxisAlignment(views::LayoutAlignment::kCenter);
++    row->SetMinimumCrossAxisSize(kSwitchRowHeight);
++    return;
++  }
++  if (const gfx::Insets* margins = view->GetProperty(views::kMarginsKey);
++      margins && margins->left() == kChromiumSide &&
++      margins->right() == kChromiumSide) {
++    view->SetProperty(views::kMarginsKey,
++                      gfx::Insets::TLBR(margins->top(), RowGroup::kInset,
++                                        margins->bottom(), RowGroup::kInset));
++    if (auto* text = views::AsViewClass<views::StyledLabel>(view)) {
++      text->SizeToFit(kMinWidth - 2 * RowGroup::kInset);
++    }
++  }
++  for (views::View* child : view->children()) {
++    StyleRows(child);
++  }
++}
++
++// The visible rows in `view`, with where they start and end in `space`.
++void AddRows(const views::View* view,
++             const views::View* space,
++             std::vector<gfx::Rect>& rows) {
++  for (const views::View* child : view->children()) {
++    if (!child->GetVisible() || child->height() == 0 ||
++        views::IsViewClass<views::Separator>(child)) {
++      continue;
++    }
++    if (child->GetProperty(kRowContainerKey)) {
++      AddRows(child, space, rows);
++      continue;
++    }
++    rows.push_back(
++        views::View::ConvertRectToTarget(view, space, child->bounds()));
++  }
++}
++
++void PaintLines(const views::View* view, gfx::Canvas* canvas) {
++  std::vector<gfx::Rect> rows;
++  AddRows(view, view, rows);
++  const float thickness = 1.0f / canvas->image_scale();
++  bool first = true;
++  for (const gfx::Rect& row : rows) {
++    if (!first) {
++      canvas->DrawRect(gfx::RectF(kTextStart, row.y(),
++                                  view->width() - kTextStart, thickness),
++                       Ink(view, 0.14f));
++    }
++    first = false;
++  }
++}
++
++}  // namespace
++
++RowGroup::RowGroup(int padding) {
++  SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical, gfx::Insets::VH(padding, 0)));
++  SetProperty(views::kMarginsKey, gfx::Insets::TLBR(0, kSide, kGap, kSide));
++}
++
++RowGroup::~RowGroup() = default;
++
++gfx::Size RowGroup::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  int width = kMinWidth;
++  if (available_size.width().is_bounded()) {
++    width = available_size.width().value();
++  } else {
++    // Chromium measures its rows with their old margins, from edge to edge of
++    // the pop-up.
++    for (const views::View* child : children()) {
++      if (child->GetVisible()) {
++        width =
++            std::max(width, child->GetPreferredSize({}).width() - 2 * kSide);
++      }
++    }
++  }
++  return gfx::Size(width,
++                   GetLayoutManager()->GetPreferredHeightForWidth(this, width));
++}
++
++void RowGroup::ChildPreferredSizeChanged(views::View* child) {
++  PreferredSizeChanged();
++}
++
++void RowGroup::ChildVisibilityChanged(views::View* child) {
++  PreferredSizeChanged();
++  SchedulePaint();
++}
++
++void RowGroup::ViewHierarchyChanged(
++    const views::ViewHierarchyChangedDetails& details) {
++  if (details.is_add && details.child != this && Contains(details.child)) {
++    StyleRows(details.child);
++  }
++}
++
++void RowGroup::OnPaint(gfx::Canvas* canvas) {
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(Ink(this, IsDarkMode(this) ? 0.075f : 0.045f));
++  canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), kRadius, flags);
++  PaintLines(this, canvas);
++}
++
++BEGIN_METADATA(RowGroup)
++END_METADATA
++
++LinedRows::LinedRows() = default;
++LinedRows::~LinedRows() = default;
++
++void LinedRows::OnPaint(gfx::Canvas* canvas) {
++  views::View::OnPaint(canvas);
++  PaintLines(this, canvas);
++}
++
++BEGIN_METADATA(LinedRows)
++END_METADATA
++
++void MakeCapsule(views::MdTextButton* button, bool main, int height) {
++  button->SetCornerRadius(height / 2.0f);
++  button->SetCustomPadding(gfx::Insets::VH(0, 14));
++  button->SetMinSize(gfx::Size(0, height));
++  button->SetMaxSize(gfx::Size(0, height));
++  button->SetBgColorOverride(ui::ColorVariant(
++      main ? ui::kColorAccent : ui::kColorSysStateHoverOnSubtle));
++  button->SetStrokeColorOverride(ui::ColorVariant(SK_ColorTRANSPARENT));
++  button->SetEnabledTextColors(main ? ui::ColorVariant(SK_ColorWHITE)
++                                    : ui::ColorVariant(ui::kColorSysOnSurface));
++}
++
++const gfx::VectorIcon& NamedSymbol(const char* symbol) {
++  // Icons are kept by reference, so these stay for good. The name does it
++  // (brow_sf_symbols_mac.mm); the drawing is only there to have one.
++  struct Icon {
++    explicit Icon(const std::string& symbol)
++        : name("symbol:" + symbol),
++          icon(vector_icons::kSearchIcon.reps.data(),
++               vector_icons::kSearchIcon.reps.size(),
++               name.c_str()) {}
++    const std::string name;
++    const gfx::VectorIcon icon;
++  };
++  static base::NoDestructor<std::map<std::string, std::unique_ptr<Icon>>> icons;
++  std::unique_ptr<Icon>& icon = (*icons)[symbol];
++  if (!icon) {
++    icon = std::make_unique<Icon>(symbol);
++  }
++  return icon->icon;
++}
++
++std::unique_ptr<views::View> MakeQuestion(const gfx::VectorIcon& icon,
++                                          ui::ColorVariant colour,
++                                          bool tile,
++                                          const std::u16string& title,
++                                          const std::u16string& text,
++                                          int width) {
++  constexpr int kTile = 36;
++  constexpr int kTileRadius = 10;
++  constexpr int kTileIcon = 20;
++  constexpr int kPlainIcon = 26;
++  constexpr int kGap = 12;
++  constexpr int kLineGap = 2;
++
++  auto question = std::make_unique<views::View>();
++  question
++      ->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), kGap))
++      ->set_cross_axis_alignment(views::BoxLayout::CrossAxisAlignment::kStart);
++
++  auto* const image = question->AddChildView(
++      std::make_unique<views::ImageView>(ui::ImageModel::FromVectorIcon(
++          icon, tile ? ui::ColorVariant(SK_ColorWHITE) : colour,
++          tile ? kTileIcon : kPlainIcon)));
++  image->SetPreferredSize(gfx::Size(tile ? kTile : kPlainIcon, kTile));
++  if (tile) {
++    image->SetBackground(
++        views::CreateRoundedRectBackground(colour, kTileRadius));
++  }
++
++  const int text_width = width - (tile ? kTile : kPlainIcon) - kGap;
++  auto* const lines = question->AddChildView(std::make_unique<views::View>());
++  auto* const layout =
++      lines->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kVertical, gfx::Insets(), kLineGap));
++  layout->set_minimum_cross_axis_size(text_width);
++  const auto add = [&](const std::u16string& line, int context, int style) {
++    auto* const label = lines->AddChildView(
++        std::make_unique<views::Label>(line, context, style));
++    label->SetMultiLine(true);
++    // Long website names wrap too, so no part of one is ever hidden.
++    label->SetAllowCharacterBreak(true);
++    label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    label->SizeToFit(text_width);
++    return label;
++  };
++  add(title, views::style::CONTEXT_DIALOG_TITLE,
++      views::style::STYLE_HEADLINE_4);
++  if (!text.empty()) {
++    add(text, views::style::CONTEXT_DIALOG_BODY_TEXT,
++        views::style::STYLE_BODY_4)
++        ->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
++  }
++  // One line of each stands beside the middle of the icon.
++  const int height = lines->GetPreferredSize().height();
++  if (height < kTile) {
++    layout->set_inside_border_insets(
++        gfx::Insets::TLBR((kTile - height) / 2, 0, 0, 0));
++  }
++  return question;
++}
++
++LogoTile::LogoTile(const gfx::ImageSkia& logo) : logo_(logo) {
++  SetPreferredSize(gfx::Size(32, 32));
++  SetCanProcessEventsWithinSubtree(false);
++}
++
++LogoTile::~LogoTile() = default;
++
++void LogoTile::OnPaint(gfx::Canvas* canvas) {
++  constexpr int kLogo = 18;
++  constexpr float kTileRadius = 9;
++  gfx::RectF tile(GetLocalBounds());
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(SK_ColorWHITE);
++  canvas->DrawRoundRect(tile, kTileRadius, flags);
++  // A hair of an edge, so the tile shows on a light window.
++  flags.setStyle(cc::PaintFlags::kStroke_Style);
++  flags.setStrokeWidth(0.5f);
++  flags.setColor(SkColorSetA(SK_ColorBLACK, 0x1F));
++  tile.Inset(0.25f);
++  canvas->DrawRoundRect(tile, kTileRadius, flags);
++  const gfx::ImageSkia logo = gfx::ImageSkiaOperations::CreateResizedImage(
++      logo_, skia::ImageOperations::RESIZE_BEST, gfx::Size(kLogo, kLogo));
++  canvas->DrawImageInt(logo, (width() - kLogo) / 2, (height() - kLogo) / 2);
++}
++
++BEGIN_METADATA(LogoTile)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/controls/brow_row_group.h
+@@ -0,0 +1,106 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_CONTROLS_BROW_ROW_GROUP_H_
++#define CHROME_BROWSER_UI_VIEWS_CONTROLS_BROW_ROW_GROUP_H_
++
++#include <memory>
++#include <string>
++
++#include "ui/base/class_property.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/color/color_variant.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/vector_icon_types.h"
++#include "ui/views/view.h"
++
++namespace views {
++class MdTextButton;
++}  // namespace views
++
++namespace brow {
++
++// Set on a plain container inside a RowGroup: its children are the rows, not
++// the container itself.
++extern const ui::ClassProperty<bool>* const kRowContainerKey;
++
++// Rows of one of Chromium's pop-ups (site information, permissions) in the
++// shape System Settings has: a soft rounded box with a thin line between the
++// rows. The rows stay Chromium's own; this only gives them their margins,
++// lines and highlight, also to rows that come later or sit deeper inside.
++class RowGroup : public views::View {
++  METADATA_HEADER(RowGroup, views::View)
++
++ public:
++  // From the pop-up's edge to the group, from the group's edge to a row's
++  // icon, and between two groups.
++  static constexpr int kSide = 12;
++  static constexpr int kInset = 12;
++  static constexpr int kGap = 10;
++
++  // `padding`: above the first row and below the last.
++  explicit RowGroup(int padding = 0);
++  RowGroup(const RowGroup&) = delete;
++  RowGroup& operator=(const RowGroup&) = delete;
++  ~RowGroup() override;
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++  void ChildPreferredSizeChanged(views::View* child) override;
++  void ChildVisibilityChanged(views::View* child) override;
++  void ViewHierarchyChanged(
++      const views::ViewHierarchyChangedDetails& details) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++};
++
++// A list of rows that scrolls inside a RowGroup: draws the lines itself, so
++// they move along.
++class LinedRows : public views::View {
++  METADATA_HEADER(LinedRows, views::View)
++
++ public:
++  LinedRows();
++  ~LinedRows() override;
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override;
++};
++
++// The round-ended button of brow's notices, for a button of Chromium's.
++// `main` = in the Mac's accent colour.
++void MakeCapsule(views::MdTextButton* button, bool main, int height);
++
++// One of Apple's symbols by its name, such as "leaf.fill".
++const gfx::VectorIcon& NamedSymbol(const char* symbol);
++
++// The top of a pop-up that asks or tells you something: an icon, and beside
++// it a bold line with an explanation below. `tile`: the icon is white on a
++// rounded tile of the colour instead of in the colour. The texts wrap within
++// `width`, so nothing in them can be cut off.
++std::unique_ptr<views::View> MakeQuestion(const gfx::VectorIcon& icon,
++                                          ui::ColorVariant colour,
++                                          bool tile,
++                                          const std::u16string& title,
++                                          const std::u16string& text,
++                                          int width);
++
++// A logo in a white rounded tile, as big as an app's icon.
++class LogoTile : public views::View {
++  METADATA_HEADER(LogoTile, views::View)
++
++ public:
++  explicit LogoTile(const gfx::ImageSkia& logo);
++  ~LogoTile() override;
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override;
++
++ private:
++  const gfx::ImageSkia logo_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_CONTROLS_BROW_ROW_GROUP_H_
+--- a/chrome/browser/ui/views/controls/rich_controls_container_view.cc
++++ b/chrome/browser/ui/views/controls/rich_controls_container_view.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <string_view>
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+@@ -59,7 +60,7 @@ RichControlsContainerView::RichControlsC
+   labels_wrapper_ = AddChildView(CreateLabelWrapper());
+   title_ = labels_wrapper_->AddChildView(std::make_unique<views::Label>(
+       std::u16string(), views::style::CONTEXT_DIALOG_BODY_TEXT));
+-  title_->SetTextStyle(views::style::STYLE_BODY_3_MEDIUM);
++  SetTitleTextStyle(views::style::STYLE_BODY_3_MEDIUM);
+   title_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+ 
+   // Calculate difference between label height and icon size to align icons
+@@ -154,10 +155,20 @@ gfx::Size RichControlsContainerView::Cal
+ void RichControlsContainerView::SetTitleTextStyleAndColor(
+     int style,
+     ui::ColorId color_id) {
+-  title_->SetTextStyle(style);
++  SetTitleTextStyle(style);
+   title_->SetEnabledColor(color_id);
+ }
+ 
++void RichControlsContainerView::SetTitleTextStyle(int style) {
++#if BUILDFLAG(IS_MAC)
++  // brow: rows are in the normal weight, as in System Settings.
++  if (style == views::style::STYLE_BODY_3_MEDIUM) {
++    style = views::style::STYLE_BODY_3;
++  }
++#endif
++  title_->SetTextStyle(style);
++}
++
+ std::u16string_view RichControlsContainerView::GetTitleForTesting() const {
+   return title_->GetText();
+ }
+--- a/chrome/browser/ui/views/controls/rich_controls_container_view.h
++++ b/chrome/browser/ui/views/controls/rich_controls_container_view.h
+@@ -70,6 +70,8 @@ class RichControlsContainerView : public
+   const ui::ImageModel GetEnforcedIconForTesting();
+ 
+  private:
++  void SetTitleTextStyle(int style);
++
+   virtual int GetMinBubbleWidth() const;
+ 
+   raw_ptr<views::ImageView> icon_ = nullptr;
+--- a/chrome/browser/ui/views/controls/rich_hover_button.cc
++++ b/chrome/browser/ui/views/controls/rich_hover_button.cc
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "base/strings/string_util.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/accessibility/non_accessible_image_view.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -85,7 +86,11 @@ RichHoverButton::RichHoverButton() {
+       .AddChild(views::Builder<views::Label>()
+                     .CopyAddressTo(&title_)
+                     .SetTextContext(views::style::CONTEXT_DIALOG_BODY_TEXT)
++#if BUILDFLAG(IS_MAC)
++                    .SetTextStyle(views::style::STYLE_BODY_3)
++#else
+                     .SetTextStyle(views::style::STYLE_BODY_3_MEDIUM)
++#endif
+                     .SetHorizontalAlignment(gfx::ALIGN_LEFT)
+                     .SetCanProcessEventsWithinSubtree(false))
+       // Action icon placeholder.
+@@ -211,6 +216,12 @@ void RichHoverButton::SetSubtitleMultili
+ 
+ void RichHoverButton::SetTitleTextStyleAndColor(int style,
+                                                 ui::ColorId color_id) {
++#if BUILDFLAG(IS_MAC)
++  // brow: rows are in the normal weight, as in System Settings.
++  if (style == views::style::STYLE_BODY_3_MEDIUM) {
++    style = views::style::STYLE_BODY_3;
++  }
++#endif
+   title_->SetTextStyle(style);
+   title_->SetEnabledColor(color_id);
+ }
+--- a/chrome/browser/ui/views/find_bar_host.cc
++++ b/chrome/browser/ui/views/find_bar_host.cc
+@@ -39,6 +39,11 @@
+ #include <windows.h>
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "base/mac/mac_util.h"
++#include "ui/views/bubble/bubble_glass_mac.h"
++#endif
++
+ using input::NativeWebKeyboardEvent;
+ 
+ // During testing we can disable animations by setting this flag to true,
+@@ -182,8 +187,22 @@ FindBarHost::FindBarHost(FindBarOwner* f
+   // ActivateOwnerWidgetIfNecessary) to ensure the browser window receives
+   // these events.
+   params.activatable = views::Widget::InitParams::Activatable::kNo;
++#if BUILDFLAG(IS_MAC)
++  if (base::mac::MacOSMajorVersion() >= 26) {
++    // The window's own shadow follows the glass.
++    params.shadow_type = views::Widget::InitParams::ShadowType::kDrop;
++  }
++#endif
+   host_->Init(std::move(params));
+   host_->SetContentsView(std::move(clip_view));
++#if BUILDFLAG(IS_MAC)
++  constexpr float kBrowRadius = 22;
++  brow_glass_ =
++      views::InstallBubbleGlass(host_.get(), kBrowRadius, /*fade_in=*/false);
++  if (brow_glass_) {
++    view_->UseBrowGlass();
++  }
++#endif
+ 
+   // Start listening to focus changes, so we can register and unregister our
+   // own handler for Escape.
+@@ -669,6 +688,12 @@ gfx::Rect FindBarHost::GetDialogPosition
+     x += find_bar_bounds.width() - prefsize.width() + insets.width();
+   }
+   int y = find_bar_bounds.y();
++  if (brow_glass_) {
++    // Clear of the page's corner; the old bar had its shadow there.
++    constexpr int kBrowMargin = 12;
++    x += base::i18n::IsRTL() ? kBrowMargin : -kBrowMargin;
++    y += kBrowMargin;
++  }
+   const gfx::Rect view_location(x, y, prefsize.width(), prefsize.height());
+ 
+   // When we get Find results back, we specify a selection rect, which we
+@@ -728,6 +753,12 @@ void FindBarHost::OnWillChangeFocus(view
+ }
+ 
+ void FindBarHost::AnimationProgressed(const gfx::Animation* animation) {
++  if (brow_glass_) {
++    view_->SetPosition(gfx::Point());
++    host_->SetOpacity(static_cast<float>(animation_->GetCurrentValue()));
++    return;
++  }
++
+   // First, we calculate how many pixels to slide the widget.
+   gfx::Size pref_size = view_->GetPreferredSize();
+   int view_offset = static_cast<int>((animation_->GetCurrentValue() - 1.0) *
+--- a/chrome/browser/ui/views/find_bar_host.h
++++ b/chrome/browser/ui/views/find_bar_host.h
+@@ -199,6 +199,9 @@ class FindBarHost : public FindBar,
+   // Our view, which is responsible for drawing the UI.
+   raw_ptr<FindBarView, DanglingUntriaged> view_ = nullptr;
+ 
++  // brow (Mac): the bar lies on real glass; it fades instead of sliding.
++  bool brow_glass_ = false;
++
+   // The animation class to use when opening the FindBar widget.
+   std::unique_ptr<gfx::SlideAnimation> animation_;
+ 
+--- a/chrome/browser/ui/views/find_bar_view.cc
++++ b/chrome/browser/ui/views/find_bar_view.cc
+@@ -55,6 +55,7 @@
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/separator.h"
+ #include "ui/views/layout/box_layout.h"
+@@ -63,6 +64,7 @@
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/painter.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/views_features.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -82,6 +84,12 @@ void SetCommonButtonAttributes(views::Im
+ constexpr int kBasePadding = 4;
+ constexpr int kHorizontalGap = 6;
+ 
++// brow's bar on glass.
++constexpr gfx::Size kBrowSize(340, 44);
++constexpr int kBrowMagnifier = 16;
++constexpr int kBrowCloseDisc = 22;
++constexpr int kBrowCloseSign = 12;
++
+ }  // namespace
+ 
+ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(FindBarView, kElementId);
+@@ -392,6 +400,47 @@ FindBarView::FindBarView(FindBarHost* ho
+ 
+ FindBarView::~FindBarView() = default;
+ 
++void FindBarView::UseBrowGlass() {
++  brow_glass_ = true;
++  SetBorder(nullptr);
++  SetBackground(nullptr);
++  separator_->SetVisible(false);
++  find_text_->SetBackgroundEnabled(false);
++  match_count_text_->SetAutoColorReadabilityEnabled(false);
++  match_count_text_->SetBackgroundColor(SK_ColorTRANSPARENT);
++  match_count_text_->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
++
++  auto* const row =
++      views::AsViewClass<views::BoxLayoutView>(find_text_->parent());
++  row->SetInsideBorderInsets(gfx::Insets::TLBR(0, 14, 0, 11));
++  row->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++  row->SetMinimumCrossAxisSize(kBrowSize.height());
++  auto* const magnifier = row->AddChildViewAt(
++      std::make_unique<views::ImageView>(ui::ImageModel::FromVectorIcon(
++          vector_icons::kSearchIcon, ui::kColorSysOnSurfaceSubtle,
++          kBrowMagnifier)),
++      0);
++  magnifier->SetCanProcessEventsWithinSubtree(false);
++
++  views::SetImageFromVectorIconWithColor(
++      close_button_, kCloseSmallIcon, kBrowCloseSign,
++      {ui::kColorSysOnSurface, ui::kColorSysStateDisabled});
++  for (const auto state :
++       {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED}) {
++    close_button_->SetImageModel(
++        state, ui::ImageModel::FromVectorIcon(
++                   kCloseSmallIcon, ui::kColorSysOnSurface, kBrowCloseSign));
++  }
++  close_button_->SetBorder(nullptr);
++  close_button_->SetPreferredSize(gfx::Size(kBrowCloseDisc, kBrowCloseDisc));
++  close_button_->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
++  close_button_->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
++  close_button_->SetBackground(views::CreateRoundedRectBackground(
++      ui::kColorSysStateHoverOnSubtle, kBrowCloseDisc / 2));
++  close_button_->SetProperty(views::kMarginsKey,
++                             gfx::Insets::TLBR(0, kHorizontalGap, 0, 0));
++}
++
+ void FindBarView::SetHost(FindBarHost* host) {
+   find_bar_host_ = host;
+   find_text_->SetShouldDoLearning(host &&
+@@ -528,6 +577,9 @@ FindBarView::GetFindBarMatchCountLabelVi
+ 
+ gfx::Size FindBarView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
++  if (brow_glass_) {
++    return kBrowSize;
++  }
+   gfx::Size size = views::View::CalculatePreferredSize(available_size);
+   // Ignore the preferred size for the match count label, and just let it take
+   // up part of the space for the input textfield. This prevents the overall
+--- a/chrome/browser/ui/views/find_bar_view.h
++++ b/chrome/browser/ui/views/find_bar_view.h
+@@ -121,6 +121,10 @@ class FindBarView : public views::BoxLay
+                          callback) override;
+   std::unique_ptr<ui::ScopedClipboardWriter> CreateClipboardWriter() override;
+ 
++  // brow (Mac): the window has glass behind it, so the bar is one capsule with
++  // a magnifying glass, and draws no box of its own.
++  void UseBrowGlass();
++
+  private:
+   FRIEND_TEST_ALL_PREFIXES(LegacyFindInPageTest, AccessibleName);
+   const views::ViewAccessibility&
+@@ -146,6 +150,8 @@ class FindBarView : public views::BoxLay
+   // between us and the WebContentsView.
+   raw_ptr<FindBarHost> find_bar_host_;
+ 
++  bool brow_glass_ = false;
++
+   // Used to detect if the input text, not including the IME composition text,
+   // has changed or not.
+   std::u16string last_searched_text_;
+--- a/chrome/browser/ui/views/location_bar/BUILD.gn
++++ b/chrome/browser/ui/views/location_bar/BUILD.gn
+@@ -111,6 +111,7 @@ source_set("impl") {
+     ]
+ 
+     deps += [
++      "//chrome/browser/ui/views/controls",
+       "//cc/paint",
+       "//third_party/ardia",
+       "//chrome/app:generated_resources",
+--- a/chrome/browser/ui/views/location_bar/zoom_bubble_view.cc
++++ b/chrome/browser/ui/views/location_bar/zoom_bubble_view.cc
+@@ -13,6 +13,7 @@
+ #include "base/i18n/number_formatting.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -21,6 +22,7 @@
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+ #include "chrome/browser/ui/tabs/public/tab_features.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/location_bar/zoom_bubble_manager.h"
+ #include "chrome/browser/ui/views/zoom/zoom_view_controller.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -41,18 +43,22 @@
+ #include "ui/base/page_transition_types.h"
+ #include "ui/base/resource/resource_bundle.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/color/color_id.h"
+ #include "ui/gfx/favicon_size.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/gfx/vector_icon_types.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/background.h"
+ #include "ui/views/controls/button/image_button.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/layout/box_layout.h"
++#include "ui/views/style/typography.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace {
+@@ -65,6 +71,15 @@ constexpr base::TimeDelta kBubbleCloseDe
+ // before it will close automatically after + or - buttons have been used.
+ constexpr base::TimeDelta kBubbleCloseDelayLong = base::Milliseconds(5000);
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kBrowHeight = 48;
++constexpr int kBrowSide = 9;
++constexpr int kBrowDisc = 30;
++constexpr int kBrowSign = 16;
++constexpr int kBrowGap = 8;
++constexpr int kBrowResetHeight = 28;
++#endif
++
+ class ZoomButtonHighlightPathGenerator : public views::HighlightPathGenerator {
+  public:
+   ZoomButtonHighlightPathGenerator() = default;
+@@ -161,6 +176,11 @@ ZoomBubbleView::ZoomBubbleView(BrowserWi
+   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+   SetNotifyEnterExitOnChild(true);
+   UseCompactMargins();
++#if BUILDFLAG(IS_MAC)
++  // brow: one capsule, see Init().
++  set_margins(gfx::Insets());
++  set_corner_radius(kBrowHeight / 2);
++#endif
+ }
+ 
+ ZoomBubbleView::~ZoomBubbleView() = default;
+@@ -304,12 +324,45 @@ void ZoomBubbleView::Init() {
+   zoom_in_button_->SetProperty(views::kMarginsKey,
+                                gfx::Insets(vector_button_margin));
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: minus, the size and plus next to each other, then Reset; all in one
++  // capsule.
++  auto* const layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kHorizontal,
++      gfx::Insets::VH(0, kBrowSide), kBrowGap));
++  layout->set_cross_axis_alignment(
++      views::BoxLayout::CrossAxisAlignment::kCenter);
++  layout->set_minimum_cross_axis_size(kBrowHeight);
++  ReorderChildView(zoom_out_button_, 0);
++  label_->SetTextStyle(views::style::STYLE_BODY_3_BOLD);
++  label_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++  label_->ClearProperty(views::kMarginsKey);
++  for (views::Button* sign :
++       {zoom_out_button_.get(), zoom_in_button_.get()}) {
++    auto* const button = views::AsViewClass<views::ImageButton>(sign);
++    views::SetImageFromVectorIconWithColor(
++        button, sign == zoom_in_button_ ? vector_icons::kAdd2Icon : kRemoveIcon,
++        kBrowSign, {ui::kColorSysOnSurface, ui::kColorSysStateDisabled});
++    button->SetBorder(nullptr);
++    button->SetPreferredSize(gfx::Size(kBrowDisc, kBrowDisc));
++    button->SetImageHorizontalAlignment(views::ImageButton::ALIGN_CENTER);
++    button->SetImageVerticalAlignment(views::ImageButton::ALIGN_MIDDLE);
++    button->SetBackground(views::CreateRoundedRectBackground(
++        ui::kColorSysStateHoverOnSubtle, kBrowDisc / 2));
++    button->ClearProperty(views::kMarginsKey);
++    views::InstallCircleHighlightPathGenerator(button);
++  }
++#endif
++
+   // Add "Reset" button.
+   auto reset_button = std::make_unique<views::MdTextButton>(
+       zoom_callback(content::PAGE_ZOOM_RESET),
+       l10n_util::GetStringUTF16(IDS_ZOOM_SET_DEFAULT));
+   reset_button->SetTooltipText(
+       l10n_util::GetStringUTF16(IDS_ACCNAME_ZOOM_SET_DEFAULT));
++#if BUILDFLAG(IS_MAC)
++  brow::MakeCapsule(reset_button.get(), /*main=*/false, kBrowResetHeight);
++#endif
+   reset_button_ = AddChildView(std::move(reset_button));
+ 
+   UpdateZoomPercent();
+--- a/chrome/browser/ui/views/page_info/BUILD.gn
++++ b/chrome/browser/ui/views/page_info/BUILD.gn
+@@ -107,6 +107,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/vr",
+     "//components/content_settings/browser/ui",
++    "//components/favicon/content",
+     "//components/omnibox/browser:vector_icons",
+     "//components/page_info/core",
+     "//components/privacy_sandbox:features",
+--- a/chrome/browser/ui/views/page_info/page_info_bubble_view.cc
++++ b/chrome/browser/ui/views/page_info/page_info_bubble_view.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/page_info/page_info_features.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -200,12 +201,20 @@ PageInfoBubbleView::PageInfoBubbleView(
+       closing_callback_(std::move(closing_callback)) {
+   CHECK(closing_callback_, base::NotFatalUntil::M162);
+   CHECK(web_contents(), base::NotFatalUntil::M162);
+-  ChromeLayoutProvider* layout_provider = ChromeLayoutProvider::Get();
+ 
+   // Only set the top margin. The bottom margin is set for each subpage
+   // separately, depending the content.
++#if BUILDFLAG(IS_MAC)
++  // brow: rounder, like brow's own pop-ups.
++  constexpr int kBrowCorner = 22;
++  constexpr int kBrowTop = 18;
++  set_corner_radius(kBrowCorner);
++  const int top_margin = kBrowTop;
++#else
++  ChromeLayoutProvider* layout_provider = ChromeLayoutProvider::Get();
+   const int top_margin =
+       layout_provider->GetInsetsMetric(views::INSETS_DIALOG).top();
++#endif
+   set_margins(gfx::Insets().set_top(top_margin));
+   ui_delegate_ =
+       std::make_unique<ChromePageInfoUiDelegate>(web_contents(), url);
+@@ -282,7 +291,10 @@ void PageInfoBubbleView::OpenMainPage(ba
+ 
+   auto* close_button = page_container_->GetViewByID(
+       PageInfoViewFactory::VIEW_ID_PAGE_INFO_CLOSE_BUTTON);
+-  close_button->RequestFocus();
++  // brow has no close button there on the Mac.
++  if (close_button) {
++    close_button->RequestFocus();
++  }
+ }
+ 
+ void PageInfoBubbleView::OpenSecurityPage() {
+--- a/chrome/browser/ui/views/page_info/page_info_main_view.cc
++++ b/chrome/browser/ui/views/page_info/page_info_main_view.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/ui/views/accessibility/non_accessible_image_view.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/chrome_typography.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
+ #include "chrome/browser/ui/views/page_info/chosen_object_view.h"
+ #include "chrome/browser/ui/views/page_info/page_info_navigation_handler.h"
+@@ -32,6 +33,7 @@
+ #include "chrome/browser/ui/views/sub_apps_permission_explanation.h"
+ #include "chrome/browser/vr/vr_tab_helper.h"
+ #include "chrome/common/url_constants.h"
++#include "components/favicon/content/content_favicon_driver.h"
+ #include "components/page_info/core/about_this_site_service.h"
+ #include "components/page_info/core/features.h"
+ #include "components/page_info/page_info_ui_delegate.h"
+@@ -47,6 +49,10 @@
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/color_palette.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/paint_vector_icon.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/background.h"
+ #include "ui/views/bubble/bubble_frame_view.h"
+@@ -57,6 +63,7 @@
+ #include "ui/views/controls/separator.h"
+ #include "ui/views/controls/styled_label.h"
+ #include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/box_layout_view.h"
+ #include "ui/views/layout/flex_layout.h"
+ #include "ui/views/metadata/view_factory.h"
+ #include "ui/views/vector_icons.h"
+@@ -72,6 +79,16 @@ namespace {
+ constexpr int kMinPermissionRowHeight = 40;
+ constexpr float kMaxPermissionRowCount = 10.5;
+ constexpr int kContainerExtraRightMargin = 2;
++#if BUILDFLAG(IS_MAC)
++constexpr int kBrowHeaderSide = 18;
++constexpr int kBrowHeaderBottom = 16;
++constexpr int kBrowLogoGap = 10;
++constexpr int kBrowLogoSize = 18;
++constexpr int kBrowLockSize = 12;
++constexpr int kBrowLockGap = 3;
++constexpr int kBrowResetGap = 2;
++constexpr int kBrowResetHeight = 28;
++#endif
+ 
+ int GetSeparatorPadding() {
+   return ChromeLayoutProvider::Get()->GetDistanceMetric(
+@@ -129,6 +146,11 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(Pa
+ PageInfoMainView::ContainerView::ContainerView(bool set_extra_right_margin) {
+   auto box_layout = std::make_unique<views::BoxLayout>(
+       views::BoxLayout::Orientation::kVertical);
++#if BUILDFLAG(IS_MAC)
++  // brow: only holds rows of the group it is in (brow::RowGroup).
++  set_extra_right_margin = false;
++  SetProperty(brow::kRowContainerKey, true);
++#endif
+   if (set_extra_right_margin) {
+     box_layout->set_inside_border_insets(
+         gfx::Insets::TLBR(0, 0, 0, kContainerExtraRightMargin));
+@@ -154,6 +176,14 @@ PageInfoMainView::PageInfoMainView(
+       ui_delegate_(ui_delegate),
+       navigation_handler_(navigation_handler),
+       open_extensions_menu_callback_(std::move(open_extensions_menu_callback)) {
++#if BUILDFLAG(IS_MAC)
++  // brow: the last group (or the reset row) brings its own margin.
++  SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kVertical,
++      gfx::Insets::TLBR(0, 0, brow::RowGroup::kSide - brow::RowGroup::kGap,
++                        0)));
++  header_view_ = AddChildView(CreateBrowHeaderView());
++#else
+   ChromeLayoutProvider* layout_provider = ChromeLayoutProvider::Get();
+ 
+   // In Harmony, the last view is a HoverButton, which overrides the bottom
+@@ -169,21 +199,40 @@ PageInfoMainView::PageInfoMainView(
+   header_view_ = AddChildView(CreateBubbleHeaderView());
+   header_view_->SetProperty(views::kMarginsKey,
+                             gfx::Insets::TLBR(0, 0, hover_list_spacing, 0));
++#endif
+ 
+ #if BUILDFLAG(IS_WIN) && BUILDFLAG(ENABLE_VR)
+   page_feature_info_view_ = AddChildView(std::make_unique<views::View>());
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: three groups of rows, as in System Settings: the connection, what
++  // the site may do, and what it keeps.
++  auto* const connection_group =
++      AddChildView(std::make_unique<brow::RowGroup>());
++  security_container_view_ =
++      connection_group->AddChildView(CreateContainerView());
++  MaybeAddNoiseButton();
++  permissions_view_ = AddChildView(std::make_unique<brow::RowGroup>());
++  permissions_view_->SetVisible(false);
++#else
+   security_container_view_ = AddChildView(CreateContainerView());
+   MaybeAddNoiseButton();
+ 
+   permissions_view_ = AddChildView(std::make_unique<views::View>());
+   permissions_view_->SetLayoutManager(std::make_unique<views::FlexLayout>())
+       ->SetOrientation(views::LayoutOrientation::kVertical);
++#endif
+ 
+   SetProperty(views::kElementIdentifierKey, kMainLayoutElementId);
+ 
++#if BUILDFLAG(IS_MAC)
++  auto* const site_group = AddChildView(std::make_unique<brow::RowGroup>());
++  site_settings_view_ = site_group->AddChildView(CreateContainerView());
++#else
++  views::View* const site_group = this;
+   site_settings_view_ = AddChildView(CreateContainerView());
++#endif
+ 
+   if (open_extensions_menu_callback_) {
+     see_extensions_button_ =
+@@ -210,7 +259,8 @@ PageInfoMainView::PageInfoMainView(
+   int link_text_id = 0;
+   int tooltip_text_id = 0;
+   if (ui_delegate_->ShouldShowSiteSettings(&link_text_id, &tooltip_text_id)) {
+-    site_settings_link_ = AddChildView(std::make_unique<RichHoverButton>(
++    site_settings_link_ = site_group->AddChildView(
++        std::make_unique<RichHoverButton>(
+         base::BindRepeating(
+             [](PageInfoMainView* view) {
+               view->HandleMoreInfoRequest(view->site_settings_link_);
+@@ -221,9 +271,11 @@ PageInfoMainView::PageInfoMainView(
+         std::u16string(), PageInfoViewFactory::GetLaunchIcon()));
+     site_settings_link_->SetID(
+         PageInfoViewFactory::VIEW_ID_PAGE_INFO_LINK_OR_BUTTON_SITE_SETTINGS);
++#if !BUILDFLAG(IS_MAC)
+     site_settings_link_->SetProperty(
+         views::kMarginsKey,
+         gfx::Insets::TLBR(0, 0, 0, kContainerExtraRightMargin));
++#endif
+     site_settings_link_->SetTooltipText(
+         l10n_util::GetStringUTF16(tooltip_text_id));
+   }
+@@ -251,6 +303,19 @@ PageInfoMainView::PageInfoMainView(
+         extended_site_info_section_->AddChildView(CreateContainerView());
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  brow_reset_row_ = AddChildView(std::make_unique<views::View>());
++  brow_reset_row_
++      ->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kHorizontal))
++      ->set_main_axis_alignment(views::BoxLayout::MainAxisAlignment::kEnd);
++  brow_reset_row_->SetProperty(
++      views::kMarginsKey,
++      gfx::Insets::TLBR(kBrowResetGap, brow::RowGroup::kSide,
++                        brow::RowGroup::kGap, brow::RowGroup::kSide));
++  brow_reset_row_->SetVisible(false);
++#endif
++
+   presenter_->InitializeUiState(this, std::move(initialized_callback));
+ }
+ 
+@@ -313,7 +378,13 @@ void PageInfoMainView::MaybeAddNoiseButt
+   const bool noise_enabled =
+       noise_state == helium_noise::HeliumNoiseState::kEnabled;
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: under the connection, in the same group.
++  noise_container_view_ = security_container_view_->parent()->AddChildView(
++      CreateContainerView());
++#else
+   noise_container_view_ = AddChildView(CreateContainerView());
++#endif
+   auto* noise_button =
+       noise_container_view_->AddChildView(std::make_unique<RichHoverButton>(
+           base::BindRepeating(&PageInfoNavigationHandler::OpenNoisePage,
+@@ -339,6 +410,11 @@ void PageInfoMainView::SetPermissionInfo
+     chosen_object_rows_.clear();
+     reset_button_ = nullptr;
+     permissions_view_->RemoveAllChildViews();
++#if BUILDFLAG(IS_MAC)
++    brow_reset_row_->RemoveAllChildViews();
++    brow_reset_row_->SetVisible(false);
++    permissions_view_->SetVisible(false);
++#endif
+     return;
+   }
+ 
+@@ -366,17 +442,28 @@ void PageInfoMainView::SetPermissionInfo
+ 
+   ChromeLayoutProvider* layout_provider = ChromeLayoutProvider::Get();
+ 
++#if BUILDFLAG(IS_MAC)
++  permissions_view_->SetVisible(true);
++#else
+   const int separator_padding = GetSeparatorPadding();
+   permissions_view_->AddChildView(
+       PageInfoViewFactory::CreateSeparator(GetSeparatorPadding()));
++#endif
+ 
+   auto* scroll_view =
+       permissions_view_->AddChildView(std::make_unique<views::ScrollView>());
+   scroll_view->ClipHeightTo(0,
+                             kMinPermissionRowHeight * kMaxPermissionRowCount);
+   scroll_view->SetDrawOverflowIndicator(false);
++#if BUILDFLAG(IS_MAC)
++  // The group shows through.
++  scroll_view->SetBackgroundColor(std::nullopt);
++  views::View* const content_view =
++      scroll_view->SetContents(std::make_unique<brow::LinedRows>());
++#else
+   auto* content_view =
+       scroll_view->SetContents(std::make_unique<views::View>());
++#endif
+   content_view->SetLayoutManager(std::make_unique<views::FlexLayout>())
+       ->SetOrientation(views::LayoutOrientation::kVertical);
+   content_view->SetID(PageInfoViewFactory::VIEW_ID_PAGE_INFO_PERMISSION_VIEW);
+@@ -440,7 +527,13 @@ void PageInfoMainView::SetPermissionInfo
+         content_view->AddChildView(std::move(object_view)));
+   }
+ 
+-  reset_button_ = content_view->AddChildView(
++#if BUILDFLAG(IS_MAC)
++  // Under the groups instead of among the switches.
++  views::View* const reset_parent = brow_reset_row_;
++#else
++  views::View* const reset_parent = content_view;
++#endif
++  reset_button_ = reset_parent->AddChildView(
+       std::make_unique<views::MdTextButton>(base::BindRepeating(
+           [=](PageInfoMainView* view) {
+             // Iterate by index because `ResetPermission()` can synchronously
+@@ -459,6 +552,10 @@ void PageInfoMainView::SetPermissionInfo
+                 page_info::PAGE_INFO_PERMISSIONS_CLEARED);
+           },
+           base::Unretained(this))));
++#if BUILDFLAG(IS_MAC)
++  brow::MakeCapsule(static_cast<views::MdTextButton*>(reset_button_.get()),
++                    /*main=*/false, kBrowResetHeight);
++#else
+   reset_button_->SetProperty(views::kCrossAxisAlignmentKey,
+                              views::LayoutAlignment::kStart);
+   // Offset the reset button by left button padding, icon size and distance
+@@ -470,6 +567,7 @@ void PageInfoMainView::SetPermissionInfo
+   reset_button_->SetProperty(
+       views::kMarginsKey,
+       gfx::Insets::TLBR(controls_spacing, side_offset, controls_spacing, 0));
++#endif
+   reset_button_->SetID(
+       PageInfoViewFactory::VIEW_ID_PAGE_INFO_RESET_PERMISSIONS_BUTTON);
+   reset_button_->SetProperty(views::kElementIdentifierKey,
+@@ -479,8 +577,10 @@ void PageInfoMainView::SetPermissionInfo
+   // show reset button.
+   reset_button_->SetVisible(false);
+   UpdateResetButton(permission_info_list);
++#if !BUILDFLAG(IS_MAC)
+   permissions_view_->AddChildView(
+       PageInfoViewFactory::CreateSeparator(separator_padding));
++#endif
+ 
+   PreferredSizeChanged();
+ }
+@@ -509,6 +609,9 @@ void PageInfoMainView::UpdateResetButton
+   }
+   reset_button_->SetText(l10n_util::GetPluralStringFUTF16(
+       IDS_PAGE_INFO_RESET_PERMISSIONS, num_permissions));
++#if BUILDFLAG(IS_MAC)
++  brow_reset_row_->SetVisible(reset_button_->GetVisible());
++#endif
+ }
+ 
+ void PageInfoMainView::SetIdentityInfo(const IdentityInfo& identity_info) {
+@@ -516,6 +619,13 @@ void PageInfoMainView::SetIdentityInfo(c
+       GetSecurityDescription(identity_info);
+ 
+   title_->SetText(presenter_->GetSubjectNameForDisplay());
++#if BUILDFLAG(IS_MAC)
++  // Anything but a secure connection has a warning of its own below.
++  brow_secure_line_->SetVisible(
++      security_description->summary_style == SecuritySummaryColor::GREEN &&
++      identity_info.safe_browsing_status !=
++          PageInfo::SAFE_BROWSING_STATUS_WARNABLE_SUSPICIOUS_SITE);
++#endif
+ 
+   connection_button_ = nullptr;
+   security_content_view_ = nullptr;
+@@ -535,7 +645,12 @@ void PageInfoMainView::SetIdentityInfo(c
+             base::BindRepeating(&PageInfoNavigationHandler::OpenSecurityPage,
+                                 base::Unretained(navigation_handler_)),
+             PageInfoViewFactory::GetConnectionSecureIcon(),
++#if BUILDFLAG(IS_MAC)
++            // That it is secure stands under the site's name.
++            std::u16string(u"Connection"), std::u16string(),
++#else
+             security_description->summary, std::u16string(),
++#endif
+             PageInfoViewFactory::GetOpenSubpageIcon())
+             .release());
+     connection_button_->SetID(
+@@ -720,7 +835,12 @@ gfx::Size PageInfoMainView::CalculatePre
+     // can be very long and should not expand the bubble's width.
+     for (views::View* child : children()) {
+       if (child != header_view_ && child->GetVisible()) {
+-        width = std::max(width, child->GetPreferredSize({}).width());
++        int child_width = child->GetPreferredSize({}).width();
++#if BUILDFLAG(IS_MAC)
++        // The groups' margins.
++        child_width += 2 * brow::RowGroup::kSide;
++#endif
++        width = std::max(width, child_width);
+       }
+     }
+   }
+@@ -733,6 +853,67 @@ void PageInfoMainView::ChildPreferredSiz
+   PreferredSizeChanged();
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++std::unique_ptr<views::View> PageInfoMainView::CreateBrowHeaderView() {
++  gfx::ImageSkia logo;
++  if (content::WebContents* const page = ui_delegate_->GetWebContents()) {
++    if (favicon::ContentFaviconDriver* const icons =
++            favicon::ContentFaviconDriver::FromWebContents(page)) {
++      logo = icons->GetFavicon().AsImageSkia();
++    }
++  }
++  if (logo.isNull()) {
++    logo = gfx::CreateVectorIcon(vector_icons::kGlobeIcon, kBrowLogoSize,
++                                 gfx::kGoogleGrey700);
++  }
++
++  auto name = std::make_unique<views::Label>(
++      std::u16string(), views::style::CONTEXT_DIALOG_TITLE,
++      views::style::STYLE_HEADLINE_4,
++      gfx::DirectionalityMode::DIRECTIONALITY_AS_URL);
++  return views::Builder<views::FlexLayoutView>()
++      .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
++      .SetInteriorMargin(gfx::Insets::TLBR(0, kBrowHeaderSide,
++                                           kBrowHeaderBottom, kBrowHeaderSide))
++      .AddChildren(
++          views::Builder<views::View>(std::make_unique<brow::LogoTile>(logo))
++              .SetProperty(views::kMarginsKey,
++                           gfx::Insets::TLBR(0, 0, 0, kBrowLogoGap)),
++          views::Builder<views::BoxLayoutView>()
++              .SetOrientation(views::BoxLayout::Orientation::kVertical)
++              .SetProperty(views::kFlexBehaviorKey,
++                           views::FlexSpecification(
++                               views::LayoutOrientation::kHorizontal,
++                               views::MinimumFlexSizeRule::kScaleToZero,
++                               views::MaximumFlexSizeRule::kUnbounded,
++                               /*adjust_height_for_width=*/true)
++                               .WithWeight(1))
++              .AddChildren(
++                  views::Builder<views::Label>(std::move(name))
++                      .CopyAddressTo(&title_)
++                      .SetMultiLine(true)
++                      .SetAllowCharacterBreak(true)
++                      .SetHorizontalAlignment(gfx::ALIGN_LEFT),
++                  views::Builder<views::BoxLayoutView>()
++                      .CopyAddressTo(&brow_secure_line_)
++                      .SetOrientation(views::BoxLayout::Orientation::kHorizontal)
++                      .SetBetweenChildSpacing(kBrowLockGap)
++                      .SetVisible(false)
++                      .AddChildren(
++                          views::Builder<views::ImageView>().SetImage(
++                              ui::ImageModel::FromVectorIcon(
++                                  vector_icons::kLockFilledIcon,
++                                  kColorPageInfoSubtitleForeground,
++                                  kBrowLockSize)),
++                          views::Builder<views::Label>()
++                              .SetText(u"Secure connection")
++                              .SetTextStyle(views::style::STYLE_BODY_4)
++                              .SetEnabledColor(
++                                  kColorPageInfoSubtitleForeground))))
++      .Build();
++}
++#endif
++
+ std::unique_ptr<views::View> PageInfoMainView::CreateBubbleHeaderView() {
+   return views::Builder<views::FlexLayoutView>()
+       .SetInteriorMargin(gfx::Insets::VH(0, 20))
+--- a/chrome/browser/ui/views/page_info/page_info_main_view.h
++++ b/chrome/browser/ui/views/page_info/page_info_main_view.h
+@@ -123,6 +123,9 @@ class PageInfoMainView : public views::V
+   // button.
+   [[nodiscard]] std::unique_ptr<views::View> CreateBubbleHeaderView();
+ 
++  // brow (Mac): the site's logo and name, without a close button.
++  [[nodiscard]] std::unique_ptr<views::View> CreateBrowHeaderView();
++
+   // Posts a task to HandleMoreInfoRequestAsync() below.
+   void HandleMoreInfoRequest(views::View* source);
+ 
+@@ -233,6 +236,11 @@ class PageInfoMainView : public views::V
+ 
+   raw_ptr<views::Label> title_ = nullptr;
+ 
++  // brow (Mac): the line under the site's name while the connection is
++  // secure; the row with the reset button, under all the groups.
++  raw_ptr<views::View> brow_secure_line_ = nullptr;
++  raw_ptr<views::View> brow_reset_row_ = nullptr;
++
+   raw_ptr<views::View> security_container_view_ = nullptr;
+ 
+   raw_ptr<views::View> noise_container_view_ = nullptr;
+--- a/chrome/browser/ui/views/page_info/page_info_permission_content_view.cc
++++ b/chrome/browser/ui/views/page_info/page_info_permission_content_view.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/page_info/page_info_permission_content_view.h"
+ 
+ #include <algorithm>
+@@ -20,6 +21,7 @@
+ #include "chrome/browser/ui/page_info/chrome_page_info_ui_delegate.h"
+ #include "chrome/browser/ui/views/accessibility/non_accessible_image_view.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/controls/rich_hover_button.h"
+ #include "chrome/browser/ui/views/file_system_access/file_system_access_scroll_panel.h"
+ #include "chrome/browser/ui/views/page_info/page_info_view_factory.h"
+@@ -74,8 +76,13 @@ PageInfoPermissionContentView::PageInfoP
+ 
+   // Use the same insets as buttons and permission rows in the main page for
+   // consistency.
++#if BUILDFLAG(IS_MAC)
++  // brow: inside a group of rows.
++  const auto button_insets = gfx::Insets::VH(8, brow::RowGroup::kInset);
++#else
+   const auto button_insets =
+       layout_provider->GetInsetsMetric(INSETS_PAGE_INFO_HOVER_BUTTON);
++#endif
+   const int controls_spacing = layout_provider->GetDistanceMetric(
+       views::DISTANCE_RELATED_CONTROL_VERTICAL);
+ 
+--- a/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
++++ b/chrome/browser/ui/views/page_info/page_info_security_content_view.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "build/build_config.h"
+ #include "chrome/browser/ui/views/page_info/page_info_security_content_view.h"
+ 
+ #include <string>
+@@ -12,6 +13,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/chrome_typography.h"
+ #include "chrome/browser/ui/views/page_info/page_info_view_factory.h"
+ #include "components/strings/grit/components_strings.h"
+@@ -38,6 +40,11 @@ PageInfoSecurityContentView::PageInfoSec
+           ->GetInsetsMetric(views::INSETS_DIALOG)
+           .left()));
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: what it says and the certificate are two rows of a group.
++  SetProperty(brow::kRowContainerKey, true);
++#endif
++
+   if (is_standalone_page) {
+     const int bottom_margin = ChromeLayoutProvider::Get()->GetDistanceMetric(
+         DISTANCE_CONTENT_LIST_VERTICAL_MULTI);
+--- a/chrome/browser/ui/views/page_info/page_info_view_factory.cc
++++ b/chrome/browser/ui/views/page_info/page_info_view_factory.cc
+@@ -10,10 +10,12 @@
+ #include "base/memory/raw_ptr.h"
+ #include "build/build_config.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/ui/brow_nav_icons.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/page_info/chrome_page_info_ui_delegate.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/page_info/page_info_cookies_content_view.h"
+ #include "chrome/browser/ui/views/page_info/page_info_main_view.h"
+ #include "chrome/browser/ui/views/page_info/page_info_merchant_trust_content_view.h"
+@@ -58,7 +60,21 @@ class PageInfoSubpageView : public views
+     SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
+     AddChildView(std::move(header));
++#if BUILDFLAG(IS_MAC)
++    // brow: the page's text, switches and links sit in one soft box, as on a
++    // page of System Settings.
++    const bool rows = content->GetProperty(brow::kRowContainerKey);
++    content->ClearProperty(views::kMarginsKey);
++    auto group = std::make_unique<brow::RowGroup>(rows ? 0 : kPagePadding);
++    group->AddChildView(std::move(content));
++    group->SetProperty(
++        views::kMarginsKey,
++        gfx::Insets::TLBR(0, brow::RowGroup::kSide, brow::RowGroup::kSide,
++                          brow::RowGroup::kSide));
++    content_ = AddChildView(std::move(group));
++#else
+     content_ = AddChildView(std::move(content));
++#endif
+   }
+ 
+   gfx::Size CalculatePreferredSize(
+@@ -70,6 +86,9 @@ class PageInfoSubpageView : public views
+       width = available_size.width().value();
+     } else if (content_) {
+       width = content_->GetPreferredSize({}).width();
++#if BUILDFLAG(IS_MAC)
++      width += 2 * brow::RowGroup::kSide;
++#endif
+     }
+     return gfx::Size(
+         width, GetLayoutManager()->GetPreferredHeightForWidth(this, width));
+@@ -80,12 +99,26 @@ class PageInfoSubpageView : public views
+   }
+ 
+   raw_ptr<views::View> content_ = nullptr;
++
++#if BUILDFLAG(IS_MAC)
++ private:
++  static constexpr int kPagePadding = 4;
++#endif
+ };
+ 
+ int GetIconSize() {
+   return GetLayoutConstant(LayoutConstant::kPageInfoIconSize);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kBrowHeaderSide = 14;
++constexpr int kBrowHeaderBottom = 12;
++constexpr int kBrowBackButtonSize = 28;
++constexpr int kBrowBackIconSize = 18;
++// The arrow at a row's end.
++constexpr int kBrowArrowSize = 14;
++#endif
++
+ }  // namespace
+ 
+ // static
+@@ -223,6 +256,41 @@ std::unique_ptr<views::View> PageInfoVie
+   ChromeLayoutProvider* layout_provider = ChromeLayoutProvider::Get();
+   const int icon_label_spacing = layout_provider->GetDistanceMetric(
+       views::DISTANCE_RELATED_LABEL_HORIZONTAL);
++
++#if BUILDFLAG(IS_MAC)
++  // brow: no close button (Esc or a click beside the pop-up closes it, as
++  // everywhere on a Mac) and no line under the name.
++  return views::Builder<views::FlexLayoutView>()
++      .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
++      .SetInteriorMargin(gfx::Insets::TLBR(0, kBrowHeaderSide,
++                                           kBrowHeaderBottom, kBrowHeaderSide))
++      .AddChildren(
++          views::Builder<views::ImageButton>(
++              views::CreateVectorImageButtonWithNativeTheme(
++                  base::BindRepeating(&PageInfoNavigationHandler::OpenMainPage,
++                                      base::Unretained(navigation_handler_),
++                                      base::DoNothing()),
++                  vector_icons::kArrowBackIcon, kBrowBackIconSize))
++              .SetID(VIEW_ID_PAGE_INFO_BACK_BUTTON)
++              .SetProperty(views::kElementIdentifierKey, kBackButtonElementId)
++              .SetTooltipText(l10n_util::GetStringUTF16(IDS_ACCNAME_BACK))
++              .CustomConfigure(base::BindOnce([](views::ImageButton* button) {
++                views::InstallCircleHighlightPathGenerator(button);
++                button->SetPreferredSize(
++                    gfx::Size(kBrowBackButtonSize, kBrowBackButtonSize));
++              })),
++          std::move(label_wrapper)
++              .SetOrientation(views::LayoutOrientation::kVertical)
++              .SetProperty(views::kMarginsKey,
++                           gfx::Insets::TLBR(0, icon_label_spacing, 0, 0))
++              .SetProperty(views::kFlexBehaviorKey,
++                           views::FlexSpecification(
++                               views::LayoutOrientation::kHorizontal,
++                               views::MinimumFlexSizeRule::kScaleToZero,
++                               views::MaximumFlexSizeRule::kUnbounded)
++                               .WithWeight(1)))
++      .Build();
++#else
+   const int side_margin =
+       layout_provider->GetInsetsMetric(views::INSETS_DIALOG).left();
+   const int bottom_margin =
+@@ -280,6 +348,7 @@ std::unique_ptr<views::View> PageInfoVie
+                       }))),
+           views::Builder<views::View>(CreateSeparator()))
+       .Build();
++#endif
+ }
+ 
+ // static
+@@ -893,11 +962,16 @@ const ui::ImageModel PageInfoViewFactory
+ 
+ // static
+ const ui::ImageModel PageInfoViewFactory::GetLaunchIcon() {
++#if BUILDFLAG(IS_MAC)
++  return ui::ImageModel::FromVectorIcon(
++      brow::RowLeavesIcon(), ui::kColorSysOnSurfaceSubtle, kBrowArrowSize);
++#else
+   return ui::ImageModel::FromVectorIcon(
+       features::IsRoundedIconsEnabled()
+           ? vector_icons::kOpenInNewFlippableIcon
+           : vector_icons::kLaunchChromeRefreshOldIcon,
+       ui::kColorIcon, GetIconSize());
++#endif
+ }
+ 
+ // static
+@@ -915,6 +989,10 @@ const ui::ImageModel PageInfoViewFactory
+ 
+ // static
+ const ui::ImageModel PageInfoViewFactory::GetOpenSubpageIcon() {
++#if BUILDFLAG(IS_MAC)
++  return ui::ImageModel::FromVectorIcon(
++      brow::RowOpensIcon(), ui::kColorSysOnSurfaceSubtle, kBrowArrowSize);
++#else
+   // GetIconSize() does not work for subpage icons because the default size of
+   // features::IsRoundedIconsEnabled() ? vector_icons::kArrowRightFlippableIcon
+   // : kSubmenuArrowOldIcon is 8 rather than 16.
+@@ -924,6 +1002,7 @@ const ui::ImageModel PageInfoViewFactory
+           ? vector_icons::kKeyboardArrowRightFlippableIcon
+           : vector_icons::kSubmenuArrowChromeRefreshOldIcon,
+       ui::kColorIcon, kIconSize);
++#endif
+ }
+ 
+ // static
+--- a/chrome/browser/ui/views/page_info/permission_toggle_row_view.cc
++++ b/chrome/browser/ui/views/page_info/permission_toggle_row_view.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/file_system_access/file_system_access_features.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/brow_nav_icons.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/page_info/chrome_page_info_ui_delegate.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+@@ -51,6 +52,10 @@ const ui::ImageModel GetManagedPermissio
+   return PageInfoViewFactory::GetImageModel(managed_vector_icon);
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++constexpr int kBrowArrowSize = 14;
++#endif
++
+ }  // namespace
+ 
+ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(PermissionToggleRowView,
+@@ -239,10 +244,14 @@ void PermissionToggleRowView::InitForUse
+                   row->permission_.type);
+             },
+             base::Unretained(this)),
++#if BUILDFLAG(IS_MAC)
++        brow::RowOpensIcon(), kBrowArrowSize);
++#else
+         features::IsRoundedIconsEnabled()
+             ? vector_icons::kKeyboardArrowRightFlippableIcon
+             : vector_icons::kSubmenuArrowChromeRefreshOldIcon,
+         icon_size);
++#endif
+     subpage_button->SetProperty(views::kElementIdentifierKey,
+                                 kSubpageButtonElementId);
+     subpage_button->SetTooltipText(
+--- a/chrome/browser/ui/views/page_info/security_information_view.cc
++++ b/chrome/browser/ui/views/page_info/security_information_view.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/accessibility/non_accessible_image_view.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/page_info/page_info_view_factory.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -23,6 +24,10 @@
+ #include "ui/views/view_class_properties.h"
+ 
+ SecurityInformationView::SecurityInformationView(int side_margin) {
++#if BUILDFLAG(IS_MAC)
++  // brow: this sits in a group of rows (brow::RowGroup).
++  side_margin = brow::RowGroup::kInset;
++#endif
+   ChromeLayoutProvider* layout_provider = ChromeLayoutProvider::Get();
+   const int icon_label_spacing = layout_provider->GetDistanceMetric(
+       views::DISTANCE_RELATED_LABEL_HORIZONTAL);
+@@ -67,6 +72,9 @@ SecurityInformationView::SecurityInforma
+       PageInfoViewFactory::kMinBubbleWidth - side_margin * 2 -
+       PageInfoViewFactory::GetConnectionSecureIcon().Size().width() -
+       icon_label_spacing;
++#if BUILDFLAG(IS_MAC)
++  min_label_width_ -= 2 * brow::RowGroup::kSide;
++#endif
+   security_summary_label_->SizeToFit(min_label_width_);
+ 
+   auto start_secondary_row = [=, this]() {
+--- a/chrome/browser/ui/views/performance_controls/BUILD.gn
++++ b/chrome/browser/ui/views/performance_controls/BUILD.gn
+@@ -44,8 +44,10 @@ source_set("performance_controls") {
+     "//base",
+     "//chrome/app:generated_resources",
+     "//chrome/browser/ui:browser_element_identifiers",
++    "//chrome/browser/ui:chrome_pages",
+     "//chrome/browser/ui:tab_ui_helper",
+     "//chrome/browser/ui:ui_features",
++    "//chrome/browser/ui/views/controls",
+     "//chrome/browser/ui/performance_controls",
+     "//chrome/browser/ui/user_education",
+     "//chrome/browser/ui/views:layout_provider",
+--- a/chrome/browser/ui/views/performance_controls/battery_saver_bubble_view.cc
++++ b/chrome/browser/ui/views/performance_controls/battery_saver_bubble_view.cc
+@@ -5,17 +5,24 @@
+ #include "chrome/browser/ui/views/performance_controls/battery_saver_bubble_view.h"
+ 
+ #include "base/functional/bind.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/performance_controls/battery_saver_bubble_delegate.h"
+ #include "chrome/browser/ui/performance_controls/battery_saver_bubble_observer.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/strings/grit/components_strings.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/base/models/dialog_model.h"
+ #include "ui/base/models/dialog_model_field.h"
++#include "ui/base/models/dialog_model_host.h"
++#include "ui/color/color_id.h"
++#include "ui/gfx/geometry/insets.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/bubble/bubble_dialog_model_host.h"
++#include "ui/views/controls/button/md_text_button.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
+ 
+ // static
+ const char BatterySaverBubbleView::kViewClassName[] = "BatterySaverBubbleView";
+@@ -25,11 +32,55 @@ views::BubbleDialogModelHost* BatterySav
+     views::BubbleAnchor anchor,
+     views::BubbleBorder::Arrow anchor_position,
+     BatterySaverBubbleObserver* observer,
+-    std::optional<gfx::Rect> anchor_rect) {
++    std::optional<gfx::Rect> anchor_rect,
++    base::RepeatingClosure open_settings) {
+   auto bubble_delegate_unique =
+       std::make_unique<BatterySaverBubbleDelegate>(observer);
+   auto* bubble_delegate = bubble_delegate_unique.get();
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: what it does in two lines, and the two things you may want: change
++  // it for good, or switch it off until the next time.
++  constexpr int kWidth = 280;
++  constexpr int kButtonWidth = 124;
++  constexpr int kButtonHeight = 28;
++  auto builder = ui::DialogModel::Builder(std::move(bubble_delegate_unique));
++  builder.SetInternalName(kViewClassName)
++      .SetAccessibleTitle(u"Energy Saver is on")
++      .OverrideShowCloseButton(false)
++      .SetIsAlertDialog()
++      .SetDialogDestroyingCallback(
++          base::BindOnce(&BatterySaverBubbleDelegate::OnWindowClosing,
++                         base::Unretained(bubble_delegate)))
++      .AddCustomField(std::make_unique<views::BubbleDialogModelHost::CustomView>(
++          brow::MakeQuestion(
++              brow::NamedSymbol("leaf.fill"), ui::kColorAlertLowSeverity,
++              /*tile=*/false, u"Energy Saver is on",
++              u"Your battery is low, so brow draws less often and lets quiet "
++              u"tabs sleep.",
++              kWidth - 2 * 20),
++          views::BubbleDialogModelHost::FieldType::kText))
++      .AddOkButton(base::BindOnce(
++                       &BatterySaverBubbleDelegate::OnSessionOffClicked,
++                       base::Unretained(bubble_delegate)),
++                   ui::DialogModel::Button::Params()
++                       .SetLabel(u"Turn Off Now")
++                       .SetStyle(ui::ButtonStyle::kDefault));
++  if (open_settings) {
++    builder.AddExtraButton(
++        base::BindRepeating(
++            [](BatterySaverBubbleDelegate* delegate,
++               const base::RepeatingClosure& open, const ui::Event&) {
++              // Closing takes `open` with it.
++              const base::RepeatingClosure settings = open;
++              delegate->dialog_model()->host()->Close();
++              settings.Run();
++            },
++            base::Unretained(bubble_delegate), std::move(open_settings)),
++        ui::DialogModel::Button::Params().SetLabel(u"Settings"));
++  }
++  auto dialog_model = builder.Build();
++#else
+   auto dialog_model =
+       ui::DialogModel::Builder(std::move(bubble_delegate_unique))
+           .SetInternalName(kViewClassName)
+@@ -52,11 +103,17 @@ views::BubbleDialogModelHost* BatterySav
+                   l10n_util::GetStringUTF16(
+                       IDS_BATTERY_SAVER_SESSION_TURN_OFF)))
+           .Build();
++#endif
+ 
+   auto bubble_unique = std::make_unique<views::BubbleDialogModelHost>(
+       std::move(dialog_model), anchor, anchor_position);
+   auto* bubble = bubble_unique.get();
+ 
++#if BUILDFLAG(IS_MAC)
++  bubble->set_fixed_width(kWidth);
++  bubble->SetButtonRowInsets(gfx::Insets::TLBR(0, 12, 12, 12));
++#endif
++
+   if (anchor_rect.has_value()) {
+     bubble->SetAnchorRect(*anchor_rect);
+   }
+@@ -66,6 +123,17 @@ views::BubbleDialogModelHost* BatterySav
+           std::move(bubble_unique),
+           views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET);
+ 
++#if BUILDFLAG(IS_MAC)
++  // Both as wide as half the pop-up.
++  for (views::View* button :
++       {static_cast<views::View*>(bubble->GetOkButton()),
++        bubble->GetExtraView()}) {
++    if (auto* const capsule = views::AsViewClass<views::MdTextButton>(button)) {
++      capsule->SetMinSize(gfx::Size(kButtonWidth, kButtonHeight));
++    }
++  }
++#endif
++
+   widget->GetContentsView()->SetProperty(views::kElementIdentifierKey,
+                                          kToolbarBatterySaverBubbleElementId);
+   widget->Show();
+--- a/chrome/browser/ui/views/performance_controls/battery_saver_bubble_view.h
++++ b/chrome/browser/ui/views/performance_controls/battery_saver_bubble_view.h
+@@ -7,6 +7,7 @@
+ 
+ #include <optional>
+ 
++#include "base/functional/callback.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/views/bubble/bubble_anchor.h"
+ #include "ui/views/bubble/bubble_border.h"
+@@ -22,11 +23,13 @@ class BubbleDialogModelHost;
+ class BatterySaverBubbleView {
+  public:
+   // Creates the battery saver bubble dialog anchored to the specified view.
++  // `open_settings` (brow, Mac): what its Settings button does.
+   static views::BubbleDialogModelHost* CreateBubble(
+       views::BubbleAnchor anchor,
+       views::BubbleBorder::Arrow anchor_position,
+       BatterySaverBubbleObserver* observer,
+-      std::optional<gfx::Rect> anchor_rect = std::nullopt);
++      std::optional<gfx::Rect> anchor_rect = std::nullopt,
++      base::RepeatingClosure open_settings = base::RepeatingClosure());
+ 
+   // Hides the battery saver bubble dialog.
+   static void CloseBubble(views::BubbleDialogModelHost*);
+--- a/chrome/browser/ui/views/performance_controls/battery_saver_button.cc
++++ b/chrome/browser/ui/views/performance_controls/battery_saver_button.cc
+@@ -4,12 +4,16 @@
+ 
+ #include "chrome/browser/ui/views/performance_controls/battery_saver_button.h"
+ 
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/chrome_pages.h"
+ #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
+ #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
+ #include "chrome/browser/ui/views/performance_controls/battery_saver_bubble_view.h"
++#include "chrome/common/webui_url_constants.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/feature_engagement/public/feature_constants.h"
+ #include "ui/base/l10n/l10n_util.h"
+@@ -102,7 +106,16 @@ void BatterySaverButton::OnClicked() {
+   } else {
+     CloseFeaturePromo(/*engaged=*/true);
+     bubble_ = BatterySaverBubbleView::CreateBubble(
+-        views::BubbleAnchor(this), views::BubbleBorder::TOP_RIGHT, this);
++        views::BubbleAnchor(this), views::BubbleBorder::TOP_RIGHT, this,
++        std::nullopt,
++        base::BindRepeating(
++            [](base::WeakPtr<BrowserWindowInterface> browser) {
++              if (browser) {
++                chrome::ShowSettingsSubPage(browser.get(),
++                                            chrome::kPerformanceSubPage);
++              }
++            },
++            browser_->GetWeakPtr()));
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/permissions/permission_prompt_base_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_base_view.cc
+@@ -125,7 +125,8 @@ PermissionPromptBaseView::~PermissionPro
+ }
+ 
+ void PermissionPromptBaseView::AddedToWidget() {
+-  if (url_identity_.type == UrlIdentity::Type::kDefault) {
++  if (url_identity_.type == UrlIdentity::Type::kDefault &&
++      ShouldShowWindowTitle()) {
+     // There is a risk of URL spoofing from origins that are too wide to fit in
+     // the bubble; elide origins from the front to prevent this.
+     GetBubbleFrameView()->SetTitleView(
+--- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_base_view.cc
+@@ -10,9 +10,11 @@
+ #include <string_view>
+ 
+ #include "base/notreached.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/location_bar/location_bar_override_data.h"
+ #include "chrome/browser/ui/views/chrome_widget_sublevel.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
+ #include "chrome/browser/ui/views/sub_apps_permission_explanation.h"
+@@ -149,14 +151,46 @@ void PermissionPromptBubbleBaseView::Cre
+                               kBlockButtonElementId);
+     block_button->SetID(GetViewId(PermissionDialogButton::kDeny));
+ 
++#if BUILDFLAG(IS_MAC)
++    // brow: capsules, one below the other.
++    if (allow_always_text ==
++        l10n_util::GetStringUTF16(IDS_PERMISSION_ALLOW_WHILE_VISITING)) {
++      allow_always_button->SetText(u"Allow While Visiting");
++    }
++    allow_once_button->SetText(u"Only This Time");
++    if (block_text == l10n_util::GetStringUTF16(IDS_PERMISSION_NEVER_ALLOW)) {
++      block_button->SetText(u"Don\u2019t Allow");
++    }
++    constexpr int kBrowButtonHeight = 30;
++    constexpr int kBrowButtonGap = 6;
++    buttons_container->SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(),
++        kBrowButtonGap));
++    brow::MakeCapsule(allow_always_button.get(), /*main=*/true,
++                      kBrowButtonHeight);
++    brow::MakeCapsule(allow_once_button.get(), /*main=*/false,
++                      kBrowButtonHeight);
++    brow::MakeCapsule(block_button.get(), /*main=*/false, kBrowButtonHeight);
++#else
+     allow_once_button->SetStyle(ui::ButtonStyle::kTonal);
+     allow_always_button->SetStyle(ui::ButtonStyle::kTonal);
+     block_button->SetStyle(ui::ButtonStyle::kTonal);
++#endif
+ 
+     buttons_container->AddChildView(std::move(allow_always_button));
+     buttons_container->AddChildView(std::move(allow_once_button));
+     buttons_container->AddChildView(std::move(block_button));
+ 
++#if BUILDFLAG(IS_MAC)
++    const gfx::Insets button_row =
++        gfx::Insets::TLBR(0, brow::RowGroup::kSide, 16, brow::RowGroup::kSide);
++    SetButtonRowInsets(button_row);
++    buttons_container->SetPreferredSize(
++        gfx::Size(views::LayoutProvider::Get()->GetDistanceMetric(
++                      views::DISTANCE_BUBBLE_PREFERRED_WIDTH) -
++                      button_row.width(),
++                  buttons_container->GetPreferredSize().height()));
++#else
+     views::LayoutProvider* const layout_provider = views::LayoutProvider::Get();
+     buttons_container->SetPreferredSize(gfx::Size(
+         layout_provider->GetDistanceMetric(
+@@ -164,6 +198,7 @@ void PermissionPromptBubbleBaseView::Cre
+             layout_provider->GetInsetsMetric(views::INSETS_DIALOG_BUTTON_ROW)
+                 .width(),
+         buttons_container->GetPreferredSize().height()));
++#endif
+     SetExtraView(std::move(buttons_container));
+   } else {
+     SetButtonLabel(ui::mojom::DialogButton::kOk,
+@@ -178,7 +213,12 @@ void PermissionPromptBubbleBaseView::Cre
+         &PermissionPromptBubbleBaseView::RunButtonCallback,
+         base::Unretained(this), GetViewId(PermissionDialogButton::kDeny)));
+ 
++#if BUILDFLAG(IS_MAC)
++    SetButtonLabel(ui::mojom::DialogButton::kCancel, u"Don\u2019t Allow");
++    SetButtonStyle(ui::mojom::DialogButton::kOk, ui::ButtonStyle::kProminent);
++#else
+     SetButtonStyle(ui::mojom::DialogButton::kOk, ui::ButtonStyle::kTonal);
++#endif
+     SetButtonStyle(ui::mojom::DialogButton::kCancel, ui::ButtonStyle::kTonal);
+   }
+ }
+@@ -255,7 +295,12 @@ void PermissionPromptBubbleBaseView::Set
+ }
+ 
+ bool PermissionPromptBubbleBaseView::ShouldShowCloseButton() const {
++#if BUILDFLAG(IS_MAC)
++  // brow: Esc closes it, like every pop-up on a Mac.
++  return false;
++#else
+   return true;
++#endif
+ }
+ 
+ void PermissionPromptBubbleBaseView::ClosingPermission() {
+--- a/chrome/browser/ui/views/permissions/permission_prompt_bubble_one_origin_view.cc
++++ b/chrome/browser/ui/views/permissions/permission_prompt_bubble_one_origin_view.cc
+@@ -7,10 +7,13 @@
+ #include <algorithm>
+ #include <memory>
+ 
++#include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "build/build_config.h"
+ #include "chrome/browser/extensions/extension_ui_util.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -18,6 +21,7 @@
+ #include "chrome/browser/ui/url_identity.h"
+ #include "chrome/browser/ui/views/bubble_anchor_util_views.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/views/controls/brow_row_group.h"
+ #include "chrome/browser/ui/web_applications/app_browser_controller.h"
+ #include "chrome/grit/generated_resources.h"
+ #include "components/media_effects/media_device_info.h"
+@@ -33,6 +37,7 @@
+ #include "ui/color/color_id.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/text_constants.h"
++#include "ui/gfx/vector_icon_types.h"
+ #include "ui/views/bubble/bubble_frame_view.h"
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+@@ -115,6 +120,63 @@ std::optional<std::u16string> GetExtraTe
+   }
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++// brow: the question in a few words, what exactly the site wants, and a
++// symbol for it.
++struct Question {
++  const raw_ref<const gfx::VectorIcon> icon;
++  std::u16string title;
++  std::u16string wish;
++};
++
++Question GetQuestion(
++    const std::vector<permissions::PermissionRequest*>& requests) {
++  using Type = permissions::RequestType;
++  const Type type = requests[0]->request_type();
++  if (requests.size() == 1) {
++    switch (type) {
++      case Type::kGeolocation:
++        return {ToRawRef(brow::NamedSymbol("location.fill")),
++                u"Share your location?", u" wants to know where you are"};
++      case Type::kNotifications:
++        return {ToRawRef(brow::NamedSymbol("bell.fill")),
++                u"Allow notifications?",
++                u" wants to tell you about news, even when its tab is in the "
++                u"background"};
++      case Type::kCameraStream:
++      case Type::kCameraPanTiltZoom:
++        return {ToRawRef(brow::NamedSymbol("video.fill")), u"Use your camera?",
++                u" wants to see you"};
++      case Type::kMicStream:
++        return {ToRawRef(brow::NamedSymbol("mic.fill")),
++                u"Use your microphone?", u" wants to hear you"};
++      default:
++        return {ToRawRef(permissions::GetIconId(type)),
++                requests[0]->GetMessageTextFragment() + u"?",
++                u" asks for your permission"};
++    }
++  }
++  const auto is_media = [](const permissions::PermissionRequest* request) {
++    const Type media = request->request_type();
++    return media == Type::kCameraStream || media == Type::kMicStream ||
++           media == Type::kCameraPanTiltZoom;
++  };
++  if (requests.size() == 2 && std::ranges::all_of(requests, is_media)) {
++    return {ToRawRef(brow::NamedSymbol("video.fill")),
++            u"Use your camera and microphone?",
++            u" wants to see and hear you"};
++  }
++  return {ToRawRef(permissions::GetIconId(type)), u"Allow all of this?",
++          u" wants to:"};
++}
++
++bool IsMedia(permissions::RequestType type) {
++  return type == permissions::RequestType::kCameraStream ||
++         type == permissions::RequestType::kCameraPanTiltZoom ||
++         type == permissions::RequestType::kMicStream;
++}
++#endif
++
+ }  // namespace
+ 
+ PermissionPromptBubbleOneOriginView::PermissionPromptBubbleOneOriginView(
+@@ -145,11 +207,36 @@ PermissionPromptBubbleOneOriginView::Per
+   CreatePermissionButtons(GetAllowAlwaysText(visible_requests),
+                           GetBlockText(visible_requests));
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: a symbol, the question and who asks, instead of a list. The list
++  // stays for several wishes at once, and for the camera and microphone, where
++  // it says how many of them you have.
++  constexpr int kBrowMargin = 18;
++  SetShowTitle(false);
++  set_margins(gfx::Insets(kBrowMargin));
++  std::size_t lines = 0;
++  for (permissions::PermissionRequest* request : visible_requests) {
++    if (visible_requests.size() > 1 || IsMedia(request->request_type())) {
++      AddRequestLine(request, lines++);
++    }
++  }
++  const Question question = GetQuestion(visible_requests);
++  AddChildViewAt(
++      brow::MakeQuestion(
++          *question.icon, ui::kColorAccent, /*tile=*/true, question.title,
++          base::StrCat({GetUrlIdentityObject().name, question.wish}),
++          views::LayoutProvider::Get()->GetDistanceMetric(
++              views::DISTANCE_BUBBLE_PREFERRED_WIDTH) -
++              2 * kBrowMargin),
++      0);
++  MaybeAddMediaPreview(lines + 1);
++#else
+   for (std::size_t i = 0; i < visible_requests.size(); i++) {
+     AddRequestLine(visible_requests[i], i);
+   }
+ 
+   MaybeAddMediaPreview(visible_requests.size());
++#endif
+ }
+ 
+ PermissionPromptBubbleOneOriginView::~PermissionPromptBubbleOneOriginView() =
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.cc
+@@ -57,7 +57,11 @@ constexpr int kHoverCardTitleMaxLines =
+ // Spacing used to separate the title and domain labels.
+ constexpr int kTitleDomainSpacing = 4;
+ // Margins space surrounding the text (title and domain) in the hover card.
++#if BUILDFLAG(IS_MAC)
++constexpr auto kTextMargins = gfx::Insets::VH(12, 15);
++#else
+ constexpr auto kTextMargins = gfx::Insets::VH(12, 12);
++#endif
+ 
+ // Border spacing for the tab group header hovercard.
+ constexpr auto kGroupHovercardBorderMargins = gfx::Insets::VH(6, 12);
+@@ -657,6 +661,9 @@ TabHoverCardBubbleView::TabHoverCardBubb
+   // We'll do all of our own layout inside the bubble, so no need to inset this
+   // view inside the client view.
+   set_margins(gfx::Insets());
++#if BUILDFLAG(IS_MAC)
++  set_corner_radius(corner_radius_);
++#endif
+ 
+   // Set so that when hovering over a tab in a inactive window that window will
+   // not become active. Setting this to false creates the need to explicitly
+--- a/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h
++++ b/chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h
+@@ -15,6 +15,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/fade_footer_view.h"
+@@ -128,8 +129,13 @@ class TabHoverCardBubbleView : public vi
+   raw_ptr<GroupCardView> group_card_view_ = nullptr;
+   const raw_ptr<const TabStyle> tab_style_;
+   const InitParams bubble_params_;
++#if BUILDFLAG(IS_MAC)
++  // brow: as round as its other small cards.
++  int corner_radius_ = 14;
++#else
+   int corner_radius_ = ChromeLayoutProvider::Get()->GetCornerRadiusMetric(
+       views::Emphasis::kHigh);
++#endif
+ };
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_TABS_HOVERCARD_TAB_HOVER_CARD_BUBBLE_VIEW_H_
+--- a/ui/gfx/brow_sf_symbols_mac.mm
++++ b/ui/gfx/brow_sf_symbols_mac.mm
+@@ -197,6 +197,98 @@ constexpr auto kSymbols = base::MakeFixe
+     {"kMailIcon", "envelope"},
+     {"kCalendarTodayIcon", "calendar"},
+     {"kDescriptionIcon", "doc.text"},
++    // The rest of what site information and permission questions show. A row
++    // whose symbol has no crossed-out version keeps the plain one: its switch
++    // says the same.
++    {"kAccountCircleOffIcon", "person.crop.circle.badge.xmark"},
++    {"kAdIcon", "megaphone"},
++    {"kAdOffIcon", "megaphone"},
++    {"kBluetoothDisabledIcon", "antenna.radiowaves.left.and.right.slash"},
++    {"kBluetoothSearchingIcon", "dot.radiowaves.left.and.right"},
++    {"kBugIcon", "ladybug"},
++    {"kCardboardIcon", "visionpro"},
++    {"kCardboardFilledIcon", "visionpro.fill"},
++    {"kCardboardOffIcon", "visionpro.slash"},
++    {"kCodeOffIcon", "chevron.left.forwardslash.chevron.right"},
++    {"kContentPasteOffIcon", "doc.on.clipboard"},
++    {"kCookieIcon", "externaldrive"},
++    {"kDatabaseOffIcon", "cylinder"},
++    {"kDesktopAccessDisabledIcon", "desktopcomputer"},
++    {"kDeveloperBoardIcon", "cable.connector"},
++    {"kDeveloperBoardOffIcon", "cable.connector.slash"},
++    {"kDevicesOffIcon", "laptopcomputer.slash"},
++    {"kDomainIcon", "building.2"},
++    {"kDomainVerificationIcon", "checkmark.seal"},
++    {"kDomainVerificationOffIcon", "xmark.seal"},
++    {"kDownload2FilledIcon", "arrow.down.circle"},
++    {"kEditFilledIcon", "pencil"},
++    {"kFileDownloadOffIcon", "arrow.down.circle"},
++    {"kFileSaveIcon", "square.and.arrow.down"},
++    {"kFileSaveOffIcon", "square.and.arrow.down"},
++    {"kFolderFlippableIcon", "folder"},
++    {"kFontDownloadIcon", "textformat"},
++    {"kFontDownloadOffIcon", "textformat"},
++    {"kHandGestureIcon", "hand.wave"},
++    {"kHandGestureOffIcon", "hand.raised.slash"},
++    {"kHideImageIcon", "photo"},
++    {"kIframeIcon", "macwindow"},
++    {"kIframeOffIcon", "macwindow"},
++    {"kInstallDesktopOffCustomIcon", "arrow.down.app"},
++    {"kKeyboardDoubleArrowDownIcon", "chevron.down.2"},
++    {"kKeyboardDoubleArrowUpIcon", "chevron.up.2"},
++    {"kKeyboardLockIcon", "keyboard"},
++    {"kKeyboardLockOffIcon", "keyboard"},
++    {"kMatchCaseIcon", "textformat"},
++    {"kMicFilledIcon", "mic.fill"},
++    {"kMouseLockIcon", "cursorarrow"},
++    {"kMouseLockOffIcon", "cursorarrow.slash"},
++    {"kNotificationsFilledIcon", "bell.fill"},
++    {"kOpenInNewFlippableIcon", "arrow.up.forward.square"},
++    {"kOpenInNewOffIcon", "macwindow.on.rectangle"},
++    {"kPhotoIcon", "photo"},
++    {"kPhotoFilledIcon", "photo.fill"},
++    {"kPhotoCameraIcon", "camera"},
++    {"kPianoIcon", "pianokeys"},
++    {"kPianoOffIcon", "pianokeys"},
++    {"kPictureInPictureIcon", "pip"},
++    {"kProtocolHandlerIcon", "link"},
++    {"kProtocolHandlerOffIcon", "link"},
++    {"kRouterIcon", "wifi.router"},
++    {"kRouterOffIcon", "wifi.router"},
++    {"kSelectWindowIcon", "macwindow.on.rectangle"},
++    {"kSelectWindowOffIcon", "macwindow.on.rectangle"},
++    {"kSensorsIcon", "gyroscope"},
++    {"kSensorsOffIcon", "gyroscope"},
++    {"kShieldCheckIcon", "hand.raised"},
++    {"kShieldCrossIcon", "hand.raised.slash"},
++    {"kShieldQuestionIcon", "questionmark.circle"},
++    {"kSpeedIcon", "gauge.with.dots.needle.67percent"},
++    {"kStickyNote2Icon", "doc.text"},
++    {"kStorefrontIcon", "storefront"},
++    {"kSyncDisabledIcon", "arrow.triangle.2.circlepath"},
++    {"kSyncIcon", "arrow.triangle.2.circlepath"},
++    {"kSyncSavedLocallyIcon", "play.rectangle.on.rectangle"},
++    {"kSyncSavedLocallyOffIcon", "play.rectangle.on.rectangle"},
++    {"kTenancyFilledIcon", "link"},
++    {"kTouchpadMouseIcon", "computermouse"},
++    {"kTouchpadMouseOffIcon", "computermouse"},
++    {"kUnfoldMoreIcon", "chevron.up.chevron.down"},
++    {"kUsbIcon", "cable.connector.horizontal"},
++    {"kUsbOffIcon", "cable.connector.slash"},
++    {"kVideocamFilledIcon", "video.fill"},
++    {"kVideogameAssetIcon", "gamecontroller"},
++    {"kVideogameAssetFilledIcon", "gamecontroller.fill"},
++    {"kVideogameAssetOffIcon", "gamecontroller"},
++    {"kViewInArIcon", "arkit"},
++    {"kViewInArOffIcon", "arkit"},
++    {"kVolumeUpFilledIcon", "speaker.wave.2.fill"},
++    {"kVr180Create2dIcon", "externaldrive"},
++    {"kVr180Create2dOffIcon", "externaldrive"},
++    {"kWarningOffIcon", "exclamationmark.triangle"},
++    {"kBrowRowOpensIcon", "chevron.right"},
++    {"kBrowRowLeavesIcon", "arrow.up.forward"},
++    {"kBackspaceFilledIcon", "delete.left.fill"},
++    {"kProtectedContentCustomIcon", "play.rectangle.on.rectangle"},
+ });
+ 
+ bool Enabled() {
+--- a/ui/views/bubble/bubble_dialog_delegate_view.cc
++++ b/ui/views/bubble/bubble_dialog_delegate_view.cc
+@@ -649,6 +649,17 @@ BubbleDialogDelegate* BubbleDialogDelega
+   return this;
+ }
+ 
++bool BubbleDialogDelegate::IsBrowPopUp() const {
++#if BUILDFLAG(IS_MAC)
++  return !brow_card() && use_custom_frame() &&
++         GetShadow() == BubbleBorder::NO_SHADOW &&
++         (buttons() != static_cast<int>(ui::mojom::DialogButton::kNone) ||
++          (ShouldShowWindowTitle() && !GetWindowTitle().empty()));
++#else
++  return false;
++#endif
++}
++
+ std::unique_ptr<FrameView> BubbleDialogDelegate::CreateFrameView(
+     Widget* widget) {
+   const FrameMargins& margin = frame_margins();
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -239,6 +239,7 @@ class VIEWS_EXPORT BubbleDialogDelegate
+ 
+   // DialogDelegate:
+   BubbleDialogDelegate* AsBubbleDialogDelegate() override;
++  bool IsBrowPopUp() const override;
+   std::unique_ptr<FrameView> CreateFrameView(Widget* widget) override;
+   ClientView* CreateClientView(Widget* widget) override;
+   ax::mojom::Role GetAccessibleWindowRole() final;
+--- a/ui/views/controls/button/toggle_button.cc
++++ b/ui/views/controls/button/toggle_button.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "ui/views/controls/button/toggle_button.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -12,6 +13,9 @@
+ #include "base/callback_list.h"
+ #include "base/check.h"
+ #include "base/functional/bind.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/time/time.h"
++#include "build/build_config.h"
+ #include "cc/paint/paint_flags.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -24,6 +28,7 @@
+ #include "ui/color/color_provider.h"
+ #include "ui/color/color_variant.h"
+ #include "ui/events/event.h"
++#include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_palette.h"
+ #include "ui/gfx/color_utils.h"
+@@ -47,10 +52,19 @@ namespace views {
+ namespace {
+ 
+ // Constants are measured in dip.
++#if BUILDFLAG(IS_MAC)
++// brow: the Mac's own switch: a wide track with a white pill in it.
++constexpr gfx::Size kTrackSize = gfx::Size(34, 20);
++constexpr int kThumbInset = -2;
++constexpr int kThumbInsetSelected = -2;
++constexpr int kBrowThumbWidth = 21;
++constexpr base::TimeDelta kBrowSlide = base::Milliseconds(200);
++#else
+ constexpr gfx::Size kTrackSize = gfx::Size(26, 16);
+ constexpr int kThumbInset = -4;
+ constexpr int kThumbInsetSelected = -2;
+ constexpr int kThumbPressedOutset = 1;
++#endif
+ constexpr int kHoverDiameter = 20;
+ constexpr float kBorderStrokeWidth = 1.0f;
+ 
+@@ -115,7 +129,7 @@ class ToggleButton::ThumbView : public V
+   static constexpr int kShadowOffsetY = 1;
+   static constexpr int kShadowBlur = 2;
+ 
+-  ui::ColorVariant GetThumbColor(bool is_on) const {
++  [[maybe_unused]] ui::ColorVariant GetThumbColor(bool is_on) const {
+     if (is_on) {
+       return thumb_on_color_.value_or(
+           GetEnabled() ? ui::kColorToggleButtonThumbOn
+@@ -129,6 +143,21 @@ class ToggleButton::ThumbView : public V
+ 
+   // views::View:
+   void OnPaint(gfx::Canvas* canvas) override {
++#if BUILDFLAG(IS_MAC)
++    gfx::RectF pill(GetLocalBounds());
++    pill.Inset(-gfx::InsetsF(GetShadowOutsets()));
++    cc::PaintFlags pill_flags;
++    pill_flags.setAntiAlias(true);
++    pill_flags.setColor(
++        SkColorSetA(SK_ColorWHITE, GetEnabled() ? 0xFF : 0xA6));
++    if (has_shadow_ && GetEnabled()) {
++      pill_flags.setLooper(gfx::CreateShadowDrawLooper(
++          {gfx::ShadowValue(gfx::Vector2d(kShadowOffsetX, kShadowOffsetY),
++                            2 * kShadowBlur, SkColorSetA(SK_ColorBLACK, 0x40))}));
++    }
++    canvas->DrawRoundRect(pill, pill.height() / 2.0f, pill_flags);
++    return;
++#else
+     const float dsf = canvas->UndoDeviceScaleFactor();
+     const ui::ColorProvider* color_provider = GetColorProvider();
+     cc::PaintFlags thumb_flags;
+@@ -167,6 +196,7 @@ class ToggleButton::ThumbView : public V
+     thumb_bounds = gfx::RectF(gfx::ToEnclosingRect(thumb_bounds));
+     canvas->DrawCircle(thumb_bounds.CenterPoint(), thumb_bounds.height() / 2.f,
+                        thumb_flags);
++#endif
+   }
+ 
+   // Indicate if the thumb has shadow.
+@@ -190,8 +220,16 @@ ToggleButton::ToggleButton(PressedCallba
+ 
+ ToggleButton::ToggleButton(PressedCallback callback, bool has_thumb_shadow)
+     : Button(std::move(callback)) {
++#if BUILDFLAG(IS_MAC)
++  has_thumb_shadow = true;
++  inner_border_enabled_ = false;
++  slide_animation_.SetSlideDuration(
++      gfx::Animation::PrefersReducedMotion() ? base::TimeDelta() : kBrowSlide);
++  slide_animation_.SetTweenType(gfx::Tween::FAST_OUT_SLOW_IN);
++#else
+   slide_animation_.SetSlideDuration(base::Milliseconds(80));
+   slide_animation_.SetTweenType(gfx::Tween::LINEAR);
++#endif
+   hover_animation_.SetSlideDuration(base::Milliseconds(250));
+   hover_animation_.SetTweenType(gfx::Tween::LINEAR);
+   thumb_view_ = AddChildView(std::make_unique<ThumbView>(has_thumb_shadow));
+@@ -244,6 +282,11 @@ ToggleButton::ToggleButton(PressedCallba
+       },
+       this));
+ 
++#if BUILDFLAG(IS_MAC)
++  // No circle around the pill on hover or press.
++  InkDrop::Get(this)->SetMode(InkDropHost::InkDropMode::OFF);
++#endif
++
+   // Even though ToggleButton doesn't paint anything, declare us as flipped in
+   // RTL mode so that FocusRing correctly flips as well.
+   SetFlipCanvasOnPaintForRTLUI(true);
+@@ -360,6 +403,14 @@ gfx::Rect ToggleButton::GetTrackBounds()
+ gfx::Rect ToggleButton::GetThumbBounds() const {
+   gfx::Rect thumb_bounds(GetTrackBounds());
+   thumb_bounds.Inset(gfx::Insets(-GetThumbInset(GetIsOn())));
++#if BUILDFLAG(IS_MAC)
++  const int free = std::max(0, thumb_bounds.width() - kBrowThumbWidth);
++  thumb_bounds.set_x(thumb_bounds.x() +
++                     base::ClampRound(slide_animation_.GetCurrentValue() * free));
++  thumb_bounds.set_width(kBrowThumbWidth);
++  thumb_bounds.Inset(thumb_view_->GetShadowOutsets());
++  return thumb_bounds;
++#else
+   thumb_bounds.set_x(thumb_bounds.x() +
+                      slide_animation_.GetCurrentValue() *
+                          (thumb_bounds.width() - thumb_bounds.height()));
+@@ -370,6 +421,7 @@ gfx::Rect ToggleButton::GetThumbBounds()
+     thumb_bounds.Outset(kThumbPressedOutset);
+   }
+   return thumb_bounds;
++#endif
+ }
+ 
+ double ToggleButton::GetAnimationProgress() const {
+@@ -389,6 +441,16 @@ void ToggleButton::UpdateThumb() {
+ 
+ SkColor ToggleButton::GetTrackColor(bool is_on) const {
+   const bool enabled = GetState() != ButtonState::STATE_DISABLED;
++#if BUILDFLAG(IS_MAC)
++  // The Mac's accent colour, or a soft shade of the text's colour, whatever
++  // colours a page of Chromium's asks for.
++  const SkColor text = GetColorProvider()->GetColor(ui::kColorSysOnSurface);
++  const SkColor on = GetColorProvider()->GetColor(ui::kColorAccent);
++  const SkColor off =
++      SkColorSetA(text, color_utils::IsDark(text) ? 0x24 : 0x38);
++  const SkColor track = is_on ? on : off;
++  return enabled ? track : SkColorSetA(track, SkColorGetA(track) * 0.45);
++#else
+   if (is_on) {
+     return track_on_color_
+         .value_or(enabled ? ui::kColorToggleButtonTrackOn
+@@ -400,6 +462,7 @@ SkColor ToggleButton::GetTrackColor(bool
+       .value_or(enabled ? ui::kColorToggleButtonTrackOff
+                         : ui::kColorToggleButtonTrackOffDisabled)
+       .ResolveToSkColor(GetColorProvider());
++#endif
+ }
+ 
+ SkColor ToggleButton::GetHoverColor() const {
+--- a/ui/views/window/dialog_client_view.cc
++++ b/ui/views/window/dialog_client_view.cc
+@@ -423,10 +423,10 @@ void DialogClientView::UpdateDialogButto
+ 
+ void DialogClientView::StyleBrowButton(MdTextButton* button) {
+   const DialogDelegate* const delegate = GetDialogDelegate();
+-  if (!delegate || !delegate->brow_card()) {
++  if (!delegate || !(delegate->brow_card() || delegate->IsBrowPopUp())) {
+     return;
+   }
+-  constexpr int kHeight = 32;
++  const int kHeight = delegate->brow_card() ? 32 : 28;
+   button->SetCornerRadius(kHeight / 2);
+   button->SetCustomPadding(gfx::Insets::VH(0, 16));
+   button->SetMinSize(gfx::Size(84, kHeight));
+--- a/ui/views/window/dialog_delegate.cc
++++ b/ui/views/window/dialog_delegate.cc
+@@ -670,10 +670,17 @@ int DialogDelegate::GetCornerRadius() co
+   if (brow_card_) {
+     return 24;
+   }
++  if (IsBrowPopUp()) {
++    return 22;
++  }
+   return LayoutProvider::Get()->GetCornerRadiusMetric(
+       views::ShapeContextTokens::kDialogRadius);
+ }
+ 
++bool DialogDelegate::IsBrowPopUp() const {
++  return false;
++}
++
+ std::unique_ptr<View> DialogDelegate::DisownFootnoteView() {
+   return std::move(footnote_view_);
+ }
+--- a/ui/views/window/dialog_delegate.h
++++ b/ui/views/window/dialog_delegate.h
+@@ -442,6 +442,11 @@ class VIEWS_EXPORT DialogDelegate : publ
+   // belongs to a tab. True for everything Chromium frames itself on Mac.
+   bool brow_card() const { return brow_card_; }
+ 
++  // brow: a pop-up that hangs on something in the window (a button, the
++  // address bar) and has a title or buttons: round corners, capsules for
++  // buttons. Others, such as an extension's own pop-up, keep their shape.
++  virtual bool IsBrowPopUp() const;
++
+   const DialogClientView* GetDialogClientView() const;
+   DialogClientView* GetDialogClientView();
+ 

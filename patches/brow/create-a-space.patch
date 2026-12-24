@@ -1,0 +1,1770 @@
+--- a/chrome/browser/ui/brow_new_tab_hook.h
++++ b/chrome/browser/ui/brow_new_tab_hook.h
+@@ -6,6 +6,7 @@
+ #include "base/time/time.h"
+ 
+ class BrowserWindowInterface;
++struct AutocompleteMatch;
+ 
+ namespace brow {
+ 
+@@ -35,6 +36,12 @@ extern NewTabHook g_new_tab_hook;
+ using AddressMenuHook = bool (*)(BrowserWindowInterface* browser);
+ extern AddressMenuHook g_address_menu_hook;
+ 
++// Before a search opens from the address bar: it may go to the search engine of
++// the window's space (space_search.h). Defined in browser_command_controller.cc.
++using SpaceSearchHook = void (*)(BrowserWindowInterface* browser,
++                                 AutocompleteMatch* match);
++extern SpaceSearchHook g_space_search_hook;
++
+ // When ⌘N (or ⌘⇧N) was pressed: the window that opens right after shows the
+ // search pop-up, and what's picked there loads in its tab.
+ extern base::TimeTicks g_bar_for_next_window;
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -24,6 +24,7 @@
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
+ brow::NewTabHook brow::g_new_tab_hook = nullptr;
+ brow::AddressMenuHook brow::g_address_menu_hook = nullptr;
++brow::SpaceSearchHook brow::g_space_search_hook = nullptr;
+ brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+--- a/chrome/browser/ui/omnibox/chrome_omnibox_client.cc
++++ b/chrome/browser/ui/omnibox/chrome_omnibox_client.cc
+@@ -60,6 +60,7 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/ssl/typed_navigation_upgrade_throttle.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_stats.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -1005,6 +1006,19 @@ void ChromeOmniboxClient::OnAutocomplete
+     }
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: the window's space may search somewhere else than its profile.
++  if (browser_ && brow::g_space_search_hook) {
++    AutocompleteMatch in_space = match;
++    in_space.destination_url = url;
++    brow::g_space_search_hook(browser_, &in_space);
++    if (in_space.destination_url != url) {
++      url = in_space.destination_url;
++      match_with_url = std::move(in_space);
++    }
++  }
++#endif
++
+   // Store the details necessary to open the omnibox match via browser commands.
+   location_bar_->set_navigation_params(LocationBar::NavigationParams(
+       url, disposition, transition, match_selection_timestamp,
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
++#include "chrome/browser/ui/views/brow/space_search.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/omnibox/brow_guess.h"
+@@ -1155,6 +1156,9 @@ class SearchPanel : public SearchView,
+         matches.push_back(match);
+       }
+     }
++    for (AutocompleteMatch& match : matches) {
++      UseSpaceSearch(browser_, &match);
++    }
+     ShowMatches(std::move(matches),
+                 bang_.empty() || !empty
+                     ? FindGuess(text, GetEngines(), controller_->result(),
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -39,6 +39,7 @@
+ #include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
++#include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -415,7 +416,7 @@ class Collector {
+     }
+     Add("new_space", u"New Space\u2026", "plus.square.on.square",
+         {u"create space"}, base::BindRepeating([](Browser* browser) {
+-          SpacesController::Get()->AddSpace(browser);
++          StartNewSpace(browser);
+         }));
+   }
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_creation.h
+@@ -0,0 +1,135 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// After Cra's SpaceCreationView and SpaceCreation (its order and measures).
++// Copyright (c) 2026 Victor Kildahl, MIT License: see third_party/cra/LICENSE.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_CREATION_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_CREATION_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/callback.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/views/brow/icon_melt.h"
++#include "chrome/browser/ui/views/brow/space_search.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class Button;
++class MenuRunner;
++class Textfield;
++}  // namespace views
++
++namespace brow {
++
++class CreationRow;
++
++// "Create a Space", in place of the tabs in the sidebar: its name and icon, its
++// profile, colours and search engine. The window has the new space's colours
++// already. Nothing is made until you press Create Space.
++class SpaceCreation : public views::View,
++                      public views::TextfieldController,
++                      public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(SpaceCreation, views::View)
++
++ public:
++  // `moved`: it came in or went out a little further (progress()), or the
++  // colours changed (look()). `closed`: it can be deleted, and expects to be.
++  SpaceCreation(BrowserWindowInterface* browser,
++                base::RepeatingClosure moved,
++                base::OnceClosure closed);
++  SpaceCreation(const SpaceCreation&) = delete;
++  SpaceCreation& operator=(const SpaceCreation&) = delete;
++  ~SpaceCreation() override;
++
++  void Open();
++  void Close(bool animate);
++  bool open() const { return open_; }
++  // 0 = the tabs, 1 = this.
++  double progress() const { return shown_.value(); }
++  const SpaceLook& look() const { return draft_.look; }
++  // Nothing to click there: it moves the window.
++  bool IsCaption(const gfx::Point& point);
++
++  // views::View:
++  void Layout(PassKey) override;
++  void OnPaint(gfx::Canvas* canvas) override;
++  void OnThemeChanged() override;
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  bool AcceleratorPressed(const ui::Accelerator& accelerator) override;
++  void VisibilityChanged(views::View* starting_from, bool is_visible) override;
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override;
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& event) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int id) const override;
++  void ExecuteCommand(int id, int event_flags) override;
++
++ private:
++  void OnShown(double value);
++  void OnVisibility();
++  void Gone();
++  // How much higher everything sits where the window is low.
++  int Lift() const;
++  std::u16string GetName() const;
++  void UpdateRows();
++  void SetLook(const SpaceLook& look);
++  void ChooseIcon();
++  void ChooseProfile();
++  void ChooseColours();
++  void ChooseSearch();
++  void RunMenu(views::View* row);
++  void Create();
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const base::RepeatingClosure moved_;
++  base::OnceClosure closed_;
++  // What is being made. Its icon is empty until one is chosen.
++  Space draft_;
++  std::vector<base::FilePath> profiles_;
++  std::vector<SpaceEngine> engines_;
++  std::vector<Space> others_;
++  bool open_ = false;
++  bool creating_ = false;
++  IconMelt melt_;
++  raw_ptr<views::Button> icon_ = nullptr;
++  raw_ptr<views::Textfield> name_ = nullptr;
++  raw_ptr<CreationRow> profile_ = nullptr;
++  raw_ptr<CreationRow> colours_ = nullptr;
++  raw_ptr<CreationRow> search_ = nullptr;
++  raw_ptr<views::Button> create_ = nullptr;
++  raw_ptr<views::Button> cancel_ = nullptr;
++  std::unique_ptr<ui::SimpleMenuModel> menu_;
++  std::unique_ptr<views::MenuRunner> runner_;
++  views::BrowSpringAnimation shown_;
++  base::WeakPtrFactory<SpaceCreation> weak_factory_{this};
++};
++
++// The empty page beside it.
++std::unique_ptr<views::View> MakeEmptyPage();
++
++// Asks for all that where the sidebar is on show; else makes a space with a
++// name and an icon of its own at once.
++void StartNewSpace(BrowserWindowInterface* browser);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_CREATION_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_creation.mm
+@@ -0,0 +1,809 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// After Cra's SpaceCreationView and SpaceCreation (its order and measures).
++// Copyright (c) 2026 Victor Kildahl, MIT License: see third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/space_creation.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "cc/paint/paint_flags.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_avatar_icon_util.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/views/brow/search_commands.h"
++#include "chrome/browser/ui/views/brow/space_drop_down.h"
++#include "chrome/browser/ui/views/brow/space_glyph.h"
++#include "chrome/browser/ui/views/brow/space_palette.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/prefs/pref_service.h"
++#include "ui/accessibility/ax_enums.mojom.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/events/event.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/shadow_value.h"
++#include "ui/gfx/skia_paint_util.h"
++#include "ui/gfx/text_utils.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kSide = 14;
++constexpr int kRowHeight = 38;
++constexpr int kRowStep = 46;
++constexpr int kRowRadius = 10;
++constexpr int kIconMiddle = 19;
++constexpr int kTextLeft = 38;
++constexpr int kProfilePicture = 20;
++// From the top: the middle of the cards, the title, the line below it, and the
++// first row.
++constexpr int kCards = 98;
++constexpr int kTitle = 152;
++constexpr int kSubtitle = 175;
++constexpr int kFirstRow = 206;
++// From the bottom.
++constexpr int kCreateBottom = 80;
++constexpr int kCancelMiddle = 60;
++constexpr int kSpacesMiddle = 24;
++// What needs that much room.
++constexpr int kFullHeight = 540;
++
++// For icons that melt: this one belongs to no space yet.
++constexpr char kDraftId[] = "brow-new-space";
++
++enum MenuId { kProfileSearch = 1, kEngineFirst = 100, kProfileFirst = 1000 };
++
++gfx::FontList MakeFont(int size, gfx::Font::Weight weight) {
++  const gfx::FontList base;
++  return base.Derive(size - base.GetFontSize(), gfx::Font::NORMAL, weight);
++}
++
++SkColor Ink(const views::View* view, double alpha) {
++  return SkColorSetA(view->GetColorProvider()->GetColor(
++                         kColorTabForegroundInactiveFrameActive),
++                     static_cast<U8CPU>(255 * alpha));
++}
++
++bool IsDark(const views::View* view) {
++  return !color_utils::IsDark(Ink(view, 1));
++}
++
++void FillRound(gfx::Canvas* canvas,
++               const gfx::RectF& box,
++               float radius,
++               SkColor colour) {
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(colour);
++  canvas->DrawRoundRect(box, radius, flags);
++}
++
++void DrawTextIn(gfx::Canvas* canvas,
++                const std::u16string& text,
++                const gfx::FontList& font,
++                SkColor colour,
++                const gfx::Rect& box,
++                int align = gfx::Canvas::TEXT_ALIGN_LEFT) {
++  canvas->DrawStringRectWithFlags(text, font, colour, box,
++                                  align | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++}
++
++void DrawSymbol(gfx::Canvas* canvas,
++                const char* name,
++                const gfx::PointF& middle,
++                int size,
++                SkColor colour) {
++  gfx::ScopedCanvas scoped(canvas);
++  canvas->Translate(gfx::Vector2d(std::lround(middle.x() - size / 2.0f),
++                                  std::lround(middle.y() - size / 2.0f)));
++  gfx::PaintVectorIcon(canvas, GetSymbolIcon(name), size, colour);
++}
++
++SkColor PlateColour(const views::View* view, bool hot) {
++  return IsDark(view) ? SkColorSetA(SK_ColorWHITE, hot ? 46 : 28)
++                      : SkColorSetA(SK_ColorBLACK, hot ? 36 : 20);
++}
++
++// Something to click that is painted by `paint`.
++class PaintedButton : public views::Button {
++  METADATA_HEADER(PaintedButton, views::Button)
++
++ public:
++  using Paint = base::RepeatingCallback<void(PaintedButton*, gfx::Canvas*)>;
++
++  PaintedButton(PressedCallback on_press,
++                const std::u16string& name,
++                Paint paint)
++      : views::Button(std::move(on_press)), paint_(std::move(paint)) {
++    GetViewAccessibility().SetName(name);
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++  }
++  bool IsHot() const {
++    return GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++  }
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    paint_.Run(this, canvas);
++  }
++
++ private:
++  const Paint paint_;
++};
++
++BEGIN_METADATA(PaintedButton)
++END_METADATA
++
++// The panel where the page would be, on the space's colours.
++class EmptyPage : public views::View {
++  METADATA_HEADER(EmptyPage, views::View)
++
++ public:
++  EmptyPage() {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetProperty(views::kViewIgnoredByLayoutKey, true);
++  }
++  void OnPaint(gfx::Canvas* canvas) override {
++    gfx::RectF box(GetLocalBounds());
++    box.Inset(gfx::InsetsF::TLBR(8, 0, 8, 8));
++    FillRound(canvas, box, 10,
++              SkColorSetA(SK_ColorWHITE, IsDark(this) ? 18 : 82));
++  }
++  // Nothing of the page below it can be clicked.
++  bool OnMousePressed(const ui::MouseEvent& event) override { return true; }
++};
++
++BEGIN_METADATA(EmptyPage)
++END_METADATA
++
++}  // namespace
++
++// Profile, Colours or Search: its icon and name, and at the end what is chosen.
++class CreationRow : public views::Button {
++  METADATA_HEADER(CreationRow, views::Button)
++
++ public:
++  CreationRow(PressedCallback on_press,
++              const std::u16string& name,
++              const char* symbol)
++      : views::Button(std::move(on_press)), name_(name), symbol_(symbol) {
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    GetViewAccessibility().SetName(name);
++  }
++
++  // Instead of the symbol.
++  void SetPicture(const gfx::Image& picture) {
++    picture_ = picture.AsImageSkia();
++    SchedulePaint();
++  }
++  // `menu`: on a pill with an arrow.
++  void SetValue(const std::u16string& value, bool menu) {
++    value_ = value;
++    menu_ = menu;
++    colours_.clear();
++    GetViewAccessibility().SetName(name_ + u": " + value);
++    SchedulePaint();
++  }
++  void SetColours(std::vector<SkColor> colours) {
++    value_.clear();
++    colours_ = std::move(colours);
++    SchedulePaint();
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    const float middle = height() / 2.0f;
++    FillRound(canvas, gfx::RectF(GetLocalBounds()), kRowRadius,
++              PlateColour(this, hot));
++    if (!picture_.isNull()) {
++      canvas->DrawImageInt(picture_, kIconMiddle - picture_.width() / 2,
++                           (height() - picture_.height()) / 2);
++    } else {
++      DrawSymbol(canvas, symbol_, gfx::PointF(kIconMiddle, middle), 18,
++                 Ink(this, 0.75));
++    }
++    const gfx::FontList font = MakeFont(13, gfx::Font::Weight::SEMIBOLD);
++    DrawTextIn(canvas, name_, font, Ink(this, 0.92),
++               gfx::Rect(kTextLeft, 0, 80, height()));
++    const int left = kTextLeft + gfx::GetStringWidth(name_, font) + 12;
++    if (!colours_.empty()) {
++      constexpr float kDot = 8;
++      float x = width() - 11 - kDot;
++      for (auto it = colours_.rbegin(); it != colours_.rend(); ++it) {
++        cc::PaintFlags flags;
++        flags.setAntiAlias(true);
++        flags.setColor(SK_ColorWHITE);
++        canvas->DrawCircle(gfx::PointF(x, middle), kDot + 1, flags);
++        flags.setColor(*it);
++        canvas->DrawCircle(gfx::PointF(x, middle), kDot - 0.5f, flags);
++        x -= 13;
++      }
++      return;
++    }
++    const gfx::FontList small = MakeFont(12, gfx::Font::Weight::MEDIUM);
++    if (!menu_) {
++      DrawTextIn(canvas, value_, small, Ink(this, 0.6),
++                 gfx::Rect(left, 0, width() - 12 - left, height()),
++                 gfx::Canvas::TEXT_ALIGN_RIGHT);
++      return;
++    }
++    const int text =
++        std::min(gfx::GetStringWidth(value_, small), width() - left - 42);
++    const gfx::Rect pill(width() - 8 - text - 34, (height() - 22) / 2,
++                         text + 34, 22);
++    FillRound(canvas, gfx::RectF(pill), 11, PlateColour(this, hot));
++    DrawTextIn(canvas, value_, small, Ink(this, 0.92),
++               gfx::Rect(pill.x() + 11, 0, text, height()));
++    DrawSymbol(canvas, "chevron.down", gfx::PointF(pill.right() - 12, middle),
++               10, Ink(this, 0.6));
++  }
++
++ private:
++  const std::u16string name_;
++  const char* const symbol_;
++  std::u16string value_;
++  bool menu_ = false;
++  std::vector<SkColor> colours_;
++  gfx::ImageSkia picture_;
++};
++
++BEGIN_METADATA(CreationRow)
++END_METADATA
++
++SpaceCreation::SpaceCreation(BrowserWindowInterface* browser,
++                             base::RepeatingClosure moved,
++                             base::OnceClosure closed)
++    : browser_(browser),
++      moved_(std::move(moved)),
++      closed_(std::move(closed)),
++      draft_(SpacesController::Get()->SuggestSpace(
++          browser->GetProfile()->GetBaseName())),
++      others_(SpacesController::Get()->GetSpaces()),
++      shown_(this,
++             /*response=*/0.3,
++             /*damping=*/1.0,
++             base::BindRepeating(&SpaceCreation::OnShown,
++                                 base::Unretained(this))) {
++  // The suggested name and icon are for spaces made without asking.
++  draft_.name.clear();
++  draft_.icon.clear();
++  SetPaintToLayer();
++  layer()->SetFillsBoundsOpaquely(false);
++  layer()->SetOpacity(0);
++  AddAccelerator(ui::Accelerator(ui::VKEY_ESCAPE, ui::EF_NONE));
++
++  icon_ = AddChildView(std::make_unique<PaintedButton>(
++      base::BindRepeating(&SpaceCreation::ChooseIcon, base::Unretained(this)),
++      u"Choose an Icon",
++      base::BindRepeating(
++          [](SpaceCreation* page, PaintedButton* button, gfx::Canvas* canvas) {
++            const gfx::PointF middle(button->width() / 2.0f,
++                                     button->height() / 2.0f);
++            if (!page->draft_.icon.empty()) {
++              PaintSpaceIcon(canvas, button, kDraftId, page->draft_.icon,
++                             middle, kSpaceIconSize,
++                             Ink(button, button->IsHot() ? 1 : 0.85));
++              return;
++            }
++            // A dashed box with a plus: nothing chosen yet.
++            cc::PaintFlags flags;
++            flags.setAntiAlias(true);
++            flags.setStyle(cc::PaintFlags::kStroke_Style);
++            flags.setStrokeWidth(1.2f);
++            flags.setColor(Ink(button, button->IsHot() ? 0.8 : 0.5));
++            const float dashes[] = {3, 2.4f};
++            flags.setPathEffect(
++                cc::PathEffect::MakeDash(dashes, std::size(dashes), 0));
++            canvas->DrawRoundRect(
++                gfx::RectF(middle.x() - 10, middle.y() - 10, 20, 20), 5, flags);
++            flags.setPathEffect(nullptr);
++            canvas->DrawLine(gfx::PointF(middle.x() - 3.5f, middle.y()),
++                             gfx::PointF(middle.x() + 3.5f, middle.y()), flags);
++            canvas->DrawLine(gfx::PointF(middle.x(), middle.y() - 3.5f),
++                             gfx::PointF(middle.x(), middle.y() + 3.5f), flags);
++          },
++          base::Unretained(this))));
++  icon_->SetTooltipText(u"Choose an Icon");
++
++  name_ = AddChildView(std::make_unique<views::Textfield>());
++  name_->set_controller(this);
++  name_->SetBorder(nullptr);
++  name_->SetBackgroundEnabled(false);
++  name_->SetFontList(MakeFont(13, gfx::Font::Weight::SEMIBOLD));
++  name_->SetTextColorId(kColorTabForegroundInactiveFrameActive);
++  name_->SetPlaceholderText(u"Name");
++  name_->GetViewAccessibility().SetName(u"Name");
++
++  const auto add_row = [this](const std::u16string& name, const char* symbol,
++                              void (SpaceCreation::*choose)()) {
++    return AddChildView(std::make_unique<CreationRow>(
++        base::BindRepeating(choose, base::Unretained(this)), name, symbol));
++  };
++  profile_ =
++      add_row(u"Profile", "person.crop.circle", &SpaceCreation::ChooseProfile);
++  melt_.SetShow(base::BindRepeating(&CreationRow::SetPicture,
++                                    base::Unretained(profile_.get())));
++  colours_ =
++      add_row(u"Colours", "paintbrush.pointed", &SpaceCreation::ChooseColours);
++  search_ = add_row(u"Search", "magnifyingglass", &SpaceCreation::ChooseSearch);
++
++  create_ = AddChildView(std::make_unique<PaintedButton>(
++      base::BindRepeating(&SpaceCreation::Create, base::Unretained(this)),
++      u"Create Space",
++      base::BindRepeating([](PaintedButton* button, gfx::Canvas* canvas) {
++        const bool on = button->GetEnabled();
++        const SkColor ink = Ink(button, 1);
++        FillRound(canvas, gfx::RectF(button->GetLocalBounds()),
++                  button->height() / 2.0f,
++                  SkColorSetA(ink, !on               ? 90
++                                   : button->IsHot() ? 255
++                                                     : 230));
++        DrawTextIn(canvas, u"Create Space",
++                   MakeFont(13, gfx::Font::Weight::SEMIBOLD),
++                   color_utils::GetColorWithMaxContrast(ink),
++                   button->GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER);
++      })));
++  cancel_ = AddChildView(std::make_unique<PaintedButton>(
++      base::BindRepeating(&SpaceCreation::Close, base::Unretained(this), true),
++      u"Cancel",
++      base::BindRepeating([](PaintedButton* button, gfx::Canvas* canvas) {
++        DrawTextIn(canvas, u"Cancel", MakeFont(12, gfx::Font::Weight::MEDIUM),
++                   Ink(button, button->IsHot() ? 1 : 0.65),
++                   button->GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER);
++      })));
++  // With every space transparent there is nothing to choose.
++  colours_->SetVisible(browser_->GetProfile()->GetPrefs()->GetBoolean(
++      "brow.window.page_colour"));
++  UpdateRows();
++}
++
++SpaceCreation::~SpaceCreation() {
++  melt_.SetShow({});
++}
++
++void SpaceCreation::Open() {
++  open_ = true;
++  shown_.AnimateTo(1);
++  name_->RequestFocus();
++}
++
++void SpaceCreation::Close(bool animate) {
++  if (!open_ && animate) {
++    return;
++  }
++  open_ = false;
++  SetCanProcessEventsWithinSubtree(false);
++  if (animate) {
++    shown_.AnimateTo(0);
++    return;
++  }
++  shown_.Reset(0);
++  OnShown(0);
++}
++
++void SpaceCreation::OnShown(double value) {
++  const double shown = std::clamp(value, 0.0, 1.0);
++  // Comes in from the side the fingers pulled it from.
++  layer()->SetOpacity(static_cast<float>(std::clamp(2 * shown - 1, 0.0, 1.0)));
++  gfx::Transform transform;
++  transform.Translate(static_cast<float>((1 - shown) * 60), 0);
++  layer()->SetTransform(transform);
++  moved_.Run();
++  if (!open_ && shown <= 0 && closed_) {
++    // Not in the middle of a step of the animation, which belongs to this.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&SpaceCreation::Gone, weak_factory_.GetWeakPtr()));
++  }
++}
++
++void SpaceCreation::Gone() {
++  if (closed_) {
++    std::move(closed_).Run();  // Deletes this.
++  }
++}
++
++int SpaceCreation::Lift() const {
++  return std::clamp(kFullHeight - height(), 0, kFirstRow - 52);
++}
++
++void SpaceCreation::Layout(PassKey) {
++  const int width = std::max(0, this->width() - 2 * kSide);
++  int y = kFirstRow - Lift();
++  icon_->SetBounds(kSide + 4, y + 4, 30, 30);
++  const int text = name_->GetPreferredSize().height();
++  name_->SetBounds(kSide + kTextLeft, y + (kRowHeight - text) / 2,
++                   std::max(0, width - kTextLeft - 10), text);
++  for (CreationRow* row : {profile_.get(), colours_.get(), search_.get()}) {
++    if (!row->GetVisible()) {
++      continue;
++    }
++    y += kRowStep;
++    row->SetBounds(kSide, y, width, kRowHeight);
++  }
++  create_->SetBounds(kSide, height() - kCreateBottom - kRowHeight, width,
++                     kRowHeight);
++  cancel_->SetBounds((this->width() - 90) / 2, height() - kCancelMiddle - 12,
++                     90, 24);
++}
++
++void SpaceCreation::OnPaint(gfx::Canvas* canvas) {
++  const float middle = width() / 2.0f;
++  const int lift = Lift();
++  const bool dark = IsDark(this);
++
++  // Three cards like in a hand; the one in front has the new space's icon.
++  if (lift < 24) {
++    const auto card = [&](float x, float y, float turn, const std::string& icon,
++                          const std::string& id, SkColor ink) {
++      gfx::ScopedCanvas scoped(canvas);
++      canvas->sk_canvas()->translate(middle + x, kCards - lift + y);
++      canvas->sk_canvas()->rotate(turn);
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(SK_ColorWHITE);
++      flags.setLooper(gfx::CreateShadowDrawLooper({gfx::ShadowValue(
++          gfx::Vector2d(0, 2), 7, SkColorSetA(SK_ColorBLACK, 60))}));
++      canvas->DrawRoundRect(gfx::RectF(-19, -24, 38, 48), 8, flags);
++      PaintSpaceIcon(canvas, this, id, icon, gfx::PointF(0, 0), 20, ink);
++    };
++    const SkColor faint = SkColorSetRGB(0xA6, 0xA6, 0xAA);
++    card(-24, 3, -14, "leaf", "brow-card-left", faint);
++    card(24, 3, 14, "palette", "brow-card-right", faint);
++    card(0, 0, 0, draft_.icon.empty() ? "home" : draft_.icon, kDraftId,
++         SkColorSetRGB(0x33, 0x33, 0x37));
++  }
++  if (lift < 100) {
++    DrawTextIn(canvas, u"Create a Space", MakeFont(17, gfx::Font::Weight::BOLD),
++               Ink(this, 0.96), gfx::Rect(0, kTitle - lift - 13, width(), 26),
++               gfx::Canvas::TEXT_ALIGN_CENTER);
++    DrawTextIn(canvas, u"Its own tabs, pins and folders",
++               MakeFont(12, gfx::Font::Weight::NORMAL), Ink(this, 0.65),
++               gfx::Rect(0, kSubtitle - lift - 10, width(), 20),
++               gfx::Canvas::TEXT_ALIGN_CENTER);
++  }
++
++  // The name's plate, brighter than the rows: that is where you type.
++  FillRound(canvas,
++            gfx::RectF(kSide, kFirstRow - lift,
++                       std::max(0, width() - 2 * kSide), kRowHeight),
++            kRowRadius, SkColorSetA(SK_ColorWHITE, dark ? 58 : 158));
++
++  // The spaces there are, and the new one at the end: a dot until it has an
++  // icon.
++  constexpr float kStep = 24;
++  const float y = height() - kSpacesMiddle;
++  const int shown = std::min(
++      static_cast<int>(others_.size()),
++      std::max(0, static_cast<int>((width() - 2 * kSide) / kStep) - 1));
++  float x = middle - shown * kStep / 2;
++  for (size_t i = others_.size() - shown; i < others_.size(); ++i) {
++    PaintSpaceIcon(canvas, this, others_[i].id, others_[i].icon,
++                   gfx::PointF(x, y), 15, Ink(this, 0.45));
++    x += kStep;
++  }
++  if (draft_.icon.empty()) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(Ink(this, 0.9));
++    canvas->DrawCircle(gfx::PointF(x, y), 3.5f, flags);
++  } else {
++    PaintSpaceIcon(canvas, this, kDraftId, draft_.icon, gfx::PointF(x, y), 17,
++                   Ink(this, 0.9));
++  }
++}
++
++void SpaceCreation::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  name_->SetPlaceholderTextColorId(kColorTabForegroundInactiveFrameInactive);
++  SchedulePaint();
++}
++
++bool SpaceCreation::IsCaption(const gfx::Point& point) {
++  return GetEventHandlerForPoint(point) == this;
++}
++
++bool SpaceCreation::OnMousePressed(const ui::MouseEvent& event) {
++  return true;  // Not for the tabs below.
++}
++
++bool SpaceCreation::AcceleratorPressed(const ui::Accelerator& accelerator) {
++  if (!open_) {
++    return false;
++  }
++  Close(/*animate=*/true);
++  return true;
++}
++
++void SpaceCreation::VisibilityChanged(views::View* starting_from,
++                                      bool is_visible) {
++  if (GetWidget()) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&SpaceCreation::OnVisibility,
++                                  weak_factory_.GetWeakPtr()));
++  }
++}
++
++void SpaceCreation::OnVisibility() {
++  if (!GetWidget() || !GetWidget()->IsVisible()) {
++    // Another window took over, the new space's own or not.
++    Close(/*animate=*/false);
++  } else if (open_ && IsDrawn() && !name_->HasFocus()) {
++    name_->RequestFocus();  // The sidebar had to come out first.
++  }
++}
++
++void SpaceCreation::ContentsChanged(views::Textfield* sender,
++                                    const std::u16string& new_contents) {
++  UpdateRows();
++}
++
++bool SpaceCreation::HandleKeyEvent(views::Textfield* sender,
++                                   const ui::KeyEvent& event) {
++  if (event.type() != ui::EventType::kKeyPressed) {
++    return false;
++  }
++  if (event.key_code() == ui::VKEY_RETURN) {
++    Create();
++    return true;
++  }
++  if (event.key_code() == ui::VKEY_ESCAPE) {
++    Close(/*animate=*/true);
++    return true;
++  }
++  return false;
++}
++
++std::u16string SpaceCreation::GetName() const {
++  return std::u16string(base::TrimWhitespace(name_->GetText(), base::TRIM_ALL));
++}
++
++void SpaceCreation::UpdateRows() {
++  create_->SetEnabled(!GetName().empty() && !creating_);
++  profile_->SetValue(GetProfileName(draft_.profile_dir), /*menu=*/true);
++  ProfileManager* const manager = g_browser_process->profile_manager();
++  ProfileAttributesEntry* const entry =
++      manager
++          ? manager->GetProfileAttributesStorage().GetProfileAttributesWithPath(
++                manager->user_data_dir().Append(draft_.profile_dir))
++          : nullptr;
++  if (entry) {
++    melt_.ChangeTo(profiles::GetSizedAvatarIcon(
++                       entry->GetAvatarIcon(kProfilePicture), kProfilePicture,
++                       kProfilePicture, profiles::SHAPE_CIRCLE),
++                   GetMeltIcon(entry));
++  }
++  switch (draft_.look.kind) {
++    case SpaceLook::Kind::kColour: {
++      std::vector<SkColor> dots;
++      for (const Rgb& colour : ColoursOf(draft_.look)) {
++        dots.push_back(SkColorSetRGB(std::lround(colour.r * 255),
++                                     std::lround(colour.g * 255),
++                                     std::lround(colour.b * 255)));
++      }
++      colours_->SetColours(std::move(dots));
++      break;
++    }
++    case SpaceLook::Kind::kClear:
++      colours_->SetValue(u"Clear", /*menu=*/false);
++      break;
++    case SpaceLook::Kind::kWebsite:
++      colours_->SetValue(u"Website", /*menu=*/false);
++      break;
++  }
++  std::u16string engine = u"Profile\u2019s";
++  for (const SpaceEngine& choice : GetSpaceEngines(draft_.profile_dir)) {
++    if (!draft_.search.empty() && choice.keyword == draft_.search) {
++      engine = choice.name;
++    }
++  }
++  search_->SetValue(engine, /*menu=*/true);
++}
++
++void SpaceCreation::SetLook(const SpaceLook& look) {
++  draft_.look = look;
++  UpdateRows();
++  moved_.Run();
++}
++
++void SpaceCreation::ChooseIcon() {
++  const base::WeakPtr<SpaceCreation> self = weak_factory_.GetWeakPtr();
++  BrowShowSpaceIconDropDown(
++      GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++      gfx::ScreenRectToNSRect(icon_->GetBoundsInScreen()),
++      base::SysUTF8ToNSString(draft_.icon),
++      ^(NSString* icon) {
++        if (!self) {
++          return;
++        }
++        NoteSpaceIcon(kDraftId,
++                      self->draft_.icon.empty() ? "home" : self->draft_.icon);
++        self->draft_.icon = base::SysNSStringToUTF8(icon);
++        self->icon_->SchedulePaint();
++        self->SchedulePaint();
++      },
++      ^{
++        if (self && self->open_) {
++          self->name_->RequestFocus();
++        }
++      });
++}
++
++void SpaceCreation::ChooseColours() {
++  const base::WeakPtr<SpaceCreation> self = weak_factory_.GetWeakPtr();
++  const std::u16string name = GetName();
++  BrowShowSpacePalette(
++      GetWidget()->GetNativeWindow().GetNativeNSWindow(),
++      gfx::ScreenRectToNSRect(colours_->GetBoundsInScreen()),
++      base::SysUTF16ToNSString(name.empty() ? u"New Space" : name), draft_.look,
++      ^(SpaceLook look) {
++        if (self) {
++          self->SetLook(look);
++        }
++      },
++      ^{
++        if (self && self->open_) {
++          self->name_->RequestFocus();
++        }
++      });
++}
++
++void SpaceCreation::ChooseProfile() {
++  menu_ = std::make_unique<ui::SimpleMenuModel>(this);
++  profiles_.clear();
++  if (ProfileManager* const manager = g_browser_process->profile_manager()) {
++    for (ProfileAttributesEntry* entry :
++         manager->GetProfileAttributesStorage()
++             .GetAllProfilesAttributesSortedForDisplay()) {
++      menu_->AddCheckItem(kProfileFirst + static_cast<int>(profiles_.size()),
++                          entry->GetName());
++      profiles_.push_back(entry->GetPath().BaseName());
++    }
++  }
++  RunMenu(profile_);
++}
++
++void SpaceCreation::ChooseSearch() {
++  menu_ = std::make_unique<ui::SimpleMenuModel>(this);
++  engines_ = GetSpaceEngines(draft_.profile_dir);
++  menu_->AddCheckItem(kProfileSearch, u"The Profile\u2019s");
++  if (!engines_.empty()) {
++    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++  }
++  for (size_t i = 0; i < engines_.size(); ++i) {
++    menu_->AddCheckItem(kEngineFirst + static_cast<int>(i), engines_[i].name);
++  }
++  RunMenu(search_);
++}
++
++void SpaceCreation::RunMenu(views::View* row) {
++  runner_ = std::make_unique<views::MenuRunner>(
++      menu_.get(), views::MenuRunner::HAS_MNEMONICS |
++                       views::MenuRunner::BROW_NATIVE_DROPDOWN);
++  runner_->RunMenuAt(
++      GetWidget(), /*button_controller=*/nullptr, row->GetBoundsInScreen(),
++      views::MenuAnchorPosition::kTopRight, ui::mojom::MenuSourceType::kMouse);
++}
++
++bool SpaceCreation::IsCommandIdChecked(int id) const {
++  if (id >= kProfileFirst) {
++    return profiles_[id - kProfileFirst] == draft_.profile_dir;
++  }
++  if (id >= kEngineFirst) {
++    return engines_[id - kEngineFirst].keyword == draft_.search;
++  }
++  return draft_.search.empty();
++}
++
++void SpaceCreation::ExecuteCommand(int id, int event_flags) {
++  if (id >= kProfileFirst) {
++    if (draft_.profile_dir != profiles_[id - kProfileFirst]) {
++      draft_.profile_dir = profiles_[id - kProfileFirst];
++      // Every profile has its own engines.
++      draft_.search.clear();
++      if (ProfileManager* const manager =
++              g_browser_process->profile_manager()) {
++        manager->LoadProfileByPath(
++            manager->user_data_dir().Append(draft_.profile_dir),
++            /*incognito=*/false,
++            base::BindOnce(
++                [](base::WeakPtr<SpaceCreation> self, Profile* profile) {
++                  if (self && profile) {
++                    self->UpdateRows();
++                  }
++                },
++                weak_factory_.GetWeakPtr()));
++      }
++    }
++  } else if (id >= kEngineFirst) {
++    draft_.search = engines_[id - kEngineFirst].keyword;
++  } else {
++    draft_.search.clear();
++  }
++  UpdateRows();
++}
++
++void SpaceCreation::Create() {
++  const std::u16string name = GetName();
++  if (name.empty() || creating_ || !open_) {
++    return;
++  }
++  creating_ = true;
++  create_->SetEnabled(false);
++  draft_.name = base::UTF16ToUTF8(name);
++  // Stays as it is until the new space's window covers this one, and closes
++  // then (VisibilityChanged), or at the latest after a while.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&SpaceCreation::Close, weak_factory_.GetWeakPtr(), true),
++      base::Seconds(6));
++  // Not while a button of this is still handling its click.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(
++                     [](base::WeakPtr<SpaceCreation> self) {
++                       if (self) {
++                         SpacesController::Get()->AddSpaceAs(self->browser_,
++                                                             self->draft_);
++                       }
++                     },
++                     weak_factory_.GetWeakPtr()));
++}
++
++BEGIN_METADATA(SpaceCreation)
++END_METADATA
++
++std::unique_ptr<views::View> MakeEmptyPage() {
++  return std::make_unique<EmptyPage>();
++}
++
++void StartNewSpace(BrowserWindowInterface* browser) {
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!view || !view->ShowBrowSpaceCreation()) {
++    SpacesController::Get()->AddSpace(browser);
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_search.cc
+@@ -0,0 +1,82 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/space_search.h"
++
++#include <memory>
++#include <optional>
++
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "components/omnibox/browser/autocomplete_match.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++
++namespace brow {
++
++std::vector<SpaceEngine> GetSpaceEngines(const base::FilePath& profile_dir) {
++  std::vector<SpaceEngine> engines;
++  ProfileManager* const manager = g_browser_process->profile_manager();
++  Profile* const profile =
++      manager ? manager->GetProfileByPath(
++                    manager->user_data_dir().Append(profile_dir))
++              : nullptr;
++  TemplateURLService* const service =
++      profile ? TemplateURLServiceFactory::GetForProfile(profile) : nullptr;
++  if (!service) {
++    return engines;
++  }
++  if (!service->loaded()) {
++    service->Load();  // There the next time.
++  }
++  for (const TemplateURL* engine : service->GetTemplateURLs()) {
++    if (service->ShowInDefaultList(engine)) {
++      engines.push_back(
++          {base::UTF16ToUTF8(engine->keyword()), engine->short_name()});
++    }
++  }
++  return engines;
++}
++
++void UseSpaceSearch(BrowserWindowInterface* browser, AutocompleteMatch* match) {
++  if (!browser || !AutocompleteMatch::IsSearchType(match->type) ||
++      !match->search_terms_args) {
++    return;
++  }
++  SpacesController* const spaces = SpacesController::Get();
++  const std::string id = spaces->GetSpaceOf(browser);
++  const std::optional<Space> space =
++      id.empty() ? std::nullopt : spaces->FindSpace(id);
++  if (!space || space->search.empty()) {
++    return;
++  }
++  TemplateURLService* const service =
++      TemplateURLServiceFactory::GetForProfile(browser->GetProfile());
++  const TemplateURL* const usual = service->GetDefaultSearchProvider();
++  // Gone if the space went to another profile: that one's engine then.
++  const TemplateURL* const wanted =
++      service->GetTemplateURLForKeyword(base::UTF8ToUTF16(space->search));
++  if (!usual || !wanted || wanted == usual ||
++      match->keyword != usual->keyword() ||
++      !wanted->SupportsReplacement(service->search_terms_data())) {
++    return;
++  }
++  TemplateURLRef::SearchTermsArgs terms(match->search_terms_args->search_terms);
++  match->destination_url = GURL(wanted->url_ref().ReplaceSearchTerms(
++      terms, service->search_terms_data()));
++  match->keyword = wanted->keyword();
++  match->search_terms_args =
++      std::make_unique<TemplateURLRef::SearchTermsArgs>(terms);
++  if (!match->description.empty()) {
++    match->description = wanted->short_name() + u" Search";
++    match->description_class = {{0, ACMatchClassification::DIM}};
++  }
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_search.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SEARCH_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SEARCH_H_
++
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++
++class BrowserWindowInterface;
++struct AutocompleteMatch;
++
++namespace brow {
++
++// A space can search with another engine than its profile does (Space::search,
++// the engine's keyword; empty = the profile's).
++struct SpaceEngine {
++  std::string keyword;
++  std::u16string name;
++};
++
++// The engines of the profile in that folder; none while it isn't loaded.
++std::vector<SpaceEngine> GetSpaceEngines(const base::FilePath& profile_dir);
++
++// If `match` is a search with the profile's engine, makes it one with that of
++// the window's space. Suggestions still come from the profile's engine.
++void UseSpaceSearch(BrowserWindowInterface* browser, AutocompleteMatch* match);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SEARCH_H_
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/brow/new_space_pull.h"
++#include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+@@ -243,10 +244,11 @@ class SpaceSwipeMonitorImpl : public Spa
+ 
+   bool IsOverArea(NSEvent* event) {
+     views::Widget* widget = area_->GetWidget();
+-    // Not over the Library, which covers the tabs.
++    // Not over the Library or Create a Space, which cover the tabs.
+     if (auto* const sidebar =
+             views::AsViewClass<VerticalTabStripRegionView>(area_.get());
+-        sidebar && sidebar->IsBrowLibraryShowing()) {
++        sidebar && (sidebar->IsBrowLibraryShowing() ||
++                    sidebar->IsBrowSpaceCreationShowing())) {
+       return false;
+     }
+     if (!widget || !area_->IsDrawn() ||
+@@ -483,7 +485,7 @@ class SpaceSwipeMonitorImpl : public Spa
+             base::BindOnce(
+                 [](base::WeakPtr<SpaceSwipeMonitorImpl> self) {
+                   if (self) {
+-                    SpacesController::Get()->AddSpace(self->browser_);
++                    StartNewSpace(self->browser_);
+                   }
+                 },
+                 weak_factory_.GetWeakPtr()));
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -348,7 +348,10 @@ std::vector<Space> SpacesController::Get
+           {*id, *name,
+            icon && !icon->empty() ? *icon : DefaultIcon(spaces.size()),
+            base::FilePath::FromUTF8Unsafe(*profile),
+-           ReadLook(value.GetDict().FindDict("look"))});
++           ReadLook(value.GetDict().FindDict("look")),
++           value.GetDict().FindString("search")
++               ? *value.GetDict().FindString("search")
++               : std::string()});
+     }
+   }
+   return spaces;
+@@ -378,7 +381,8 @@ void SpacesController::StoreSpaces(const
+                     .Set("name", space.name)
+                     .Set("icon", space.icon)
+                     .Set("profile", space.profile_dir.AsUTF8Unsafe())
+-                    .Set("look", WriteLook(space.look)));
++                    .Set("look", WriteLook(space.look))
++                    .Set("search", space.search));
+   }
+   LocalState()->SetList(kSpacesPref, std::move(list));
+ }
+@@ -392,10 +396,9 @@ void SpacesController::SetCurrent(const
+   }
+ }
+ 
+-std::string SpacesController::NewSpace(const base::FilePath& profile_dir) {
+-  std::vector<Space> spaces = GetSpaces();
++Space SpacesController::SuggestSpace(const base::FilePath& profile_dir) const {
++  const std::vector<Space> spaces = GetSpaces();
+   Space space;
+-  space.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+   space.name = "Space " + base::NumberToString(spaces.size() + 1);
+   space.icon = DefaultIcon(spaces.size());
+   space.profile_dir = profile_dir;
+@@ -412,6 +415,13 @@ std::string SpacesController::NewSpace(c
+     space.look =
+         free != ideas.end() ? *free : ideas.at(spaces.size() % ideas.size());
+   }
++  return space;
++}
++
++std::string SpacesController::NewSpace(const base::FilePath& profile_dir) {
++  std::vector<Space> spaces = GetSpaces();
++  Space space = SuggestSpace(profile_dir);
++  space.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+   spaces.push_back(space);
+   SaveSpaces(spaces);
+   return space.id;
+@@ -1254,6 +1264,20 @@ void SpacesController::AddSpaceWithProfi
+   }
+ }
+ 
++void SpacesController::AddSpaceAs(BrowserWindowInterface* from, Space draft) {
++  if (!IsSpaceWindow(from) || draft.profile_dir.empty()) {
++    return;
++  }
++  std::vector<Space> spaces = GetSpaces();
++  draft.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  if (draft.icon.empty()) {
++    draft.icon = DefaultIcon(spaces.size());
++  }
++  spaces.push_back(draft);
++  SaveSpaces(spaces);
++  SwitchTo(from, draft.id);
++}
++
+ void SpacesController::MoveSpace(const std::string& id, size_t index) {
+   std::vector<Space> spaces = GetSpaces();
+   const auto it = std::ranges::find(spaces, id, &Space::id);
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -49,6 +49,9 @@ struct Space {
+   base::FilePath profile_dir;
+   // Its colours.
+   SpaceLook look = {};
++  // The keyword of the search engine it uses; empty = its profile's
++  // (space_search.h).
++  std::string search = {};
+ };
+ 
+ // Local State: new spaces get colours of their own.
+@@ -119,6 +122,11 @@ class SpacesController {
+   // The same with the profile in that folder.
+   void AddSpaceWithProfile(BrowserWindowInterface* from,
+                            const base::FilePath& profile_dir);
++  // A new space as it would be made without asking: name, icon and colours. Not
++  // in the list yet.
++  Space SuggestSpace(const base::FilePath& profile_dir) const;
++  // Makes `draft` a space (its id is given here) and goes there.
++  void AddSpaceAs(BrowserWindowInterface* from, Space draft);
+   // A space from another browser, with its saved tabs, folders and pins. It
+   // uses `from`'s profile and waits in the background.
+   void AddImportedSpace(BrowserWindowInterface* from,
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -36,6 +36,7 @@
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #import "chrome/browser/ui/views/brow/space_palette.h"
++#include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -514,7 +515,7 @@ class PlusButton : public views::ImageBu
+                 keys:nil
+                  run:^{
+                    if (browser) {
+-                     SpacesController::Get()->AddSpace(browser.get());
++                     StartNewSpace(browser.get());
+                    }
+                  }];
+     space.startsGroup = YES;
+@@ -674,7 +675,7 @@ void SpacesBar::ExecuteCommand(int comma
+                          command_id, menu_space_));
+       return;
+     case kNewSpace:
+-      spaces->AddSpace(browser_);
++      StartNewSpace(browser_);
+       return;
+     case kDelete:
+       PromptDeleteSpace(browser_, menu_space_);
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -693,6 +693,10 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/space_glyph.mm",
+       "../brow/space_icons.h",
+       "../brow/space_icons.mm",
++      "../brow/space_creation.h",
++      "../brow/space_creation.mm",
++      "../brow/space_search.cc",
++      "../brow/space_search.h",
+       "../brow/spaces.cc",
+       "../brow/spaces.h",
+       "../brow/spaces_bar.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -49,6 +49,8 @@
+ #include "chrome/browser/ui/views/brow/passwords_panel.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/site_previews.h"
++#include "chrome/browser/ui/views/brow/space_creation.h"
++#include "chrome/browser/ui/views/brow/space_search.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -1089,6 +1091,8 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_new_tab_hook = &brow::OpenNewTabPopUp;
+   // brow: a click on the address bar opens its menu.
+   brow::g_address_menu_hook = &brow::ShowAddressMenu;
++  // brow: a space can have a search engine of its own.
++  brow::g_space_search_hook = &brow::UseSpaceSearch;
+   // brow: a link from another app opens in a little window.
+   brow::g_open_little_window_hook = &brow::OpenLittleWindow;
+   brow::g_little_window_to_space_hook = &brow::PutLittleWindowInCurrentSpace;
+@@ -1390,6 +1394,9 @@ BrowserView::~BrowserView() {
+   find_bar_host_view_ = nullptr;
+   infobar_container_ = nullptr;
+   multi_contents_view_ = nullptr;
++#if BUILDFLAG(IS_MAC)
++  brow_empty_page_ = nullptr;
++#endif
+   main_shadow_overlay_ = nullptr;
+   window_scrim_view_ = nullptr;
+   side_panel_content_transition_scrim_view_ = nullptr;
+@@ -2315,7 +2322,55 @@ bool BrowserView::RenameBrowSpaceInSideb
+ 
+ bool BrowserView::CloseBrowLibrary() {
+   return vertical_tab_strip_region_view_ &&
+-         vertical_tab_strip_region_view_->CloseBrowLibrary();
++         (vertical_tab_strip_region_view_->CloseBrowLibrary() ||
++          vertical_tab_strip_region_view_->CloseBrowSpaceCreation());
++}
++
++bool BrowserView::ShowBrowSpaceCreation() {
++  if (!vertical_tab_strip_region_view_ || !IsBrowToolbarInSidebar()) {
++    return false;
++  }
++  const ZenModeState state = GetBrowZenModeState();
++  if (!state.side_pinned && state.side_chrome_ratio < 1.0f) {
++    HoldBrowSidebarForSpaceChange();  // Out it comes.
++  }
++  return vertical_tab_strip_region_view_->ShowBrowSpaceCreation();
++}
++
++void BrowserView::ShowBrowNewSpace(const std::optional<brow::SpaceLook>& look,
++                                   double progress) {
++  if (!multi_contents_view_) {
++    return;
++  }
++  const bool show = look || progress > 0;
++  if (show && !brow_empty_page_) {
++    brow_page_had_layer_ = multi_contents_view_->layer() != nullptr;
++    if (!brow_page_had_layer_) {
++      multi_contents_view_->SetPaintToLayer();
++      multi_contents_view_->layer()->SetFillsBoundsOpaquely(false);
++    }
++    // Over the page, under a floating sidebar.
++    brow_empty_page_ = AddChildViewAt(brow::MakeEmptyPage(),
++                                      *GetIndexOf(multi_contents_view_) + 1);
++    InvalidateLayout();
++  }
++  if (brow_empty_page_ && multi_contents_view_->layer()) {
++    multi_contents_view_->layer()->SetOpacity(
++        static_cast<float>(std::clamp(1 - 2 * progress, 0.0, 1.0)));
++    brow_empty_page_->layer()->SetOpacity(
++        static_cast<float>(std::clamp(2 * progress - 1, 0.0, 1.0)));
++  }
++  if (!show && brow_empty_page_) {
++    RemoveChildViewT(std::exchange(brow_empty_page_, nullptr));
++    if (!brow_page_had_layer_ && !multi_contents_view_->IsInBrowFilm()) {
++      multi_contents_view_->DestroyLayer();
++    }
++    InvalidateLayout();
++  }
++  if (look != brow_new_space_look_) {
++    brow_new_space_look_ = look;
++    UpdateBrowPageTint();
++  }
+ }
+ 
+ void BrowserView::HandBrowSidebarOver(BrowserView* to) {
+@@ -2476,11 +2531,15 @@ void BrowserView::UpdateBrowPageTint() {
+   }
+   // The space can have colours of its own, or stay clear.
+   using Kind = brow::SpaceLook::Kind;
+-  const brow::SpaceLook look = brow::SpacesController::Get()
+-                                   ->GetLookOf(browser_.get())
+-                                   .value_or(brow::SpaceLook());
++  const brow::SpaceLook look =
++      brow_new_space_look_
++          ? *brow_new_space_look_
++          : brow::SpacesController::Get()
++                ->GetLookOf(browser_.get())
++                .value_or(brow::SpaceLook());
+   const bool own = page_colour && look.kind == Kind::kColour;
+-  if (own || look.kind == Kind::kClear) {
++  // (A space that is being made has no website yet.)
++  if (own || look.kind == Kind::kClear || brow_new_space_look_) {
+     page_colour = false;
+   }
+   brow_shows_website_colours_ = page_colour;
+@@ -6227,6 +6286,9 @@ void BrowserView::Layout(PassKey) {
+     UpdateBrowTrafficLights();
+   }
+   PlaceBrowInfoBars();
++  if (brow_empty_page_) {
++    brow_empty_page_->SetBoundsRect(multi_contents_view_->bounds());
++  }
+ #endif
+ 
+   // TODO(jamescook): Why was this in the middle of layout code?
+@@ -6794,7 +6856,7 @@ void BrowserView::PlaceBrowInfoBars() {
+     return;
+   }
+   const bool show =
+-      !infobar_container_->IsEmpty() &&
++      !brow_empty_page_ && !infobar_container_->IsEmpty() &&
+       (!fullscreen_utils::IsInContentFullscreen(browser_.get()) ||
+        !GetWidget()->IsFullscreen() ||
+        !infobar_container_->ShouldHideInFullscreen());
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1001,7 +1001,14 @@ class BrowserView : public BrowserWindow
+   // brow: types right in the space's name above the tabs. False if it isn't in
+   // sight.
+   bool RenameBrowSpaceInSidebar();
+-  // brow: false if the Library wasn't open.
++  // brow: "Create a Space" in the sidebar (space_creation.h). False with tabs
++  // on top.
++  bool ShowBrowSpaceCreation();
++  // brow: meanwhile the window has the colours of the new space and no page;
++  // `progress` 1 = the page is gone. Back to normal with no look and 0.
++  void ShowBrowNewSpace(const std::optional<brow::SpaceLook>& look,
++                        double progress);
++  // brow: false if the Library (or Create a Space) wasn't open.
+   bool CloseBrowLibrary();
+   // brow: ⌘S. Slides the sidebar in or out, and the page along with it.
+   void ToggleBrowSidebar();
+@@ -1573,6 +1580,9 @@ class BrowserView : public BrowserWindow
+   std::unique_ptr<BrowPopupHold> brow_popup_hold_;
+   bool brow_library_hold_ = false;
+   bool brow_preview_hold_ = false;
++  std::optional<brow::SpaceLook> brow_new_space_look_;
++  raw_ptr<views::View> brow_empty_page_ = nullptr;
++  bool brow_page_had_layer_ = false;
+   std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
+   // Keeps the floating sidebar out while one space's window takes over from
+   // another's.
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -76,6 +76,7 @@
+ #include "chrome/browser/ui/views/brow/library_view.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/ui/views/brow/rename_field.h"
++#include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "cc/paint/paint_canvas.h"
+@@ -404,6 +405,9 @@ bool VerticalTabStripRegionView::IsPosit
+     return brow_library_->IsCaption(
+         views::View::ConvertPointToTarget(this, brow_library_, point));
+   }
++  if (brow_creation_) {
++    return brow_creation_->IsCaption(point);
++  }
+ #endif
+ 
+   if (content_area_view_->GetVisible() &&
+@@ -456,6 +460,24 @@ void VerticalTabStripRegionView::SetHasL
+   UpdateInteriorMargin();
+ }
+ 
++std::unique_ptr<views::View>
++VerticalTabStripRegionView::MakeBrowSidebarButton() {
++  auto toggle = std::make_unique<ToolbarButton>(
++      base::BindRepeating(
++          [](VerticalTabStripRegionView* region) {
++            if (region->browser_view()) {
++              chrome::ExecuteCommand(region->browser_view()->browser(),
++                                     IDC_CTRL_S_SHORTCUT);
++            }
++          },
++          base::Unretained(this)));
++  toggle->SetVectorIcon(brow::NavSidebarIcon());
++  toggle->EnableBrowPress(/*slide=*/0, /*turn=*/0);
++  toggle->SetTooltipText(u"Show or hide the sidebar (\u2318S)");
++  toggle->GetViewAccessibility().SetName(u"Show or hide the sidebar");
++  return toggle;
++}
++
+ void VerticalTabStripRegionView::AttachToolbar(
+     std::unique_ptr<views::View> toolbar,
+     std::vector<std::unique_ptr<views::View>> nav_buttons) {
+@@ -485,19 +507,7 @@ void VerticalTabStripRegionView::AttachT
+   row_layout->set_cross_axis_alignment(
+       views::BoxLayout::CrossAxisAlignment::kCenter);
+ 
+-  auto* toggle = row->AddChildView(std::make_unique<ToolbarButton>(
+-      base::BindRepeating(
+-          [](VerticalTabStripRegionView* region) {
+-            if (region->browser_view()) {
+-              chrome::ExecuteCommand(region->browser_view()->browser(),
+-                                     IDC_CTRL_S_SHORTCUT);
+-            }
+-          },
+-          base::Unretained(this))));
+-  toggle->SetVectorIcon(brow::NavSidebarIcon());
+-  toggle->EnableBrowPress(/*slide=*/0, /*turn=*/0);
+-  toggle->SetTooltipText(u"Show or hide the sidebar (\u2318S)");
+-  toggle->GetViewAccessibility().SetName(u"Show or hide the sidebar");
++  row->AddChildView(MakeBrowSidebarButton());
+ 
+   auto* spacer = row->AddChildView(std::make_unique<views::View>());
+   row_layout->SetFlexForView(spacer, 1);
+@@ -603,6 +613,7 @@ std::unique_ptr<views::View> VerticalTab
+   CHECK(!brow_toolbar_lent_);
+ #if BUILDFLAG(IS_MAC)
+   CloseBrowLibrary(/*animate=*/false);
++  CloseBrowSpaceCreation(/*animate=*/false);
+ #endif
+   if (brow_nav_row_) {
+     for (auto& button : brow_nav_buttons_) {
+@@ -865,6 +876,9 @@ void VerticalTabStripRegionView::Layout(
+                                  : -out,
+                              0, brow_library_width_, height());
+   }
++  if (brow_creation_) {
++    brow_creation_->SetBoundsRect(GetLocalBounds());
++  }
+ #endif
+ 
+   // Ensure that we update the drop arrow position so that it does not render in
+@@ -987,6 +1001,7 @@ void VerticalTabStripRegionView::ToggleB
+     CloseBrowLibrary();
+     return;
+   }
++  CloseBrowSpaceCreation(/*animate=*/false);
+   if (!brow_library_) {
+     browser_view()->HoldBrowSidebarForLibrary(true);
+     // The width it will have, until the window's layout says better.
+@@ -1105,6 +1120,78 @@ int VerticalTabStripRegionView::UpdateBr
+   return extra;
+ }
+ 
++bool VerticalTabStripRegionView::ShowBrowSpaceCreation() {
++  if (!browser_view() || !content_area_view_ || !attached_toolbar_) {
++    return false;
++  }
++  if (brow_creation_) {
++    if (!brow_creation_->open()) {
++      brow_creation_->Open();
++    }
++    return true;
++  }
++  CloseBrowLibrary(/*animate=*/false);
++  browser_view()->HoldBrowSidebarForLibrary(true);
++  auto creation = std::make_unique<brow::SpaceCreation>(
++      browser_view()->browser(),
++      base::BindRepeating(&VerticalTabStripRegionView::OnBrowSpaceCreationMoved,
++                          base::Unretained(this)),
++      base::BindOnce(&VerticalTabStripRegionView::OnBrowSpaceCreationClosed,
++                     base::Unretained(this)));
++  creation->SetProperty(views::kViewIgnoredByLayoutKey, true);
++  creation->SetBoundsRect(GetLocalBounds());
++  // The sidebar button stays where it is; here it leads back to the tabs.
++  if (brow_nav_row_ && !brow_nav_row_->children().empty()) {
++    const views::View* const button = brow_nav_row_->children().front();
++    creation->AddChildView(MakeBrowSidebarButton())
++        ->SetBoundsRect(views::View::ConvertRectToTarget(
++            button, this, button->GetLocalBounds()));
++  }
++  brow_creation_ = AddChildView(std::move(creation));
++  resize_area_->SetVisible(ShouldShowResizeArea());
++  brow_creation_->Open();
++  OnBrowSpaceCreationMoved();
++  return true;
++}
++
++bool VerticalTabStripRegionView::CloseBrowSpaceCreation(bool animate) {
++  if (!brow_creation_ || (animate && !brow_creation_->open())) {
++    return false;
++  }
++  brow_creation_->Close(animate);
++  return true;
++}
++
++void VerticalTabStripRegionView::OnBrowSpaceCreationMoved() {
++  if (!brow_creation_) {
++    return;
++  }
++  UpdatePanelClipAndOpacity();
++  browser_view()->ShowBrowNewSpace(
++      brow_creation_->open() ? std::make_optional(brow_creation_->look())
++                             : std::nullopt,
++      brow_creation_->progress());
++}
++
++void VerticalTabStripRegionView::OnBrowSpaceCreationClosed() {
++  if (!brow_creation_) {
++    return;
++  }
++  const bool had_focus =
++      GetFocusManager() &&
++      brow_creation_->Contains(GetFocusManager()->GetFocusedView());
++  RemoveChildViewT(std::exchange(brow_creation_, nullptr));
++  UpdatePanelClipAndOpacity();
++  browser_view()->ShowBrowNewSpace(std::nullopt, 0);
++  resize_area_->SetVisible(ShouldShowResizeArea());
++  InvalidateLayout();
++  if (content::WebContents* const contents =
++          had_focus ? browser_view()->GetActiveWebContents() : nullptr) {
++    contents->Focus();
++  }
++  browser_view()->HoldBrowSidebarForLibrary(brow_library_ != nullptr);
++}
++
+ void VerticalTabStripRegionView::OnBrowLibraryMoved() {
+   if (!brow_library_) {
+     return;
+@@ -1137,7 +1224,7 @@ void VerticalTabStripRegionView::OnBrowL
+   resize_area_->SetVisible(ShouldShowResizeArea());
+   InvalidateLayout();
+   browser_view()->InvalidateLayout();
+-  browser_view()->HoldBrowSidebarForLibrary(false);
++  browser_view()->HoldBrowSidebarForLibrary(brow_creation_ != nullptr);
+ }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+@@ -1380,6 +1467,9 @@ void VerticalTabStripRegionView::UpdateP
+   if (brow_library_) {
+     opacity *= std::clamp(1 - 2 * brow_library_->progress(), 0.0, 1.0);
+   }
++  if (brow_creation_) {
++    opacity *= std::clamp(1 - 2 * brow_creation_->progress(), 0.0, 1.0);
++  }
+ #endif
+   content_area_view_->layer()->SetOpacity(static_cast<float>(opacity));
+ }
+@@ -1397,6 +1487,10 @@ void VerticalTabStripRegionView::RegionV
+       region_view_->content_area_view_->Contains(focused_now)) {
+     region_view_->CloseBrowLibrary();
+   }
++  if (focused_now && region_view_->brow_creation_ &&
++      region_view_->content_area_view_->Contains(focused_now)) {
++    region_view_->CloseBrowSpaceCreation();
++  }
+ #endif
+   if ((focused_before && region_view_->Contains(focused_before)) ||
+       (focused_now && region_view_->Contains(focused_now))) {
+@@ -1520,7 +1614,7 @@ bool VerticalTabStripRegionView::ShouldS
+     return false;
+   }
+ #if BUILDFLAG(IS_MAC)
+-  if (brow_library_) {
++  if (brow_library_ || brow_creation_) {
+     return false;
+   }
+ #endif
+@@ -1807,6 +1901,7 @@ void VerticalTabStripRegionView::OnActiv
+   // brow: the page beside the Library is another one now: back to the tabs.
+   // The focus waits until it's closed: this is the middle of a tab switch.
+   CloseBrowLibrary(/*animate=*/true, /*focus_page=*/false);
++  CloseBrowSpaceCreation();
+ #endif
+   omnibox_tab_helper_observation_.Reset();
+   OnOmniboxPopupVisibilityChanged(false);
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -58,6 +58,7 @@ class SpaceSwipeMonitor;
+ class DownloadsCornerButton;
+ class LibraryView;
+ class RenameField;
++class SpaceCreation;
+ enum class LibraryPage;
+ }
+ 
+@@ -112,6 +113,12 @@ class VerticalTabStripRegionView final
+   bool RenameBrowSpace();
+   bool IsBrowLibraryShowing() const { return brow_library_ != nullptr; }
+   bool IsBrowLibraryMoving() const;
++  // brow: "Create a Space" takes the place of the tabs. False if there is no
++  // room for it here (tabs on top).
++  bool ShowBrowSpaceCreation();
++  // False if it wasn't open.
++  bool CloseBrowSpaceCreation(bool animate = true);
++  bool IsBrowSpaceCreationShowing() const { return brow_creation_ != nullptr; }
+   // For the window's layout: how much wider than `sidebar_width` the sidebar
+   // is right now to make room for the Library.
+   int UpdateBrowLibraryExtra(int sidebar_width, int window_width);
+@@ -241,6 +248,9 @@ class VerticalTabStripRegionView final
+   bool HasOrganizerPanelView() const override;
+ 
+ #if BUILDFLAG(IS_MAC)
++  std::unique_ptr<views::View> MakeBrowSidebarButton();
++  void OnBrowSpaceCreationMoved();
++  void OnBrowSpaceCreationClosed();
+   void OnBrowLibraryMoved();
+   void OnBrowLibraryClosed();
+   // Gives the page the keyboard if the Library has it.
+@@ -319,6 +329,7 @@ class VerticalTabStripRegionView final
+ #if BUILDFLAG(IS_MAC)
+   std::unique_ptr<brow::SpaceSwipeMonitor> brow_space_swipe_;
+   raw_ptr<brow::LibraryView> brow_library_ = nullptr;
++  raw_ptr<brow::SpaceCreation> brow_creation_ = nullptr;
+   void OnBrowSpaceRenamed(const std::u16string& name);
+   raw_ptr<brow::RenameField> brow_rename_field_ = nullptr;
+   std::optional<BrowSlide> brow_slide_;
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -16,7 +16,9 @@ new_space_pull, music_notes, the way the
+ (little_window.mm). Where the mails and events on pinned tabs are read from, and
+ the measures of those cards (preview_data.mm, site_preview_card.mm). How a
+ space's colours are mixed and laid over its window (space_colour_math.h) and the
+-swatches and handles of its palette (space_palette.mm).
++swatches and handles of its palette (space_palette.mm). The measures of the menu
++under the address (command_bar.cc), of the panel about a page (page_panel.mm)
++and of Create a Space (space_creation.mm).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.

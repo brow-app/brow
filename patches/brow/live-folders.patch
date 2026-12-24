@@ -1,0 +1,1314 @@
+--- /dev/null
++++ b/chrome/browser/ui/brow_live_folder_hook.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_LIVE_FOLDER_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_LIVE_FOLDER_HOOK_H_
++
++#include <string>
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// What a folder in the sidebar asks about live folders (live_folders.h, which
++// lives with the browser window). Defined in browser_command_controller.cc.
++struct LiveFolderHooks {
++  bool (*is_live)(const std::string& folder);
++  void (*check_now)(BrowserWindowInterface* browser, const std::string& folder);
++  // It stays as an ordinary folder.
++  void (*stop)(const std::string& folder);
++};
++extern const LiveFolderHooks* g_live_folder_hooks;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_LIVE_FOLDER_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/brow_carry_tab_hook.h"
+ #include "chrome/browser/ui/brow_little_window_hook.h"
++#include "chrome/browser/ui/brow_live_folder_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
+ #include "chrome/browser/ui/brow_notice_hook.h"
+@@ -28,6 +29,7 @@ brow::NewTabHook brow::g_new_tab_hook =
+ brow::AddressMenuHook brow::g_address_menu_hook = nullptr;
+ brow::SpaceSearchHook brow::g_space_search_hook = nullptr;
+ brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
++const brow::LiveFolderHooks* brow::g_live_folder_hooks = nullptr;
+ brow::CarryTabHook brow::g_carry_tab_hook = nullptr;
+ brow::OpenByLinkRuleHook brow::g_open_by_link_rule_hook = nullptr;
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -51,6 +51,8 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterBooleanPref("brow.spaces.in_colour", false);
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
++  // brow: folders that fill themselves (views/brow/live_folders.mm).
++  registry->RegisterDictionaryPref("brow.live_folders");
+   // brow: notes about what only the sidebar has (film_notice.h).
+   registry->RegisterBooleanPref("brow.sidebar_only.notice_shown", false);
+   registry->RegisterBooleanPref("brow.sidebar_only.warning_hidden", false);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/live_folders.h
+@@ -0,0 +1,25 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIVE_FOLDERS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIVE_FOLDERS_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// Live folders fill themselves: with the newest articles of a website's feed
++// (RSS or Atom), or with the open pull requests or issues of a public GitHub
++// project. New ones arrive as sleeping saved tabs at the top; one you closed
++// doesn't come back, one you never opened goes when the feed drops it.
++
++// From now on they are looked after, every half hour, in windows that are open.
++void StartLiveFolders();
++
++// Asks for the address and makes a folder of it in the window's space.
++void AskForLiveFolder(BrowserWindowInterface* browser);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIVE_FOLDERS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/live_folders.mm
+@@ -0,0 +1,1025 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/live_folders.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <array>
++#include <map>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/json/json_reader.h"
++#include "base/json/values_util.h"
++#include "base/memory/scoped_refptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/uuid.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_live_folder_hook.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/arc_import.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
++#include "chrome/browser/ui/views/brow/preview_data.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/isolation_info.h"
++#include "net/base/load_flags.h"
++#include "net/cookies/site_for_cookies.h"
++#include "net/http/http_response_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "ui/base/base_window.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace brow {
++
++namespace {
++
++// Local State: folder id -> {feed, space, checked, seen, opened}.
++constexpr char kLiveFoldersPref[] = "brow.live_folders";
++
++constexpr base::TimeDelta kLook = base::Minutes(5);
++constexpr base::TimeDelta kEvery = base::Minutes(30);
++// Your own pull requests change more often.
++constexpr base::TimeDelta kEveryPullRequests = base::Minutes(10);
++// Stands for "yours, and those waiting for your review", as the person signed
++// in to GitHub in the space's profile.
++constexpr char kMyPullRequests[] = "https://github.com/pulls";
++constexpr size_t kMaxAnswer = 4 * 1024 * 1024;
++constexpr size_t kMaxItems = 100;
++// As many arrive at a time.
++constexpr size_t kMostNew = 10;
++constexpr size_t kMostRemembered = 400;
++
++constexpr net::NetworkTrafficAnnotationTag kFeedAnnotation =
++    net::DefineNetworkTrafficAnnotation("brow_live_folder", R"(
++      semantics {
++        sender: "brow live folders"
++        description:
++          "Reads the feed of a folder that fills itself."
++        trigger:
++          "The user makes a live folder of an address; then every half hour."
++        data: "The address only. No cookies."
++        destination: WEBSITE
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Right-click the folder > Stop Updating."
++        policy_exception_justification: "Only for folders the user made."
++      })");
++
++constexpr net::NetworkTrafficAnnotationTag kPullRequestsAnnotation =
++    net::DefineNetworkTrafficAnnotation("brow_live_pull_requests", R"(
++      semantics {
++        sender: "brow live folders"
++        description:
++          "Reads which pull requests are yours or wait for your review."
++        trigger:
++          "The user makes a live folder of their own pull requests; then every "
++          "ten minutes."
++        data: "GitHub's own cookies, as for any visit to github.com."
++        destination: WEBSITE
++      }
++      policy {
++        cookies_allowed: YES
++        cookies_store: "user"
++        setting: "Right-click the folder > Stop Updating."
++        policy_exception_justification: "Only for folders the user made."
++      })");
++
++struct Item {
++  GURL url;
++  std::u16string title;
++};
++
++struct Feed {
++  GURL url;
++  std::u16string name;
++  std::vector<Item> items;
++  // GitHub wants you to sign in first.
++  bool signed_out = false;
++};
++
++// ---- Reading feeds. They come from anywhere, so this only ever looks for
++// pieces of text; nothing in them is run or opened.
++
++bool StartsTag(std::string_view xml, size_t after_name) {
++  return after_name < xml.size() &&
++         (xml[after_name] == '>' || xml[after_name] == '/' ||
++          base::IsAsciiWhitespace(xml[after_name]));
++}
++
++// The next "<name ...>" from `from` on.
++size_t FindTag(std::string_view xml, std::string_view name, size_t from) {
++  const std::string open = base::StrCat({"<", name});
++  while (true) {
++    const size_t at = xml.find(open, from);
++    if (at == std::string_view::npos || StartsTag(xml, at + open.size())) {
++      return at;
++    }
++    from = at + open.size();
++  }
++}
++
++std::u16string WithoutTags(const std::u16string& text) {
++  std::u16string plain;
++  bool in_tag = false;
++  for (size_t i = 0; i < text.size(); ++i) {
++    if (text[i] == u'<' && i + 1 < text.size() &&
++        (base::IsAsciiAlpha(text[i + 1]) || text[i + 1] == u'/')) {
++      in_tag = true;
++    } else if (in_tag && text[i] == u'>') {
++      in_tag = false;
++    } else if (!in_tag) {
++      plain.push_back(text[i]);
++    }
++  }
++  return base::CollapseWhitespace(plain, false);
++}
++
++// The text of the first <name> in `xml`.
++std::u16string TextOf(std::string_view xml, std::string_view name) {
++  const size_t tag = FindTag(xml, name, 0);
++  const size_t from = tag == std::string_view::npos ? tag : xml.find('>', tag);
++  if (from == std::string_view::npos) {
++    return std::u16string();
++  }
++  const size_t to = xml.find(base::StrCat({"</", name, ">"}), from);
++  if (to == std::string_view::npos) {
++    return std::u16string();
++  }
++  std::string_view text = xml.substr(from + 1, to - from - 1);
++  text = base::TrimWhitespaceASCII(text, base::TRIM_ALL);
++  constexpr std::string_view kOpen = "<![CDATA[";
++  constexpr std::string_view kClose = "]]>";
++  if (text.starts_with(kOpen)) {
++    text.remove_prefix(kOpen.size());
++    text = text.substr(0, text.find(kClose));
++  }
++  return WithoutTags(PlainTextOfXml(text));
++}
++
++// name="value" in "<tag ...>".
++std::string AttributeOf(std::string_view tag, std::string_view name) {
++  const std::string lower = base::ToLowerASCII(tag);
++  for (size_t at = lower.find(name); at != std::string::npos;
++       at = lower.find(name, at + 1)) {
++    size_t i = at + name.size();
++    if (at == 0 || !base::IsAsciiWhitespace(lower[at - 1])) {
++      continue;
++    }
++    while (i < lower.size() && base::IsAsciiWhitespace(lower[i])) {
++      ++i;
++    }
++    if (i >= lower.size() || lower[i] != '=') {
++      continue;
++    }
++    ++i;
++    while (i < lower.size() && base::IsAsciiWhitespace(lower[i])) {
++      ++i;
++    }
++    if (i >= lower.size() || (lower[i] != '"' && lower[i] != '\'')) {
++      continue;
++    }
++    const size_t end = lower.find(lower[i], i + 1);
++    return end == std::string::npos ? std::string()
++                                    : base::UTF16ToUTF8(PlainTextOfXml(
++                                          tag.substr(i + 1, end - i - 1)));
++  }
++  return std::string();
++}
++
++// The page an entry is about.
++GURL LinkOf(std::string_view entry, const GURL& base) {
++  const std::u16string text = TextOf(entry, "link");
++  if (!text.empty()) {
++    return base.Resolve(base::UTF16ToUTF8(text));
++  }
++  std::string any;
++  for (size_t at = FindTag(entry, "link", 0); at != std::string_view::npos;
++       at = FindTag(entry, "link", at + 1)) {
++    const std::string_view tag = entry.substr(at, entry.find('>', at) - at);
++    const std::string rel = AttributeOf(tag, "rel");
++    const std::string href = AttributeOf(tag, "href");
++    if (!href.empty() && (rel.empty() || rel == "alternate")) {
++      return base.Resolve(href);
++    }
++    if (any.empty() && rel != "self" && rel != "enclosure") {
++      any = href;
++    }
++  }
++  if (!any.empty()) {
++    return base.Resolve(any);
++  }
++  const GURL guid(base::UTF16ToUTF8(TextOf(entry, "guid")));
++  return guid;
++}
++
++std::optional<Feed> ParseFeed(std::string_view xml, const GURL& url) {
++  const bool atom = FindTag(xml, "feed", 0) < 2048;
++  if (!atom && FindTag(xml, "rss", 0) >= 2048 &&
++      FindTag(xml, "rdf:RDF", 0) >= 2048) {
++    return std::nullopt;
++  }
++  const std::string_view name = atom ? "entry" : "item";
++  const std::string close = base::StrCat({"</", name, ">"});
++  Feed feed;
++  feed.url = url;
++  size_t at = FindTag(xml, name, 0);
++  feed.name = TextOf(xml.substr(0, at), "title");
++  while (at != std::string_view::npos && feed.items.size() < kMaxItems) {
++    const size_t end = xml.find(close, at);
++    if (end == std::string_view::npos) {
++      break;
++    }
++    const std::string_view entry = xml.substr(at, end - at);
++    Item item{LinkOf(entry, url), TextOf(entry, "title")};
++    if (item.url.SchemeIsHTTPOrHTTPS()) {
++      if (item.title.empty()) {
++        item.title = base::UTF8ToUTF16(item.url.host());
++      }
++      feed.items.push_back(std::move(item));
++    }
++    at = FindTag(xml, name, end);
++  }
++  return feed;
++}
++
++// GitHub's list of open pull requests or issues.
++std::optional<Feed> ParseGitHub(const std::string& json, const GURL& url) {
++  const std::optional<base::ListValue> list =
++      base::JSONReader::ReadList(json, base::JSON_PARSE_RFC);
++  if (!list) {
++    return std::nullopt;
++  }
++  Feed feed;
++  feed.url = url;
++  // /repos/<owner>/<project>/pulls
++  const std::vector<std::string> path = base::SplitString(
++      url.path(), "/", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  if (path.size() >= 4) {
++    feed.name = base::UTF8ToUTF16(base::StrCat(
++        {path[2], path[3] == "issues" ? " Issues" : " Pull Requests"}));
++  }
++  for (const base::Value& value : *list) {
++    const base::DictValue* const dict = value.GetIfDict();
++    const std::string* const title = dict ? dict->FindString("title") : nullptr;
++    const std::string* const page =
++        dict ? dict->FindString("html_url") : nullptr;
++    // Pull requests are among the issues, too.
++    if (!title || !page ||
++        (path.size() >= 4 && path[3] == "issues" &&
++         dict->contains("pull_request"))) {
++      continue;
++    }
++    Item item{GURL(*page), base::UTF8ToUTF16(*title)};
++    if (item.url.SchemeIsHTTPOrHTTPS() && feed.items.size() < kMaxItems) {
++      feed.items.push_back(std::move(item));
++    }
++  }
++  return feed;
++}
++
++// The feed a web page points to.
++GURL FindFeedIn(std::string_view html, const GURL& url) {
++  const std::string lower = base::ToLowerASCII(html);
++  for (size_t at = FindTag(lower, "link", 0); at != std::string::npos;
++       at = FindTag(lower, "link", at + 1)) {
++    const std::string_view tag = html.substr(at, lower.find('>', at) - at);
++    const std::string type = base::ToLowerASCII(AttributeOf(tag, "type"));
++    if ((type == "application/rss+xml" || type == "application/atom+xml") &&
++        base::ToLowerASCII(AttributeOf(tag, "rel")) == "alternate") {
++      const GURL feed = url.Resolve(AttributeOf(tag, "href"));
++      if (feed.SchemeIsHTTPOrHTTPS()) {
++        return feed;
++      }
++    }
++  }
++  return GURL();
++}
++
++// What to ask for when somebody types `url`.
++GURL Tidy(const GURL& url) {
++  if (!url.DomainIs("github.com")) {
++    return url;
++  }
++  const std::vector<std::string> path = base::SplitString(
++      url.path(), "/", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  if (path.empty() || (path.size() == 1 && path[0] == "pulls")) {
++    return GURL(kMyPullRequests);
++  }
++  if (path.size() < 2 || url.path().ends_with(".atom")) {
++    return url;
++  }
++  const std::string project = base::StrCat({path[0], "/", path[1]});
++  if (path.size() > 2 && (path[2] == "releases" || path[2] == "commits")) {
++    return GURL(
++        base::StrCat({"https://github.com/", project, "/", path[2], ".atom"}));
++  }
++  return GURL(base::StrCat(
++      {"https://api.github.com/repos/", project,
++       path.size() > 2 && path[2] == "issues" ? "/issues" : "/pulls",
++       "?state=open&per_page=50"}));
++}
++
++// ---- Your pull requests. What to ask GitHub for and how to read its answers
++// follows Cra's GitHub live folder (resources/live-folder-plugins/github in
++// github.com/crabrowser/cra, MIT, see third_party/cra).
++
++// "owner/project" of what GitHub calls a repository, in its various ways.
++std::string ProjectOf(const base::Value* value) {
++  if (!value) {
++    return std::string();
++  }
++  if (const std::string* const text = value->GetIfString()) {
++    return std::ranges::count(*text, '/') == 1 ? *text : std::string();
++  }
++  const base::DictValue* const dict = value->GetIfDict();
++  if (!dict) {
++    return std::string();
++  }
++  if (const base::Value* const inner = dict->Find("repository")) {
++    return ProjectOf(inner);
++  }
++  for (const char* const key : {"nameWithOwner", "name_with_owner"}) {
++    if (const base::Value* const name = dict->Find(key)) {
++      return ProjectOf(name);
++    }
++  }
++  const std::string* const name = dict->FindString("name");
++  const std::string* owner = dict->FindString("owner_login");
++  owner = owner ? owner : dict->FindString("ownerLogin");
++  owner = owner ? owner : dict->FindString("owner");
++  owner = owner ? owner : dict->FindStringByDottedPath("owner.login");
++  return name && owner ? base::StrCat({*owner, "/", *name}) : std::string();
++}
++
++std::optional<Item> ReadPullRequest(const base::DictValue& dict) {
++  const std::optional<int> number = dict.FindInt("number");
++  const std::string* title = dict.FindString("title");
++  title = title ? title : dict.FindString("hl_title");
++  title = title ? title : dict.FindString("titleHTML");
++  if (!number || !title) {
++    return std::nullopt;
++  }
++  std::string project;
++  for (const char* const key :
++       {"repoNameWithOwner", "repository_nwo", "repository", "repo"}) {
++    if (project.empty()) {
++      project = ProjectOf(dict.Find(key));
++    }
++  }
++  bool pull_request = dict.contains("isDraft") || dict.contains("merged") ||
++                      dict.contains("reviewDecision") ||
++                      dict.FindByDottedPath("issue.issue.pull_request_id");
++  for (const char* const key :
++       {"permalink", "url", "html_url", "resourcePath"}) {
++    const std::string* const link = dict.FindString(key);
++    const size_t at = link ? link->find("/pull/") : std::string::npos;
++    if (at == std::string::npos) {
++      continue;
++    }
++    pull_request = true;
++    if (project.empty()) {
++      const std::vector<std::string> path =
++          base::SplitString(link->substr(0, at), "/", base::TRIM_WHITESPACE,
++                            base::SPLIT_WANT_NONEMPTY);
++      if (path.size() >= 2) {
++        project = base::StrCat({path[path.size() - 2], "/", path.back()});
++      }
++    }
++  }
++  if (!pull_request || project.empty()) {
++    return std::nullopt;
++  }
++  Item item{GURL(base::StrCat({"https://github.com/", project, "/pull/",
++                               base::NumberToString(*number)})),
++            WithoutTags(PlainTextOfXml(*title))};
++  if (!item.url.is_valid() || item.url.host() != "github.com" ||
++      item.title.empty()) {
++    return std::nullopt;
++  }
++  return item;
++}
++
++// Merged and closed ones may be among the answer.
++bool IsStillOpen(const base::DictValue& dict) {
++  const std::string* const state = dict.FindString("state");
++  if (state && (base::EqualsCaseInsensitiveASCII(*state, "merged") ||
++                base::EqualsCaseInsensitiveASCII(*state, "closed"))) {
++    return false;
++  }
++  return !dict.FindBool("merged").value_or(false) &&
++         !dict.FindBool("closed").value_or(false) &&
++         !dict.FindString("mergedAt") && !dict.FindString("closedAt");
++}
++
++void CollectPullRequests(const base::Value& value,
++                         int depth,
++                         std::vector<Item>* items) {
++  if (depth > 40 || items->size() >= kMaxItems) {
++    return;
++  }
++  if (const base::ListValue* const list = value.GetIfList()) {
++    for (const base::Value& child : *list) {
++      CollectPullRequests(child, depth + 1, items);
++    }
++    return;
++  }
++  const base::DictValue* const dict = value.GetIfDict();
++  if (!dict) {
++    return;
++  }
++  if (std::optional<Item> item = ReadPullRequest(*dict)) {
++    if (IsStillOpen(*dict) &&
++        !std::ranges::contains(*items, item->url, &Item::url)) {
++      items->push_back(*std::move(item));
++    }
++    return;
++  }
++  for (const auto [key, child] : *dict) {
++    CollectPullRequests(child, depth + 1, items);
++  }
++}
++
++// ---- One look at a feed.
++
++using FetchDone = base::OnceCallback<void(std::optional<Feed>)>;
++
++class AnyFetch {
++ public:
++  virtual ~AnyFetch() = default;
++};
++
++// Yours first, then those you are asked to review. One that can't be read
++// spoils them all: an empty answer would clear the folder.
++class PullRequestsFetch : public AnyFetch {
++ public:
++  // `done` may delete this.
++  PullRequestsFetch(Profile* profile, FetchDone done)
++      : factory_(profile->GetDefaultStoragePartition()
++                     ->GetURLLoaderFactoryForBrowserProcess()),
++        done_(std::move(done)) {
++    feed_.url = GURL(kMyPullRequests);
++    feed_.name = u"Pull Requests";
++    Ask();
++  }
++  PullRequestsFetch(const PullRequestsFetch&) = delete;
++  PullRequestsFetch& operator=(const PullRequestsFetch&) = delete;
++  ~PullRequestsFetch() override = default;
++
++ private:
++  static constexpr auto kWhose = std::to_array<const char*>(
++      {"author:@me", "user-review-requested:@me", "review-requested:@me"});
++
++  void Ask() {
++    const std::string query = base::EscapeQueryParamValue(
++        base::StrCat({"is:pr is:open archived:false ", kWhose[whose_],
++                      " sort:updated-desc"}),
++        /*use_plus=*/true);
++    const GURL url(in_search_
++                       ? base::StrCat({"https://github.com/search?q=", query,
++                                       "&type=pullrequests"})
++                       : base::StrCat({"https://github.com/pulls?q=", query}));
++    const url::Origin origin = url::Origin::Create(url);
++    auto request = std::make_unique<network::ResourceRequest>();
++    request->url = url;
++    request->credentials_mode = network::mojom::CredentialsMode::kInclude;
++    request->site_for_cookies = net::SiteForCookies::FromOrigin(origin);
++    request->request_initiator = origin;
++    request->trusted_params = network::ResourceRequest::TrustedParams();
++    request->trusted_params->isolation_info =
++        net::IsolationInfo::CreateForInternalRequest(origin);
++    request->load_flags = net::LOAD_DISABLE_CACHE;
++    request->do_not_prompt_for_login = true;
++    request->headers.SetHeader("Accept", "application/json");
++    request->headers.SetHeader("X-Requested-With", "XMLHttpRequest");
++    request->headers.SetHeader("GitHub-Verified-Fetch", "true");
++    loader_ = network::SimpleURLLoader::Create(std::move(request),
++                                               kPullRequestsAnnotation);
++    loader_->SetTimeoutDuration(base::Seconds(20));
++    loader_->SetAllowHttpErrorResults(true);
++    loader_->DownloadToString(
++        factory_.get(),
++        base::BindOnce(&PullRequestsFetch::OnAnswer, base::Unretained(this)),
++        kMaxAnswer);
++  }
++
++  void OnAnswer(std::optional<std::string> body) {
++    const GURL from = loader_->GetFinalURL();
++    const auto* const info = loader_->ResponseInfo();
++    const int code = info && info->headers ? info->headers->response_code() : 0;
++    loader_.reset();
++    const std::string_view path = from.path();
++    if (body && (path == "/login" || path.starts_with("/session") ||
++                 path.ends_with("/sso") || code == 401 ||
++                 (body->size() < 2000 &&
++                  body->find("authenticate you") != std::string::npos) ||
++                 body->find("\"logged_in\":false") != std::string::npos)) {
++      Feed feed;
++      feed.signed_out = true;
++      std::move(done_).Run(std::move(feed));
++      return;
++    }
++    std::vector<Item> found;
++    const std::optional<base::Value> answer =
++        body && code >= 200 && code < 300
++            ? base::JSONReader::Read(*body, base::JSON_PARSE_RFC)
++            : std::nullopt;
++    if (answer) {
++      CollectPullRequests(*answer, 0, &found);
++    }
++    if (found.empty() && !in_search_) {
++      // GitHub answers in two ways; its search is the other.
++      read_ = answer.has_value();
++      in_search_ = true;
++      Ask();
++      return;
++    }
++    if (!answer && !read_) {
++      std::move(done_).Run(std::nullopt);
++      return;
++    }
++    for (Item& item : found) {
++      if (!std::ranges::contains(feed_.items, item.url, &Item::url)) {
++        feed_.items.push_back(std::move(item));
++      }
++    }
++    in_search_ = false;
++    read_ = false;
++    if (++whose_ < kWhose.size()) {
++      Ask();
++      return;
++    }
++    std::move(done_).Run(std::move(feed_));
++  }
++
++  scoped_refptr<network::SharedURLLoaderFactory> factory_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  size_t whose_ = 0;
++  bool in_search_ = false;
++  // Whether the first way could be read, and just had none.
++  bool read_ = false;
++  Feed feed_;
++  FetchDone done_;
++};
++
++class Fetch : public AnyFetch {
++ public:
++  using Done = FetchDone;
++
++  // `done` may delete this.
++  Fetch(Profile* profile, const GURL& url, bool may_follow, Done done)
++      : factory_(profile->GetDefaultStoragePartition()
++                     ->GetURLLoaderFactoryForBrowserProcess()),
++        may_follow_(may_follow),
++        done_(std::move(done)) {
++    Load(url);
++  }
++  Fetch(const Fetch&) = delete;
++  Fetch& operator=(const Fetch&) = delete;
++  ~Fetch() override = default;
++
++ private:
++  void Load(const GURL& url) {
++    auto request = std::make_unique<network::ResourceRequest>();
++    request->url = url;
++    request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++    loader_ =
++        network::SimpleURLLoader::Create(std::move(request), kFeedAnnotation);
++    loader_->SetTimeoutDuration(base::Seconds(20));
++    loader_->DownloadToString(
++        factory_.get(),
++        base::BindOnce(&Fetch::OnAnswer, base::Unretained(this), url),
++        kMaxAnswer);
++  }
++
++  void OnAnswer(const GURL& asked, std::optional<std::string> body) {
++    const GURL from = loader_->GetFinalURL();
++    loader_.reset();
++    if (!body) {
++      std::move(done_).Run(std::nullopt);
++      return;
++    }
++    std::optional<Feed> feed = asked.host() == "api.github.com"
++                                   ? ParseGitHub(*body, asked)
++                                   : ParseFeed(*body, from);
++    if (!feed && may_follow_) {
++      may_follow_ = false;
++      if (const GURL found = FindFeedIn(*body, from); found.is_valid()) {
++        Load(found);
++        return;
++      }
++    }
++    std::move(done_).Run(std::move(feed));
++  }
++
++  scoped_refptr<network::SharedURLLoaderFactory> factory_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  bool may_follow_;
++  Done done_;
++};
++
++std::unique_ptr<AnyFetch> MakeFetch(Profile* profile,
++                                    const GURL& url,
++                                    bool may_follow,
++                                    FetchDone done) {
++  if (url == GURL(kMyPullRequests)) {
++    return std::make_unique<PullRequestsFetch>(profile, std::move(done));
++  }
++  return std::make_unique<Fetch>(profile, url, may_follow, std::move(done));
++}
++
++// ---- The folders.
++
++enum class Added { kYes, kNoFeed, kSignedOut };
++
++PrefService* LocalState() {
++  return g_browser_process ? g_browser_process->local_state() : nullptr;
++}
++
++const base::DictValue* FindEntry(const std::string& folder) {
++  return LocalState() ? LocalState()->GetDict(kLiveFoldersPref).FindDict(folder)
++                      : nullptr;
++}
++
++std::set<std::string> ReadSet(const base::DictValue& entry, const char* key) {
++  std::set<std::string> values;
++  if (const base::ListValue* const list = entry.FindList(key)) {
++    for (const base::Value& value : *list) {
++      if (value.is_string()) {
++        values.insert(value.GetString());
++      }
++    }
++  }
++  return values;
++}
++
++class LiveFolders {
++ public:
++  static LiveFolders& Get() {
++    static base::NoDestructor<LiveFolders> folders;
++    return *folders;
++  }
++
++  void Start() {
++    if (!timer_.IsRunning() && LocalState() &&
++        !LocalState()->GetDict(kLiveFoldersPref).empty()) {
++      timer_.Start(FROM_HERE, kLook, this, &LiveFolders::Look);
++      // Not while brow is still busy starting.
++      soon_.Start(FROM_HERE, base::Seconds(20), this, &LiveFolders::Look);
++    }
++  }
++
++  // Calls `answer` with whether there is something at `url`; the folder is
++  // there by then.
++  void Create(base::WeakPtr<BrowserWindowInterface> browser,
++              const GURL& url,
++              base::OnceCallback<void(Added)> answer) {
++    if (!browser) {
++      return;
++    }
++    new_ = MakeFetch(browser->GetProfile(), Tidy(url), /*may_follow=*/true,
++                     base::BindOnce(&LiveFolders::OnNew, base::Unretained(this),
++                                    browser, std::move(answer)));
++  }
++  void ForgetNew() { new_.reset(); }
++
++  void CheckNow(BrowserWindowInterface* browser, const std::string& folder) {
++    const base::DictValue* const entry = FindEntry(folder);
++    const std::string* const feed = entry ? entry->FindString("feed") : nullptr;
++    if (!feed || fetches_.contains(folder)) {
++      return;
++    }
++    fetches_[folder] = MakeFetch(
++        browser->GetProfile(), GURL(*feed), /*may_follow=*/false,
++        base::BindOnce(&LiveFolders::OnChecked, base::Unretained(this),
++                       browser->GetWeakPtr(), folder));
++  }
++
++  void Stop(const std::string& folder) {
++    fetches_.erase(folder);
++    ScopedDictPrefUpdate(LocalState(), kLiveFoldersPref)->Remove(folder);
++  }
++
++ private:
++  friend class base::NoDestructor<LiveFolders>;
++  LiveFolders() = default;
++
++  // Those that are due, in the windows that are open.
++  void Look() {
++    const base::DictValue all = LocalState()->GetDict(kLiveFoldersPref).Clone();
++    if (all.empty()) {
++      timer_.Stop();
++      return;
++    }
++    SpacesController* const spaces = SpacesController::Get();
++    for (const auto [id, value] : all) {
++      const base::DictValue* const entry = value.GetIfDict();
++      const std::string* const space =
++          entry ? entry->FindString("space") : nullptr;
++      if (!space ||
++          !std::ranges::contains(spaces->GetSpaces(), *space, &Space::id)) {
++        Stop(id);
++        continue;
++      }
++      BrowserWindowInterface* const window = spaces->GetWindowOf(*space);
++      if (!window) {
++        continue;
++      }
++      if (AreFoldersAllowed(window) && !FindFolder(window, id)) {
++        // The folder was deleted.
++        Stop(id);
++        continue;
++      }
++      const std::optional<base::Time> checked =
++          base::ValueToTime(entry->Find("checked"));
++      const base::TimeDelta age =
++          base::Time::Now() - checked.value_or(base::Time());
++      const std::string* const feed = entry->FindString("feed");
++      const base::TimeDelta every =
++          feed && *feed == kMyPullRequests ? kEveryPullRequests : kEvery;
++      if (age >= every || age.is_negative()) {
++        CheckNow(window, id);
++      }
++    }
++  }
++
++  void OnNew(base::WeakPtr<BrowserWindowInterface> browser,
++             base::OnceCallback<void(Added)> answer,
++             std::optional<Feed> feed) {
++    // (This runs inside the fetch.)
++    base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE,
++                                                               std::move(new_));
++    const std::string space =
++        browser ? SpacesController::Get()->GetSpaceOf(browser.get())
++                : std::string();
++    if (!feed || feed->signed_out || space.empty()) {
++      std::move(answer).Run(feed && feed->signed_out ? Added::kSignedOut
++                                                     : Added::kNoFeed);
++      return;
++    }
++    Folder folder;
++    folder.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++    folder.name =
++        feed->name.empty() ? base::UTF8ToUTF16(feed->url.host()) : feed->name;
++    AddFoldersToSpace(space, {folder});
++    ScopedDictPrefUpdate(LocalState(), kLiveFoldersPref)
++        ->Set(folder.id, base::DictValue()
++                             .Set("feed", feed->url.spec())
++                             .Set("space", space));
++    Fill(browser.get(), folder.id, *feed);
++    Start();
++    std::move(answer).Run(Added::kYes);
++  }
++
++  void OnChecked(base::WeakPtr<BrowserWindowInterface> browser,
++                 const std::string& folder,
++                 std::optional<Feed> feed) {
++    const std::string id = folder;
++    if (auto node = fetches_.extract(id); !node.empty()) {
++      base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
++          FROM_HERE, std::move(node.mapped()));
++    }
++    if (!FindEntry(id)) {
++      return;
++    }
++    if (!feed || feed->signed_out || !browser) {
++      // Not reachable: again next time.
++      ScopedDictPrefUpdate update(LocalState(), kLiveFoldersPref);
++      if (base::DictValue* const entry = update->FindDict(id)) {
++        entry->Set("checked", base::TimeToValue(base::Time::Now()));
++      }
++      return;
++    }
++    Fill(browser.get(), id, *feed);
++  }
++
++  void Fill(BrowserWindowInterface* browser,
++            const std::string& folder,
++            const Feed& feed) {
++    const base::DictValue* const entry = FindEntry(folder);
++    if (!entry || !FindFolder(browser, folder)) {
++      return;
++    }
++    const std::set<std::string> seen = ReadSet(*entry, "seen");
++    std::set<std::string> opened = ReadSet(*entry, "opened");
++    std::set<std::string> now;
++    ImportedSpace fresh;
++    for (const Item& item : feed.items) {
++      if (now.insert(item.url.spec()).second &&
++          !seen.contains(item.url.spec()) && fresh.tabs.size() < kMostNew) {
++        fresh.tabs.push_back({item.url, item.title, folder});
++      }
++    }
++
++    // Those you never opened and that the feed has dropped. Pull requests that
++    // are done with go either way.
++    const bool pull_requests = feed.url == GURL(kMyPullRequests);
++    TabStripModel* const model = browser->GetTabStripModel();
++    std::vector<base::WeakPtr<content::WebContents>> gone;
++    std::set<std::string> still_opened;
++    for (int i = 0; i < model->count(); ++i) {
++      content::WebContents* const contents = model->GetWebContentsAt(i);
++      if (GetFolderOf(contents) != folder) {
++        continue;
++      }
++      std::string url = contents->GetVisibleURL().spec();
++      if (pull_requests) {
++        // (On one of its other pages, too.)
++        for (const std::string& known : seen) {
++          if (url.starts_with(known) &&
++              (url.size() == known.size() ||
++               !base::IsAsciiDigit(url[known.size()]))) {
++            url = known;
++            break;
++          }
++        }
++      }
++      if (!contents->GetController().NeedsReload()) {
++        opened.insert(url);
++      }
++      if (opened.contains(url) &&
++          (!pull_requests || now.contains(url) || i == model->active_index())) {
++        still_opened.insert(url);
++      } else if (seen.contains(url) && !now.contains(url) &&
++                 i != model->active_index()) {
++        gone.push_back(contents->GetWeakPtr());
++      }
++    }
++    for (const auto& contents : gone) {
++      const int index =
++          contents ? model->GetIndexOfWebContents(contents.get()) : -1;
++      if (index != TabStripModel::kNoTab && index != model->active_index()) {
++        model->DetachAndDeleteWebContentsAt(index);
++      }
++    }
++
++    // What the feed has now, and what it had before that, up to a limit.
++    base::ListValue remembered;
++    for (const std::string& url : now) {
++      remembered.Append(url);
++    }
++    for (const std::string& url : seen) {
++      if (remembered.size() < kMostRemembered && !now.contains(url)) {
++        remembered.Append(url);
++      }
++    }
++    base::ListValue opened_list;
++    for (const std::string& url : still_opened) {
++      opened_list.Append(url);
++    }
++    {
++      ScopedDictPrefUpdate update(LocalState(), kLiveFoldersPref);
++      base::DictValue* const stored = update->EnsureDict(folder);
++      stored->Set("seen", std::move(remembered));
++      stored->Set("opened", std::move(opened_list));
++      stored->Set("checked", base::TimeToValue(base::Time::Now()));
++    }
++
++    if (fresh.tabs.empty()) {
++      return;
++    }
++    std::vector<GURL> order;
++    for (const ImportedTab& tab : fresh.tabs) {
++      order.push_back(tab.url);
++    }
++    SpacesController* const spaces = SpacesController::Get();
++    spaces->AddImportedTabs(browser, spaces->GetSpaceOf(browser), fresh);
++    // Once they have found their way into the folder: the newest on top.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&LiveFolders::PutOnTop, browser->GetWeakPtr(),
++                                  folder, std::move(order)));
++  }
++
++  static void PutOnTop(base::WeakPtr<BrowserWindowInterface> browser,
++                       const std::string& folder,
++                       const std::vector<GURL>& order) {
++    if (!browser) {
++      return;
++    }
++    TabStripModel* const model = browser->GetTabStripModel();
++    for (auto it = order.rbegin(); it != order.rend(); ++it) {
++      for (int i = 0; i < model->count(); ++i) {
++        content::WebContents* const contents = model->GetWebContentsAt(i);
++        if (GetFolderOf(contents) != folder ||
++            contents->GetVisibleURL() != *it) {
++          continue;
++        }
++        const int first = GetFolderRange(*model, model->GetTabAtIndex(i)).first;
++        if (first >= 0 && first < i) {
++          model->MoveWebContentsAt(i, first, /*select_after_move=*/false);
++        }
++        break;
++      }
++    }
++  }
++
++  base::RepeatingTimer timer_;
++  base::OneShotTimer soon_;
++  std::map<std::string, std::unique_ptr<AnyFetch>> fetches_;
++  std::unique_ptr<AnyFetch> new_;
++};
++
++}  // namespace
++
++void StartLiveFolders() {
++  static const LiveFolderHooks kHooks = {
++      [](const std::string& folder) { return FindEntry(folder) != nullptr; },
++      [](BrowserWindowInterface* browser, const std::string& folder) {
++        LiveFolders::Get().CheckNow(browser, folder);
++      },
++      [](const std::string& folder) { LiveFolders::Get().Stop(folder); }};
++  g_live_folder_hooks = &kHooks;
++  LiveFolders::Get().Start();
++}
++
++void AskForLiveFolder(BrowserWindowInterface* browser) {
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:@"menu.folder"
++             title:@"New live folder"
++              text:@"It fills itself: with a website's newest articles, with "
++                   @"the open pull requests or issues of a public GitHub "
++                   @"project, or with your own pull requests and those waiting "
++                   @"for your review."];
++  NSTextField* const field = [[NSTextField alloc] init];
++  field.placeholderString = @"Website, feed or GitHub project";
++  notice.accessory = [BrowNotice stackFields:@[ field ]];
++  notice.firstField = field;
++  [notice addButton:@"Add"];
++  [notice addButton:@"My Pull Requests"];
++  [notice addButton:@"Cancel"];
++  const base::WeakPtr<BrowserWindowInterface> window = browser->GetWeakPtr();
++  __weak BrowNotice* weak_notice = notice;
++  notice.mayClose = ^BOOL(NSInteger button) {
++    if (button != 0 && button != 1) {
++      return YES;
++    }
++    std::string typed = button == 1
++                            ? std::string(kMyPullRequests)
++                            : base::SysNSStringToUTF8(field.stringValue);
++    base::TrimWhitespaceASCII(typed, base::TRIM_ALL, &typed);
++    if (!typed.empty() && typed.find("://") == std::string::npos) {
++      typed.insert(0, "https://");
++    }
++    const GURL url(typed);
++    if (!url.SchemeIsHTTPOrHTTPS() ||
++        url.host().find('.') == std::string::npos) {
++      [weak_notice setProblem:@"That doesn't look like a website."];
++      return NO;
++    }
++    [weak_notice setProblem:nil];
++    // It closes once there is something to show.
++    LiveFolders::Get().Create(
++        window, url, base::BindOnce(^(Added added) {
++          if (added == Added::kYes) {
++            [weak_notice close];
++          } else if (added == Added::kSignedOut) {
++            [weak_notice setProblem:@"Sign in to GitHub in this space first."];
++          } else {
++            [weak_notice setProblem:@"There is no feed at this address."];
++          }
++        }));
++    return NO;
++  };
++  [notice showFor:browser->GetWindow()->GetNativeWindow().GetNativeNSWindow()
++         answered:^(NSInteger button) {
++           LiveFolders::Get().ForgetNew();
++         }];
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/preview_data.h
++++ b/chrome/browser/ui/views/brow/preview_data.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/functional/callback.h"
+@@ -46,6 +47,9 @@ enum class PreviewSite {
+ };
+ 
+ PreviewSite GetPreviewSite(const GURL& url);
++
++// Text as it stands in XML or HTML ("&amp;", "&#8217;"), made readable.
++std::u16string PlainTextOfXml(std::string_view xml);
+ // Notion, Figma, Linear or Confluence.
+ bool HasRecentPages(PreviewSite site);
+ 
+--- a/chrome/browser/ui/views/brow/preview_data.mm
++++ b/chrome/browser/ui/views/brow/preview_data.mm
+@@ -315,6 +315,10 @@ void OnHistory(PreviewSite site,
+ 
+ }  // namespace
+ 
++std::u16string PlainTextOfXml(std::string_view xml) {
++  return Plain(xml);
++}
++
+ PreviewSite GetPreviewSite(const GURL& url) {
+   if (!url.SchemeIs("https")) {
+     return PreviewSite::kNone;
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -31,6 +31,7 @@
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
++#include "chrome/browser/ui/views/brow/live_folders.h"
+ #import "chrome/browser/ui/views/brow/menu_drop_down.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+@@ -503,6 +504,18 @@ class PlusButton : public views::ImageBu
+     add_command(@"menu.tab", @"New Tab", IDC_NEW_TAB, true);
+     add_command(@"menu.folder", @"New Folder", IDC_BROW_NEW_FOLDER,
+                 AreFoldersAllowed(browser_));
++    const base::WeakPtr<BrowserWindowInterface> window = browser_->GetWeakPtr();
++    BrowMenuItem* const live = [BrowMenuItem itemWithIcon:@"menu.folder"
++                                                    title:@"New Live Folder…"
++                                                     keys:nil
++                                                      run:^{
++                                                        if (window) {
++                                                          AskForLiveFolder(
++                                                              window.get());
++                                                        }
++                                                      }];
++    live.off = !AreFoldersAllowed(browser_);
++    [items addObject:live];
+     // Not for a pinned tab, or one that is in a split or a strip already.
+     add_command(@"menu.split", @"New Split View", IDC_NEW_SPLIT_TAB,
+                 tab && !tab->IsPinned() && !tab->IsSplit() &&
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -601,6 +601,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/boosts.mm",
+       "../brow/fresh_start.h",
+       "../brow/fresh_start.mm",
++      "../brow/live_folders.h",
++      "../brow/live_folders.mm",
+       "../brow/icon_melt.h",
+       "../brow/icon_melt.mm",
+       "../brow/motion_clock.cc",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -210,6 +210,7 @@
+ #include "chrome/browser/ui/views/brow/new_tab_view.h"
+ #include "chrome/browser/ui/views/brow/link_rules.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
++#include "chrome/browser/ui/views/brow/live_folders.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/brow/welcome_window.h"
+@@ -6470,6 +6471,7 @@ void BrowserView::AddedToWidget() {
+       view->PlayBrowSpaceArrival(direction);
+     }
+   });
++  brow::StartLiveFolders();
+   brow::g_carry_tab_hook = [](BrowserWindowInterface* browser, int direction,
+                               bool only_ask) {
+     return brow::SpacesController::Get()->CarryTab(browser, direction,
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -2,6 +2,7 @@
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
++#include "chrome/browser/ui/brow_live_folder_hook.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
+ 
+ #include <algorithm>
+@@ -51,7 +52,12 @@ constexpr int kIconSize = 16;
+ constexpr int kIconGap = 10;
+ constexpr int kTrailingInset = 8;
+ 
++// Room for the mark of a live folder.
++constexpr int kLiveMark = 20;
++
+ constexpr int kRename = 1;
++constexpr int kCheckNow = 11;
++constexpr int kStopUpdating = 12;
+ constexpr int kNewInside = 2;
+ constexpr int kDelete = 3;
+ 
+@@ -178,6 +184,10 @@ void FolderRowView::Update(const Folder&
+   }
+ }
+ 
++bool FolderRowView::IsLive() const {
++  return g_live_folder_hooks && g_live_folder_hooks->is_live(id_);
++}
++
+ void FolderRowView::Toggle() {
+   if (!field_) {
+     SetFolderOpen(browser_, id_, !open_);
+@@ -255,7 +265,8 @@ void FolderRowView::Layout(PassKey) {
+   const int x = IconX() + kIconSize + kIconGap;
+   const int height_of_text = label_->GetPreferredSize().height();
+   const gfx::Rect text(x, (height() - height_of_text) / 2,
+-                       std::max(0, width() - x - kTrailingInset),
++                       std::max(0, width() - x - kTrailingInset -
++                                       (IsLive() ? kLiveMark : 0)),
+                        height_of_text);
+   label_->SetBoundsRect(text);
+   if (field_) {
+@@ -343,6 +354,25 @@ void FolderRowView::PaintButtonContents(
+   // The folder's left edge and middle are those of the favicons.
+   PaintFolder(canvas, gfx::PointF(IconX() - 1.5f, height() / 2.0f - 8), fg,
+               static_cast<float>(flap_.GetCurrentValue()));
++  if (IsLive()) {
++    // It fills itself: a dot with two waves, where a tab has its x.
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(fg, 0x80));
++    const gfx::PointF dot(width() - kTrailingInset - 12.0f,
++                          height() / 2.0f + 4);
++    canvas->DrawCircle(dot, 1.6f, flags);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1.5f);
++    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    for (const float radius : {5.0f, 8.6f}) {
++      SkPathBuilder wave;
++      wave.addArc(SkRect::MakeLTRB(dot.x() - radius, dot.y() - radius,
++                                   dot.x() + radius, dot.y() + radius),
++                  -90, 90);
++      canvas->DrawPath(wave.detach(), flags);
++    }
++  }
+ }
+ 
+ void FolderRowView::AnimationProgressed(const gfx::Animation* animation) {
+@@ -368,6 +398,11 @@ void FolderRowView::ShowContextMenuForVi
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+   menu_model_->AddItem(kNewInside, u"New Folder Inside");
+   menu_model_->AddItem(kRename, u"Rename");
++  if (IsLive()) {
++    menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++    menu_model_->AddItem(kCheckNow, u"Look for New Tabs Now");
++    menu_model_->AddItem(kStopUpdating, u"Stop Updating");
++  }
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kDelete, u"Delete Folder and Keep Tabs");
+   menu_runner_ = std::make_unique<views::MenuRunner>(
+@@ -392,6 +427,15 @@ void FolderRowView::ExecuteCommand(int c
+                          case kNewInside:
+                            AddFolder(self->browser_, self->id_, {});
+                            break;
++                         case kCheckNow:
++                           g_live_folder_hooks->check_now(self->browser_,
++                                                          self->id_);
++                           break;
++                         case kStopUpdating:
++                           g_live_folder_hooks->stop(self->id_);
++                           self->InvalidateLayout();
++                           self->SchedulePaint();
++                           break;
+                          case kDelete:
+                            DeleteFolder(self->browser_, self->id_);
+                            break;
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -100,6 +100,8 @@ class FolderRowView : public views::Butt
+ 
+  private:
+   void Toggle();
++  // One that fills itself (brow_live_folder_hook.h).
++  bool IsLive() const;
+   void FinishRename(bool keep);
+   void EndDragging(bool cancelled);
+ 

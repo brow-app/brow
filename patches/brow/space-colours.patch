@@ -1,0 +1,3816 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -46,6 +46,7 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterListPref("brow.spaces.list");
+   registry->RegisterStringPref("brow.spaces.current", std::string());
+   registry->RegisterDictionaryPref("brow.spaces.parked");
++  registry->RegisterBooleanPref("brow.spaces.in_colour", false);
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
+   // brow: notes about what only the sidebar has (film_notice.h).
+--- a/chrome/browser/ui/views/brow/BUILD.gn
++++ b/chrome/browser/ui/views/brow/BUILD.gn
+@@ -2,20 +2,37 @@
+ # You can use, redistribute, and/or modify this source code under
+ # the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+-assert(is_mac)
+-
+-source_set("liquid_glass") {
++# The colours over a window's glass.
++source_set("window_tint") {
+   sources = [
+-    "liquid_glass_mac.h",
+-    "liquid_glass_mac.mm",
++    "space_colour_math.h",
++    "window_tint.cc",
++    "window_tint.h",
+   ]
+-
++  public_deps = [ "//skia" ]
+   deps = [
+     "//base",
+-    "//chrome/browser/ui/views/helium:native_frame_materials",
+-    "//skia",
+-    "//ui/color",
++    "//cc/paint",
++    "//ui/gfx",
++    "//ui/gfx/geometry:geometry_skia",
+   ]
++}
++
++if (is_mac) {
++  source_set("liquid_glass") {
++    sources = [
++      "liquid_glass_mac.h",
++      "liquid_glass_mac.mm",
++    ]
++
++    public_deps = [ ":window_tint" ]
++    deps = [
++      "//base",
++      "//chrome/browser/ui/views/helium:native_frame_materials",
++      "//skia",
++      "//ui/color",
++    ]
+ 
+-  frameworks = [ "AppKit.framework" ]
++    frameworks = [ "AppKit.framework" ]
++  }
+ }
+--- a/chrome/browser/ui/views/brow/library_spaces.h
++++ b/chrome/browser/ui/views/brow/library_spaces.h
+@@ -71,6 +71,9 @@ class LibrarySpaces : public views::View
+   void GoTo(const std::string& space);
+   void Rename(const std::string& space);
+   void ChangeIcon(const std::string& space);
++  void ChangeColours(const std::string& space);
++  // False if all spaces are clear: then there is nothing to choose.
++  bool HasColours() const;
+   // Keeps the name being typed. False if there was none.
+   bool FinishRenaming();
+   // Away from a field that is about to go, but still in the Library.
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/profiles/profile_picker.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+@@ -33,11 +34,15 @@
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/rename_field.h"
++#include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
++#include "chrome/browser/ui/views/brow/window_tint.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
++#include "components/prefs/pref_service.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+@@ -50,6 +55,8 @@
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/image/image_skia_operations.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/controls/button/button.h"
+@@ -60,6 +67,9 @@
+ 
+ namespace brow {
+ 
++// Nullopt outside of a space with colours of its own.
++std::optional<SkColor> InkOfColumn(const views::View* view);
++
+ namespace {
+ 
+ // Sizes in points, from Arc's.
+@@ -84,6 +94,7 @@ constexpr int kAddSize = 30;
+ enum Command {
+   kRename = 1,
+   kIcon,
++  kColours,
+   kMoveLeft,
+   kMoveRight,
+   kDelete,
+@@ -97,7 +108,9 @@ enum Command {
+ 
+ SkColor Ink(const views::View* view, U8CPU alpha) {
+   return SkColorSetA(
+-      view->GetColorProvider()->GetColor(ui::kColorLabelForeground), alpha);
++      InkOfColumn(view).value_or(
++          view->GetColorProvider()->GetColor(ui::kColorLabelForeground)),
++      alpha);
+ }
+ 
+ const gfx::FontList& BodyFont() {
+@@ -381,12 +394,21 @@ class ProfilePill : public QuietButton {
+ BEGIN_METADATA(ProfilePill)
+ END_METADATA
+ 
+-enum class Glyph { kMore, kMove, kPlus };
++enum class Glyph { kMore, kMove, kPlus, kBrush };
+ 
+ void PaintGlyph(gfx::Canvas* canvas,
+                 Glyph glyph,
+                 const gfx::PointF& centre,
+                 SkColor colour) {
++  if (glyph == Glyph::kBrush) {
++    constexpr int kSize = 18;
++    gfx::ScopedCanvas scoped(canvas);
++    canvas->Translate(gfx::Vector2d(std::lround(centre.x() - kSize / 2.0f),
++                                    std::lround(centre.y() - kSize / 2.0f)));
++    gfx::PaintVectorIcon(canvas, GetSymbolIcon("paintbrush.pointed"), kSize,
++                         colour);
++    return;
++  }
+   cc::PaintFlags flags;
+   flags.setAntiAlias(true);
+   flags.setColor(colour);
+@@ -494,6 +516,12 @@ class LibrarySpaceColumn : public views:
+     static_cast<views::Button*>(more_)->SetCallback(
+         base::BindRepeating(&LibrarySpaces::ShowSpaceMenu,
+                             base::Unretained(page), id_, more_.get()));
++    if (page->HasColours()) {
++      brush_ = AddChildView(std::make_unique<GlyphButton>(
++          base::BindRepeating(&LibrarySpaces::ChangeColours,
++                              base::Unretained(page), id_),
++          u"Change Colours", Glyph::kBrush));
++    }
+     handle_ = AddChildView(
+         std::unique_ptr<GlyphButton>(std::make_unique<Handle>(this)));
+ 
+@@ -528,7 +556,12 @@ class LibrarySpaceColumn : public views:
+         name_, BoldFont(),
+         base::BindOnce(&LibrarySpaceColumn::OnRenamed,
+                        weak_factory_.GetWeakPtr())));
+-    field_->SetTextColorId(ui::kColorLabelForeground);
++    // The window's background has the opposite brightness of its text.
++    const bool dark =
++        color_utils::IsDark(GetColorProvider()->GetColor(ui::kColorSysBase));
++    const bool turned = ink_ && color_utils::IsDark(*ink_) == dark;
++    field_->SetTextColorId(turned ? ui::ColorId(ui::kColorSysBase)
++                                  : ui::ColorId(ui::kColorLabelForeground));
+     field_->SetPaintToLayer();
+     field_->layer()->SetFillsBoundsOpaquely(false);
+     field_->layer()->SetOpacity(0xD0 / 255.0f);
+@@ -544,6 +577,10 @@ class LibrarySpaceColumn : public views:
+   }
+   bool renaming() const { return field_ != nullptr; }
+   gfx::Rect IconOnScreen() const { return icon_button_->GetBoundsInScreen(); }
++  gfx::Rect BrushOnScreen() const {
++    return (brush_ ? brush_ : more_)->GetBoundsInScreen();
++  }
++  std::optional<SkColor> ink() const { return ink_; }
+ 
+   const std::string& id() const { return id_; }
+   LibrarySpaces* page() { return page_; }
+@@ -563,10 +600,25 @@ class LibrarySpaceColumn : public views:
+   // Reads the colours of the space's websites again.
+   void UpdateColours() {
+     colours_.clear();
++    const std::optional<Space> space = SpacesController::Get()->FindSpace(id_);
++    look_ = space ? space->look : SpaceLook();
++    if (!page_->HasColours()) {
++      look_.kind = SpaceLook::Kind::kClear;
++    }
++    std::optional<SkColor> ink;
++    if (look_.kind == SpaceLook::Kind::kColour && GetColorProvider()) {
++      ink = WantsDarkText(look_, color_utils::IsDark(GetColorProvider()->GetColor(
++                                     ui::kColorSysBase)))
++                ? SK_ColorBLACK
++                : SK_ColorWHITE;
++    }
++    if (std::exchange(ink_, ink) != ink) {
++      RepaintAll(this);
++    }
+     BrowserWindowInterface* const window =
+         SpacesController::Get()->GetWindowOf(id_);
+     TabStripModel* const model = window ? window->GetTabStripModel() : nullptr;
+-    if (model) {
++    if (model && look_.kind == SpaceLook::Kind::kWebsite) {
+       // The page in front first, then the first other one with a colour.
+       const auto add = [&](content::WebContents* contents) {
+         const std::optional<SkColor> colour =
+@@ -605,6 +657,9 @@ class LibrarySpaceColumn : public views:
+         list_->GetPreferredSize(views::SizeBounds(width(), {})).height()));
+     handle_->SetBounds(10, bottom + 7, 28, 28);
+     more_->SetBounds(width() - 38, bottom + 7, 28, 28);
++    if (brush_) {
++      brush_->SetBounds(width() - 68, bottom + 7, 28, 28);
++    }
+   }
+   bool OnMousePressed(const ui::MouseEvent& event) override {
+     // A click beside the name you're typing only ends the typing.
+@@ -624,7 +679,16 @@ class LibrarySpaceColumn : public views:
+     const gfx::RectF box(GetLocalBounds());
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    if (colours_.empty()) {
++    if (look_.kind == SpaceLook::Kind::kColour) {
++      gfx::ScopedCanvas scoped(canvas);
++      canvas->ClipPath(
++          SkPath::RRect(gfx::RectFToSkRect(box), kColumnRadius, kColumnRadius),
++          /*do_anti_alias=*/true);
++      PaintTint(canvas, box, box, MakeSpaceTint(look_));
++      flags.setColor(SK_ColorTRANSPARENT);
++    } else if (look_.kind == SpaceLook::Kind::kClear) {
++      flags.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x08 : 0x28));
++    } else if (colours_.empty()) {
+       flags.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x12 : 0x50));
+     } else {
+       // Its websites' colours, top to bottom, with the glass showing through.
+@@ -652,6 +716,13 @@ class LibrarySpaceColumn : public views:
+   }
+ 
+  private:
++  static void RepaintAll(views::View* view) {
++    view->SchedulePaint();
++    for (views::View* child : view->children()) {
++      RepaintAll(child);
++    }
++  }
++
+   void OnRenamed(const std::u16string& name) {
+     RenameField* const field = std::exchange(field_, nullptr);
+     if (field->HasFocus()) {
+@@ -836,11 +907,16 @@ class LibrarySpaceColumn : public views:
+   bool hot_ = false;
+   bool pressed_ = false;
+   std::vector<SkColor> colours_;
++  SpaceLook look_;
++  // Text on colours of its own.
++  std::optional<SkColor> ink_;
+   raw_ptr<views::View> icon_button_ = nullptr;
+   raw_ptr<Title> title_ = nullptr;
+   raw_ptr<RenameField> field_ = nullptr;
+   raw_ptr<views::View> pill_ = nullptr;
+   raw_ptr<views::View> more_ = nullptr;
++  // None if all spaces are clear.
++  raw_ptr<views::View> brush_ = nullptr;
+   raw_ptr<views::View> handle_ = nullptr;
+   raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::BoxLayoutView> list_ = nullptr;
+@@ -853,6 +929,16 @@ END_METADATA
+ BEGIN_METADATA(LibrarySpaceColumn)
+ END_METADATA
+ 
++std::optional<SkColor> InkOfColumn(const views::View* view) {
++  for (; view; view = view->parent()) {
++    if (const auto* const column =
++            views::AsViewClass<LibrarySpaceColumn>(view)) {
++      return column->ink();
++    }
++  }
++  return std::nullopt;
++}
++
+ void LibrarySpaces::SidewaysScroll::OnScrollEvent(ui::ScrollEvent* event) {
+   if (event->type() == ui::EventType::kScroll &&
+       std::abs(event->x_offset()) > std::abs(event->y_offset())) {
+@@ -890,6 +976,14 @@ LibrarySpaces::LibrarySpaces(BrowserWind
+   subscriptions_.push_back(
+       SpacesController::Get()->AddChangedCallback(base::BindRepeating(
+           &LibrarySpaces::RebuildSoon, base::Unretained(this))));
++  subscriptions_.push_back(SpacesController::Get()->AddLookChangedCallback(
++      base::BindRepeating(
++          [](LibrarySpaces* self) {
++            for (LibrarySpaceColumn* column : self->columns_) {
++              column->UpdateColours();
++            }
++          },
++          base::Unretained(this))));
+   subscriptions_.push_back(AddFoldersChangedCallback(base::BindRepeating(
+       &LibrarySpaces::RebuildSoon, base::Unretained(this))));
+   subscriptions_.push_back(AddWebsiteColourChangedCallback(base::BindRepeating(
+@@ -1162,6 +1256,9 @@ void LibrarySpaces::ShowSpaceMenu(const
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kRename, u"Rename");
+   menu_model_->AddItem(kIcon, u"Change Icon");
++  if (HasColours()) {
++    menu_model_->AddItem(kColours, u"Change Colours");
++  }
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kMoveLeft, u"Move Left");
+   menu_model_->AddItem(kMoveRight, u"Move Right");
+@@ -1186,6 +1283,16 @@ void LibrarySpaces::ChangeIcon(const std
+   ExecuteCommand(kIcon, 0);
+ }
+ 
++void LibrarySpaces::ChangeColours(const std::string& space) {
++  menu_space_ = space;
++  ExecuteCommand(kColours, 0);
++}
++
++bool LibrarySpaces::HasColours() const {
++  return browser_->GetProfile()->GetPrefs()->GetBoolean(
++      "brow.window.page_colour");
++}
++
+ bool LibrarySpaces::FinishRenaming() {
+   for (LibrarySpaceColumn* column : columns_) {
+     if (column->FinishRenaming()) {
+@@ -1257,12 +1364,16 @@ void LibrarySpaces::Run(int command_id)
+       return;
+     case kRename:
+     case kIcon:
++    case kColours:
+       for (LibrarySpaceColumn* column : columns_) {
+         if (column->id() != space) {
+           continue;
+         }
+         if (command_id == kRename) {
+           column->StartRenaming();
++        } else if (command_id == kColours && GetWidget()) {
++          PromptSpaceColours(space, GetWidget()->GetNativeWindow(),
++                             column->BrushOnScreen(), base::OnceClosure());
+         } else if (GetWidget()) {
+           PromptSpaceIcon(space, GetWidget()->GetNativeWindow(),
+                           column->IconOnScreen(), base::OnceClosure());
+--- a/chrome/browser/ui/views/brow/liquid_glass_mac.h
++++ b/chrome/browser/ui/views/brow/liquid_glass_mac.h
+@@ -12,6 +12,7 @@
+ 
+ #include <optional>
+ 
++#include "chrome/browser/ui/views/brow/window_tint.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ 
+ namespace brow {
+@@ -28,14 +29,10 @@ void UpdateWindowBackgroundView(NSView*
+                                 ui::ColorProviderKey::ColorMode color_mode,
+                                 SkColor theme_color);
+ 
+-// brow: lays an opaque colour over the window's glass, just above it and
+-// below everything brow draws, so the sidebar and top bar take that colour
+-// instead of showing the desktop. nullopt removes it (plain glass again).
+-// A see-through gradient wash inside the glass, from `top` (top-left) to
+-// `bottom` (bottom-right). nullopt `top` removes it.
++// brow: a see-through wash of colour over the window's glass, below everything
++// brow draws. nullopt removes it (plain glass again).
+ void SetWindowTint(NSView* background_view,
+-                   std::optional<SkColor> top,
+-                   SkColor bottom,
++                   const std::optional<WindowTint>& tint,
+                    bool animate);
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/liquid_glass_mac.mm
++++ b/chrome/browser/ui/views/brow/liquid_glass_mac.mm
+@@ -4,7 +4,11 @@
+ 
+ #import "chrome/browser/ui/views/brow/liquid_glass_mac.h"
+ 
++#include <vector>
++
+ #include "base/apple/foundation_util.h"
++#include "base/compiler_specific.h"
++#include "base/containers/span.h"
+ 
+ #include "chrome/browser/ui/views/helium/native_frame_materials_mac.h"
+ 
+@@ -22,11 +26,15 @@ API_AVAILABLE(macos(26.0))
+ }
+ @end
+ 
+-// The page-colour layer over the glass. Never takes clicks either.
++// The colours over the glass. Never takes clicks either.
+ @interface BrowWindowTintView : NSView
++@property(nonatomic, strong) CAGradientLayer* low;
++@property(nonatomic, strong) CALayer* grain;
+ @end
+ 
+ @implementation BrowWindowTintView
++@synthesize low = _low;
++@synthesize grain = _grain;
+ - (CALayer*)makeBackingLayer {
+   return [CAGradientLayer layer];
+ }
+@@ -75,80 +83,145 @@ void UpdateWindowBackgroundView(NSView*
+ 
+ namespace {
+ 
+-// How much of the colour wash covers the glass. Below 1 the glass still
+-// shows a little through it (its depth and edge light), but the page's
+-// colours lead, not the desktop.
+-constexpr CGFloat kTintOpacity = 0.80;
+-
+ CGColorRef CreateTintColor(SkColor color, CGFloat alpha) {
+   return CGColorCreateSRGB(SkColorGetR(color) / 255.0,
+                            SkColorGetG(color) / 255.0,
+                            SkColorGetB(color) / 255.0, alpha);
+ }
+ 
++id TintColor(SkColor color, CGFloat alpha) {
++  return CFBridgingRelease(CreateTintColor(color, alpha));
++}
++
++// Black and white specks, two to a point.
++NSColor* GrainColor() {
++  static NSColor* const color = [] {
++    NSBitmapImageRep* const specks = [[NSBitmapImageRep alloc]
++        initWithBitmapDataPlanes:nullptr
++                      pixelsWide:kGrainSize
++                      pixelsHigh:kGrainSize
++                   bitsPerSample:8
++                 samplesPerPixel:4
++                        hasAlpha:YES
++                        isPlanar:NO
++                  colorSpaceName:NSDeviceRGBColorSpace
++                     bytesPerRow:kGrainSize * 4
++                    bitsPerPixel:32];
++    const std::vector<uint8_t> pixels = GrainPixels();
++    // SAFETY: the picture holds kGrainSize rows of kGrainSize * 4 bytes.
++    UNSAFE_BUFFERS(base::span<uint8_t>(specks.bitmapData, pixels.size()))
++        .copy_from(pixels);
++    NSImage* const image = [[NSImage alloc]
++        initWithSize:NSMakeSize(kGrainSize / 2, kGrainSize / 2)];
++    [image addRepresentation:specks];
++    return [NSColor colorWithPatternImage:image];
++  }();
++  return color;
++}
++
++// Changes a layer's property, from what it shows now if `animate`.
++void Change(CALayer* layer, NSString* key, id value, bool animate) {
++  if (animate) {
++    CABasicAnimation* const fade = [CABasicAnimation animationWithKeyPath:key];
++    fade.fromValue = [(layer.presentationLayer ?: layer) valueForKey:key];
++    fade.toValue = value;
++    fade.duration = 0.28;
++    fade.timingFunction = [CAMediaTimingFunction
++        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
++    [layer addAnimation:fade forKey:key];
++  } else {
++    [layer removeAnimationForKey:key];
++  }
++  [layer setValue:value forKey:key];
++}
++
++BrowWindowTintView* MakeTintView(NSRect frame) {
++  BrowWindowTintView* const view =
++      [[BrowWindowTintView alloc] initWithFrame:frame];
++  view.wantsLayer = YES;
++  view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  CAGradientLayer* const gradient =
++      base::apple::ObjCCastStrict<CAGradientLayer>(view.layer);
++  // From the top left (layer y goes up).
++  gradient.startPoint = CGPointMake(0, 1);
++  const auto add = [&](CALayer* layer) {
++    layer.frame = gradient.bounds;
++    layer.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
++    [gradient addSublayer:layer];
++  };
++  // The colour that comes in from the bottom.
++  view.low = [CAGradientLayer layer];
++  view.low.startPoint = CGPointMake(0.5, 1);
++  view.low.endPoint = CGPointMake(0.5, 0);
++  view.low.opacity = 0;
++  add(view.low);
++  view.grain = [CALayer layer];
++  view.grain.opacity = 0;
++  add(view.grain);
++  // A soft light along the top, like the sheen on Apple's glass.
++  CAGradientLayer* const sheen = [CAGradientLayer layer];
++  sheen.startPoint = CGPointMake(0.5, 1);
++  sheen.endPoint = CGPointMake(0.5, 0);
++  sheen.colors =
++      @[ TintColor(SK_ColorWHITE, 0.0875), TintColor(SK_ColorWHITE, 0) ];
++  sheen.locations = @[ @0.0, @0.35 ];
++  add(sheen);
++  return view;
++}
++
+ }  // namespace
+ 
+ void SetWindowTint(NSView* background_view,
+-                   std::optional<SkColor> top,
+-                   SkColor bottom,
++                   const std::optional<WindowTint>& tint,
+                    bool animate) {
+   // Inside the glass view, so it stays under everything brow draws.
+-  NSView* parent = background_view;
+-  BrowWindowTintView* tint_view = nil;
+-  for (NSView* view in parent.subviews) {
+-    if ([view isKindOfClass:[BrowWindowTintView class]]) {
+-      tint_view = static_cast<BrowWindowTintView*>(view);
++  BrowWindowTintView* view = nil;
++  for (NSView* child in background_view.subviews) {
++    if ([child isKindOfClass:[BrowWindowTintView class]]) {
++      view = static_cast<BrowWindowTintView*>(child);
+       break;
+     }
+   }
+-  if (!top) {
+-    [tint_view removeFromSuperview];
++  if (!tint) {
++    [view removeFromSuperview];
+     return;
+   }
+-  if (!tint_view) {
+-    tint_view = [[BrowWindowTintView alloc] initWithFrame:parent.bounds];
+-    tint_view.wantsLayer = YES;
+-    tint_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+-    CAGradientLayer* gradient =
+-        base::apple::ObjCCastStrict<CAGradientLayer>(tint_view.layer);
+-    // Top-left to bottom-right (layer y goes up).
+-    gradient.startPoint = CGPointMake(0, 1);
+-    gradient.endPoint = CGPointMake(1, 0);
+-    // A soft light along the top, like the sheen on Apple's glass.
+-    CAGradientLayer* sheen = [CAGradientLayer layer];
+-    sheen.frame = gradient.bounds;
+-    sheen.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+-    sheen.startPoint = CGPointMake(0.5, 1);
+-    sheen.endPoint = CGPointMake(0.5, 0);
+-    CGColorRef light = CGColorCreateSRGB(1, 1, 1, 0.07);
+-    CGColorRef none = CGColorCreateSRGB(1, 1, 1, 0);
+-    sheen.colors = @[ (__bridge id)light, (__bridge id)none ];
+-    sheen.locations = @[ @0.0, @0.35 ];
+-    CGColorRelease(light);
+-    CGColorRelease(none);
+-    [gradient addSublayer:sheen];
+-    [parent addSubview:tint_view];
++  if (!view) {
++    view = MakeTintView(background_view.bounds);
++    [background_view addSubview:view];
+     animate = false;
+   }
+-  CAGradientLayer* gradient =
+-      base::apple::ObjCCastStrict<CAGradientLayer>(tint_view.layer);
+-  CGColorRef top_color = CreateTintColor(*top, kTintOpacity);
+-  CGColorRef bottom_color = CreateTintColor(bottom, kTintOpacity);
+-  NSArray* new_colors = @[ (__bridge id)top_color, (__bridge id)bottom_color ];
+-  CGColorRelease(top_color);
+-  CGColorRelease(bottom_color);
+-  if (animate && gradient.colors &&
+-      !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+-    // A soft cross-fade when you switch tabs or the page changes colour.
+-    CABasicAnimation* fade = [CABasicAnimation animationWithKeyPath:@"colors"];
+-    fade.fromValue = gradient.colors;
+-    fade.toValue = new_colors;
+-    fade.duration = 0.28;
+-    fade.timingFunction = [CAMediaTimingFunction
+-        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+-    [gradient addAnimation:fade forKey:@"brow_tint"];
++  animate = animate &&
++            !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  CAGradientLayer* const gradient =
++      base::apple::ObjCCastStrict<CAGradientLayer>(view.layer);
++  NSMutableArray* const line = [NSMutableArray array];
++  for (SkColor stop : tint->line) {
++    [line addObject:TintColor(stop, 1)];
++  }
++  // A soft cross-fade when you switch tabs or the page changes colour.
++  Change(gradient, @"colors", line, animate && gradient.colors);
++  gradient.endPoint = CGPointMake(tint->reach, 1 - tint->reach);
++  Change(gradient, @"opacity", @(tint->cover), animate);
++
++  const CGFloat full = SkColorGetA(tint->low) / 255.0;
++  if (full > 0) {
++    constexpr int kStops = 11;
++    NSMutableArray* const low = [NSMutableArray array];
++    for (int i = 0; i < kStops; ++i) {
++      [low addObject:TintColor(tint->low,
++                               ThirdShare(i / (kStops - 1.0)))];
++    }
++    Change(view.low, @"colors", low, animate && view.low.colors);
++  }
++  Change(view.low, @"opacity", @(full), animate);
++  if (tint->grain > 0 && !view.grain.backgroundColor) {
++    view.grain.backgroundColor = GrainColor().CGColor;
+   }
+-  gradient.colors = new_colors;
++  Change(view.grain, @"opacity", @(GrainShare(tint->grain)), animate);
++  [CATransaction commit];
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/settings_spaces.mm
++++ b/chrome/browser/ui/views/brow/settings_spaces.mm
+@@ -31,10 +31,12 @@
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+ #import "chrome/browser/ui/views/brow/space_columns_view.h"
++#import "chrome/browser/ui/views/brow/space_paint.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/prefs/pref_service.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+ #include "skia/ext/skia_utils_mac.h"
+@@ -158,6 +160,23 @@ void SetColours(BrowSpaceColumn* column,
+   }
+ }
+ 
++// False if all spaces are clear.
++bool HasColours() {
++  BrowserWindowInterface* const front = FrontWindow();
++  return !front || front->GetProfile()->GetPrefs()->GetBoolean(
++                       "brow.window.page_colour");
++}
++
++SpaceLook LookOf(NSString* id) {
++  const std::optional<Space> space =
++      SpacesController::Get()->FindSpace(base::SysNSStringToUTF8(id));
++  SpaceLook look = space ? space->look : SpaceLook();
++  if (!HasColours()) {
++    look.kind = SpaceLook::Kind::kClear;
++  }
++  return look;
++}
++
+ void SetTabs(BrowSpaceColumn* column, BrowserWindowInterface* window) {
+   TabStripModel* const model = window->GetTabStripModel();
+   BrowserView* const view = BrowserView::GetBrowserViewForBrowser(window);
+@@ -208,7 +227,9 @@ void SetTabs(BrowSpaceColumn* column, Br
+   column.saved = saved;
+   column.session = others;
+   column.clearable = !GetClearableTabs(*model).empty();
+-  SetColours(column, *model);
++  if (LookOf(column.identifier).kind == SpaceLook::Kind::kWebsite) {
++    SetColours(column, *model);
++  }
+ }
+ 
+ // Goes to the space, in front of the Settings.
+@@ -235,6 +256,14 @@ SettingsSpaces::SettingsSpaces(NSWindow*
+       base::BindRepeating(&SettingsSpaces::FillSoon, base::Unretained(this));
+   subscriptions_.push_back(SpacesController::Get()->AddChangedCallback(fill));
+   subscriptions_.push_back(AddFoldersChangedCallback(fill));
++  // The website's colours come and go with a new fill.
++  subscriptions_.push_back(SpacesController::Get()->AddLookChangedCallback(
++      base::BindRepeating(
++          [](SettingsSpaces* self) {
++            [self->view_ repaint];
++            self->FillSoon();
++          },
++          base::Unretained(this))));
+   subscriptions_.push_back(AddWebsiteColourChangedCallback(base::BindRepeating(
+       [](SettingsSpaces* self, content::WebContents*) { self->FillSoon(); },
+       base::Unretained(this))));
+@@ -278,6 +307,15 @@ void SettingsSpaces::Connect() {
+                       gfx::ScreenRectFromNSRect(place), base::DoNothing());
+     }
+   };
++  view_.paint = ^(NSString* space, NSRect box) {
++    BrowPaintSpaceLook(LookOf(space), box);
++  };
++  view_.lookOf = ^NSAppearance*(NSString* space, NSAppearance* around) {
++    const SpaceLook look = LookOf(space);
++    return look.kind == SpaceLook::Kind::kColour
++               ? BrowAppearanceOn(look, around)
++               : nil;
++  };
+   view_.rename = ^(NSString* space, NSString* name) {
+     SpacesController::Get()->RenameSpace(base::SysNSStringToUTF8(space),
+                                          base::SysNSStringToUTF8(name));
+@@ -462,6 +500,17 @@ void SettingsSpaces::Fill() {
+   const std::optional<Space> current = spaces->GetCurrentSpace();
+   const std::vector<ProfileAttributesEntry*> entries = GetEntries();
+   NSMutableArray<BrowSpaceColumn*>* const columns = [NSMutableArray array];
++  NSWindow* const __weak window_for_palette = window_;
++  view_.changeColours = nil;
++  if (HasColours()) {
++    view_.changeColours = ^(NSString* id, NSRect place) {
++      if (window_for_palette) {
++        PromptSpaceColours(base::SysNSStringToUTF8(id),
++                           gfx::NativeWindow(window_for_palette),
++                           gfx::ScreenRectFromNSRect(place), base::DoNothing());
++      }
++    };
++  }
+   for (const Space& space : spaces->GetSpaces()) {
+     BrowSpaceColumn* const column = [[BrowSpaceColumn alloc] init];
+     column.identifier = ToNS(space.id);
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -894,9 +894,21 @@ class SettingsWindow : public ProfileObs
+                                                     schemes.at(index));
+                  }
+                }];
+-    AddSwitch(form, @"Take the website's colour",
+-              @"Off: clear glass, which shows what's behind the window.",
+-              "brow.window.page_colour");
++    const bool colours = main_prefs()->GetBoolean("brow.window.page_colour");
++    [form addChoice:@"Spaces"
++             detail:colours ? @"Every space has a paintbrush, in the Library "
++                              @"and in Profiles & Spaces."
++                            : @"Clear glass everywhere, which shows what's "
++                              @"behind the window."
++              items:@[ @"Each its own colours", @"All clear" ]
++           selected:colours ? 0 : 1
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetBoolean("brow.window.page_colour",
++                                                index == 0);
++                 weak->Reload();
++               }
++             }];
+     [form addNote:@"These are the same in every profile."];
+   }
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_colour_math.h
+@@ -0,0 +1,260 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// The wheel and the way colours blend are ported from Cra
++// (https://github.com/crabrowser/cra), SpaceColorWheel and SpaceGradient.
++// Copyright (c) 2026 Victor Kildahl, MIT License: see third_party/cra/LICENSE.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_COLOUR_MATH_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_COLOUR_MATH_H_
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <vector>
++
++namespace brow {
++
++// sRGB, 0 to 1.
++struct Rgb {
++  double r = 0;
++  double g = 0;
++  double b = 0;
++};
++
++// A place on the wheel: hue in degrees (Display P3), full colour in the middle,
++// pale at the rim.
++struct WheelPlace {
++  double hue = 0;
++  double saturation = 0;
++  double brightness = 0.95;
++  bool operator==(const WheelPlace&) const = default;
++};
++
++enum class Wheel { kNeighbours, kOpposites };
++
++inline constexpr double kPalest = 0.1;
++
++namespace colour_internal {
++
++inline double Linear(double v) {
++  return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4);
++}
++
++inline double Encoded(double v) {
++  v = std::max(0.0, v);
++  return v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1 / 2.4) - 0.055;
++}
++
++inline double Unit(double v) {
++  return std::clamp(v, 0.0, 1.0);
++}
++
++}  // namespace colour_internal
++
++inline double Brightness(const Rgb& c) {
++  using colour_internal::Linear;
++  return 0.2126 * Linear(c.r) + 0.7152 * Linear(c.g) + 0.0722 * Linear(c.b);
++}
++
++inline WheelPlace PlaceOf(const Rgb& c) {
++  using colour_internal::Encoded;
++  using colour_internal::Linear;
++  const double lr = Linear(c.r);
++  const double lg = Linear(c.g);
++  const double lb = Linear(c.b);
++  const double r = Encoded(0.8224621 * lr + 0.1775380 * lg);
++  const double g = Encoded(0.0331941 * lr + 0.9668058 * lg);
++  const double b = Encoded(0.0170827 * lr + 0.0723974 * lg + 0.9105199 * lb);
++  const double high = std::max({r, g, b});
++  const double range = high - std::min({r, g, b});
++  double hue = 0;
++  if (range > 0) {
++    if (high == r) {
++      hue = std::fmod((g - b) / range, 6);
++    } else if (high == g) {
++      hue = (b - r) / range + 2;
++    } else {
++      hue = (r - g) / range + 4;
++    }
++    hue = std::fmod(hue * 60 + 360, 360);
++  }
++  return {hue, high > 0 ? range / high : 0, high};
++}
++
++inline Rgb ColourAt(const WheelPlace& place) {
++  using colour_internal::Encoded;
++  using colour_internal::Linear;
++  using colour_internal::Unit;
++  const double h = std::fmod(std::fmod(place.hue, 360) + 360, 360) / 60;
++  const double v = Unit(place.brightness);
++  const double c = v * Unit(place.saturation);
++  const double x = c * (1 - std::abs(std::fmod(h, 2) - 1));
++  const double m = v - c;
++  const int part = static_cast<int>(h) % 6;
++  const double r = Linear(m + (part == 0 || part == 5   ? c
++                               : part == 1 || part == 4 ? x
++                                                        : 0));
++  const double g = Linear(m + (part == 1 || part == 2   ? c
++                               : part == 0 || part == 3 ? x
++                                                        : 0));
++  const double b = Linear(m + (part == 3 || part == 4   ? c
++                               : part == 2 || part == 5 ? x
++                                                        : 0));
++  return {Unit(Encoded(1.2249401 * r - 0.2249404 * g)),
++          Unit(Encoded(-0.0420569 * r + 1.0420571 * g)),
++          Unit(Encoded(-0.0196376 * r - 0.0786361 * g + 1.0982735 * b))};
++}
++
++// How far each colour is turned from the first one.
++inline std::vector<double> Turns(Wheel wheel, int count) {
++  std::vector<double> turns = wheel == Wheel::kNeighbours
++                                  ? std::vector<double>{0, 40, -40}
++                              : count >= 3 ? std::vector<double>{0, 150, 210}
++                                           : std::vector<double>{0, 180};
++  turns.resize(std::clamp(count, 0, static_cast<int>(turns.size())));
++  return turns;
++}
++
++inline std::vector<Rgb> ColoursOf(const WheelPlace& first,
++                                  Wheel wheel,
++                                  int count) {
++  std::vector<Rgb> colours;
++  for (double turn : Turns(wheel, count)) {
++    colours.push_back(
++        ColourAt({first.hue + turn, first.saturation, first.brightness}));
++  }
++  return colours;
++}
++
++// From `a` to `b` through Oklab, which keeps the colours in between clean.
++inline Rgb Blend(const Rgb& a, const Rgb& b, double amount) {
++  using colour_internal::Encoded;
++  using colour_internal::Linear;
++  using colour_internal::Unit;
++  const auto lab = [](const Rgb& c) {
++    const double r = Linear(c.r);
++    const double g = Linear(c.g);
++    const double u = Linear(c.b);
++    const double l = std::cbrt(0.4122214708 * r + 0.5363325363 * g +
++                               0.0514459929 * u);
++    const double m = std::cbrt(0.2119034982 * r + 0.6806995451 * g +
++                               0.1073969566 * u);
++    const double s = std::cbrt(0.0883024619 * r + 0.2817188376 * g +
++                               0.6299787005 * u);
++    return std::array<double, 3>{
++        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
++        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
++        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s};
++  };
++  const std::array<double, 3> p = lab(a);
++  const std::array<double, 3> q = lab(b);
++  const double k = Unit(amount);
++  const double light = std::lerp(p[0], q[0], k);
++  const double red = std::lerp(p[1], q[1], k);
++  const double yellow = std::lerp(p[2], q[2], k);
++  const double l =
++      std::pow(light + 0.3963377774 * red + 0.2158037573 * yellow, 3);
++  const double m =
++      std::pow(light - 0.1055613458 * red - 0.0638541728 * yellow, 3);
++  const double s =
++      std::pow(light - 0.0894841775 * red - 1.2914855480 * yellow, 3);
++  return {
++      Unit(Encoded(4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s)),
++      Unit(Encoded(-1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s)),
++      Unit(Encoded(-0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s))};
++}
++
++// How much of the glass the colours cover at `strength` (0 to 1).
++inline double Cover(double strength) {
++  return 0.19 + 0.55 * colour_internal::Unit(strength);
++}
++
++// The third colour comes in from the bottom: its share at `down` (0 to 1).
++inline double ThirdShare(double down) {
++  return 0.92 * std::pow(colour_internal::Unit(down), 0.7);
++}
++
++// How a space looks.
++struct SpaceLook {
++  // The numbers are stored: don't change them.
++  enum class Kind {
++    // The colour of the website you're on.
++    kWebsite = 0,
++    // Clear glass.
++    kClear = 1,
++    // Colours of its own.
++    kColour = 2,
++  };
++  Kind kind = Kind::kWebsite;
++  // Its colours. Kept while another kind is chosen.
++  WheelPlace first{.hue = 212, .saturation = 0.62, .brightness = 0.93};
++  Wheel wheel = Wheel::kNeighbours;
++  int count = 2;
++  double strength = 0.72;
++  double grain = 0;
++  bool operator==(const SpaceLook&) const = default;
++};
++
++inline std::vector<Rgb> ColoursOf(const SpaceLook& look) {
++  return ColoursOf(look.first, look.wheel, std::clamp(look.count, 1, 3));
++}
++
++// The colours along the window's diagonal, from its top left; they reach the
++// second one before the far corner.
++inline constexpr size_t kLineStops = 7;
++inline constexpr double kLineReach = 0.76;
++inline std::array<Rgb, kLineStops> LineOf(const SpaceLook& look) {
++  const std::vector<Rgb> colours = ColoursOf(look);
++  std::array<Rgb, kLineStops> line;
++  double way = 0;
++  for (Rgb& stop : line) {
++    stop = colours.size() > 1 ? Blend(colours[0], colours[1], way) : colours[0];
++    way += 1.0 / (kLineStops - 1);
++  }
++  return line;
++}
++
++// Whether dark text reads better on it, `dark` being the look around it.
++inline bool WantsDarkText(const SpaceLook& look, bool dark) {
++  if (look.kind != SpaceLook::Kind::kColour) {
++    return !dark;
++  }
++  const std::vector<Rgb> colours = ColoursOf(look);
++  const Rgb top =
++      colours.size() > 1 ? Blend(colours[0], colours[1], 0.4) : colours[0];
++  const Rgb base = dark ? Rgb{0.13, 0.13, 0.15} : Rgb{0.93, 0.93, 0.95};
++  const double cover = Cover(look.strength);
++  return Brightness({std::lerp(base.r, top.r, cover),
++                     std::lerp(base.g, top.g, cover),
++                     std::lerp(base.b, top.b, cover)}) > 0.30;
++}
++
++// Fine grain, always the same: black and white specks that let most through.
++// Premultiplied, four bytes per pixel.
++inline constexpr int kGrainSize = 256;
++inline std::vector<uint8_t> GrainPixels() {
++  std::vector<uint8_t> pixels;
++  pixels.reserve(static_cast<size_t>(kGrainSize) * kGrainSize * 4);
++  uint32_t seed = 7;
++  const auto next = [&seed] {
++    seed = seed * 1664525u + 1013904223u;
++    return seed >> 16;
++  };
++  for (int i = 0; i < kGrainSize * kGrainSize; ++i) {
++    const uint8_t alpha = static_cast<uint8_t>(next() % 90);
++    const uint8_t grey = next() & 1 ? alpha : 0;
++    pixels.insert(pixels.end(), {grey, grey, grey, alpha});
++  }
++  return pixels;
++}
++// How strongly it shows at `grain` (0 to 1), as a part of the colours.
++inline double GrainShare(double grain) {
++  return 0.8 * colour_internal::Unit(grain);
++}
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_COLOUR_MATH_H_
+--- a/chrome/browser/ui/views/brow/space_columns_view.h
++++ b/chrome/browser/ui/views/brow/space_columns_view.h
+@@ -58,6 +58,16 @@
+     ;
+ @property(nonatomic, copy) void (^clear)(NSString* space);
+ 
++// Its paintbrush; there is none without this. `place` is on the screen.
++@property(nonatomic, copy) void (^changeColours)(NSString* space, NSRect place);
++// Lays the colours a space has of its own over `box`, clipped already.
++@property(nonatomic, copy) void (^paint)(NSString* space, NSRect box);
++// The look of the text on them, on a page that looks like `around`; nil: that.
++@property(nonatomic, copy) NSAppearance* (^lookOf)(NSString* space,
++                                                   NSAppearance* around);
++
++// Only their colours changed.
++- (void)repaint;
+ // `width` of the page, with its margins.
+ - (instancetype)initWithWidth:(CGFloat)width margin:(CGFloat)margin;
+ // Types in the name.
+--- a/chrome/browser/ui/views/brow/space_columns_view.mm
++++ b/chrome/browser/ui/views/brow/space_columns_view.mm
+@@ -330,6 +330,7 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+                        column:(BrowSpaceColumn*)column
+                         owner:(BrowSpaceColumnsView*)owner;
+ - (void)startRenaming;
++- (void)takeLook;
+ @end
+ 
+ @implementation BrowSpaceCard {
+@@ -498,9 +499,39 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+     }
+   };
+   [self addSubview:more];
++
++  if (owner.changeColours) {
++    BrowSpaceSpot* const brush = [BrowSpaceSpot
++        spotWithFrame:NSMakeRect(width - 68, height - 35, 28, 28)
++                 name:@"Change Colours"
++               radius:14
++                 face:^(NSRect place) {
++                   DrawSymbol(@"paintbrush.pointed", NSMidX(place),
++                              NSMidY(place), 13, NSFontWeightMedium, Ink(0.7));
++                 }];
++    brush.toolTip = @"Change Colours";
++    __weak BrowSpaceSpot* const weakBrush = brush;
++    brush.pressed = ^{
++      BrowSpaceSpot* const spot = weakBrush;
++      if (spot.window && weak.changeColours) {
++        weak.changeColours(space, spot.placeOnScreen);
++      }
++    };
++    [self addSubview:brush];
++  }
++  [self takeLook];
+   return self;
+ }
+ 
++// Dark or light text, whichever its colours need.
++- (void)takeLook {
++  BrowSpaceColumnsView* const owner = _owner;
++  self.appearance =
++      owner.lookOf ? owner.lookOf(_column.identifier, owner.effectiveAppearance)
++                   : nil;
++  self.needsDisplay = YES;
++}
++
+ - (void)addRow:(BrowSpaceItem*)item {
+   const CGFloat width = NSWidth(_list.frame);
+   NSString* const space = _column.identifier;
+@@ -718,6 +749,12 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+         drawInBezierPath:edge
+                    angle:90];
+   }
++  if (BrowSpaceColumnsView* const owner = _owner; owner.paint) {
++    [NSGraphicsContext saveGraphicsState];
++    [edge addClip];
++    owner.paint(_column.identifier, self.bounds);
++    [NSGraphicsContext restoreGraphicsState];
++  }
+   const CGFloat strong = _column.current ? 1 : _hot ? 0.6 : 0;
+   [(dark ? [NSColor colorWithWhite:1 alpha:0.13 + 0.21 * strong]
+          : [NSColor colorWithWhite:0 alpha:0.08 + 0.14 * strong]) setStroke];
+@@ -748,6 +785,9 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+ @synthesize openSpace = _openSpace;
+ @synthesize clicked = _clicked;
+ @synthesize clear = _clear;
++@synthesize changeColours = _changeColours;
++@synthesize paint = _paint;
++@synthesize lookOf = _lookOf;
+ 
+ - (BOOL)isFlipped {
+   return YES;
+@@ -808,6 +848,16 @@ void DrawLogo(BrowSpaceItem* item, NSRec
+        Look(11, NSFontWeightRegular, NSColor.secondaryLabelColor));
+ }
+ 
++- (void)repaint {
++  for (BrowSpaceCard* card in _cards) {
++    [card takeLook];
++  }
++}
++- (void)viewDidChangeEffectiveAppearance {
++  [super viewDidChangeEffectiveAppearance];
++  [self repaint];
++}
++
+ - (CGFloat)columnWidth {
+   return (_width - 2 * _margin - 2 * kGap) / 3;
+ }
+--- a/chrome/browser/ui/views/brow/space_drop_down.h
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -24,6 +24,8 @@
+                            size:(NSSize)size
+                          radius:(CGFloat)radius;
+ - (void)showInMiddleOf:(NSWindow*)parent;
++// Under `anchor` (in screen coordinates), their left edges in line.
++- (void)showFor:(NSWindow*)parent anchor:(NSRect)anchor;
+ // Above `anchor` (in screen coordinates), their right edges in line.
+ - (void)showOver:(NSWindow*)parent anchor:(NSRect)anchor;
+ // `goBack`: the window it belongs to takes the keyboard again.
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_paint.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_PAINT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_PAINT_H_
++
++#import <AppKit/AppKit.h>
++
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
++
++// brow: a space's colours for views that draw with AppKit (window_tint.h does
++// it for the others). Nothing here needs the rest of brow.
++
++NSColor* BrowSpaceColour(const brow::Rgb& colour, CGFloat alpha = 1);
++
++// Lays the colours over what is drawn already, spread over `box`. They let less
++// through the stronger they are; `share` is a part of that. Clip first.
++void BrowPaintSpaceLook(const brow::SpaceLook& look,
++                        NSRect box,
++                        CGFloat share = 1);
++
++BOOL BrowIsDark(NSAppearance* appearance);
++// The look that text on it needs, `around` being that of the window.
++NSAppearance* BrowAppearanceOn(const brow::SpaceLook& look,
++                               NSAppearance* around);
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_PAINT_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_paint.mm
+@@ -0,0 +1,117 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/space_paint.h"
++
++#include <cstdint>
++#include <vector>
++
++namespace {
++
++CGColorSpaceRef Srgb() {
++  static CGColorSpaceRef const space =
++      CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  return space;
++}
++
++// Black and white specks.
++CGImageRef Grain() {
++  static CGImageRef const image = [] {
++    const std::vector<uint8_t> pixels = brow::GrainPixels();
++    CFDataRef data = CFDataCreate(nullptr, pixels.data(), pixels.size());
++    CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
++    CFRelease(data);
++    CGImageRef made = CGImageCreate(
++        brow::kGrainSize, brow::kGrainSize, 8, 32, brow::kGrainSize * 4, Srgb(),
++        static_cast<uint32_t>(kCGImageAlphaPremultipliedLast), provider,
++        nullptr, false, kCGRenderingIntentDefault);
++    CGDataProviderRelease(provider);
++    return made;
++  }();
++  return image;
++}
++
++void DrawGradient(CGContextRef context,
++                  NSArray* colours,
++                  CGPoint from,
++                  CGPoint to) {
++  CGGradientRef gradient = CGGradientCreateWithColors(
++      Srgb(), (__bridge CFArrayRef)colours, nullptr);
++  CGContextDrawLinearGradient(
++      context, gradient, from, to,
++      kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation);
++  CGGradientRelease(gradient);
++}
++
++}  // namespace
++
++NSColor* BrowSpaceColour(const brow::Rgb& colour, CGFloat alpha) {
++  return [NSColor colorWithSRGBRed:colour.r
++                             green:colour.g
++                              blue:colour.b
++                             alpha:alpha];
++}
++
++void BrowPaintSpaceLook(const brow::SpaceLook& look, NSRect box, CGFloat share) {
++  if (look.kind != brow::SpaceLook::Kind::kColour || NSIsEmptyRect(box)) {
++    return;
++  }
++  NSGraphicsContext* const graphics = NSGraphicsContext.currentContext;
++  CGContextRef context = graphics.CGContext;
++  CGContextSaveGState(context);
++  CGContextClipToRect(context, box);
++  CGContextSetAlpha(context, brow::Cover(look.strength) * share);
++  CGContextBeginTransparencyLayerWithRect(context, box, nullptr);
++
++  // Across the unit square, stretched over the box; y down.
++  CGContextSaveGState(context);
++  if (graphics.flipped) {
++    CGContextTranslateCTM(context, NSMinX(box), NSMinY(box));
++    CGContextScaleCTM(context, NSWidth(box), NSHeight(box));
++  } else {
++    CGContextTranslateCTM(context, NSMinX(box), NSMaxY(box));
++    CGContextScaleCTM(context, NSWidth(box), -NSHeight(box));
++  }
++  NSMutableArray* const line = [NSMutableArray array];
++  for (const brow::Rgb& stop : brow::LineOf(look)) {
++    [line addObject:(__bridge id)BrowSpaceColour(stop).CGColor];
++  }
++  DrawGradient(context, line, CGPointZero,
++               CGPointMake(brow::kLineReach, brow::kLineReach));
++  const std::vector<brow::Rgb> colours = brow::ColoursOf(look);
++  if (colours.size() > 2) {
++    NSMutableArray* const low = [NSMutableArray array];
++    for (int i = 0; i <= 10; ++i) {
++      [low addObject:(__bridge id)BrowSpaceColour(colours[2],
++                                                  brow::ThirdShare(i / 10.0))
++                         .CGColor];
++    }
++    DrawGradient(context, low, CGPointZero, CGPointMake(0, 1));
++  }
++  CGContextRestoreGState(context);
++
++  if (look.grain > 0) {
++    CGContextSetAlpha(context, brow::GrainShare(look.grain));
++    CGContextDrawTiledImage(
++        context,
++        CGRectMake(0, 0, brow::kGrainSize / 2.0, brow::kGrainSize / 2.0),
++        Grain());
++  }
++  CGContextEndTransparencyLayer(context);
++  CGContextRestoreGState(context);
++}
++
++BOOL BrowIsDark(NSAppearance* appearance) {
++  return [[appearance bestMatchFromAppearancesWithNames:@[
++    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++  ]] isEqualToString:NSAppearanceNameDarkAqua];
++}
++
++NSAppearance* BrowAppearanceOn(const brow::SpaceLook& look,
++                               NSAppearance* around) {
++  return [NSAppearance
++      appearanceNamed:brow::WantsDarkText(look, BrowIsDark(around))
++                          ? NSAppearanceNameAqua
++                          : NSAppearanceNameDarkAqua];
++}
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_palette.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SPACE_PALETTE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SPACE_PALETTE_H_
++
++#import <AppKit/AppKit.h>
++
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
++
++// brow: the palette a space gets its colours from, on glass, under or beside
++// the paintbrush you clicked. Clear, the website's colour, or up to three
++// colours that you drag around on a wheel. Plain AppKit.
++
++// `changed` runs with every step, also while you drag. `anchor` is on the
++// screen.
++void BrowShowSpacePalette(NSWindow* parent,
++                          NSRect anchor,
++                          NSString* name,
++                          const brow::SpaceLook& look,
++                          void (^changed)(brow::SpaceLook look),
++                          void (^closed)(void));
++
++// What is inside. For drawings of it, too.
++@interface BrowSpacePalette : NSView
++@property(nonatomic, copy) void (^changed)(brow::SpaceLook look);
++- (instancetype)initWithName:(NSString*)name look:(brow::SpaceLook)look;
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_PALETTE_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/space_palette.mm
+@@ -0,0 +1,871 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// The swatches, the sizes of the handles and how far they give under the
++// pointer are ported from Cra (https://github.com/crabrowser/cra),
++// SpaceColorPresets and SpaceStyleEditor. Copyright (c) 2026 Victor Kildahl,
++// MIT License: see third_party/cra/LICENSE.
++
++#import "chrome/browser/ui/views/brow/space_palette.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <numbers>
++#include <vector>
++
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
++#import "chrome/browser/ui/views/brow/space_paint.h"
++
++namespace {
++
++using brow::Rgb;
++using brow::SpaceLook;
++using brow::Wheel;
++using brow::WheelPlace;
++using Kind = brow::SpaceLook::Kind;
++
++constexpr CGFloat kWidth = 312;
++constexpr CGFloat kHeight = 474;
++constexpr CGFloat kRadius = 26;
++constexpr CGFloat kEdge = 20;
++
++// Clear, Website, Colour.
++constexpr CGFloat kKindsTop = 13;
++constexpr CGFloat kKindsHeight = 28;
++constexpr std::array<CGFloat, 3> kKindWidths = {50, 66, 58};
++constexpr CGFloat kKindsWidth = 178;
++constexpr CGFloat kKindsLeft = kWidth - 14 - kKindsWidth;
++
++constexpr CGFloat kWheel = 132;
++constexpr NSPoint kMiddle = {kWidth / 2, 58 + kWheel};
++constexpr int kRings = 14;
++constexpr CGFloat kFirstKnob = 22;
++constexpr CGFloat kOtherKnob = 13.5;
++constexpr CGFloat kButton = 15;
++constexpr CGFloat kButtonsY = 58 + 2 * kWheel - 2;
++
++constexpr CGFloat kSwatchesY = 58 + 2 * kWheel + 40;
++constexpr CGFloat kSwatch = 11.5;
++constexpr CGFloat kSwatchStep = 29.5;
++constexpr CGFloat kSwatchesLeft = 38;
++constexpr int kInRow = 9;
++
++constexpr CGFloat kStrengthY = kSwatchesY + 42;
++constexpr CGFloat kGrainY = kSwatchesY + 80;
++constexpr CGFloat kTrackLeft = kEdge + 30;
++constexpr CGFloat kTrackWidth = kWidth - 2 * kEdge - 30;
++constexpr CGFloat kHandle = 11;
++
++// A drag starts after this far, so that a click stays one.
++constexpr CGFloat kSlop = 3;
++// Darker and the wheel would be all black.
++constexpr double kDarkest = 0.45;
++
++struct Page {
++  std::array<uint32_t, kInRow> colours;
++  Wheel wheel;
++  // How many colours a click gives; 0: as many as there are.
++  int count;
++};
++
++const std::array<Page, 5>& Pages() {
++  static constexpr std::array<uint32_t, kInRow> kBrand = {
++      0xF2EAE4, 0xF29BBB, 0xA6729D, 0xF25E6B, 0xFF8558,
++      0xF8D558, 0x34E895, 0x6CBAD9, 0x666789};
++  static constexpr std::array<Page, 5> kPages = {{
++      {kBrand, Wheel::kOpposites, 1},
++      {kBrand, Wheel::kNeighbours, 3},
++      {{0xFEFBFA, 0xFFE9F3, 0xF1D1EC, 0xFFCBD1, 0xFFE0D3, 0xFFF9E5, 0xDEFDEB,
++        0xDCF3FC, 0xC5C6E5},
++       Wheel::kNeighbours,
++       2},
++      {{0x4E3A5A, 0x693558, 0x8F4042, 0xB16D40, 0xD7B35D, 0xCDCCA4, 0x7AA982,
++        0x226149, 0x26456B},
++       Wheel::kNeighbours,
++       2},
++      {{0xFFFFFF, 0xE6E6E6, 0xCCCCCC, 0xB2B2B2, 0x808080, 0x666666, 0x333333,
++        0x1A1A1A, 0x000000},
++       Wheel::kOpposites,
++       1},
++  }};
++  return kPages;
++}
++
++Rgb FromHex(uint32_t hex) {
++  return {((hex >> 16) & 0xFF) / 255.0, ((hex >> 8) & 0xFF) / 255.0,
++          (hex & 0xFF) / 255.0};
++}
++
++// Something that moves and settles without swinging.
++struct Glide {
++  double now = 0;
++  double to = 0;
++  double speed = 0;
++
++  void Jump(double value) {
++    now = to = value;
++    speed = 0;
++  }
++  // Returns whether it is still on its way.
++  bool Step(double seconds) {
++    constexpr double kFast = 22;
++    const double away = now - to;
++    const double push = speed + kFast * away;
++    const double fade = std::exp(-kFast * seconds);
++    now = to + (away + push * seconds) * fade;
++    speed = (speed - kFast * push * seconds) * fade;
++    if (std::abs(now - to) < 0.002 && std::abs(speed) < 0.02) {
++      Jump(to);
++      return false;
++    }
++    return true;
++  }
++};
++
++bool ReduceMotion() {
++  return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++}
++
++NSBezierPath* Disc(NSPoint middle, CGFloat radius) {
++  return [NSBezierPath
++      bezierPathWithOvalInRect:NSMakeRect(middle.x - radius, middle.y - radius,
++                                          2 * radius, 2 * radius)];
++}
++
++NSBezierPath* Rounded(NSRect box, CGFloat radius) {
++  return [NSBezierPath bezierPathWithRoundedRect:box
++                                         xRadius:radius
++                                         yRadius:radius];
++}
++
++void SetShadow(CGFloat blur, CGFloat down, CGFloat alpha) {
++  NSShadow* const shadow = [[NSShadow alloc] init];
++  shadow.shadowColor = [NSColor colorWithWhite:0 alpha:alpha];
++  shadow.shadowBlurRadius = blur;
++  shadow.shadowOffset = NSMakeSize(0, -down);
++  [shadow set];
++}
++
++}  // namespace
++
++@implementation BrowSpacePalette {
++  NSString* _name;
++  SpaceLook _look;
++  NSInteger _page;
++
++  // What is under the pointer or held: a knob, or -1.
++  int _hotKnob;
++  int _heldKnob;
++  // Held handle: 1 strength, 2 grain.
++  int _heldTrack;
++  BOOL _dragged;
++  NSPoint _pressed;
++  // From the pointer to the middle of the knob it holds.
++  NSSize _grab;
++
++  // On their way.
++  std::array<Glide, 3> _x;
++  std::array<Glide, 3> _y;
++  std::array<Glide, 3> _size;
++  Glide _colourful;
++  Glide _thumb;
++  Glide _pages;
++  NSTimer* _timer;
++  CFTimeInterval _last;
++}
++@synthesize changed = _changed;
++
++- (instancetype)initWithName:(NSString*)name look:(brow::SpaceLook)look {
++  if ((self = [super initWithFrame:NSMakeRect(0, 0, kWidth, kHeight)])) {
++    _name = [name copy];
++    _look = look;
++    _hotKnob = _heldKnob = -1;
++    for (Glide& size : _size) {
++      size.Jump(1);
++    }
++    [self aim];
++    [self arrive];
++    self.accessibilityLabel = @"Colours of this space";
++  }
++  return self;
++}
++
++- (void)dealloc {
++  [_timer invalidate];
++}
++
++- (void)viewDidMoveToWindow {
++  if (!self.window) {
++    [_timer invalidate];
++    _timer = nil;
++  }
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++- (void)viewDidChangeEffectiveAppearance {
++  self.needsDisplay = YES;
++}
++
++// ---- Where things are.
++
++- (NSPoint)placeOfKnob:(size_t)index {
++  const std::vector<double> turns = brow::Turns(_look.wheel, 3);
++  const std::vector<double> now = brow::Turns(_look.wheel, _look.count);
++  const double turn = index < now.size() ? now[index] : turns[index];
++  const double angle = (_look.first.hue + turn) * std::numbers::pi / 180;
++  const CGFloat away = (1 - _look.first.saturation) * (kWheel + 6);
++  return NSMakePoint(kMiddle.x + away * std::cos(angle),
++                     kMiddle.y + away * std::sin(angle));
++}
++
++- (int)knobAt:(NSPoint)point {
++  if (_look.kind != Kind::kColour) {
++    return -1;
++  }
++  // The first one lies on top.
++  for (int i = 0; i < _look.count; ++i) {
++    const NSPoint knob = [self placeOfKnob:i];
++    if (std::hypot(point.x - knob.x, point.y - knob.y) <=
++        (i ? kOtherKnob : kFirstKnob) + 2) {
++      return i;
++    }
++  }
++  return -1;
++}
++
++- (int)kindIndex {
++  return _look.kind == Kind::kClear ? 0 : _look.kind == Kind::kWebsite ? 1 : 2;
++}
++
++- (CGFloat)leftOfKind:(int)index {
++  CGFloat left = kKindsLeft + 2;
++  for (int i = 0; i < index; ++i) {
++    left += kKindWidths[i];
++  }
++  return left;
++}
++
++// ---- Motion.
++
++// Everything heads for where the look says it belongs.
++- (void)aim {
++  for (size_t i = 0; i < _x.size(); ++i) {
++    // One that isn't there waits on the first one.
++    const NSPoint place =
++        [self placeOfKnob:static_cast<int>(i) < _look.count ? i : 0];
++    _x[i].to = place.x;
++    _y[i].to = place.y;
++    _size[i].to = static_cast<int>(i) >= _look.count ? 0
++                  : static_cast<int>(i) == _heldKnob ? 0.92
++                  : static_cast<int>(i) == _hotKnob  ? 1.1
++                                                     : 1;
++  }
++  _colourful.to = _look.kind == Kind::kColour ? 1 : 0;
++  _thumb.to = self.kindIndex;
++  _pages.to = _page;
++}
++
++- (void)arrive {
++  for (size_t i = 0; i < _x.size(); ++i) {
++    _x[i].Jump(_x[i].to);
++    _y[i].Jump(_y[i].to);
++    _size[i].Jump(_size[i].to);
++  }
++  _colourful.Jump(_colourful.to);
++  _thumb.Jump(_thumb.to);
++  _pages.Jump(_pages.to);
++}
++
++- (void)move {
++  [self aim];
++  self.needsDisplay = YES;
++  if (ReduceMotion()) {
++    [self arrive];
++    return;
++  }
++  if (_timer) {
++    return;
++  }
++  _last = CACurrentMediaTime();
++  __weak BrowSpacePalette* const weak = self;
++  _timer = [NSTimer timerWithTimeInterval:1.0 / 120
++                                  repeats:YES
++                                    block:^(NSTimer* timer) {
++                                      BrowSpacePalette* const palette = weak;
++                                      if (palette) {
++                                        [palette step];
++                                      } else {
++                                        [timer invalidate];
++                                      }
++                                    }];
++  [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
++}
++
++- (void)step {
++  const CFTimeInterval now = CACurrentMediaTime();
++  const double passed = std::min(now - _last, 0.05);
++  _last = now;
++  bool moving = false;
++  for (size_t i = 0; i < _x.size(); ++i) {
++    if (_heldKnob >= 0 && _dragged) {
++      // Right under the pointer.
++      _x[i].Jump(_x[i].to);
++      _y[i].Jump(_y[i].to);
++    } else {
++      moving |= _x[i].Step(passed);
++      moving |= _y[i].Step(passed);
++    }
++    moving |= _size[i].Step(passed);
++  }
++  moving |= _colourful.Step(passed);
++  moving |= _thumb.Step(passed);
++  moving |= _pages.Step(passed);
++  self.needsDisplay = YES;
++  if (!moving) {
++    [_timer invalidate];
++    _timer = nil;
++  }
++}
++
++- (void)take:(SpaceLook)look {
++  if (look == _look) {
++    return;
++  }
++  _look = look;
++  [self move];
++  if (_heldKnob >= 0 && _dragged) {
++    for (size_t i = 0; i < _x.size(); ++i) {
++      _x[i].Jump(_x[i].to);
++      _y[i].Jump(_y[i].to);
++    }
++  }
++  if (_changed) {
++    _changed(look);
++  }
++}
++
++// ---- The pointer.
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in [self.trackingAreas copy]) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:NSZeroRect
++                                 options:NSTrackingMouseMoved |
++                                         NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveInActiveApp |
++                                         NSTrackingInVisibleRect
++                                   owner:self
++                                userInfo:nil]];
++}
++
++- (void)mouseMoved:(NSEvent*)event {
++  const int hot = [self knobAt:[self convertPoint:event.locationInWindow
++                                         fromView:nil]];
++  if (hot != _hotKnob) {
++    _hotKnob = hot;
++    [self move];
++  }
++}
++- (void)mouseExited:(NSEvent*)event {
++  if (_hotKnob >= 0) {
++    _hotKnob = -1;
++    [self move];
++  }
++}
++
++- (void)mouseDown:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  _pressed = point;
++  _dragged = NO;
++  if (NSPointInRect(point, NSMakeRect(kKindsLeft, kKindsTop - 4, kKindsWidth,
++                                      kKindsHeight + 8))) {
++    int index = 0;
++    while (index < 2 && point.x >= [self leftOfKind:index + 1]) {
++      ++index;
++    }
++    SpaceLook look = _look;
++    look.kind = index == 0   ? Kind::kClear
++                : index == 1 ? Kind::kWebsite
++                             : Kind::kColour;
++    [self take:look];
++    return;
++  }
++  if (std::abs(point.y - kButtonsY) <= kButton + 2 &&
++      _look.kind == Kind::kColour) {
++    for (int step : {-1, 1}) {
++      const CGFloat x = step < 0 ? 32 : kWidth - 32;
++      if (std::abs(point.x - x) <= kButton + 2) {
++        SpaceLook look = _look;
++        look.count = std::clamp(look.count + step, 1, 3);
++        [self take:look];
++        return;
++      }
++    }
++  }
++  _heldKnob = [self knobAt:point];
++  if (_heldKnob >= 0) {
++    const NSPoint knob = [self placeOfKnob:_heldKnob];
++    _grab = NSMakeSize(knob.x - point.x, knob.y - point.y);
++    [self move];
++    return;
++  }
++  if (std::hypot(point.x - kMiddle.x, point.y - kMiddle.y) <= kWheel + 6) {
++    // The first colour comes here, and goes on with the pointer.
++    _heldKnob = 0;
++    _grab = NSZeroSize;
++    [self putKnobAt:point];
++    return;
++  }
++  if (std::abs(point.y - kSwatchesY) <= 15) {
++    [self pressSwatchesAt:point.x];
++    return;
++  }
++  if (_look.kind == Kind::kColour && point.x >= kTrackLeft - 8) {
++    _heldTrack = std::abs(point.y - kStrengthY) <= 15 ? 1
++                 : std::abs(point.y - kGrainY) <= 15  ? 2
++                                                      : 0;
++    if (_heldTrack) {
++      [self dragTrackTo:point.x];
++    }
++  }
++}
++
++- (void)mouseDragged:(NSEvent*)event {
++  const NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
++  if (_heldTrack) {
++    [self dragTrackTo:point.x];
++    return;
++  }
++  if (_heldKnob < 0) {
++    return;
++  }
++  if (!_dragged &&
++      std::hypot(point.x - _pressed.x, point.y - _pressed.y) < kSlop) {
++    return;
++  }
++  _dragged = YES;
++  [self putKnobAt:NSMakePoint(point.x + _grab.width, point.y + _grab.height)];
++}
++
++- (void)mouseUp:(NSEvent*)event {
++  _heldKnob = -1;
++  _heldTrack = 0;
++  _dragged = NO;
++  _hotKnob =
++      [self knobAt:[self convertPoint:event.locationInWindow fromView:nil]];
++  [self move];
++}
++
++- (void)putKnobAt:(NSPoint)point {
++  const double x = point.x - kMiddle.x;
++  const double y = point.y - kMiddle.y;
++  SpaceLook look = _look;
++  look.kind = Kind::kColour;
++  const std::vector<double> turns = brow::Turns(look.wheel, look.count);
++  const double turn = turns[_heldKnob];
++  if (std::hypot(x, y) > 0.5) {
++    look.first.hue = std::fmod(
++        std::atan2(y, x) * 180 / std::numbers::pi - turn + 720, 360);
++  }
++  look.first.saturation = std::clamp(1 - std::hypot(x, y) / (kWheel + 6),
++                                     brow::kPalest, 1.0);
++  look.first.brightness = std::max(look.first.brightness, kDarkest);
++  [self take:look];
++}
++
++- (void)dragTrackTo:(CGFloat)x {
++  const double value = std::clamp(
++      (x - kTrackLeft - kHandle) / (kTrackWidth - 2 * kHandle), 0.0, 1.0);
++  SpaceLook look = _look;
++  (_heldTrack == 1 ? look.strength : look.grain) = value;
++  [self take:look];
++}
++
++- (void)pressSwatchesAt:(CGFloat)x {
++  const NSInteger last = Pages().size() - 1;
++  if (x < kSwatchesLeft - 14 || x > kWidth - kSwatchesLeft + 14) {
++    _page = std::clamp<NSInteger>(_page + (x < kWidth / 2 ? -1 : 1), 0, last);
++    [self move];
++    return;
++  }
++  const int index = std::clamp<int>(
++      std::lround((x - kSwatchesLeft) / kSwatchStep), 0, kInRow - 1);
++  const Page& page = Pages()[_page];
++  SpaceLook look = _look;
++  look.kind = Kind::kColour;
++  look.first = brow::PlaceOf(FromHex(page.colours[index]));
++  look.wheel = page.wheel;
++  look.count = page.count;
++  [self take:look];
++}
++
++// Two fingers sideways: the next swatches.
++- (void)scrollWheel:(NSEvent*)event {
++  if (event.phase == NSEventPhaseBegan) {
++    _grab = NSZeroSize;
++  }
++  if (event.momentumPhase != NSEventPhaseNone) {
++    return;
++  }
++  _grab.width += event.scrollingDeltaX;
++  if (std::abs(_grab.width) > 40) {
++    const NSInteger last = Pages().size() - 1;
++    _page = std::clamp<NSInteger>(_page + (_grab.width < 0 ? 1 : -1), 0, last);
++    // Once per swipe.
++    _grab.width = -INFINITY;
++    [self move];
++  }
++}
++
++// ---- Drawing.
++
++- (NSColor*)ink:(CGFloat)alpha {
++  return [NSColor colorWithWhite:BrowIsDark(self.effectiveAppearance) ? 1 : 0
++                           alpha:alpha];
++}
++
++- (void)text:(NSString*)text
++          at:(NSPoint)point
++        size:(CGFloat)size
++      weight:(NSFontWeight)weight
++       alpha:(CGFloat)alpha
++    centered:(BOOL)centered {
++  NSMutableParagraphStyle* const line = [[NSMutableParagraphStyle alloc] init];
++  line.lineBreakMode = NSLineBreakByTruncatingTail;
++  line.alignment = centered ? NSTextAlignmentCenter : NSTextAlignmentLeft;
++  NSDictionary* const look = @{
++    NSFontAttributeName : [NSFont systemFontOfSize:size weight:weight],
++    NSForegroundColorAttributeName : [self ink:alpha],
++    NSParagraphStyleAttributeName : line,
++  };
++  const CGFloat height = [text sizeWithAttributes:look].height;
++  const CGFloat width = centered ? kWidth : kKindsLeft - point.x - 8;
++  [text drawInRect:NSMakeRect(centered ? point.x - width / 2 : point.x,
++                              point.y - height / 2, width, height)
++      withAttributes:look];
++}
++
++- (void)symbol:(NSString*)name
++            at:(NSPoint)middle
++          size:(CGFloat)size
++        weight:(NSFontWeight)weight
++         alpha:(CGFloat)alpha {
++  NSImageSymbolConfiguration* const look = [[NSImageSymbolConfiguration
++      configurationWithPointSize:size
++                          weight:weight]
++      configurationByApplyingConfiguration:
++          [NSImageSymbolConfiguration
++              configurationWithPaletteColors:@[ [self ink:alpha] ]]];
++  NSImage* const image = [[NSImage imageWithSystemSymbolName:name
++                                    accessibilityDescription:nil]
++      imageWithSymbolConfiguration:look];
++  const NSSize full = image.size;
++  [image drawInRect:NSMakeRect(middle.x - full.width / 2,
++                               middle.y - full.height / 2, full.width,
++                               full.height)
++           fromRect:NSZeroRect
++          operation:NSCompositingOperationSourceOver
++           fraction:1
++     respectFlipped:YES
++              hints:nil];
++}
++
++- (void)drawRect:(NSRect)dirty {
++  const BOOL dark = BrowIsDark(self.effectiveAppearance);
++  // Frosted, so that what is behind doesn't mix with the colours.
++  [[NSColor colorWithWhite:dark ? 0.14 : 0.97 alpha:0.62] setFill];
++  NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
++  BrowPaintSpaceLook(_look, self.bounds, 0.35);
++
++  [self text:_name
++            at:NSMakePoint(kEdge, 27)
++          size:14
++        weight:NSFontWeightSemibold
++         alpha:0.95
++      centered:NO];
++  [self drawKinds:dark];
++  [self drawWheel:dark];
++  [self drawKnobs];
++  [self drawButtons:dark];
++  [self drawSwatches];
++  [self drawTrack:1 dark:dark];
++  [self drawTrack:2 dark:dark];
++}
++
++- (void)drawKinds:(BOOL)dark {
++  [[self ink:dark ? 0.12 : 0.07] setFill];
++  [Rounded(NSMakeRect(kKindsLeft, kKindsTop, kKindsWidth, kKindsHeight),
++           kKindsHeight / 2) fill];
++  // The thumb, on its way between two.
++  const int before = std::clamp(static_cast<int>(_thumb.now), 0, 1);
++  const double part = _thumb.now - before;
++  const CGFloat left = std::lerp([self leftOfKind:before],
++                                 [self leftOfKind:before + 1], part);
++  const CGFloat width =
++      std::lerp(kKindWidths[before], kKindWidths[before + 1], part);
++  [NSGraphicsContext saveGraphicsState];
++  SetShadow(4, 1, 0.18);
++  [(dark ? [NSColor colorWithSRGBRed:0.416 green:0.416 blue:0.447 alpha:1]
++         : NSColor.whiteColor) setFill];
++  const CGFloat height = kKindsHeight - 4;
++  [Rounded(NSMakeRect(left, kKindsTop + 2, width, height), height / 2) fill];
++  [NSGraphicsContext restoreGraphicsState];
++  NSArray<NSString*>* const names = @[ @"Clear", @"Website", @"Colour" ];
++  for (int i = 0; i < 3; ++i) {
++    [self text:names[i]
++              at:NSMakePoint([self leftOfKind:i] + kKindWidths[i] / 2,
++                             kKindsTop + kKindsHeight / 2)
++            size:12
++          weight:NSFontWeightMedium
++           alpha:i == self.kindIndex ? 0.95 : 0.6
++        centered:YES];
++  }
++}
++
++- (void)drawWheel:(BOOL)dark {
++  const double colourful = std::clamp(_colourful.now, 0.0, 1.0);
++  const double brightness = std::max(_look.first.brightness, kDarkest);
++  const CGFloat alpha = (dark ? 0.85 : 0.9) * std::lerp(0.28, 1.0, colourful);
++  for (int ring = 0; ring < kRings; ++ring) {
++    const CGFloat away = ring * (kWheel / (kRings - 1));
++    const int count = ring ? ring * 6 : 1;
++    for (int i = 0; i < count; ++i) {
++      const double angle = 2 * std::numbers::pi * i / count + ring * 0.13;
++      const NSPoint dot = NSMakePoint(kMiddle.x + away * std::cos(angle),
++                                      kMiddle.y + away * std::sin(angle));
++      // They grow around the knobs.
++      double near = 1e9;
++      for (int k = 0; k < _look.count; ++k) {
++        near = std::min(near, std::pow(_x[k].now - dot.x, 2) +
++                                  std::pow(_y[k].now - dot.y, 2));
++      }
++      const CGFloat radius = 1.7 + 1.9 * colourful * std::exp(-near / 900);
++      const Rgb full = brow::ColourAt(
++          {angle * 180 / std::numbers::pi,
++           std::max(brow::kPalest, 1 - away / (kWheel + 6)), brightness});
++      const Rgb colour = {std::lerp(0.55, full.r, colourful),
++                          std::lerp(0.55, full.g, colourful),
++                          std::lerp(0.58, full.b, colourful)};
++      [BrowSpaceColour(colour, alpha) setFill];
++      [Disc(dot, radius) fill];
++    }
++  }
++  if (colourful < 1) {
++    const CGFloat words = 1 - colourful;
++    [self text:_look.kind == Kind::kWebsite ? @"Follows the website you’re on"
++                                            : @"Glass, all the way through"
++              at:NSMakePoint(kMiddle.x, kMiddle.y - 9)
++            size:13
++          weight:NSFontWeightSemibold
++           alpha:0.85 * words
++        centered:YES];
++    [self text:@"Pick a colour to paint this space"
++              at:NSMakePoint(kMiddle.x, kMiddle.y + 10)
++            size:11.5
++          weight:NSFontWeightRegular
++           alpha:0.55 * words
++        centered:YES];
++  }
++}
++
++- (void)drawKnobs {
++  const double colourful = std::clamp(_colourful.now, 0.0, 1.0);
++  if (colourful <= 0) {
++    return;
++  }
++  CGContextRef context = NSGraphicsContext.currentContext.CGContext;
++  CGContextSaveGState(context);
++  CGContextSetAlpha(context, colourful);
++  CGContextBeginTransparencyLayer(context, nullptr);
++  const NSPoint first = NSMakePoint(_x[0].now, _y[0].now);
++  const std::vector<Rgb> colours =
++      brow::ColoursOf(_look.first, _look.wheel, _look.count);
++  for (int i = 1; i < 3; ++i) {
++    if (_size[i].now > 0.02) {
++      NSBezierPath* const line = [NSBezierPath bezierPath];
++      line.lineWidth = 1.5;
++      [line moveToPoint:first];
++      [line lineToPoint:NSMakePoint(_x[i].now, _y[i].now)];
++      [[NSColor colorWithWhite:1 alpha:0.8 * std::min(1.0, _size[i].now)]
++          setStroke];
++      [line stroke];
++    }
++  }
++  for (int i = 2; i >= 0; --i) {
++    const CGFloat size = _size[i].now;
++    if (size <= 0.02) {
++      continue;
++    }
++    const CGFloat radius = (i ? kOtherKnob : kFirstKnob) * size;
++    const NSPoint middle = NSMakePoint(_x[i].now, _y[i].now);
++    [NSGraphicsContext saveGraphicsState];
++    SetShadow(8, 3, 0.3);
++    [NSColor.whiteColor setFill];
++    [Disc(middle, radius) fill];
++    [NSGraphicsContext restoreGraphicsState];
++    // One that leaves keeps the colour of the first.
++    [BrowSpaceColour(colours[std::min<size_t>(i, colours.size() - 1)]) setFill];
++    [Disc(middle, radius - (i ? 2.6 : 4) * size) fill];
++  }
++  CGContextEndTransparencyLayer(context);
++  CGContextRestoreGState(context);
++}
++
++- (void)drawButtons:(BOOL)dark {
++  const BOOL colour = _look.kind == Kind::kColour;
++  for (int step : {-1, 1}) {
++    const NSPoint middle = NSMakePoint(step < 0 ? 32 : kWidth - 32, kButtonsY);
++    [[self ink:dark ? 0.13 : 0.07] setFill];
++    [Disc(middle, kButton) fill];
++    const BOOL possible = colour && (step < 0 ? _look.count > 1 : _look.count < 3);
++    [self symbol:step < 0 ? @"minus" : @"plus"
++              at:middle
++            size:12
++          weight:NSFontWeightSemibold
++           alpha:possible ? 0.85 : 0.3];
++  }
++}
++
++- (void)drawSwatches {
++  const NSInteger last = Pages().size() - 1;
++  [self symbol:@"chevron.left"
++            at:NSMakePoint(kEdge, kSwatchesY)
++          size:10.5
++        weight:NSFontWeightSemibold
++         alpha:_page > 0 ? 0.6 : 0.25];
++  [self symbol:@"chevron.right"
++            at:NSMakePoint(kWidth - kEdge, kSwatchesY)
++          size:10.5
++        weight:NSFontWeightSemibold
++         alpha:_page < last ? 0.6 : 0.25];
++  [NSGraphicsContext saveGraphicsState];
++  const CGFloat room = kWidth - 2 * kSwatchesLeft + 2 * kSwatch + 4;
++  [NSBezierPath clipRect:NSMakeRect((kWidth - room) / 2, kSwatchesY - 15, room,
++                                    30)];
++  for (size_t p = 0; p < Pages().size(); ++p) {
++    const CGFloat offset = (static_cast<double>(p) - _pages.now) * room;
++    if (std::abs(offset) >= room) {
++      continue;
++    }
++    const Page& page = Pages()[p];
++    for (int i = 0; i < kInRow; ++i) {
++      const NSPoint middle =
++          NSMakePoint(kSwatchesLeft + i * kSwatchStep + offset, kSwatchesY);
++      const Rgb colour = FromHex(page.colours[i]);
++      if (page.count > 1) {
++        // All it brings, blended as in the window.
++        SpaceLook look;
++        look.first = brow::PlaceOf(colour);
++        look.wheel = page.wheel;
++        look.count = page.count;
++        NSMutableArray<NSColor*>* const line = [NSMutableArray array];
++        for (const Rgb& stop : brow::LineOf(look)) {
++          [line addObject:BrowSpaceColour(stop)];
++        }
++        [[[NSGradient alloc] initWithColors:line]
++            drawInBezierPath:Disc(middle, kSwatch)
++                       angle:45];
++      } else {
++        [BrowSpaceColour(colour) setFill];
++        [Disc(middle, kSwatch) fill];
++      }
++      [[self ink:0.1] setStroke];
++      [Disc(middle, kSwatch - 0.5) stroke];
++    }
++  }
++  [NSGraphicsContext restoreGraphicsState];
++}
++
++- (void)drawTrack:(int)which dark:(BOOL)dark {
++  const BOOL strength = which == 1;
++  const CGFloat y = strength ? kStrengthY : kGrainY;
++  const double colourful = std::clamp(_colourful.now, 0.0, 1.0);
++  CGContextRef context = NSGraphicsContext.currentContext.CGContext;
++  CGContextSaveGState(context);
++  CGContextSetAlpha(context, std::lerp(0.35, 1.0, colourful));
++  CGContextBeginTransparencyLayer(context, nullptr);
++  [self symbol:strength ? @"drop.halffull" : @"circle.dotted"
++            at:NSMakePoint(kEdge + 9, y)
++          size:13
++        weight:NSFontWeightRegular
++         alpha:0.6];
++  const NSRect track = NSMakeRect(kTrackLeft, y - 5, kTrackWidth, 10);
++  [NSGraphicsContext saveGraphicsState];
++  [Rounded(track, 5) addClip];
++  [[self ink:dark ? 0.10 : 0.07] setFill];
++  NSRectFillUsingOperation(track, NSCompositingOperationSourceOver);
++  if (strength) {
++    const std::vector<Rgb> colours = brow::ColoursOf(_look);
++    [[[NSGradient alloc]
++        initWithStartingColor:BrowSpaceColour(colours.front(), 0.05)
++                  endingColor:BrowSpaceColour(
++                                  colours[std::min<size_t>(
++                                      1, colours.size() - 1)])]
++        drawInRect:track
++             angle:0];
++  } else {
++    // Specks, more and more of them.
++    uint32_t seed = 11;
++    const auto next = [&seed] {
++      seed = seed * 1664525u + 1013904223u;
++      return (seed >> 16) / 65536.0;
++    };
++    [[self ink:0.35] setFill];
++    for (int i = 0; i < 700; ++i) {
++      const double x = next();
++      const double down = next();
++      if (next() < x) {
++        NSRectFillUsingOperation(
++            NSMakeRect(NSMinX(track) + x * kTrackWidth,
++                       NSMinY(track) + down * NSHeight(track), 1, 1),
++            NSCompositingOperationSourceOver);
++      }
++    }
++  }
++  [NSGraphicsContext restoreGraphicsState];
++  const double value = strength ? _look.strength : _look.grain;
++  [NSGraphicsContext saveGraphicsState];
++  SetShadow(6, 2, 0.28);
++  [NSColor.whiteColor setFill];
++  [Disc(NSMakePoint(kTrackLeft + kHandle +
++                        (kTrackWidth - 2 * kHandle) * std::clamp(value, 0.0, 1.0),
++                    y),
++        kHandle) fill];
++  [NSGraphicsContext restoreGraphicsState];
++  CGContextEndTransparencyLayer(context);
++  CGContextRestoreGState(context);
++}
++
++@end
++
++void BrowShowSpacePalette(NSWindow* parent,
++                          NSRect anchor,
++                          NSString* name,
++                          const brow::SpaceLook& look,
++                          void (^changed)(brow::SpaceLook look),
++                          void (^closed)(void)) {
++  BrowSpacePalette* const palette = [[BrowSpacePalette alloc] initWithName:name
++                                                                      look:look];
++  palette.changed = changed;
++  BrowDropDown* const panel =
++      [[BrowDropDown alloc] initWithContent:palette
++                                       size:NSMakeSize(kWidth, kHeight)
++                                     radius:kRadius];
++  panel.closed = closed;
++  [panel showFor:parent anchor:anchor];
++}
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -360,9 +360,21 @@ class SpaceSwipeMonitorImpl : public Spa
+                 BrowserView::GetBrowserViewForBrowser(browser_)) {
+           BrowserWindowInterface* const other =
+               SpacesController::Get()->GetWindowOf(side.id);
+-          mine->BlendBrowTint(
+-              other ? BrowserView::GetBrowserViewForBrowser(other) : nullptr,
+-              std::abs(offset) / width_);
++          BrowserView* const theirs =
++              other ? BrowserView::GetBrowserViewForBrowser(other) : nullptr;
++          std::optional<WindowTint> tint;
++          if (theirs) {
++            tint = theirs->brow_tint();
++          } else if (const std::optional<Space> space =
++                         SpacesController::Get()->FindSpace(side.id);
++                     space && mine->brow_tint() &&
++                     space->look.kind == SpaceLook::Kind::kColour) {
++            tint = MakeSpaceTint(space->look);
++          } else {
++            // Not known yet.
++            tint = mine->brow_tint();
++          }
++          mine->BlendBrowTint(tint, std::abs(offset) / width_);
+         }
+       }
+     }
+@@ -521,7 +533,7 @@ class SpaceSwipeMonitorImpl : public Spa
+     if (BrowserView* const mine =
+             BrowserView::GetBrowserViewForBrowser(browser_);
+         mine && offset_ != 0) {
+-      mine->BlendBrowTint(mine, 0);
++      mine->BlendBrowTint(mine->brow_tint(), 0);
+       mine->UpdateBrowPageTint();
+     }
+     offset_ = 0;
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
++#include "base/no_destructor.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -45,6 +46,7 @@
+ #include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/split_tab_metrics.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "components/prefs/pref_service.h"
+@@ -68,6 +70,23 @@ void SetSpaceArrivalHook(SpaceArrivalHoo
+   g_arrival_hook = hook;
+ }
+ 
++const std::vector<SpaceLook>& GetSuggestedLooks() {
++  static const base::NoDestructor<std::vector<SpaceLook>> looks([] {
++    std::vector<SpaceLook> made;
++    for (uint32_t colour : {0x6CBAD9, 0x8F8BEA, 0xB27AAE, 0xF29BBB, 0xF2707A,
++                            0xFF9A62, 0xF0CF5A, 0x55D8A0}) {
++      SpaceLook look;
++      look.kind = SpaceLook::Kind::kColour;
++      look.first = PlaceOf({((colour >> 16) & 0xFF) / 255.0,
++                            ((colour >> 8) & 0xFF) / 255.0,
++                            (colour & 0xFF) / 255.0});
++      made.push_back(look);
++    }
++    return made;
++  }());
++  return *looks;
++}
++
+ void SetSpaceHandoverHook(SpaceHandoverHook hook) {
+   g_handover_hook = hook;
+ }
+@@ -95,6 +114,41 @@ std::string DefaultIcon(size_t index) {
+   return kDefaultIcons[index % std::size(kDefaultIcons)];
+ }
+ 
++// How a space looks, as it is stored.
++SpaceLook ReadLook(const base::DictValue* dict) {
++  SpaceLook look;
++  if (!dict) {
++    return look;
++  }
++  const auto part = [&](const char* key, double value, double most) {
++    return std::clamp(dict->FindDouble(key).value_or(value), 0.0, most);
++  };
++  look.kind = static_cast<SpaceLook::Kind>(
++      std::clamp(dict->FindInt("kind").value_or(0), 0, 2));
++  look.first = {.hue = part("hue", look.first.hue, 360),
++                .saturation = part("saturation", look.first.saturation, 1),
++                .brightness = part("brightness", look.first.brightness, 1)};
++  look.wheel = dict->FindBool("opposites").value_or(false)
++                   ? Wheel::kOpposites
++                   : Wheel::kNeighbours;
++  look.count = std::clamp(dict->FindInt("count").value_or(look.count), 1, 3);
++  look.strength = part("strength", look.strength, 1);
++  look.grain = part("grain", look.grain, 1);
++  return look;
++}
++
++base::DictValue WriteLook(const SpaceLook& look) {
++  return base::DictValue()
++      .Set("kind", static_cast<int>(look.kind))
++      .Set("hue", look.first.hue)
++      .Set("saturation", look.first.saturation)
++      .Set("brightness", look.first.brightness)
++      .Set("opposites", look.wheel == Wheel::kOpposites)
++      .Set("count", look.count)
++      .Set("strength", look.strength)
++      .Set("grain", look.grain);
++}
++
+ PrefService* LocalState() {
+   return g_browser_process ? g_browser_process->local_state() : nullptr;
+ }
+@@ -293,7 +347,8 @@ std::vector<Space> SpacesController::Get
+       spaces.push_back(
+           {*id, *name,
+            icon && !icon->empty() ? *icon : DefaultIcon(spaces.size()),
+-           base::FilePath::FromUTF8Unsafe(*profile)});
++           base::FilePath::FromUTF8Unsafe(*profile),
++           ReadLook(value.GetDict().FindDict("look"))});
+     }
+   }
+   return spaces;
+@@ -309,25 +364,31 @@ std::optional<Space> SpacesController::F
+ }
+ 
+ void SpacesController::SaveSpaces(const std::vector<Space>& spaces) {
+-  PrefService* prefs = LocalState();
+-  if (!prefs) {
+-    return;
++  if (LocalState()) {
++    StoreSpaces(spaces);
++    NotifyChanged();
+   }
++}
++
++void SpacesController::StoreSpaces(const std::vector<Space>& spaces) {
+   base::ListValue list;
+   for (const Space& space : spaces) {
+     list.Append(base::DictValue()
+                     .Set("id", space.id)
+                     .Set("name", space.name)
+                     .Set("icon", space.icon)
+-                    .Set("profile", space.profile_dir.AsUTF8Unsafe()));
++                    .Set("profile", space.profile_dir.AsUTF8Unsafe())
++                    .Set("look", WriteLook(space.look)));
+   }
+-  prefs->SetList(kSpacesPref, std::move(list));
+-  NotifyChanged();
++  LocalState()->SetList(kSpacesPref, std::move(list));
+ }
+ 
+ void SpacesController::SetCurrent(const std::string& id) {
+-  if (PrefService* prefs = LocalState()) {
++  PrefService* const prefs = LocalState();
++  if (prefs && prefs->GetString(kCurrentSpacePref) != id) {
+     prefs->SetString(kCurrentSpacePref, id);
++    // Little windows have the colours of the space you're in.
++    look_callbacks_.Notify();
+   }
+ }
+ 
+@@ -338,6 +399,19 @@ std::string SpacesController::NewSpace(c
+   space.name = "Space " + base::NumberToString(spaces.size() + 1);
+   space.icon = DefaultIcon(spaces.size());
+   space.profile_dir = profile_dir;
++  if (PrefService* const prefs = LocalState();
++      prefs && prefs->GetBoolean(kSpacesInColourPref)) {
++    // The first of the suggested colours that no space has yet.
++    const std::vector<SpaceLook>& ideas = GetSuggestedLooks();
++    const auto free = std::ranges::find_if(ideas, [&](const SpaceLook& idea) {
++      return std::ranges::none_of(spaces, [&](const Space& other) {
++        return other.look.kind == SpaceLook::Kind::kColour &&
++               other.look.first == idea.first;
++      });
++    });
++    space.look =
++        free != ideas.end() ? *free : ideas.at(spaces.size() % ideas.size());
++  }
+   spaces.push_back(space);
+   SaveSpaces(spaces);
+   return space.id;
+@@ -1284,6 +1358,31 @@ void SpacesController::SetSpaceIcon(cons
+   SaveSpaces(spaces);
+ }
+ 
++void SpacesController::SetSpaceLook(const std::string& id,
++                                    const SpaceLook& look) {
++  std::vector<Space> spaces = GetSpaces();
++  const auto space = std::ranges::find(spaces, id, &Space::id);
++  if (space == spaces.end() || space->look == look) {
++    return;
++  }
++  space->look = look;
++  StoreSpaces(spaces);
++  look_callbacks_.Notify();
++}
++
++std::optional<SpaceLook> SpacesController::GetLookOf(
++    BrowserWindowInterface* browser) const {
++  const std::optional<Space> space = IsLittleWindow(browser)
++                                         ? GetCurrentSpace()
++                                         : FindSpace(GetSpaceOf(browser));
++  return space ? std::make_optional(space->look) : std::nullopt;
++}
++
++base::CallbackListSubscription SpacesController::AddLookChangedCallback(
++    base::RepeatingClosure callback) {
++  return look_callbacks_.Add(std::move(callback));
++}
++
+ void SpacesController::SetSpaceProfile(BrowserWindowInterface* from,
+                                        const std::string& id,
+                                        const base::FilePath& profile_dir) {
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -19,6 +19,7 @@
+ #include "base/no_destructor.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/ui/views/brow/arc_import.h"
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
+ #include "chrome/browser/ui/views/brow/window_cross_fade_mac.h"
+ #include "components/sessions/core/serialized_navigation_entry.h"
+ #include "components/split_tabs/split_tab_visual_data.h"
+@@ -46,8 +47,16 @@ struct Space {
+   std::string icon;
+   // Profile folder name, inside the user data folder (e.g. "Default").
+   base::FilePath profile_dir;
++  // Its colours.
++  SpaceLook look = {};
+ };
+ 
++// Local State: new spaces get colours of their own.
++inline constexpr char kSpacesInColourPref[] = "brow.spaces.in_colour";
++// Colours to start from, two each: sky, violet, plum, rose, coral, peach, lemon
++// and mint.
++const std::vector<SpaceLook>& GetSuggestedLooks();
++
+ // The "workspace" of a little window; see little_window.h.
+ inline constexpr char kLittleWindowWorkspace[] = "brow-little";
+ 
+@@ -122,6 +131,14 @@ class SpacesController {
+   void MoveSpace(const std::string& id, size_t index);
+   void RenameSpace(const std::string& id, const std::string& name);
+   void SetSpaceIcon(const std::string& id, const std::string& icon);
++  // Its colours: every window of it changes at once. Cheap enough to follow a
++  // finger; AddChangedCallback isn't called, only AddLookChangedCallback.
++  void SetSpaceLook(const std::string& id, const SpaceLook& look);
++  // The colours of a window: those of its space. A little window has those of
++  // the space it would go to; private windows have none.
++  std::optional<SpaceLook> GetLookOf(BrowserWindowInterface* browser) const;
++  base::CallbackListSubscription AddLookChangedCallback(
++      base::RepeatingClosure callback);
+   // Moves the space's open tabs to a window of the new profile.
+   void SetSpaceProfile(BrowserWindowInterface* from,
+                        const std::string& id,
+@@ -186,6 +203,7 @@ class SpacesController {
+ 
+   void SaveSpaces(const std::vector<Space>& spaces);
+   void SetCurrent(const std::string& id);
++  void StoreSpaces(const std::vector<Space>& spaces);
+   std::string NewSpace(const base::FilePath& profile_dir);
+   void Tag(BrowserWindowInterface* browser, const std::string& id);
+   // Most recently used window of the space, if any is open.
+@@ -221,6 +239,7 @@ class SpacesController {
+   WindowCrossFade fade_;
+   std::unique_ptr<ProfileWatcher> watcher_;
+   base::RepeatingClosureList callbacks_;
++  base::RepeatingClosureList look_callbacks_;
+ };
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -33,7 +33,7 @@ class MenuRunner;
+ namespace brow {
+ 
+ // Small macOS prompts for a space: its name, its icon, deleting it.
+-// The first two are glass drop-downs under `anchor` (on the screen), over
++// The first three are glass drop-downs under `anchor` (on the screen), over
+ // `window`. `closed` runs when they go away, whatever you chose.
+ void PromptSpaceName(const std::string& space_id,
+                      gfx::NativeWindow window,
+@@ -43,6 +43,11 @@ void PromptSpaceIcon(const std::string&
+                      gfx::NativeWindow window,
+                      const gfx::Rect& anchor,
+                      base::OnceClosure closed);
++// The palette. The space changes with every step.
++void PromptSpaceColours(const std::string& space_id,
++                        gfx::NativeWindow window,
++                        const gfx::Rect& anchor,
++                        base::OnceClosure closed);
+ void PromptDeleteSpace(BrowserWindowInterface* browser,
+                        const std::string& space_id);
+ // Asks, then moves the space and its tabs to another profile. It can close
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_manager.h"
++#include "components/prefs/pref_service.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -34,6 +35,7 @@
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
++#import "chrome/browser/ui/views/brow/space_palette.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -128,6 +130,7 @@ enum Command {
+   kManageProfiles = 4,
+   kNewProfile = 5,
+   kIcon = 6,
++  kColours = 7,
+   kProfileFirst = 100,
+ };
+ 
+@@ -631,6 +634,10 @@ void SpacesBar::ShowContextMenuForViewIm
+   menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+   menu_model_->AddItem(kRename, u"Rename Space");
+   menu_model_->AddItem(kIcon, u"Change Icon");
++  if (browser_->GetProfile()->GetPrefs()->GetBoolean(
++          "brow.window.page_colour")) {
++    menu_model_->AddItem(kColours, u"Change Colours");
++  }
+   menu_model_->AddSubMenu(5, u"Profile", profile_menu_model_.get());
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+   menu_model_->AddItem(kNewSpace, u"New Space");
+@@ -660,6 +667,7 @@ void SpacesBar::ExecuteCommand(int comma
+   switch (command_id) {
+     case kRename:
+     case kIcon:
++    case kColours:
+       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+           FROM_HERE,
+           base::BindOnce(&SpacesBar::Change, weak_factory_.GetWeakPtr(),
+@@ -725,6 +733,9 @@ void SpacesBar::Change(int command_id, c
+   if (command_id == kRename) {
+     PromptSpaceName(space, GetWidget()->GetNativeWindow(), anchor,
+                     std::move(closed));
++  } else if (command_id == kColours) {
++    PromptSpaceColours(space, GetWidget()->GetNativeWindow(), anchor,
++                       std::move(closed));
+   } else {
+     PromptSpaceIcon(space, GetWidget()->GetNativeWindow(), anchor,
+                     std::move(closed));
+@@ -788,6 +799,28 @@ void PromptSpaceIcon(const std::string&
+       },
+       RunOnce(std::move(closed)));
+ }
++
++void PromptSpaceColours(const std::string& space_id,
++                        gfx::NativeWindow window,
++                        const gfx::Rect& anchor,
++                        base::OnceClosure closed) {
++  const std::optional<Space> space =
++      SpacesController::Get()->FindSpace(space_id);
++  if (!space || !window) {
++    if (closed) {
++      std::move(closed).Run();
++    }
++    return;
++  }
++  const std::string id = space->id;
++  BrowShowSpacePalette(
++      window.GetNativeNSWindow(), gfx::ScreenRectToNSRect(anchor),
++      base::SysUTF8ToNSString(space->name), space->look,
++      ^(SpaceLook look) {
++        SpacesController::Get()->SetSpaceLook(id, look);
++      },
++      RunOnce(std::move(closed)));
++}
+ 
+ namespace {
+ 
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -294,7 +294,11 @@ void SplitPaneBar::OnPaintBackground(gfx
+   // The page's website colour, by the same rule as the sidebar and the top
+   // bar, toned for the window's text (light or dark) so it stays readable.
+   const std::optional<SkColor> colour = GetWebsiteColour(web_contents());
+-  if (!colour || !GetColorProvider()) {
++  const BrowserView* const window =
++      BrowserView::GetBrowserViewForNativeWindow(
++          GetWidget()->GetNativeWindow());
++  if (!colour || !GetColorProvider() ||
++      (window && !window->brow_shows_website_colours())) {
+     return;
+   }
+   const bool dark = !color_utils::IsDark(
+--- a/chrome/browser/ui/views/brow/welcome_kit.h
++++ b/chrome/browser/ui/views/brow/welcome_kit.h
+@@ -99,6 +99,12 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+             name:(NSString*)name
+            ideas:(NSArray<NSArray<NSString*>*>*)ideas
+          changed:(void (^)(NSString* emoji, NSString* name))changed;
++// Round swatches in one row, one of them chosen (or none: -1). Each one is the
++// colours it blends, or an empty list for a colour of your own.
++- (void)addColours:(NSArray<NSArray<NSColor*>*>*)colours
++             names:(NSArray<NSString*>*)names
++          selected:(NSInteger)selected
++            action:(void (^)(NSInteger index))action;
+ // Websites, four in a row; any of them can be on.
+ - (void)addSites:(NSArray<BrowWelcomeSite*>*)sites
+           action:(void (^)(NSInteger index, BOOL on))action;
+--- a/chrome/browser/ui/views/brow/welcome_kit.mm
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -1879,6 +1879,81 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+ }
+ @end
+ 
++// A round swatch: colours that blend, or a paintbrush for a colour of your own.
++@interface BrowWelcomeSwatch : BrowWelcomeChoice
++@property(nonatomic, copy) NSArray<NSColor*>* colours;
++@end
++
++@implementation BrowWelcomeSwatch
++@synthesize colours = _colours;
++- (void)drawRect:(NSRect)rect {
++  const NSRect box = NSInsetRect(self.bounds, 4.5, 4.5);
++  NSBezierPath* const disc = [NSBezierPath bezierPathWithOvalInRect:box];
++  if (self.colours.count) {
++    [[[NSGradient alloc]
++        initWithColors:self.colours.count > 1
++                           ? self.colours
++                           : @[ self.colours[0], self.colours[0] ]]
++        drawInBezierPath:disc
++                   angle:-45];
++  } else {
++    // All the colours there are, softly, with a brush on them.
++    [NSGraphicsContext saveGraphicsState];
++    [disc addClip];
++    constexpr int kSteps = 60;
++    const NSPoint middle = NSMakePoint(NSMidX(box), NSMidY(box));
++    for (int i = 0; i < kSteps; ++i) {
++      NSBezierPath* const slice = [NSBezierPath bezierPath];
++      [slice moveToPoint:middle];
++      [slice appendBezierPathWithArcWithCenter:middle
++                                        radius:NSWidth(box)
++                                    startAngle:i * 360.0 / kSteps - 0.5
++                                      endAngle:(i + 1) * 360.0 / kSteps + 0.5];
++      [slice closePath];
++      [[NSColor colorWithHue:static_cast<CGFloat>(i) / kSteps
++                  saturation:0.5
++                  brightness:0.93
++                       alpha:1] setFill];
++      [slice fill];
++    }
++    [NSGraphicsContext restoreGraphicsState];
++    NSImage* const brush =
++        Symbol(@"paintbrush.pointed.fill", 11.5, NSFontWeightMedium);
++    const NSSize size = brush.size;
++    NSImage* const tinted = [NSImage
++         imageWithSize:size
++               flipped:NO
++        drawingHandler:^BOOL(NSRect all) {
++          [brush drawInRect:all];
++          [NSColor.whiteColor set];
++          NSRectFillUsingOperation(all, NSCompositingOperationSourceIn);
++          return YES;
++        }];
++    [NSGraphicsContext saveGraphicsState];
++    NSShadow* const shadow = [[NSShadow alloc] init];
++    shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.35];
++    shadow.shadowBlurRadius = 2;
++    shadow.shadowOffset = NSMakeSize(0, -0.5);
++    [shadow set];
++    [tinted drawInRect:NSMakeRect(NSMidX(box) - size.width / 2,
++                                  NSMidY(box) - size.height / 2, size.width,
++                                  size.height)];
++    [NSGraphicsContext restoreGraphicsState];
++  }
++  [[NSColor.labelColor colorWithAlphaComponent:0.1] setStroke];
++  NSBezierPath* const rim =
++      [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(box, 0.5, 0.5)];
++  [rim stroke];
++  if (self.chosen) {
++    NSBezierPath* const ring = [NSBezierPath
++        bezierPathWithOvalInRect:NSInsetRect(self.bounds, 1.25, 1.25)];
++    ring.lineWidth = 2;
++    [NSColor.controlAccentColor setStroke];
++    [ring stroke];
++  }
++}
++@end
++
+ @implementation BrowWelcomeSite
+ @synthesize name = _name;
+ @synthesize logo = _logo;
+@@ -1965,6 +2040,33 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   }
+ }
+ 
++- (void)addColours:(NSArray<NSArray<NSColor*>*>*)colours
++             names:(NSArray<NSString*>*)names
++          selected:(NSInteger)selected
++            action:(void (^)(NSInteger))action {
++  constexpr CGFloat kSwatch = 34;
++  NSView* const row = [[NSView alloc] init];
++  [row.heightAnchor constraintEqualToConstant:kSwatch].active = YES;
++  const NSInteger count = colours.count;
++  const CGFloat step = count > 1 ? (kContentWidth - kSwatch) / (count - 1) : 0;
++  for (NSInteger i = 0; i < count; ++i) {
++    BrowWelcomeSwatch* const swatch = [[BrowWelcomeSwatch alloc]
++        initWithFrame:NSMakeRect(std::round(i * step), 0, kSwatch, kSwatch)];
++    swatch.colours = colours[i];
++    swatch.radius = kSwatch / 2;
++    swatch.chosen = i == selected;
++    swatch.accessibilityLabel = names[i];
++    swatch.toolTip = names[i];
++    __weak BrowWelcomeSwatch* const weakSwatch = swatch;
++    swatch.run = ^{
++      [weakSwatch chooseOnlyThis];
++      action(i);
++    };
++    [row addSubview:swatch];
++  }
++  [self add:row gap:12];
++}
++
+ - (void)heading:(NSString*)text {
+   [self
+       add:Label(text, [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+@@ -2226,8 +2328,9 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+         gap:24];
+ 
+   NSView* const grid = [[NSView alloc] init];
+-  const NSInteger rows = (ideas.count + 1) / 2;
+-  const CGFloat wide = (kContentWidth - 8) / 2;
++  constexpr NSInteger kInRow = 3;
++  const NSInteger rows = (ideas.count + kInRow - 1) / kInRow;
++  const CGFloat wide = (kContentWidth - (kInRow - 1) * 8) / kInRow;
+   [grid.heightAnchor constraintEqualToConstant:rows * (kIdea + 6) - 6].active =
+       YES;
+   NSMutableArray<BrowWelcomeChoice*>* const all = [NSMutableArray array];
+@@ -2245,8 +2348,8 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   };
+   for (NSUInteger i = 0; i < ideas.count; ++i) {
+     BrowWelcomeChoice* const idea = [[BrowWelcomeChoice alloc]
+-        initWithFrame:NSMakeRect((i % 2) * (wide + 8),
+-                                 (rows - 1 - i / 2) * (kIdea + 6), wide,
++        initWithFrame:NSMakeRect((i % kInRow) * (wide + 8),
++                                 (rows - 1 - i / kInRow) * (kIdea + 6), wide,
+                                  kIdea)];
+     idea.radius = 10;
+     idea.accessibilityLabel = ideas[i][1];
+@@ -2263,7 +2366,7 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+       [idea addSubview:part];
+       [NSLayoutConstraint activateConstraints:@[
+         [part.leadingAnchor constraintEqualToAnchor:idea.leadingAnchor
+-                                           constant:part == icon ? 10 : 38],
++                                           constant:part == icon ? 10 : 35],
+         [part.centerYAnchor constraintEqualToAnchor:idea.centerYAnchor],
+       ]];
+     }
+--- a/chrome/browser/ui/views/brow/welcome_scenery.h
++++ b/chrome/browser/ui/views/brow/welcome_scenery.h
+@@ -39,6 +39,8 @@ typedef NS_ENUM(NSInteger, BrowSceneryCa
+ @property(nonatomic) BrowSceneryKind kind;
+ @property(nonatomic) BOOL tabsOnTop;
+ @property(nonatomic) BOOL tinted;
++// The space's own colours. Empty: clear glass. nil: the website's.
++@property(nonatomic, copy) NSArray<NSColor*>* colours;
+ @property(nonatomic, copy) NSString* profileName;
+ // The first one is there at once, the next ones melt into each other.
+ @property(nonatomic, strong) NSImage* profilePicture;
+--- a/chrome/browser/ui/views/brow/welcome_scenery.mm
++++ b/chrome/browser/ui/views/brow/welcome_scenery.mm
+@@ -12,6 +12,7 @@
+ 
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #import "chrome/browser/ui/views/brow/site_preview_card.h"
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
+ #import "chrome/browser/ui/views/brow/space_icons.h"
+ 
+ namespace {
+@@ -40,6 +41,9 @@ constexpr NSRect kColumn = {{151, 112},
+ 
+ constexpr NSTimeInterval kRest = 0.25;
+ 
++// Of another space behind the window.
++constexpr CGFloat kStrip = 15;
++
+ bool ReduceMotion() {
+   return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+ }
+@@ -387,8 +391,11 @@ BrowPreviewContent* SampleOf(BrowScenery
+   // A space's column.
+   BrowSceneryPart* _column;
+   BrowIconMelt* _melt;
++  // Other spaces, which look out from behind the window.
++  NSMutableArray<BrowSceneryPart*>* _others;
+   // The brow window: its shadow, and what is in it.
+   NSView* _window;
++  BrowSceneryPart* _shade;
+   NSView* _inside;
+   BrowSceneryPart* _ground;
+   BrowSceneryPart* _bottom;
+@@ -407,6 +414,7 @@ BrowPreviewContent* SampleOf(BrowScenery
+ @synthesize kind = _kind;
+ @synthesize tabsOnTop = _tabsOnTop;
+ @synthesize tinted = _tinted;
++@synthesize colours = _colours;
+ @synthesize profileName = _profileName;
+ @synthesize spaceName = _spaceName;
+ @synthesize spaceEmoji = _spaceEmoji;
+@@ -567,11 +575,38 @@ BrowPreviewContent* SampleOf(BrowScenery
+ - (void)makeWindow {
+   __weak BrowWelcomeScenery* const weakSelf = self;
+   const NSRect frame = NSMakeRect(kLeft, kTop, kWidth, kHeight);
++  _others = [NSMutableArray array];
++  for (int i = 1; i >= 0; --i) {
++    BrowSceneryPart* const other = [self partIn:self
++                                           draw:^(NSRect box, BOOL dark) {
++                                             [weakSelf drawOther:i
++                                                              in:box
++                                                            dark:dark];
++                                           }];
++    // Only the strip that shows: the window can be clear.
++    other.frame = NSMakeRect(kLeft + 24 * (i + 1), kTop - kStrip * (i + 1),
++                             kWidth - 48 * (i + 1), kStrip);
++    other.layer.masksToBounds = YES;
++    other.hidden = YES;
++    [_others addObject:other];
++  }
+   _window = [[BrowSceneryPart alloc] initWithFrame:frame];
+   _window.wantsLayer = YES;
+   _window.hidden = YES;
+   [self addSubview:_window];
+-  [self addShadowTo:_window radius:24 alpha:0.3 down:20];
++  // Around the window only: it would grey the glass.
++  _shade = [[BrowSceneryPart alloc] initWithFrame:_window.bounds];
++  _shade.wantsLayer = YES;
++  [_window addSubview:_shade];
++  [self addShadowTo:_shade radius:24 alpha:0.3 down:20];
++  CAShapeLayer* const around = [CAShapeLayer layer];
++  CGMutablePathRef hole = CGPathCreateMutable();
++  CGPathAddRect(hole, nullptr, CGRectInset(_shade.bounds, -120, -120));
++  CGPathAddRoundedRect(hole, nullptr, _shade.bounds, kRadius, kRadius);
++  around.path = hole;
++  CGPathRelease(hole);
++  around.fillRule = kCAFillRuleEvenOdd;
++  _shade.layer.mask = around;
+   _inside = [[BrowSceneryPart alloc] initWithFrame:_window.bounds];
+   _inside.wantsLayer = YES;
+   _inside.layer.cornerRadius = kRadius;
+@@ -643,7 +678,65 @@ BrowPreviewContent* SampleOf(BrowScenery
+                     }];
+ }
+ 
++// The colours of a space over what is behind the glass, as brow paints them.
++- (void)paint:(NSArray<NSColor*>*)colours in:(NSRect)box dark:(BOOL)dark {
++  const auto plain = [](NSColor* colour) {
++    NSColor* const c = [colour colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
++    return brow::Rgb{c.redComponent, c.greenComponent, c.blueComponent};
++  };
++  const brow::Rgb base = plain(Rgb(dark ? 0x23262f : 0xeef1f8));
++  const brow::Rgb from = plain(colours.firstObject);
++  const brow::Rgb to = plain(colours.lastObject);
++  NSMutableArray<NSColor*>* const stops = [NSMutableArray array];
++  constexpr int kStops = 9;
++  for (int i = 0; i < kStops; ++i) {
++    const double way = static_cast<double>(i) / (kStops - 1);
++    const brow::Rgb mixed = brow::Blend(from, to, way / 0.76);
++    const double cover = brow::Cover(0.5);
++    const auto over = [&](double top, double below) {
++      return top * cover + below * (1 - cover);
++    };
++    [stops addObject:[NSColor colorWithSRGBRed:over(mixed.r, base.r)
++                                         green:over(mixed.g, base.g)
++                                          blue:over(mixed.b, base.b)
++                                         alpha:1]];
++  }
++  [[[NSGradient alloc] initWithColors:stops] drawInRect:box angle:55];
++}
++
++- (void)drawOther:(int)index in:(NSRect)box dark:(BOOL)dark {
++  // Its lower part would be behind the next one.
++  NSRect whole = box;
++  whole.size.height = 60;
++  NSBezierPath* const shape = [NSBezierPath bezierPathWithRoundedRect:whole
++                                                              xRadius:15
++                                                              yRadius:15];
++  [NSGraphicsContext saveGraphicsState];
++  [shape addClip];
++  if (self.colours.count) {
++    const auto pairs = std::to_array<std::array<int, 2>>(
++        {{0xf29bbb, 0xf2b49b}, {0x6cd9a8, 0x6cbad9}});
++    [self paint:@[ Rgb(pairs[index][0]), Rgb(pairs[index][1]) ]
++             in:NSMakeRect(0, 0, NSWidth(box), kHeight)
++           dark:dark];
++  } else {
++    [[NSColor colorWithWhite:1 alpha:dark ? 0.1 : 0.42] setFill];
++    NSRectFillUsingOperation(box, NSCompositingOperationSourceOver);
++  }
++  [NSGraphicsContext restoreGraphicsState];
++  NSBezierPath* const edge =
++      [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(whole, 0.5, 0.5)
++                                      xRadius:14.5
++                                      yRadius:14.5];
++  [[NSColor colorWithWhite:1 alpha:dark ? 0.16 : 0.6] setStroke];
++  [edge stroke];
++}
++
+ - (NSColor*)sideColour:(BOOL)dark {
++  if (self.colours && !self.colours.count) {
++    // Glass: what is behind shows.
++    return [NSColor colorWithWhite:dark ? 0.12 : 1 alpha:dark ? 0.45 : 0.55];
++  }
+   if (!self.tinted) {
+     return Rgb(dark ? 0x2b2c31 : 0xe9e9ec);
+   }
+@@ -652,8 +745,15 @@ BrowPreviewContent* SampleOf(BrowScenery
+ 
+ - (void)drawGround:(NSRect)box dark:(BOOL)dark {
+   const BOOL on_top = self.tabsOnTop;
+-  [[self sideColour:dark] setFill];
+-  NSRectFill(box);
++  if (self.colours.count) {
++    [self paint:self.colours
++             in:on_top ? NSMakeRect(0, 0, NSWidth(box), kBarHeight)
++                       : NSMakeRect(0, 0, kSide, NSHeight(box))
++           dark:dark];
++  } else {
++    [[self sideColour:dark] setFill];
++    NSRectFill(box);
++  }
+   // The page.
+   const CGFloat left = on_top ? 0 : kSide;
+   const CGFloat above = on_top ? kBarHeight : 0;
+@@ -942,11 +1042,12 @@ BrowPreviewContent* SampleOf(BrowScenery
+   [self placeCursor];
+   [self show:_column on:kind == kBrowSceneryProfile];
+   [self show:_window on:window];
++  [self showOthers];
+ }
+ 
+ // Down is up for some layers: it depends on the window the picture is in.
+ - (void)dropShadows {
+-  for (NSView* view in @[ _column, _window ]) {
++  for (NSView* view in @[ _column, _shade ]) {
+     NSShadow* const shadow = [view.shadow copy];
+     const CGFloat down = std::abs(shadow.shadowOffset.height);
+     shadow.shadowOffset =
+@@ -1002,6 +1103,31 @@ BrowPreviewContent* SampleOf(BrowScenery
+   _tinted = on;
+   [self redraw];
+ }
++- (void)setColours:(NSArray<NSColor*>*)colours {
++  if (colours == _colours || [colours isEqualToArray:_colours]) {
++    return;
++  }
++  _colours = [colours copy];
++  if (!ReduceMotion()) {
++    for (NSView* view in [@[ _ground, _column ]
++             arrayByAddingObjectsFromArray:_others]) {
++      CATransition* const change = [CATransition animation];
++      change.type = kCATransitionFade;
++      change.duration = 0.35;
++      [view.layer addAnimation:change forKey:@"change"];
++    }
++  }
++  [self redraw];
++  [self showOthers];
++}
++// Only once you've said how spaces look, and never behind tabs on top's bar.
++- (void)showOthers {
++  const BOOL shows = _kind == kBrowScenerySpace && _colours != nil;
++  for (BrowSceneryPart* other in _others) {
++    other.needsDisplay = YES;
++    [self show:other on:shows];
++  }
++}
+ - (void)setProfileName:(NSString*)name {
+   _profileName = [name copy];
+   _column.needsDisplay = YES;
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -58,6 +58,8 @@
+ #include "chrome/browser/ui/views/brow/preview_data.h"
+ #import "chrome/browser/ui/views/brow/site_logos.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
++#import "chrome/browser/ui/views/brow/space_paint.h"
++#import "chrome/browser/ui/views/brow/space_palette.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #import "chrome/browser/ui/views/brow/welcome_kit.h"
+ #include "chrome/browser/ui/views/brow/welcome_pins.h"
+@@ -785,17 +787,6 @@ class WelcomeWindow : public ProfileObse
+               weak->Reload();
+             }
+           }];
+-    [form addSwitch:@"Take the website's colour"
+-             detail:@"The window softly matches the page you're on."
+-               icon:nil
+-                 on:prefs()->GetBoolean(kPageColourPref)
+-            enabled:YES
+-             action:^(BOOL on) {
+-               if (weak && weak->profile_) {
+-                 weak->prefs()->SetBoolean(kPageColourPref, on);
+-                 weak->UpdateLook();
+-               }
+-             }];
+   }
+ 
+   // ---- This profile: its name and its icon.
+@@ -898,12 +889,13 @@ class WelcomeWindow : public ProfileObse
+     shell_.stage.scene = BrowWelcomeSceneSpace;
+     const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
+     __weak BrowWelcomePage* const weak_form = form;
++    ReadColours();
++    ShowColours();
+     [form title:SpacesController::Get()->GetSpaces().size() > 1
+                     ? @"This space"
+                     : @"Your first space"
+-           text:@"A space keeps the tabs that belong together, with its own "
+-                @"pins and folders. Add more for work, school or a trip "
+-                @"whenever you like."];
++           text:@"A space keeps tabs that belong together, with its own pins "
++                @"and folders. Add more whenever you like."];
+     [form addEmoji:space_emoji_
+               name:space_name_
+              ideas:@[
+@@ -918,10 +910,119 @@ class WelcomeWindow : public ProfileObse
+                BrowWelcomeScenery* const scenery = weak->shell_.stage.scenery;
+                scenery.spaceEmoji = emoji;
+                scenery.spaceName = Trimmed(name);
+-               weak_form.canContinue = Trimmed(name).length > 0;
++               weak_form.canContinue = weak->SpaceIsReady();
+              }
+            }];
+-    form.canContinue = Trimmed(space_name_).length > 0;
++    [form heading:@"How spaces look"];
++    [form addCards:@[
++      [BrowWelcomeCard cardWithTitle:@"Each in its own colour"
++                              detail:@"You pick them"
++                              symbol:@"paintbrush"],
++      [BrowWelcomeCard cardWithTitle:@"No colours"
++                              detail:@"Clear glass, all of them"
++                              symbol:@"drop"]
++    ]
++              across:YES
++            selected:colours_
++              action:^(NSInteger index) {
++                if (weak && weak->colours_ != index) {
++                  weak->colours_ = static_cast<int>(index);
++                  weak->ShowColours();
++                  weak->Reload();
++                }
++              }];
++    if (colours_ == 0) {
++      AddSwatches(form);
++    }
++    form.canContinue = SpaceIsReady();
++  }
++
++  // Who set brow up before may keep what they have.
++  bool SpaceIsReady() const {
++    return Trimmed(space_name_).length > 0 &&
++           (colours_ >= 0 ||
++            g_browser_process->local_state()->GetDict(kAnswersPref).contains(
++                kServicesAnswer));
++  }
++
++  // Notes once how spaces look now.
++  void ReadColours() {
++    if (colours_read_) {
++      return;
++    }
++    colours_read_ = true;
++    const std::optional<Space> space =
++        SpacesController::Get()->FindSpace(space_);
++    if (space && space->look.kind == SpaceLook::Kind::kColour) {
++      look_ = space->look;
++    } else {
++      look_ = GetSuggestedLooks().front();
++    }
++    if (!prefs()->GetBoolean(kPageColourPref)) {
++      colours_ = 1;
++    } else if (g_browser_process->local_state()->GetBoolean(
++                   kSpacesInColourPref)) {
++      colours_ = 0;
++    }
++  }
++
++  static NSArray<NSColor*>* ColoursFor(const SpaceLook& look) {
++    NSMutableArray<NSColor*>* const colours = [NSMutableArray array];
++    for (const Rgb& colour : ColoursOf(look)) {
++      [colours addObject:BrowSpaceColour(colour)];
++    }
++    return colours;
++  }
++
++  // In the picture.
++  void ShowColours() {
++    shell_.stage.scenery.colours = colours_ == 0   ? ColoursFor(look_)
++                                   : colours_ == 1 ? @[]
++                                                   : nil;
++  }
++
++  void AddSwatches(BrowWelcomePage* form) {
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    const std::vector<SpaceLook>& looks = GetSuggestedLooks();
++    NSMutableArray<NSArray<NSColor*>*>* const colours =
++        [NSMutableArray arrayWithObject:@[]];
++    for (const SpaceLook& look : looks) {
++      [colours addObject:ColoursFor(look)];
++    }
++    const auto chosen = std::ranges::find(looks, look_);
++    [form addColours:colours
++               names:@[
++                 @"Your own colour", @"Sky", @"Violet", @"Plum", @"Rose",
++                 @"Coral", @"Peach", @"Lemon", @"Mint"
++               ]
++            selected:chosen == looks.end() ? 0 : chosen - looks.begin() + 1
++              action:^(NSInteger index) {
++                if (!weak) {
++                  return;
++                }
++                if (index > 0) {
++                  weak->look_ = GetSuggestedLooks().at(index - 1);
++                  weak->ShowColours();
++                } else {
++                  weak->PickOwnColour();
++                }
++              }];
++  }
++
++  // The palette, under the swatch you clicked.
++  void PickOwnColour() {
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    const NSPoint at = NSEvent.mouseLocation;
++    BrowShowSpacePalette(
++        shell_.window, NSMakeRect(at.x - 17, at.y - 17, 34, 34),
++        Trimmed(space_name_), look_,
++        ^(SpaceLook look) {
++          if (weak) {
++            weak->look_ = look;
++            weak->ShowColours();
++          }
++        },
++        nil);
+   }
+ 
+   void SaveSpace() {
+@@ -938,6 +1039,15 @@ class WelcomeWindow : public ProfileObse
+     if (!emoji.empty() && emoji != space->icon) {
+       spaces->SetSpaceIcon(space_, emoji);
+     }
++    if (colours_ >= 0) {
++      prefs()->SetBoolean(kPageColourPref, colours_ == 0);
++      g_browser_process->local_state()->SetBoolean(kSpacesInColourPref,
++                                                   colours_ == 0);
++      if (colours_ == 0) {
++        spaces->SetSpaceLook(space_, look_);
++      }
++      UpdateLook();
++    }
+   }
+ 
+   // ---- Websites to pin.
+@@ -2063,6 +2173,10 @@ class WelcomeWindow : public ProfileObse
+   std::string space_;
+   NSString* __strong space_name_ = @"";
+   NSString* __strong space_emoji_ = @"";
++  // How spaces look: 0 each in its own colour, 1 all clear, -1 not said yet.
++  int colours_ = -1;
++  bool colours_read_ = false;
++  SpaceLook look_;
+   std::vector<Site> sites_;
+   // Which of them, in the order they are pinned.
+   std::vector<size_t> picked_;
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/window_tint.cc
+@@ -0,0 +1,156 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/window_tint.h"
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++#include "base/containers/span.h"
++#include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkMatrix.h"
++#include "third_party/skia/include/core/SkTileMode.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/gfx/image/image_skia_rep.h"
++#include "ui/gfx/scoped_canvas.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kLowStops = 11;
++
++const cc::PaintImage& Grain() {
++  static const base::NoDestructor<cc::PaintImage> grain([] {
++    SkBitmap bitmap;
++    // The order of the colours the Mac draws with (the only one ImageSkia
++    // takes); the grain's own is another, so it is turned around on the way.
++    bitmap.allocN32Pixels(kGrainSize, kGrainSize);
++    const std::vector<uint8_t> pixels = GrainPixels();
++    bitmap.writePixels(SkPixmap(SkImageInfo::Make(kGrainSize, kGrainSize,
++                                                  kRGBA_8888_SkColorType,
++                                                  kPremul_SkAlphaType),
++                                pixels.data(), kGrainSize * 4));
++    bitmap.setImmutable();
++    return gfx::ImageSkia::CreateFrom1xBitmap(bitmap)
++        .GetRepresentation(1)
++        .paint_image();
++  }());
++  return *grain;
++}
++
++}  // namespace
++
++SkColor ToSkColor(const Rgb& colour) {
++  const auto part = [](double value) {
++    return base::ClampRound<U8CPU>(std::clamp(value, 0.0, 1.0) * 255);
++  };
++  return SkColorSetRGB(part(colour.r), part(colour.g), part(colour.b));
++}
++
++WindowTint MakeWebsiteTint(SkColor top, SkColor bottom) {
++  WindowTint tint;
++  float way = 0;
++  for (SkColor& stop : tint.line) {
++    stop = color_utils::AlphaBlend(bottom, top, way);
++    way = std::min(1.0f, way + 1.0f / (kLineStops - 1));
++  }
++  return tint;
++}
++
++WindowTint MakeSpaceTint(const SpaceLook& look) {
++  WindowTint tint;
++  std::ranges::transform(LineOf(look), tint.line.begin(), ToSkColor);
++  tint.reach = kLineReach;
++  if (const std::vector<Rgb> colours = ColoursOf(look); colours.size() > 2) {
++    tint.low = ToSkColor(colours[2]);
++  }
++  tint.cover = Cover(look.strength);
++  tint.grain = look.grain;
++  return tint;
++}
++
++WindowTint BlendTints(const WindowTint& from,
++                      const WindowTint& to,
++                      float amount) {
++  const float share = std::clamp(amount, 0.0f, 1.0f);
++  const auto mix = [share](SkColor a, SkColor b) {
++    return color_utils::AlphaBlend(b, a, share);
++  };
++  WindowTint tint;
++  std::ranges::transform(from.line, to.line, tint.line.begin(), mix);
++  tint.reach = std::lerp(from.reach, to.reach, share);
++  // One that comes or goes keeps its colour.
++  const auto low = [](const WindowTint& own, const WindowTint& other) {
++    return SkColorGetA(own.low) ? own.low : SkColorSetA(other.low, 0);
++  };
++  tint.low = mix(low(from, to), low(to, from));
++  tint.cover = std::lerp(from.cover, to.cover, share);
++  tint.grain = std::lerp(from.grain, to.grain, share);
++  return tint;
++}
++
++void PaintTint(gfx::Canvas* canvas,
++               const gfx::RectF& area,
++               const gfx::RectF& window,
++               const WindowTint& tint) {
++  if (area.IsEmpty() || window.IsEmpty()) {
++    return;
++  }
++  gfx::ScopedCanvas scoped(canvas);
++  canvas->ClipRect(area);
++  canvas->sk_canvas()->saveLayerAlphaf(gfx::RectFToSkRect(area), tint.cover);
++
++  // As CAGradientLayer does it: across the unit square, then stretched.
++  SkMatrix place = SkMatrix::Translate(window.x(), window.y());
++  place.preScale(window.width(), window.height());
++  cc::PaintFlags flags;
++  std::array<SkColor4f, kLineStops> line;
++  std::ranges::transform(tint.line, line.begin(), SkColor4f::FromColor);
++  const std::array<SkPoint, 2> diagonal = {
++      SkPoint{0, 0}, SkPoint{tint.reach, tint.reach}};
++  flags.setShader(cc::PaintShader::MakeLinearGradient(
++      diagonal.data(), line.data(), nullptr, kLineStops, SkTileMode::kClamp,
++      SkGradient::Interpolation(), 0, &place));
++  canvas->DrawRect(area, flags);
++
++  if (const float full = SkColorGetA(tint.low) / 255.0f; full > 0) {
++    std::array<SkColor4f, kLowStops> low;
++    double down = 0;
++    for (SkColor4f& stop : low) {
++      stop = SkColor4f::FromColor(SkColorSetA(tint.low, 0xFF));
++      stop.fA = full * static_cast<float>(ThirdShare(down));
++      down += 1.0 / (kLowStops - 1);
++    }
++    const std::array<SkPoint, 2> down_line = {SkPoint{0, 0}, SkPoint{0, 1}};
++    flags.setShader(cc::PaintShader::MakeLinearGradient(
++        down_line.data(), low.data(), nullptr, kLowStops, SkTileMode::kClamp,
++        SkGradient::Interpolation(), 0, &place));
++    canvas->DrawRect(area, flags);
++  }
++
++  if (tint.grain > 0) {
++    // Two specks to a point, as on the glass.
++    SkMatrix half = SkMatrix::Translate(window.x(), window.y());
++    half.preScale(0.5f, 0.5f);
++    cc::PaintFlags specks;
++    specks.setAlphaf(static_cast<float>(GrainShare(tint.grain)));
++    specks.setShader(cc::PaintShader::MakeImage(
++        Grain(), SkTileMode::kRepeat, SkTileMode::kRepeat, &half));
++    canvas->DrawRect(area, specks);
++  }
++  canvas->sk_canvas()->restore();
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/window_tint.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_WINDOW_TINT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_WINDOW_TINT_H_
++
++#include <array>
++
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace gfx {
++class Canvas;
++class RectF;
++}  // namespace gfx
++
++namespace brow {
++
++// The colours over a window's glass: a website's or those of its space.
++struct WindowTint {
++  // From the top left corner to the bottom right, opaque.
++  std::array<SkColor, kLineStops> line{};
++  // Where the last one is reached on that way.
++  float reach = 1;
++  // Comes in from the bottom; transparent if there is none.
++  SkColor low = SK_ColorTRANSPARENT;
++  // How much of the glass all of it covers.
++  float cover = 0.80f;
++  // 0 to 1.
++  float grain = 0;
++  bool operator==(const WindowTint&) const = default;
++
++  SkColor middle() const { return line[kLineStops / 2]; }
++};
++
++// The softened colours of a website.
++WindowTint MakeWebsiteTint(SkColor top, SkColor bottom);
++// Those of a space that has its own.
++WindowTint MakeSpaceTint(const SpaceLook& look);
++// On the way from `from` to `to`, `amount` 0 to 1.
++WindowTint BlendTints(const WindowTint& from, const WindowTint& to,
++                      float amount);
++
++// Paints what a window of the size and place of `window` has in `area`.
++void PaintTint(gfx::Canvas* canvas,
++               const gfx::RectF& area,
++               const gfx::RectF& window,
++               const WindowTint& tint);
++
++SkColor ToSkColor(const Rgb& colour);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_WINDOW_TINT_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -535,6 +535,7 @@ source_set("vertical_tab_strip_region_vi
+     "//chrome/browser/ui/animation",
+     "//chrome/browser/ui/omnibox",
+     "//chrome/browser/ui/tabs",
++    "//chrome/browser/ui/views/brow:window_tint",
+     "//chrome/browser/ui/views/tabs/common",
+     "//chrome/browser/ui/views/tabs/hovercard",
+     "//chrome/browser/ui/views/tabs/organizer:organizer_panel_host",
+@@ -680,6 +681,10 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/notice.mm",
+       "../brow/space_drop_down.h",
+       "../brow/space_drop_down.mm",
++      "../brow/space_paint.h",
++      "../brow/space_paint.mm",
++      "../brow/space_palette.h",
++      "../brow/space_palette.mm",
+       "../brow/space_glyph.h",
+       "../brow/space_glyph.mm",
+       "../brow/space_icons.h",
+@@ -1300,6 +1305,7 @@ source_set("browser_native_widget") {
+   public = [ "browser_native_widget.h" ]
+   public_deps = [
+     "//build:buildflag_header_h",
++    "//chrome/browser/ui/views/brow:window_tint",
+     "//content/public/browser",
+     "//ui/base:types",
+     "//ui/base/mojom:ui_base_types",
+--- a/chrome/browser/ui/views/frame/browser_native_widget.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget.h
+@@ -11,6 +11,7 @@
+ 
+ #include "build/build_config.h"
+ #include "content/public/browser/keyboard_event_processing_result.h"
++#include "chrome/browser/ui/views/brow/window_tint.h"
+ #include "ui/base/mojom/window_show_state.mojom-forward.h"
+ #include "ui/base/ui_base_types.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -76,17 +77,9 @@ class BrowserNativeWidget {
+   // Called when the tab drag kind for this frame changes.
+   virtual void TabDraggingKindChanged(TabDragKind tab_drag_kind) {}
+ 
+-  // brow: an opaque colour laid over the window's glass (the current page's
+-  // colour), or nullopt for the plain glass. macOS only.
+-  // brow: the window's colour wash, a gradient from `top` (top-left) to
+-  // `bottom` (bottom-right). nullopt = plain glass.
+-  struct BrowPageTint {
+-    SkColor top;
+-    SkColor bottom;
+-    bool operator==(const BrowPageTint&) const = default;
+-  };
+-  // `animate`: cross-fades instead of changing at once.
+-  virtual void SetBrowPageTint(std::optional<BrowPageTint> tint,
++  // brow: the colours over the window's glass, nullopt for the plain glass.
++  // macOS only. `animate`: cross-fades instead of changing at once.
++  virtual void SetBrowPageTint(const std::optional<brow::WindowTint>& tint,
+                                bool animate) {}
+ 
+ #if BUILDFLAG(IS_MAC)
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.h
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.h
+@@ -104,7 +104,7 @@ class BrowserNativeWidgetMac : public vi
+   void UpdateGlassEligibility(bool is_glass_eligible);
+   void UpdateBackgroundColor();
+   void OnNativeFrameMaterialsPrefChanged();
+-  void SetBrowPageTint(std::optional<BrowPageTint> tint,
++  void SetBrowPageTint(const std::optional<brow::WindowTint>& tint,
+                        bool animate) override;
+   void ApplyBrowPageTint(bool animate);
+   // Called when the window's first frame is on screen. Posts
+@@ -117,7 +117,7 @@ class BrowserNativeWidgetMac : public vi
+   raw_ptr<BrowserView> browser_view_;  // Weak. Our ClientView.
+   BrowserWindowTouchBarViewsDelegate* __strong touch_bar_delegate_;
+   NSView* __strong background_view_;
+-  std::optional<BrowPageTint> brow_page_tint_;
++  std::optional<brow::WindowTint> brow_page_tint_;
+   PrefChangeRegistrar pref_change_registrar_;
+   std::optional<ui::ColorProviderKey::ColorMode> last_color_mode_;
+   std::optional<SkColor> last_theme_color_;
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -918,7 +918,7 @@ void BrowserNativeWidgetMac::UpdateGlass
+ }
+ 
+ void BrowserNativeWidgetMac::SetBrowPageTint(
+-    std::optional<BrowPageTint> tint,
++    const std::optional<brow::WindowTint>& tint,
+     bool animate) {
+   if (brow_page_tint_ == tint) {
+     return;
+@@ -928,16 +928,9 @@ void BrowserNativeWidgetMac::SetBrowPage
+ }
+ 
+ void BrowserNativeWidgetMac::ApplyBrowPageTint(bool animate) {
+-  if (!background_view_) {
+-    return;
+-  }
+-  if (!brow_page_tint_) {
+-    brow::SetWindowTint(background_view_, std::nullopt, SK_ColorTRANSPARENT,
+-                        animate);
+-    return;
++  if (background_view_) {
++    brow::SetWindowTint(background_view_, brow_page_tint_, animate);
+   }
+-  brow::SetWindowTint(background_view_, brow_page_tint_->top,
+-                      brow_page_tint_->bottom, animate);
+ }
+ 
+ void BrowserNativeWidgetMac::UpdateBackgroundColor() {
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2456,12 +2456,42 @@ void BrowserView::UpdateBrowPageTint() {
+       !GetWidget() || !GetColorProvider()) {
+     return;
+   }
+-  std::optional<BrowserNativeWidget::BrowPageTint> tint;
++  std::optional<brow::WindowTint> tint;
+   // Light or dark text and icons: follows the page (dark text on a light
+   // site, light text on a dark one), like Safari. nullopt = the system's.
+   std::optional<ui::ColorProviderKey::ColorMode> mode;
+-  bool page_colour = browser_->GetProfile()->GetPrefs()->GetBoolean(
+-      "brow.window.page_colour");
++  PrefService* const prefs = browser_->GetProfile()->GetPrefs();
++  bool page_colour = prefs->GetBoolean("brow.window.page_colour");
++  if (!brow_space_look_subscription_) {
++    brow_space_look_subscription_ =
++        brow::SpacesController::Get()->AddLookChangedCallback(
++            base::BindRepeating(&BrowserView::UpdateBrowPageTint,
++                                base::Unretained(this)));
++  }
++  // The space can have colours of its own, or stay clear.
++  using Kind = brow::SpaceLook::Kind;
++  const brow::SpaceLook look = brow::SpacesController::Get()
++                                   ->GetLookOf(browser_.get())
++                                   .value_or(brow::SpaceLook());
++  const bool own = page_colour && look.kind == Kind::kColour;
++  if (own || look.kind == Kind::kClear) {
++    page_colour = false;
++  }
++  brow_shows_website_colours_ = page_colour;
++  if (own) {
++    tint = brow::MakeSpaceTint(look);
++    // Judged by the look you chose, not by the one the colours led to.
++    const int scheme = prefs->GetInteger(prefs::kBrowserColorScheme);
++    const bool dark =
++        scheme == static_cast<int>(ThemeService::BrowserColorScheme::kDark) ||
++        (scheme !=
++             static_cast<int>(ThemeService::BrowserColorScheme::kLight) &&
++         ui::NativeTheme::GetInstanceForNativeUi()->preferred_color_scheme() ==
++             ui::NativeTheme::PreferredColorScheme::kDark);
++    mode = brow::WantsDarkText(look, dark)
++               ? ui::ColorProviderKey::ColorMode::kLight
++               : ui::ColorProviderKey::ColorMode::kDark;
++  }
+   if (page_colour) {
+     const SkColor neutral = GetColorProvider()->GetColor(ui::kColorSysBase);
+     bool dark = color_utils::IsDark(neutral);
+@@ -2505,20 +2535,34 @@ void BrowserView::UpdateBrowPageTint() {
+       color_utils::SkColorToHSL(SkColorSetA(first, 0xFF), &hsl);
+       hsl.h = std::fmod(hsl.h + 0.07, 1.0);
+       const SkColor second = color_utils::HSLToSkColor(hsl, 0xFF);
+-      tint = BrowserNativeWidget::BrowPageTint{
+-          brow::TameWebsiteColour(first, dark, 0.0),
+-          brow::TameWebsiteColour(second, dark, 0.04)};
++      tint = brow::MakeWebsiteTint(brow::TameWebsiteColour(first, dark, 0.0),
++                                   brow::TameWebsiteColour(second, dark, 0.04));
+     } else {
+-      tint = BrowserNativeWidget::BrowPageTint{neutral, neutral};
++      tint = brow::MakeWebsiteTint(neutral, neutral);
+     }
+   }
+   browser_widget()->browser_native_widget()->SetBrowPageTint(
+       tint, /*animate=*/true);
+   brow_tint_ = tint;
++  // Whoever takes it paints it at 80%.
+   brow_bar_colour_ =
+-      tint ? std::optional<SkColor>(
+-                 color_utils::AlphaBlend(tint->top, tint->bottom, 0.5f))
++      tint ? std::optional<SkColor>(color_utils::AlphaBlend(
++                 tint->middle(),
++                 GetColorProvider()->GetColor(ui::kColorSysBase),
++                 std::min(1.0f, tint->cover / 0.80f)))
+            : std::nullopt;
++  if (vertical_tab_strip_region_view_) {
++    vertical_tab_strip_region_view_->SetBrowSpaceTint(own ? tint
++                                                          : std::nullopt);
++  }
++  if (multi_contents_view_) {
++    for (ContentsContainerView* container :
++         multi_contents_view_->contents_container_views()) {
++      if (container->brow_top_bar()) {
++        container->brow_top_bar()->SchedulePaint();
++      }
++    }
++  }
+   // Only when it changes: switching re-runs OnThemeChanged (and this).
+   if (GetWidget()->color_mode_override() != mode) {
+     GetWidget()->SetColorModeOverride(mode);
+@@ -2526,19 +2570,22 @@ void BrowserView::UpdateBrowPageTint() {
+ #endif
+ }
+ 
+-void BrowserView::BlendBrowTint(const BrowserView* other, double amount) {
++void BrowserView::BlendBrowTint(const std::optional<brow::WindowTint>& other,
++                                double amount) {
+ #if BUILDFLAG(IS_MAC)
+-  if (!brow_tint_ || !other || !other->brow_tint_ || !browser_widget() ||
++  if ((!brow_tint_ && !other) || !browser_widget() ||
+       !browser_widget()->browser_native_widget()) {
+     return;
+   }
+-  const float alpha = static_cast<float>(std::clamp(amount, 0.0, 1.0));
++  // To or from clear glass: the colours only fade.
++  const auto faded = [](brow::WindowTint tint) {
++    tint.cover = 0;
++    return tint;
++  };
++  const brow::WindowTint from = brow_tint_ ? *brow_tint_ : faded(*other);
++  const brow::WindowTint to = other ? *other : faded(*brow_tint_);
+   browser_widget()->browser_native_widget()->SetBrowPageTint(
+-      BrowserNativeWidget::BrowPageTint{
+-          color_utils::AlphaBlend(other->brow_tint_->top, brow_tint_->top,
+-                                  alpha),
+-          color_utils::AlphaBlend(other->brow_tint_->bottom,
+-                                  brow_tint_->bottom, alpha)},
++      brow::BlendTints(from, to, static_cast<float>(amount)),
+       /*animate=*/false);
+ #endif
+ }
+@@ -6363,6 +6410,10 @@ void BrowserView::AddedToWidget() {
+ #if BUILDFLAG(IS_MAC)
+   // brow: every window belongs to a space.
+   brow::SpacesController::Get()->OnWindowCreated(browser_.get());
++  // Now it has the colours of its space.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&BrowserView::UpdateBrowPageTint,
++                                weak_ptr_factory_.GetWeakPtr()));
+   brow::SettingsSync::Get()->OnWindowCreated(browser_.get());
+   brow::HideBehindWelcome(GetWidget()->GetNativeWindow());
+ #endif
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1009,8 +1009,17 @@ class BrowserView : public BrowserWindow
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
+   // brow: while a swipe goes to another space, the window's colour goes along
+-  // (`amount` 0 = this window's own, 1 = `other`'s).
+-  void BlendBrowTint(const BrowserView* other, double amount);
++  // (`amount` 0 = this window's own, 1 = `other`; nullopt = clear glass).
++  void BlendBrowTint(const std::optional<brow::WindowTint>& other,
++                     double amount);
++  const std::optional<brow::WindowTint>& brow_tint() const {
++    return brow_tint_;
++  }
++  // brow: whether the bars take a website's colour; no in a space that is clear
++  // or has colours of its own.
++  bool brow_shows_website_colours() const {
++    return brow_shows_website_colours_;
++  }
+   // brow: another strip page now fills most of the window.
+   void OnBrowFilmTintPaneChanged() { UpdateBrowPageTint(); }
+ #if BUILDFLAG(IS_MAC)
+@@ -1022,6 +1031,7 @@ class BrowserView : public BrowserWindow
+   bool FocusBrowNewTab();
+ #endif
+   base::CallbackListSubscription brow_website_colour_subscription_;
++  base::CallbackListSubscription brow_space_look_subscription_;
+   // brow: the layout last seen, to notice leaving the Vertical layout.
+   std::optional<bool> brow_was_vertical_;
+   // brow: the colour the bars take from the page (the middle of the window's
+@@ -1573,7 +1583,8 @@ class BrowserView : public BrowserWindow
+   int brow_space_hold_checks_ = 0;
+   base::OneShotTimer brow_space_hold_timer_;
+   std::optional<SkColor> brow_bar_colour_;
+-  std::optional<BrowserNativeWidget::BrowPageTint> brow_tint_;
++  std::optional<brow::WindowTint> brow_tint_;
++  bool brow_shows_website_colours_ = true;
+   // brow: saved tabs (above the line) of this window's space.
+   std::unique_ptr<brow::SavedTabsController> brow_saved_tabs_;
+   std::unique_ptr<brow::FilmController> brow_film_controller_;
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -9,6 +9,7 @@
+ #include <cstdlib>
+ 
+ #include <algorithm>
++#include <array>
+ #include <optional>
+ #include <utility>
+ 
+@@ -77,6 +78,12 @@
+ #include "chrome/browser/ui/views/brow/rename_field.h"
+ #include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
++#include "cc/paint/paint_canvas.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/views/controls/label.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #endif
+@@ -679,19 +686,76 @@ void VerticalTabStripRegionView::SetFloa
+   // Liquid Glass can't be placed between Chromium's page and its tabs (both
+   // are drawn into one picture), so the compositor does the blur instead.
+   // The blur only costs anything while the floating sidebar is on screen.
+-  // brow (user 2026-12-20): lighter, so more of the page shows through.
+-  constexpr float kFloatingGlassOpacity = 0.40f;
+   constexpr float kFloatingGlassBlurRadius = 40.0f;
++  UpdateBrowFloatingFill();
++  if (layer()) {
++    layer()->SetBackgroundBlur(floating ? kFloatingGlassBlurRadius : 0.0f);
++  }
++}
++
++void VerticalTabStripRegionView::SetBrowSpaceTint(
++    const std::optional<brow::WindowTint>& tint) {
++  if (brow_space_tint_ == tint) {
++    return;
++  }
++  brow_space_tint_ = tint;
++  UpdateBrowFloatingFill();
++  if (floating_style_ != FloatingStyle::kNone) {
++    SchedulePaint();
++  }
++}
++
++void VerticalTabStripRegionView::UpdateBrowFloatingFill() {
++  auto* const background =
++      static_cast<CustomCornersBackground*>(this->background());
++  if (!background) {
++    return;
++  }
++  const bool floating = floating_style_ != FloatingStyle::kNone;
++  // brow (user 2026-12-20): light, so much of the page shows through. A space's
++  // own colours cover some of it already.
++  const float glass_opacity = brow_space_tint_ ? 0.12f : 0.40f;
+   // A neutral light/dark fill, not the frame (profile) colour: the page
+   // underneath gives it its colour.
+   background->SetPrimaryColor(
+       floating ? CustomCornersBackground::ColorChoiceWithAlpha(
+-                     ui::ColorId(ui::kColorSysBase), kFloatingGlassOpacity)
++                     ui::ColorId(ui::kColorSysBase), glass_opacity)
+                : CustomCornersBackground::ColorChoiceWithAlpha(
+                      CustomCornersBackground::FrameTheme(), 1.0f));
+-  if (layer()) {
+-    layer()->SetBackgroundBlur(floating ? kFloatingGlassBlurRadius : 0.0f);
++}
++
++void VerticalTabStripRegionView::OnPaintBackground(gfx::Canvas* canvas) {
++  if (brow_space_tint_ && floating_style_ != FloatingStyle::kNone &&
++      GetWidget()) {
++    // Inside the background's round corners.
++    const bool right = base::i18n::IsRTL();
++    const bool round_leading =
++        floating_style_ != FloatingStyle::kAttachedLeading;
++    const bool round_trailing =
++        floating_style_ != FloatingStyle::kAttachedTrailing;
++    const bool round_top =
++        floating_style_ == FloatingStyle::kDetached || !floating_below_toolbar_;
++    const auto corner = [&](bool round) {
++      const float radius = round ? floating_corner_radius_ : 0;
++      return SkVector{radius, radius};
++    };
++    const bool round_left = right ? round_trailing : round_leading;
++    const bool round_right = right ? round_leading : round_trailing;
++    const std::array<SkVector, 4> radii = {
++        corner(round_left && round_top), corner(round_right && round_top),
++        corner(round_right), corner(round_left)};
++    SkRRect shape;
++    shape.setRectRadii(gfx::RectToSkRect(GetLocalBounds()), radii.data());
++    gfx::ScopedCanvas scoped(canvas);
++    canvas->sk_canvas()->clipRRect(shape, /*antialias=*/true);
++    // The part of the window's colours that is here.
++    gfx::RectF window(GetWidget()->GetClientAreaBoundsInScreen().size());
++    window.Offset(-gfx::Vector2dF(
++        ConvertRectToWidget(GetLocalBounds()).OffsetFromOrigin()));
++    brow::PaintTint(canvas, gfx::RectF(GetLocalBounds()), window,
++                    *brow_space_tint_);
+   }
++  BaseTabStripRegionView::OnPaintBackground(canvas);
+ }
+ 
+ void VerticalTabStripRegionView::AddedToWidget() {
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
++#include "chrome/browser/ui/views/brow/window_tint.h"
+ #include "chrome/browser/ui/views/frame/base_tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_controller.h"
+@@ -142,6 +143,11 @@ class VerticalTabStripRegionView final
+     // Detached from the window edge, as with the unpinned zen mode sidebar.
+     kDetached,
+   };
++  // brow: the colours of a space that has its own. The window paints them
++  // under the sidebar; one that floats over the page paints them itself.
++  void SetBrowSpaceTint(const std::optional<brow::WindowTint>& tint);
++  void OnPaintBackground(gfx::Canvas* canvas) override;
++
+   void SetFloatingStyleForLayout(FloatingStyle style,
+                                  int corner_radius,
+                                  bool below_toolbar);
+@@ -293,6 +299,8 @@ class VerticalTabStripRegionView final
+   raw_ptr<views::View> attached_toolbar_ = nullptr;
+   raw_ptr<views::View> brow_nav_row_ = nullptr;
+   bool brow_toolbar_lent_ = false;
++  std::optional<brow::WindowTint> brow_space_tint_;
++  void UpdateBrowFloatingFill();
+   gfx::Insets brow_nav_row_saved_margins_;
+   static constexpr int kBrowSplitGap = 11;
+   std::vector<raw_ptr<views::View>> brow_nav_buttons_;
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -14,7 +14,9 @@ in chrome/browser/ui/views/brow: library
+ new_space_pull, music_notes, the way the now-playing card opens
+ (sidebar_now_playing_view.mm) and the way little windows open
+ (little_window.mm). Where the mails and events on pinned tabs are read from, and
+-the measures of those cards (preview_data.mm, site_preview_card.mm).
++the measures of those cards (preview_data.mm, site_preview_card.mm). How a
++space's colours are mixed and laid over its window (space_colour_math.h) and the
++swatches and handles of its palette (space_palette.mm).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.

@@ -1,0 +1,834 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -118,6 +118,7 @@
+ #define IDC_BROWSER_LAYOUT_VERTICAL_RIGHT 34085
+ #define IDC_BROWSER_LAYOUT_DYNAMIC      34086
+ 
++#define IDC_BROW_DEVELOPER_MODE         34089
+ #define IDC_CTRL_S_SHORTCUT             34090
+ #define IDC_TOGGLE_ZEN_MODE_TOP_CHROME_PIN 34091
+ #define IDC_TOGGLE_ZEN_MODE             34092
+--- a/chrome/browser/global_keyboard_shortcuts_mac.mm
++++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
+@@ -163,6 +163,7 @@ const std::vector<KeyboardShortcutData>&
+       {true,  true,  false, false, kVK_ANSI_K,            IDC_BROW_CLEAR_TABS},
+       {true,  false, false, false, kVK_ANSI_D,            IDC_BROW_SAVE_TAB},
+       {true,  true,  false, false, kVK_ANSI_2,            IDC_BROW_SCREENSHOT},
++      {false, false, true,  false, kVK_ANSI_D,            IDC_BROW_DEVELOPER_MODE},
+     });
+     // clang-format on
+ 
+--- a/chrome/browser/ui/brow_page_panel_hook.h
++++ b/chrome/browser/ui/brow_page_panel_hook.h
+@@ -20,6 +20,10 @@ using ScreenshotHook = void (*)(BrowserW
+                                 bool whole_page);
+ extern ScreenshotHook g_screenshot_hook;
+ 
++// brow: turns developer mode on or off for the website in front.
++using DeveloperModeHook = void (*)(BrowserWindowInterface* browser);
++extern DeveloperModeHook g_developer_mode_hook;
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+--- a/chrome/browser/ui/brow_shortcuts/browser_shortcut_metadata.cc
++++ b/chrome/browser/ui/brow_shortcuts/browser_shortcut_metadata.cc
+@@ -94,6 +94,8 @@ std::optional<BrowserShortcutCommandLabe
+       return Name(u"Hibernate Tab");
+     case IDC_BROW_SCREENSHOT:
+       return Name(u"Take Screenshot");
++    case IDC_BROW_DEVELOPER_MODE:
++      return Name(u"Developer Mode");
+     case IDC_BROW_NEXT_SPACE:
+       return Name(u"Next Space");
+     case IDC_BROW_PREVIOUS_SPACE:
+@@ -331,7 +333,7 @@ std::vector<int> GetBrowserShortcutComma
+   std::vector<int> commands = {
+       IDC_BROW_CLEAR_TABS, IDC_BROW_SAVE_TAB,       IDC_BROW_HIBERNATE_TAB,
+       IDC_BROW_NEXT_SPACE, IDC_BROW_PREVIOUS_SPACE, IDC_BROW_NEW_FOLDER,
+-      IDC_BROW_SCREENSHOT,
++      IDC_BROW_SCREENSHOT, IDC_BROW_DEVELOPER_MODE,
+   };
+   if (ShouldUseVerticalCollapseLabel(prefs)) {
+     commands.push_back(IDC_SAVE_PAGE);
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -38,6 +38,7 @@ brow::ShowSettingsHook brow::g_show_prof
+ brow::ShowPasswordsHook brow::g_show_passwords_hook = nullptr;
+ brow::TogglePagePanelHook brow::g_toggle_page_panel_hook = nullptr;
+ brow::ScreenshotHook brow::g_screenshot_hook = nullptr;
++brow::DeveloperModeHook brow::g_developer_mode_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
+ brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+@@ -1673,6 +1674,11 @@ void BrowserCommandController::HandleCom
+         brow::g_screenshot_hook(&*browser_, /*whole_page=*/false);
+       }
+       break;
++    case IDC_BROW_DEVELOPER_MODE:
++      if (brow::g_developer_mode_hook) {
++        brow::g_developer_mode_hook(&*browser_);
++      }
++      break;
+     case IDC_BROW_NEXT_SPACE:
+       SwitchBrowSpace(browser_, 1);
+       break;
+@@ -2077,6 +2083,7 @@ void BrowserCommandController::InitComma
+   command_updater_->UpdateCommandEnabled(IDC_BROW_SAVE_TAB, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_HIBERNATE_TAB, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_SCREENSHOT, true);
++  command_updater_->UpdateCommandEnabled(IDC_BROW_DEVELOPER_MODE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_NEXT_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_PREVIOUS_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_TAB, true);
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -168,6 +168,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterListPref("brow.dark_sites");
+   // brow: your own look for websites (views/brow/boosts.mm).
+   registry->RegisterDictionaryPref("brow.boosts");
++  // brow: websites in developer mode, or not (views/brow/developer_mode.cc).
++  registry->RegisterDictionaryPref("brow.developer_sites");
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   // brow: the rest of brow Settings.
+   registry->RegisterBooleanPref("brow.command_bar.open_tabs", true);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/developer_mode.cc
+@@ -0,0 +1,345 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Which websites have it from the start, and what the bar says about a
++// connection, follow Cra's developer mode (DeveloperBarAddress.swift in
++// github.com/crabrowser/cra, MIT, see third_party/cra). So do the measures of
++// the stripes (DeveloperStripesView in PaneToolbarView.swift).
++
++#include "chrome/browser/ui/views/brow/developer_mode.h"
++
++#include <cmath>
++#include <string>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/strings/escape.h"
++#include "base/time/time.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/search_commands.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/url_formatter/url_formatter.h"
++#include "content/public/browser/browsing_data_filter_builder.h"
++#include "content/public/browser/browsing_data_remover.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "net/base/url_util.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/font_list.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/layout/box_layout.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++// Profile pref: host -> on or off, for those you decided about.
++constexpr char kDeveloperSitesPref[] = "brow.developer_sites";
++
++constexpr int kButtonSize = 28;
++constexpr int kIconSize = 15;
++
++// Black with white stripes, like the tape around a building site, whatever the
++// website's colour and in Light Mode too.
++constexpr SkColor kBarColour = SkColorSetRGB(0x22, 0x22, 0x22);
++constexpr SkColor kStripeColour = SkColorSetA(SK_ColorWHITE, 0x18);
++constexpr SkColor kEdgeColour = SkColorSetA(SK_ColorWHITE, 0x1A);
++constexpr SkColor kInkColour = SkColorSetA(SK_ColorWHITE, 0xE6);
++constexpr SkColor kWarningColour = SkColorSetRGB(0xFF, 0x69, 0x61);
++constexpr float kStripeStep = 45;
++constexpr float kStripeWidth = 21;
++constexpr float kFirstStripe = 14.5f;
++
++enum MenuItem {
++  kReloadEverything = 1,
++  kClearCookies,
++  kInspect,
++  kConsole,
++  kViewSource,
++  kTurnOff,
++};
++
++bool CanDevelop(const GURL& url) {
++  return url.SchemeIsHTTPOrHTTPS() && url.has_host();
++}
++
++std::string HostOf(const GURL& url) {
++  return std::string(url.host());
++}
++
++}  // namespace
++
++bool IsDeveloperSite(content::WebContents* contents) {
++  if (!contents) {
++    return false;
++  }
++  const GURL url = contents->GetVisibleURL();
++  if (!CanDevelop(url)) {
++    return false;
++  }
++  return Profile::FromBrowserContext(contents->GetBrowserContext())
++      ->GetPrefs()
++      ->GetDict(kDeveloperSitesPref)
++      .FindBool(HostOf(url))
++      .value_or(net::IsLocalhost(url));
++}
++
++void ToggleDeveloperMode(BrowserWindowInterface* browser) {
++  content::WebContents* const contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents || !CanDevelop(contents->GetVisibleURL())) {
++    return;
++  }
++  const GURL url = contents->GetVisibleURL();
++  const bool on = !IsDeveloperSite(contents);
++  ScopedDictPrefUpdate update(browser->GetProfile()->GetPrefs(),
++                              kDeveloperSitesPref);
++  if (on == net::IsLocalhost(url)) {
++    update->Remove(HostOf(url));
++  } else {
++    update->Set(HostOf(url), on);
++  }
++}
++
++// The connection, then the address as it is. A click edits it.
++class DeveloperStrip::Address : public views::Button {
++  METADATA_HEADER(Address, views::Button)
++
++ public:
++  explicit Address(PressedCallback callback)
++      : views::Button(std::move(callback)) {
++    auto* const layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 8), 7));
++    layout->set_cross_axis_alignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    lock_ = AddChildView(std::make_unique<views::ImageView>());
++    lock_->SetCanProcessEventsWithinSubtree(false);
++    text_ = AddChildView(std::make_unique<views::Label>());
++    text_->SetFontList(gfx::FontList({"SF Mono", "Menlo"}, gfx::Font::NORMAL,
++                                     12, gfx::Font::Weight::NORMAL));
++    text_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    text_->SetElideBehavior(gfx::ELIDE_TAIL);
++    text_->SetAutoColorReadabilityEnabled(false);
++    text_->SetEnabledColor(kInkColour);
++    text_->SetCanProcessEventsWithinSubtree(false);
++    layout->SetFlexForView(text_, 1);
++    // Until a page has an address: a button always needs a name.
++    GetViewAccessibility().SetName(u"Address");
++  }
++
++  void Show(const GURL& url) {
++    std::u16string address = url_formatter::FormatUrl(
++        url, url_formatter::kFormatUrlOmitNothing, base::UnescapeRule::NORMAL,
++        nullptr, nullptr, nullptr);
++    if (url.path() == "/" && !url.has_query() && !url.has_ref() &&
++        address.ends_with(u'/')) {
++      address.pop_back();
++    }
++    const bool open = url.SchemeIs("http") && !net::IsLocalhost(url);
++    const bool locked = url.SchemeIs("https");
++    lock_->SetImage(ui::ImageModel::FromVectorIcon(
++        GetSymbolIcon(open     ? "lock.slash.fill"
++                      : locked ? "lock.fill"
++                               : "desktopcomputer"),
++        open ? kWarningColour : kInkColour, kIconSize));
++    text_->SetText(address);
++    GetViewAccessibility().SetName(address.empty() ? u"Address" : address);
++    SetTooltipText(open     ? u"The connection to this website is not secure"
++                   : locked ? u"The connection to this website is secure"
++                            : u"This website runs on your Mac");
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (GetState() != STATE_HOVERED && GetState() != STATE_PRESSED) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(SK_ColorWHITE, 0x1C));
++    canvas->DrawRoundRect(GetLocalBounds(), 8, flags);
++  }
++
++ private:
++  raw_ptr<views::ImageView> lock_;
++  raw_ptr<views::Label> text_;
++};
++
++BEGIN_METADATA(DeveloperStrip, Address)
++END_METADATA
++
++DeveloperStrip::DeveloperStrip(BrowserWindowInterface* browser)
++    : browser_(browser) {
++  auto* const layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
++      views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(6, 6), 2));
++  layout->set_cross_axis_alignment(
++      views::BoxLayout::CrossAxisAlignment::kStretch);
++  address_ = AddChildView(std::make_unique<Address>(base::BindRepeating(
++      &DeveloperStrip::Run, base::Unretained(this), IDC_FOCUS_LOCATION)));
++  layout->SetFlexForView(address_, 1);
++
++  const auto add = [this](const char* symbol, const std::u16string& name,
++                          base::RepeatingClosure action) {
++    auto button = std::make_unique<views::ImageButton>(std::move(action));
++    views::ConfigureVectorImageButton(button.get());
++    views::SetImageFromVectorIconWithColor(
++        button.get(), GetSymbolIcon(symbol), kIconSize,
++        views::IconColors(kInkColour, kInkColour));
++    // (Under the pointer it would take the window's colour.)
++    for (views::Button::ButtonState state :
++         {views::Button::STATE_HOVERED, views::Button::STATE_PRESSED}) {
++      button->SetImageModel(
++          state, ui::ImageModel::FromVectorIcon(GetSymbolIcon(symbol),
++                                                kInkColour, kIconSize));
++    }
++    button->SetPreferredSize(gfx::Size(kButtonSize, kButtonSize));
++    button->GetViewAccessibility().SetName(name);
++    button->SetTooltipText(name);
++    views::EnableBrowPressHighlight(button.get(), SK_ColorWHITE);
++    views::EnableBrowPressSpring(button.get());
++    return AddChildView(std::move(button));
++  };
++  const auto command = [this](int id) {
++    return base::BindRepeating(&DeveloperStrip::Run, base::Unretained(this),
++                               id);
++  };
++  add("link", u"Copy Link", command(IDC_COPY_URL));
++  add("camera", u"Take Screenshot", command(IDC_BROW_SCREENSHOT));
++  add("cursorarrow.rays", u"Inspect an Element",
++      command(IDC_DEV_TOOLS_INSPECT));
++  add("hammer", u"Developer Tools", command(IDC_DEV_TOOLS_TOGGLE));
++  more_ = add(
++      "ellipsis", u"More",
++      base::BindRepeating(&DeveloperStrip::ShowMore, base::Unretained(this)));
++}
++
++DeveloperStrip::~DeveloperStrip() = default;
++
++void DeveloperStrip::ShowAddress(const GURL& url) {
++  address_->Show(url);
++}
++
++void DeveloperStrip::OnPaintBackground(gfx::Canvas* canvas) {
++  canvas->DrawColor(kBarColour);
++  const float height = this->height();
++  SkPathBuilder stripes;
++  for (float x = kFirstStripe -
++                 (std::floor((kFirstStripe + height) / kStripeStep) + 1) *
++                     kStripeStep;
++       x < width(); x += kStripeStep) {
++    stripes.moveTo(x, 0);
++    stripes.lineTo(x + kStripeWidth, 0);
++    stripes.lineTo(x + kStripeWidth + height, height);
++    stripes.lineTo(x + height, height);
++    stripes.close();
++  }
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(kStripeColour);
++  canvas->DrawPath(stripes.detach(), flags);
++  canvas->FillRect(gfx::Rect(0, this->height() - 1, width(), 1), kEdgeColour);
++}
++
++void DeveloperStrip::Run(int command) {
++  chrome::ExecuteCommand(browser_, command);
++}
++
++void DeveloperStrip::ShowMore() {
++  menu_ = std::make_unique<ui::SimpleMenuModel>(this);
++  menu_->AddItem(kReloadEverything, u"Reload Without Cache");
++  menu_->AddItem(kClearCookies, u"Clear Cookies and Reload");
++  menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_->AddItem(kInspect, u"Inspect an Element");
++  menu_->AddItem(kConsole, u"Console");
++  menu_->AddItem(kViewSource, u"View Source");
++  menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_->AddItem(kTurnOff, u"Turn Off for This Website");
++  runner_ = std::make_unique<views::MenuRunner>(
++      menu_.get(), views::MenuRunner::HAS_MNEMONICS |
++                       views::MenuRunner::BROW_NATIVE_DROPDOWN);
++  runner_->RunMenuAt(
++      GetWidget(), /*button_controller=*/nullptr, more_->GetBoundsInScreen(),
++      views::MenuAnchorPosition::kTopRight, ui::mojom::MenuSourceType::kMouse);
++}
++
++void DeveloperStrip::ExecuteCommand(int command_id, int event_flags) {
++  switch (command_id) {
++    case kReloadEverything:
++      Run(IDC_RELOAD_BYPASSING_CACHE);
++      break;
++    case kClearCookies:
++      ClearCookiesAndReload();
++      break;
++    case kInspect:
++      Run(IDC_DEV_TOOLS_INSPECT);
++      break;
++    case kConsole:
++      Run(IDC_DEV_TOOLS_CONSOLE);
++      break;
++    case kViewSource:
++      Run(IDC_VIEW_SOURCE);
++      break;
++    case kTurnOff:
++      Run(IDC_BROW_DEVELOPER_MODE);
++      break;
++  }
++}
++
++void DeveloperStrip::ClearCookiesAndReload() {
++  content::WebContents* const contents =
++      browser_->GetTabStripModel()->GetActiveWebContents();
++  if (!contents || removing_.IsObserving()) {
++    return;
++  }
++  // Cookies belong to the whole website ("shop.example.com" and
++  // "example.com" share them); a Mac's own names have no such thing.
++  const std::string host = HostOf(contents->GetVisibleURL());
++  const std::string site =
++      net::registry_controlled_domains::GetDomainAndRegistry(
++          host, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++  auto filter = content::BrowsingDataFilterBuilder::Create(
++      content::BrowsingDataFilterBuilder::Mode::kDelete);
++  filter->AddRegisterableDomain(site.empty() ? host : site);
++  content::BrowsingDataRemover* const remover =
++      browser_->GetProfile()->GetBrowsingDataRemover();
++  removing_.Observe(remover);
++  remover->RemoveWithFilterAndReply(
++      base::Time(), base::Time::Max(),
++      content::BrowsingDataRemover::DATA_TYPE_COOKIES |
++          content::BrowsingDataRemover::DATA_TYPE_DOM_STORAGE,
++      content::BrowsingDataRemover::ORIGIN_TYPE_UNPROTECTED_WEB,
++      std::move(filter), this);
++}
++
++void DeveloperStrip::OnBrowsingDataRemoverDone(uint64_t failed_data_types) {
++  removing_.Reset();
++  Run(IDC_RELOAD_BYPASSING_CACHE);
++}
++
++BEGIN_METADATA(DeveloperStrip)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/developer_mode.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_DEVELOPER_MODE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_DEVELOPER_MODE_H_
++
++#include <memory>
++
++#include "base/memory/raw_ptr.h"
++#include "base/scoped_observation.h"
++#include "content/public/browser/browsing_data_remover.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/menus/simple_menu_model.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace content {
++class WebContents;
++}
++
++namespace views {
++class Button;
++class ImageView;
++class Label;
++class MenuRunner;
++}  // namespace views
++
++namespace brow {
++
++// Developer mode: for the websites you work on, a bar above the page with its
++// whole address and the web tools at hand. On for a website until you turn it
++// off; websites that run on this Mac have it from the start.
++bool IsDeveloperSite(content::WebContents* contents);
++// For the website in front.
++void ToggleDeveloperMode(BrowserWindowInterface* browser);
++
++// What the bar shows. It is about the page in front.
++class DeveloperStrip : public views::View,
++                       public ui::SimpleMenuModel::Delegate,
++                       public content::BrowsingDataRemover::Observer {
++  METADATA_HEADER(DeveloperStrip, views::View)
++
++ public:
++  explicit DeveloperStrip(BrowserWindowInterface* browser);
++  DeveloperStrip(const DeveloperStrip&) = delete;
++  DeveloperStrip& operator=(const DeveloperStrip&) = delete;
++  ~DeveloperStrip() override;
++
++  void ShowAddress(const GURL& url);
++
++  // views::View:
++  void OnPaintBackground(gfx::Canvas* canvas) override;
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override;
++
++  // content::BrowsingDataRemover::Observer:
++  void OnBrowsingDataRemoverDone(uint64_t failed_data_types) override;
++
++ private:
++  class Address;
++
++  void Run(int command);
++  void ShowMore();
++  void ClearCookiesAndReload();
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  raw_ptr<Address> address_;
++  raw_ptr<views::Button> more_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_;
++  std::unique_ptr<views::MenuRunner> runner_;
++  base::ScopedObservation<content::BrowsingDataRemover,
++                          content::BrowsingDataRemover::Observer>
++      removing_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_DEVELOPER_MODE_H_
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -668,14 +668,16 @@ class PagePanel : public views::BubbleDi
+       case kPrint:
+       case kViewSource:
+       case kDeveloperTools:
++      case kDeveloperMode:
+         Leave(base::BindOnce(
+             [](BrowserWindowInterface* browser, int command) {
+               chrome::ExecuteCommand(browser, command);
+             },
+-            browser_, id == kFind         ? IDC_FIND
+-                      : id == kPrint      ? IDC_PRINT
+-                      : id == kViewSource ? IDC_VIEW_SOURCE
+-                                          : IDC_DEV_TOOLS));
++            browser_, id == kFind            ? IDC_FIND
++                      : id == kPrint         ? IDC_PRINT
++                      : id == kViewSource    ? IDC_VIEW_SOURCE
++                      : id == kDeveloperMode ? IDC_BROW_DEVELOPER_MODE
++                                             : IDC_DEV_TOOLS));
+         return;
+       case kSiteSettings:
+         Leave(base::BindOnce(
+@@ -700,6 +702,7 @@ class PagePanel : public views::BubbleDi
+     kPrint,
+     kViewSource,
+     kDeveloperTools,
++    kDeveloperMode,
+     kSiteSettings,
+     kManageExtensions,
+     // One of Chromium's address bar icons is kFirstAction + i.
+@@ -1020,6 +1023,9 @@ class PagePanel : public views::BubbleDi
+     menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+     menu_->AddItem(kViewSource, u"View Source");
+     menu_->AddItem(kDeveloperTools, u"Developer Tools");
++    if (url_.SchemeIsHTTPOrHTTPS()) {
++      menu_->AddItem(kDeveloperMode, u"Developer Mode On or Off");
++    }
+     menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+     if (url_.SchemeIsHTTPOrHTTPS()) {
+       menu_->AddItem(kSiteSettings, u"Website Settings\u2026");
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -177,6 +177,11 @@ const std::vector<Numbered>& GetNumbered
+        "chevron.left.forwardslash.chevron.right",
+        {},
+        true},
++      {IDC_BROW_DEVELOPER_MODE,
++       u"Developer Mode for This Website",
++       "wrench.and.screwdriver",
++       {u"dev mode", u"web tools"},
++       true},
+       {IDC_DEV_TOOLS,
+        u"Developer Tools",
+        "hammer",
+--- a/chrome/browser/ui/views/brow/shortcuts_page.mm
++++ b/chrome/browser/ui/views/brow/shortcuts_page.mm
+@@ -115,7 +115,8 @@ const std::vector<Group>& GetGroups() {
+         {IDC_SELECT_TAB_7, u"Tab 8"},
+         {IDC_SELECT_LAST_TAB, u"Last Tab"}}},
+       {u"For developers",
+-       {{IDC_DEV_TOOLS, u"Developer Tools"},
++       {{IDC_BROW_DEVELOPER_MODE, u"Developer Mode"},
++        {IDC_DEV_TOOLS, u"Developer Tools"},
+         {IDC_DEV_TOOLS_INSPECT, u"Inspect"},
+         {IDC_DEV_TOOLS_CONSOLE, u"Console"},
+         {IDC_VIEW_SOURCE, u"View Source"}}},
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "chrome/browser/ui/brow_nav_icons.h"
+ 
++#include "chrome/browser/ui/views/brow/developer_mode.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "ui/gfx/canvas.h"
+@@ -75,6 +76,8 @@ class SplitPaneBar::AddressField : publi
+     text_->SetEnabledColor(kColorToolbarButtonIcon);
+     text_->SetCanProcessEventsWithinSubtree(false);
+     layout->SetFlexForView(text_, 1);
++    // Until a page has an address: a button always needs a name.
++    GetViewAccessibility().SetName(u"Address");
+   }
+ 
+   // brow's look (sunk in, quieter text) or the original one.
+@@ -99,7 +102,7 @@ class SplitPaneBar::AddressField : publi
+   void Set(const std::u16string& address, const ui::ImageModel& icon) {
+     text_->SetText(address);
+     icon_->SetImage(icon);
+-    GetViewAccessibility().SetName(address);
++    GetViewAccessibility().SetName(address.empty() ? u"Address" : address);
+     SetTooltipText(address);
+   }
+ 
+@@ -209,6 +212,30 @@ void SplitPaneBar::SetForPeek() {
+   field_->SetCanProcessEventsWithinSubtree(false);
+ }
+ 
++void SplitPaneBar::SetForDeveloper(bool developer) {
++  if (for_developer_ == developer) {
++    return;
++  }
++  for_developer_ = developer;
++  if (developer && !developer_) {
++    developer_ = AddChildView(std::make_unique<DeveloperStrip>(browser_));
++  }
++  for (views::View* child : children()) {
++    child->SetVisible((child == developer_) == developer);
++  }
++  if (toolbar_) {
++    field_->SetVisible(false);
++  }
++  InvalidateLayout();
++}
++
++void SplitPaneBar::DidToggleFullscreenModeForTab(bool entered_fullscreen,
++                                                 bool will_cause_resize) {
++  if (for_developer_) {
++    SetVisible(!entered_fullscreen);
++  }
++}
++
+ void SplitPaneBar::ShowAddressOf(content::WebContents* contents) {
+   Observe(contents);
+   field_->SetLook(IsBrowLook());
+@@ -228,6 +255,10 @@ void SplitPaneBar::ShowAddressOf(content
+ }
+ 
+ void SplitPaneBar::Layout(PassKey) {
++  if (for_developer_) {
++    developer_->SetBoundsRect(GetLocalBounds());
++    return;
++  }
+   // Back, forward, reload on the left; Separate and ✕ on the right; the
+   // address takes the rest.
+   const int button_y = (height() - kButtonSize) / 2;
+@@ -376,6 +407,10 @@ void SplitPaneBar::Refresh() {
+     return;
+   }
+   const GURL url = contents->GetVisibleURL();
++  if (for_developer_) {
++    developer_->ShowAddress(url);
++    return;
++  }
+   std::u16string address = url_formatter::FormatUrl(
+       url,
+       url_formatter::kFormatUrlOmitDefaults |
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -23,6 +23,8 @@ class Label;
+ 
+ namespace brow {
+ 
++class DeveloperStrip;
++
+ // The bar along the top of one pane in split view and the film strip. Each
+ // has its own back, forward and reload for its page. On the active pane (in
+ // the sidebar view) it holds the real toolbar (the address bar lent by the
+@@ -46,6 +48,9 @@ class SplitPaneBar : public views::View,
+   // On the card of a Peek: no Separate, no close (they're beside the card), and
+   // the address is only shown.
+   void SetForPeek();
++  // The bar of a page on its own whose website is in developer mode.
++  void SetForDeveloper(bool developer);
++  bool for_developer() const { return for_developer_; }
+   bool HasToolbar() const { return toolbar_ != nullptr; }
+ 
+   // Follows `contents` (the pane's page): its address unless this bar holds
+@@ -62,6 +67,8 @@ class SplitPaneBar : public views::View,
+   void DidStartLoading() override;
+   void NavigationEntriesDeleted() override;
+   void DidStopLoading() override;
++  void DidToggleFullscreenModeForTab(bool entered_fullscreen,
++                                     bool will_cause_resize) override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
+   void DidChangeThemeColor() override;
+   void OnBackgroundColorChanged() override;
+@@ -92,6 +99,8 @@ class SplitPaneBar : public views::View,
+   raw_ptr<views::ImageButton> reload_button_ = nullptr;
+   bool showing_stop_ = false;
+   bool for_peek_ = false;
++  bool for_developer_ = false;
++  raw_ptr<DeveloperStrip> developer_ = nullptr;
+   raw_ptr<views::View> close_button_ = nullptr;
+   base::CallbackListSubscription website_colour_subscription_;
+ };
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -980,6 +980,8 @@ source_set("browser_view") {
+   if (is_mac) {
+     # brow: split view's per-pane address bars.
+     sources += [
++      "../brow/developer_mode.cc",
++      "../brow/developer_mode.h",
+       "../brow/split_pane_bar.cc",
+       "../brow/split_pane_bar.h",
+       "../brow/website_colour.cc",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -211,6 +211,7 @@
+ #include "chrome/browser/ui/views/brow/link_rules.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/live_folders.h"
++#include "chrome/browser/ui/views/brow/developer_mode.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/brow/welcome_window.h"
+@@ -2002,6 +2003,27 @@ void BrowserView::PlayBrowSpaceArrival(i
+ #endif
+ }
+ 
++void BrowserView::UpdateBrowDeveloperBar() {
++#if BUILDFLAG(IS_MAC)
++  if (!multi_contents_view_ || multi_contents_view_->IsInSplitView() ||
++      multi_contents_view_->IsInBrowFilm() ||
++      browser_->GetType() != BrowserWindowInterface::Type::TYPE_NORMAL) {
++    return;
++  }
++  ContentsContainerView* const container =
++      multi_contents_view_->GetActiveContentsContainerView();
++  if (!container || !container->brow_top_bar()) {
++    return;
++  }
++  const auto* const bar =
++      static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
++  if (bar->for_developer() !=
++      brow::IsDeveloperSite(container->contents_view()->web_contents())) {
++    UpdateBrowSplitBars();
++  }
++#endif
++}
++
+ void BrowserView::UpdateBrowSplitBars() {
+ #if BUILDFLAG(IS_MAC)
+   if (!multi_contents_view_) {
+@@ -2043,9 +2065,15 @@ void BrowserView::UpdateBrowSplitBars()
+   if (!panes) {
+     for (ContentsContainerView* container :
+          multi_contents_view_->contents_container_views()) {
+-      static_cast<brow::SplitPaneBar*>(container->brow_top_bar())
+-          ->ShowAddressOf(nullptr);
+-      container->brow_top_bar()->SetVisible(false);
++      auto* bar = static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
++      // (A page on its own only has one in developer mode.)
++      content::WebContents* const page =
++          container == active ? container->contents_view()->web_contents()
++                              : nullptr;
++      const bool developer = brow::IsDeveloperSite(page);
++      bar->SetForDeveloper(developer);
++      bar->ShowAddressOf(developer ? page : nullptr);
++      bar->SetVisible(developer && !page->IsFullscreen());
+     }
+   } else {
+     if (split && !toolbar && !region->IsBrowToolbarLent()) {
+@@ -2054,6 +2082,7 @@ void BrowserView::UpdateBrowSplitBars()
+     for (ContentsContainerView* container :
+          multi_contents_view_->contents_container_views()) {
+       auto* bar = static_cast<brow::SplitPaneBar*>(container->brow_top_bar());
++      bar->SetForDeveloper(false);
+       bar->SetVisible(container->GetVisible());
+       if (container == active && toolbar) {
+         bar->HostToolbar(std::move(toolbar));
+@@ -3046,6 +3075,7 @@ void BrowserView::UpdateTitleBar() {
+   browser_widget_->UpdateWindowTitle();
+ #if BUILDFLAG(IS_MAC)
+   UpdateBrowPageTint();  // The site's icon may have arrived.
++  UpdateBrowDeveloperBar();
+   if (LocationBarView* location_bar = GetLocationBarView()) {
+     location_bar->UpdateBrowLogo();
+   }
+@@ -6472,6 +6502,13 @@ void BrowserView::AddedToWidget() {
+     }
+   });
+   brow::StartLiveFolders();
++  brow::g_developer_mode_hook = [](BrowserWindowInterface* browser) {
++    brow::ToggleDeveloperMode(browser);
++    if (BrowserView* const view = BrowserView::GetBrowserViewForBrowser(
++            browser)) {
++      view->UpdateBrowDeveloperBar();
++    }
++  };
+   brow::g_carry_tab_hook = [](BrowserWindowInterface* browser, int direction,
+                               bool only_ask) {
+     return brow::SpacesController::Get()->CarryTab(browser, direction,
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -959,6 +959,8 @@ class BrowserView : public BrowserWindow
+   // the active pane, and the other pane shows its own address; back out of
+   // split view it returns to the sidebar.
+   void UpdateBrowSplitBars();
++  // Shows or hides the bar of a website in developer mode.
++  void UpdateBrowDeveloperBar();
+   // brow: shows the film strip if the active tab is in one, else leaves it.
+   void UpdateBrowFilm();
+   void PostBrowFilmUpdate();
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -23,6 +23,8 @@ tool takes, and how the tool goes togeth
+ screenshot_tool.mm). Where a dragged tab has to be held to go to the next space
+ (tab_drag_handler.cc). How a folder reads your own pull requests from GitHub
+ (live_folders.mm) and how a boost colours a page (boosts.mm).
++Which websites start in developer mode, what its bar says and the
++stripes behind it (developer_mode.cc).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.

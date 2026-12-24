@@ -1,0 +1,199 @@
+--- a/chrome/browser/ui/views/location_bar/icon_label_bubble_view.cc
++++ b/chrome/browser/ui/views/location_bar/icon_label_bubble_view.cc
+@@ -815,6 +815,12 @@ void IconLabelBubbleView::HideAnimation(
+ 
+ // TODO(crbug.com/378108580): Refactor using addCircle().
+ SkPath IconLabelBubbleView::GetHighlightPath() const {
++#if BUILDFLAG(IS_MAC)
++  // brow: a circle around the icon, unless there is a text beside it.
++  if (!ShouldShowLabel()) {
++    return views::GetBrowCircle(this, image_container_view());
++  }
++#endif
+   gfx::Rect highlight_bounds = GetLocalBounds();
+   if (ShouldShowSeparator()) {
+     highlight_bounds.Inset(
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.cc
+@@ -75,6 +75,12 @@ class ToolbarButtonHighlightPathGenerato
+ 
+   // HighlightPathGenerator:
+   SkPath GetHighlightPath(const views::View* view) override {
++#if BUILDFLAG(IS_MAC)
++    // brow: a circle around the icon, unless there is a text beside it.
++    if (toolbar_button_->GetText().empty()) {
++      return views::GetBrowCircle(view, toolbar_button_->brow_icon());
++    }
++#endif
+     gfx::Rect rect(view->size());
+     rect.Inset(GetToolbarInkDropInsets(view));
+ 
+--- a/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_icon_container_view.cc
+@@ -272,6 +272,11 @@ void ToolbarIconContainerView::OnWidgetA
+ }
+ 
+ void ToolbarIconContainerView::UpdateHighlight() {
++#if BUILDFLAG(IS_MAC)
++  // brow: only the icon under the pointer lights up, without a line around all
++  // of them.
++  return;
++#else
+   // New feature doesn't have a border around the toolbar icons.
+   // TODO(crbug.com/40811196): Remove ToolbarIconContainerView once feature is
+   // rolled out.
+@@ -281,6 +286,7 @@ void ToolbarIconContainerView::UpdateHig
+   }
+ 
+   border_.layer()->SetOpacity(GetHighlighted() ? 1 : 0);
++#endif
+ }
+ 
+ void ToolbarIconContainerView::OnButtonHighlightedChanged(
+--- a/chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/toolbar/toolbar_ink_drop_util.h"
+ 
+ #include "base/functional/bind.h"
++#include "build/build_config.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/color/chrome_color_provider_utils.h"
+@@ -21,6 +22,7 @@
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/animation/flood_fill_ink_drop_ripple.h"
+ #include "ui/views/animation/ink_drop.h"
+ #include "ui/views/animation/ink_drop_host.h"
+@@ -37,6 +39,13 @@ class ToolbarButtonHighlightPathGenerato
+  public:
+   // HighlightPathGenerator:
+   SkPath GetHighlightPath(const views::View* view) override {
++#if BUILDFLAG(IS_MAC)
++    // brow: a circle around the icon, for the extensions, whose icons are in
++    // the middle. Not for something with a text in it.
++    if (view->width() <= 1.5 * view->height()) {
++      return views::GetBrowCircle(view, view);
++    }
++#endif
+     gfx::Rect rect(view->size());
+     rect.Inset(GetToolbarInkDropInsets(view));
+ 
+--- a/ui/views/animation/brow_motion.cc
++++ b/ui/views/animation/brow_motion.cc
+@@ -410,6 +410,21 @@ namespace views {
+ 
+ DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(BrowIconPress, kBrowIconPressKey)
+ 
++SkPath GetBrowCircle(const View* button, const View* icon) {
++  constexpr float kRadius = 12.5f;
++  gfx::RectF place(icon->GetLocalBounds());
++  View::ConvertRectToTarget(icon, button, &place);
++  // Not laid out yet, or an icon that isn't drawn by a view of its own.
++  const gfx::PointF middle = place.IsEmpty()
++                                 ? gfx::RectF(button->GetLocalBounds())
++                                       .CenterPoint()
++                                 : place.CenterPoint();
++  const float radius =
++      std::min({kRadius, middle.x(), button->width() - middle.x(), middle.y(),
++                button->height() - middle.y()});
++  return radius > 0 ? SkPath::Circle(middle.x(), middle.y(), radius) : SkPath();
++}
++
+ void EnableBrowIconPress(LabelButton* button,
+                          View* icon,
+                          double slide,
+@@ -448,8 +463,9 @@ namespace {
+ 
+ class PressHighlight : public Background {
+  public:
+-  explicit PressHighlight(Button* button)
++  PressHighlight(Button* button, std::optional<SkColor> colour)
+       : button_(button),
++        colour_(colour),
+         hover_(button, base::Milliseconds(100)),
+         press_(button, base::Milliseconds(120)) {
+     subscription_ = button->AddStateChangedCallback(base::BindRepeating(
+@@ -468,8 +484,8 @@ class PressHighlight : public Background
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     flags.setColor(
+-        SkColorSetA(view->GetColorProvider()->GetColor(
+-                        ui::kColorLabelForeground),
++        SkColorSetA(colour_.value_or(view->GetColorProvider()->GetColor(
++                        ui::kColorLabelForeground)),
+                     static_cast<U8CPU>(std::min(alpha, 1.0) * 255)));
+     const gfx::RectF bounds(view->GetLocalBounds());
+     canvas->DrawCircle(bounds.CenterPoint(),
+@@ -485,6 +501,7 @@ class PressHighlight : public Background
+   }
+ 
+   raw_ptr<Button> button_;
++  const std::optional<SkColor> colour_;
+   BrowFade hover_;
+   BrowFade press_;
+   base::CallbackListSubscription subscription_;
+@@ -492,14 +509,14 @@ class PressHighlight : public Background
+ 
+ }  // namespace
+ 
+-void EnableBrowPressHighlight(Button* button) {
++void EnableBrowPressHighlight(Button* button, std::optional<SkColor> colour) {
+   InkDrop::Get(button)->SetMode(InkDropHost::InkDropMode::OFF);
+   // The press spring scales the button, which needs a layer. Without one of
+   // its own the button would get a solid one: a black box for as long as the
+   // spring runs.
+   button->SetPaintToLayer();
+   button->layer()->SetFillsBoundsOpaquely(false);
+-  button->SetBackground(std::make_unique<PressHighlight>(button));
++  button->SetBackground(std::make_unique<PressHighlight>(button, colour));
+ }
+ 
+ BrowFade::BrowFade(View* view, base::TimeDelta duration)
+--- a/ui/views/animation/brow_motion.h
++++ b/ui/views/animation/brow_motion.h
+@@ -11,6 +11,7 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "ui/gfx/animation/linear_animation.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/views/animation/animation_delegate_views.h"
+@@ -90,6 +91,10 @@ class VIEWS_EXPORT BrowSpringAnimation :
+   gfx::LinearAnimation ticker_{this};
+ };
+ 
++// The highlight of an icon in the address bar: a circle around the middle of
++// `icon`, which lies in `button`. Never larger than fits.
++VIEWS_EXPORT SkPath GetBrowCircle(const View* button, const View* icon);
++
+ // The way a button in the sidebar's top row answers, like Arc's: the
+ // highlight fades in under the pointer and shrinks a little when pressed. The
+ // icon keeps its size and moves by `slide` points sideways, or turns by `turn`
+@@ -118,7 +123,10 @@ VIEWS_EXPORT void EnableBrowPressSpring(
+ // Round highlight for an icon button, in place of Chromium's ink drop (whose
+ // press ripple lingers for half a second): there at once when pressed, gone
+ // ~120 ms after release; a soft circle stays while the pointer is on it.
+-VIEWS_EXPORT void EnableBrowPressHighlight(Button* button);
++// `colour`: what it is made of, if not the text colour of the window.
++VIEWS_EXPORT void EnableBrowPressHighlight(
++    Button* button,
++    std::optional<SkColor> colour = std::nullopt);
+ 
+ // A 0..1 value that eases between off and on and repaints `view` as it goes;
+ // used to cross-fade the selected sidebar row.
+--- a/chrome/browser/ui/views/toolbar/toolbar_button.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_button.h
+@@ -133,6 +133,8 @@ class ToolbarButton : public views::Labe
+   void OnThemeChanged() override;
+   // brow: the highlight of the buttons that answer like Arc's.
+   void OnPaintBackground(gfx::Canvas* canvas) override;
++  // What the round highlight is drawn around.
++  const views::View* brow_icon() const { return image_container_view(); }
+   // See views::EnableBrowIconPress().
+   void EnableBrowPress(double slide, double turn);
+   gfx::Rect GetAnchorBoundsInScreen() const override;

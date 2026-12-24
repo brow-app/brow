@@ -1,0 +1,1292 @@
+--- a/chrome/browser/download/drag_download_item.h
++++ b/chrome/browser/download/drag_download_item.h
+@@ -5,12 +5,17 @@
+ #ifndef CHROME_BROWSER_DOWNLOAD_DRAG_DOWNLOAD_ITEM_H_
+ #define CHROME_BROWSER_DOWNLOAD_DRAG_DOWNLOAD_ITEM_H_
+ 
++#include "build/build_config.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
+ namespace download {
+ class DownloadItem;
+ }
+ 
++namespace base {
++class FilePath;
++}
++
+ namespace gfx {
+ class Image;
+ }
+@@ -23,4 +28,11 @@ void DragDownloadItem(const download::Do
+                       const gfx::Image* icon,
+                       gfx::NativeView view);
+ 
++#if BUILDFLAG(IS_MAC)
++// brow: the same for a file that isn't a download.
++void DragFile(const base::FilePath& path,
++              const gfx::Image* icon,
++              gfx::NativeView view);
++#endif
++
+ #endif  // CHROME_BROWSER_DOWNLOAD_DRAG_DOWNLOAD_ITEM_H_
+--- a/chrome/browser/download/drag_download_item_mac.mm
++++ b/chrome/browser/download/drag_download_item_mac.mm
+@@ -7,6 +7,7 @@
+ #import <Cocoa/Cocoa.h>
+ 
+ #include "base/apple/foundation_util.h"
++#include "base/files/file_path.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
+ #include "ui/gfx/geometry/clamp_float_geometry.h"
+@@ -20,6 +21,12 @@ void DragDownloadItem(const download::Do
+                       gfx::NativeView native_view) {
+   CHECK_EQ(download::DownloadItem::COMPLETE, download->GetState(),
+            base::NotFatalUntil::M161);
++  DragFile(download->GetTargetFilePath(), icon, native_view);
++}
++
++void DragFile(const base::FilePath& path,
++              const gfx::Image* icon,
++              gfx::NativeView native_view) {
+   CHECK(native_view, base::NotFatalUntil::M161);
+ 
+   NSView* view = native_view.GetNativeNSView();
+@@ -49,7 +56,7 @@ void DragDownloadItem(const download::Do
+   }
+ 
+   auto file_drag_data = remote_cocoa::mojom::FileDragData::New();
+-  file_drag_data->file_path = download->GetTargetFilePath();
++  file_drag_data->file_path = path;
+ 
+   if (icon && !icon->IsEmpty()) {
+     file_drag_data->drag_image = icon->AsImageSkia();
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -57,6 +57,7 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterIntegerPref("brow.little_window.height", 0);
+   // brow: settings that are the same in every profile (settings_sync.h).
+   registry->RegisterDictionaryPref("brow.settings.shared");
++  registry->RegisterListPref("brow.library.hidden");
+   registry->RegisterStringPref("brow.settings.engine", std::string());
+   // brow: what was answered in the welcome setup (welcome_window.h).
+   registry->RegisterDictionaryPref("brow.welcome.answers");
+--- a/chrome/browser/ui/views/brow/library_view.h
++++ b/chrome/browser/ui/views/brow/library_view.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -16,6 +17,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/ui/views/brow/library_icons.h"
++#include "chrome/browser/ui/views/brow/mac_files.h"
+ #include "components/download/content/public/all_download_item_notifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/animation/linear_animation.h"
+@@ -46,6 +48,8 @@ class LibraryRow;
+ // sidebar and pushes the page aside. A rail of pages on the left, the chosen
+ // page beside it. The sidebar (VerticalTabStripRegionView) owns and places
+ // it, by progress().
++enum class MediaPart { kAll, kDownloads, kScreenshots };
++
+ class LibraryView : public views::View,
+                     public views::AnimationDelegateViews,
+                     public views::TextfieldController,
+@@ -116,10 +120,12 @@ class LibraryView : public views::View,
+   void RebuildSoon();
+   void AddDownloads(const std::u16string& query);
+   void AddMedia(const std::u16string& query);
+-  // The downloads to list, newest first.
+-  std::vector<download::DownloadItem*> FindDownloads(
+-      const std::u16string& query,
+-      bool only_media);
++  // What to list, newest first: brow's downloads, and whatever else is in the
++  // Downloads folder; for the Media page the Mac's screenshots too.
++  std::vector<LibraryFile> FindFiles(const std::u16string& query,
++                                     bool only_media);
++  // "All", "Downloads", "Screenshots" on the Media page.
++  void AddMediaParts();
+   void AddArchive(const std::u16string& query);
+   void OnHistory(history::QueryResults results);
+   void AddHeader(const std::u16string& text);
+@@ -151,6 +157,8 @@ class LibraryView : public views::View,
+   raw_ptr<views::View> footer_ = nullptr;
+   raw_ptr<LibrarySpaces> spaces_ = nullptr;
+   std::vector<raw_ptr<LibraryRow>> download_rows_;
++  MediaPart media_part_ = MediaPart::kAll;
++  base::CallbackListSubscription files_changed_;
+   std::vector<GURL> shown_urls_;
+ 
+   // The spring it moves on.
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -12,6 +12,7 @@
+ #include <array>
+ #include <cmath>
+ #include <optional>
++#include <set>
+ #include <utility>
+ 
+ #include "base/files/file_path.h"
+@@ -27,6 +28,7 @@
+ #include "chrome/browser/download/drag_download_item.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/brow_nav_icons.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -59,6 +61,7 @@
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/text_utils.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -102,6 +105,9 @@ constexpr int kFooterHeight = 48;
+ constexpr int kTilesPerRow = 2;
+ constexpr int kTileGap = 8;
+ constexpr int kPictureHeight = 100;
++// The file's name under its picture.
++constexpr int kTileName = 22;
++constexpr int kPartHeight = 26;
+ constexpr size_t kMaxDownloads = 200;
+ constexpr int kMaxArchived = 100;
+ 
+@@ -567,17 +573,18 @@ END_METADATA
+ 
+ namespace {
+ 
+-// A downloaded file's row.
++// The row of a downloaded file, or of another one in the Downloads folder.
+ class DownloadRow : public LibraryRow {
+   METADATA_HEADER(DownloadRow, LibraryRow)
+ 
+  public:
+-  DownloadRow(BrowserWindowInterface* browser, download::DownloadItem* item)
++  DownloadRow(BrowserWindowInterface* browser, const LibraryFile& file)
+       : LibraryRow(base::BindRepeating(&DownloadRow::Open,
+                                        base::Unretained(this)),
+                    kPictureSize),
+         browser_(browser),
+-        guid_(item->GetGuid()) {
++        guid_(file.guid),
++        file_(file.file) {
+     SetAction(vector_icons::kFolderChromeRefreshOldIcon, u"Show in Finder",
+               base::BindRepeating(&DownloadRow::ShowInFinder,
+                                   base::Unretained(this)));
+@@ -600,6 +607,14 @@ class DownloadRow : public LibraryRow {
+   bool has_preview() const { return has_preview_; }
+ 
+   void Update() {
++    if (guid_.empty()) {
++      const std::u16string kind = KindOf(file_.path);
++      SetTexts(GetFileLabel(file_), file_.folder           ? u"Folder"
++                                    : file_.screenshot     ? u"Screenshot"
++                                    : kind == u"Download" ? u"File"
++                                                           : kind);
++      return;
++    }
+     download::DownloadItem* item = GetItem();
+     if (!item) {
+       return;
+@@ -624,7 +639,14 @@ class DownloadRow : public LibraryRow {
+   }
+   const gfx::Image& image() const { return image_; }
+ 
++  base::FilePath GetPath() {
++    download::DownloadItem* const item = GetItem();
++    return item ? item->GetTargetFilePath() : file_.path;
++  }
+   download::DownloadItem* GetItem() {
++    if (guid_.empty()) {
++      return nullptr;
++    }
+     content::DownloadManager* manager = GetManager(browser_);
+     return manager ? manager->GetDownloadByGuid(guid_) : nullptr;
+   }
+@@ -632,17 +654,12 @@ class DownloadRow : public LibraryRow {
+  private:
+   void LoadPicture() {
+     seen_ = true;
+-    download::DownloadItem* item = GetItem();
+-    if (!item) {
+-      return;
+-    }
+-    const base::FilePath path = item->GetTargetFilePath();
++    const base::FilePath path = GetPath();
+     image_ = FinderIcon(path);
+     if (!image_.IsEmpty()) {
+       PictureChanged();
+     }
+-    if (item->GetState() != download::DownloadItem::COMPLETE ||
+-        item->GetFileExternallyRemoved()) {
++    if (!HasFile()) {
+       return;
+     }
+     // What's in the file, as in Finder. Quick Look makes it, on this Mac and
+@@ -680,35 +697,56 @@ class DownloadRow : public LibraryRow {
+   }
+ 
+   bool HasFile() {
++    if (guid_.empty()) {
++      return true;
++    }
+     download::DownloadItem* item = GetItem();
+     return item && item->GetState() == download::DownloadItem::COMPLETE &&
+            !item->GetFileExternallyRemoved();
+   }
+   void Open() {
+-    if (!dragging() && HasFile()) {
+-      GetItem()->OpenDownload();
++    if (dragging() || !HasFile()) {
++      return;
++    }
++    if (download::DownloadItem* const item = GetItem()) {
++      item->OpenDownload();
++    } else {
++      // A file moved away meanwhile: nothing opens, and it's gone from the
++      // list the next time.
++      platform_util::OpenItem(
++          browser_->GetProfile(), file_.path,
++          file_.folder ? platform_util::OPEN_FOLDER : platform_util::OPEN_FILE,
++          platform_util::OpenOperationCallback());
+     }
+   }
+   void ShowInFinder() {
+-    if (HasFile()) {
+-      GetItem()->ShowDownloadInShell();
++    if (download::DownloadItem* const item = GetItem()) {
++      if (HasFile()) {
++        item->ShowDownloadInShell();
++      }
++    } else {
++      platform_util::ShowItemInFolder(browser_->GetProfile(), file_.path);
+     }
+   }
+   // Takes it off the list; the file stays where it is.
+   void Forget() {
+-    if (download::DownloadItem* item = GetItem()) {
++    // By its path: a download's file would come back as one of the folder's.
++    download::DownloadItem* const item = GetItem();
++    MacFiles::Get()->Hide(GetPath());
++    if (item) {
+       item->Remove();
+     }
+   }
+   void DragOut() {
+     if (HasFile()) {
+-      DragDownloadItem(GetItem(), image_.IsEmpty() ? nullptr : &image_,
+-                       GetWidget()->GetNativeView());
++      DragFile(GetPath(), image_.IsEmpty() ? nullptr : &image_,
++               GetWidget()->GetNativeView());
+     }
+   }
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   const std::string guid_;
++  const MacFile file_;
+   bool seen_ = false;
+   bool was_done_ = false;
+   bool has_preview_ = false;
+@@ -724,17 +762,24 @@ class MediaTile : public DownloadRow {
+   METADATA_HEADER(MediaTile, DownloadRow)
+ 
+  public:
+-  MediaTile(BrowserWindowInterface* browser, download::DownloadItem* item)
+-      : DownloadRow(browser, item),
+-        video_(KindOf(item->GetTargetFilePath()) == u"Video") {
++  MediaTile(BrowserWindowInterface* browser, const LibraryFile& file)
++      : DownloadRow(browser, file),
++        name_(GetFileLabel(file.file)),
++        video_(KindOf(file.file.path) == u"Video") {
+     HideParts();
+-    SetPreferredSize(PictureSize());
+-    SetTooltipText(item->GetFileNameToReportUser().LossyDisplayName());
++    gfx::Size size = PictureSize();
++    size.Enlarge(0, kTileName);
++    SetPreferredSize(size);
++    SetTooltipText(name_);
+   }
+ 
+   void OnPaintBackground(gfx::Canvas* canvas) override {}
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+-    const gfx::RectF box(GetLocalBounds());
++    const gfx::Rect frame(0, 0, width(), kPictureHeight);
++    const gfx::RectF box(frame);
++    canvas->DrawStringRect(name_, font_, TextColour(this, 0xD8),
++                           gfx::Rect(2, kPictureHeight + 3, width() - 4,
++                                     kTileName - 5));
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     flags.setColor(TextColour(this, 0x14));
+@@ -747,13 +792,13 @@ class MediaTile : public DownloadRow {
+       const gfx::ImageSkia picture = image().AsImageSkia();
+       if (has_preview()) {
+         canvas->DrawImageInt(picture, 0, 0, picture.width(), picture.height(),
+-                             0, 0, width(), height(), true);
++                             0, 0, frame.width(), frame.height(), true);
+       } else if (!picture.isNull()) {
+         canvas->DrawImageInt(picture, (width() - picture.width()) / 2,
+-                             (height() - picture.height()) / 2);
++                             (frame.height() - picture.height()) / 2);
+       }
+       if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
+-        canvas->FillRect(GetLocalBounds(),
++        canvas->FillRect(frame,
+                          SkColorSetA(SK_ColorBLACK,
+                                      GetState() == STATE_PRESSED ? 0x48 : 0x24));
+       }
+@@ -789,12 +834,58 @@ class MediaTile : public DownloadRow {
+   void PictureChanged() override { SchedulePaint(); }
+ 
+  private:
++  const std::u16string name_;
++  const gfx::FontList font_ = gfx::FontList().Derive(
++      -1, gfx::Font::NORMAL, gfx::Font::Weight::MEDIUM);
+   const bool video_;
+ };
+ 
+ BEGIN_METADATA(MediaTile)
+ END_METADATA
+ 
++// One of the choices above the pictures.
++class PartButton : public views::Button {
++  METADATA_HEADER(PartButton, views::Button)
++
++ public:
++  PartButton(const std::u16string& name, bool chosen, PressedCallback pressed)
++      : views::Button(std::move(pressed)), name_(name), chosen_(chosen) {
++    SetPreferredSize(gfx::Size(gfx::GetStringWidth(name_, font_) + 22,
++                               kPartHeight));
++    GetViewAccessibility().SetName(name_);
++    GetViewAccessibility().SetRole(ax::mojom::Role::kRadioButton);
++    GetViewAccessibility().SetCheckedState(
++        chosen_ ? ax::mojom::CheckedState::kTrue
++                : ax::mojom::CheckedState::kFalse);
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(TextColour(this, chosen_ ? 0x2E : hot ? 0x1A : 0x0F));
++    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), kPartHeight / 2.0f,
++                          flags);
++    canvas->DrawStringRectWithFlags(
++        name_, font_, TextColour(this, chosen_ ? 0xF0 : 0xA0),
++        GetLocalBounds(),
++        gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_ELLIPSIS);
++  }
++
++ private:
++  const std::u16string name_;
++  const bool chosen_;
++  const gfx::FontList font_ = gfx::FontList().Derive(
++      -1, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
++};
++
++BEGIN_METADATA(PartButton)
++END_METADATA
++
+ // The sunk box around the search field.
+ class FieldBox : public views::BoxLayoutView {
+   METADATA_HEADER(FieldBox, views::BoxLayoutView)
+@@ -943,6 +1034,14 @@ LibraryView::LibraryView(BrowserWindowIn
+     download_notifier_ =
+         std::make_unique<download::AllDownloadItemNotifier>(manager, this);
+   }
++  files_changed_ = MacFiles::Get()->AddChangedCallback(base::BindRepeating(
++      [](LibraryView* self) {
++        if (self->page_ == LibraryPage::kDownloads ||
++            self->page_ == LibraryPage::kMedia) {
++          self->RebuildSoon();
++        }
++      },
++      base::Unretained(this)));
+ }
+ 
+ LibraryView::~LibraryView() {
+@@ -1123,6 +1222,7 @@ void LibraryView::ShowPage(LibraryPage p
+     if (content::DownloadManager* manager = GetManager(browser_)) {
+       manager->CheckForHistoryFilesRemoval();
+     }
++    MacFiles::Get()->Read();
+   }
+   scroll_->ScrollToOffset(gfx::PointF());
+   Rebuild();
+@@ -1168,43 +1268,92 @@ void LibraryView::Rebuild() {
+   InvalidateLayout();
+ }
+ 
+-std::vector<download::DownloadItem*> LibraryView::FindDownloads(
+-    const std::u16string& query,
+-    bool only_media) {
+-  std::vector<download::DownloadItem*> items;
++std::vector<LibraryFile> LibraryView::FindFiles(const std::u16string& query,
++                                                bool only_media) {
++  std::vector<LibraryFile> files;
++  const auto matches = [&query](const std::u16string& name,
++                                const std::u16string& about) {
++    return query.empty() ||
++           Matches(base::i18n::ToLower(base::StrCat({name, u" ", about})),
++                   query);
++  };
++  // brow's own downloads, also the ones that aren't listed, so that none shows
++  // up a second time as a file of the folder.
++  std::set<base::FilePath> own;
+   if (content::DownloadManager* manager = GetManager(browser_)) {
+     download::SimpleDownloadManager::DownloadVector all;
+     manager->GetAllDownloads(&all);
+     for (download::DownloadItem* item : all) {
+-      if (item->IsTemporary() || item->IsTransient() ||
+-          item->GetState() == download::DownloadItem::CANCELLED ||
+-          item->GetTargetFilePath().empty() ||
+-          (only_media && !IsMedia(item))) {
++      const base::FilePath path = item->GetTargetFilePath();
++      if (path.empty() || item->IsTemporary() || item->IsTransient() ||
++          item->GetState() == download::DownloadItem::CANCELLED) {
+         continue;
+       }
+-      if (!query.empty() &&
+-          !Matches(
+-              base::i18n::ToLower(base::StrCat(
+-                  {item->GetFileNameToReportUser().LossyDisplayName(), u" ",
+-                   StatusOf(item)})),
+-              query)) {
++      own.insert(path);
++      if ((only_media && !IsMedia(item)) ||
++          !matches(item->GetFileNameToReportUser().LossyDisplayName(),
++                   StatusOf(item))) {
+         continue;
+       }
+-      items.push_back(item);
+-    }
++      LibraryFile file;
++      file.guid = item->GetGuid();
++      file.file.path = path;
++      file.file.time = item->GetStartTime();
++      file.file.in_downloads = true;
++      files.push_back(std::move(file));
++    }
++  }
++  for (const MacFile& file : MacFiles::Get()->files()) {
++    const std::u16string kind = KindOf(file.path);
++    if (own.contains(file.path) ||
++        (only_media ? file.folder || !(file.screenshot || kind == u"Image" ||
++                                       kind == u"Video")
++                    : !file.in_downloads) ||
++        !matches(base::StrCat({GetFileLabel(file), u" ",
++                               file.path.BaseName().LossyDisplayName()}),
++                 file.folder ? u"Folder" : kind)) {
++      continue;
++    }
++    files.push_back({std::string(), file});
++  }
++  if (only_media && media_part_ != MediaPart::kAll) {
++    std::erase_if(files, [this](const LibraryFile& file) {
++      return file.file.screenshot != (media_part_ == MediaPart::kScreenshots);
++    });
+   }
+-  std::sort(items.begin(), items.end(), [](auto* a, auto* b) {
+-    return a->GetStartTime() > b->GetStartTime();
++  std::ranges::stable_sort(files, [](const auto& a, const auto& b) {
++    return a.file.time > b.file.time;
+   });
+-  if (items.size() > kMaxDownloads) {
+-    items.resize(kMaxDownloads);
++  if (files.size() > kMaxDownloads) {
++    files.resize(kMaxDownloads);
+   }
+-  return items;
++  return files;
++}
++
++void LibraryView::AddMediaParts() {
++  auto* const row =
++      list_->AddChildView(std::make_unique<views::BoxLayoutView>());
++  row->SetBetweenChildSpacing(6);
++  row->SetInsideBorderInsets(gfx::Insets::TLBR(2, 0, 4, 0));
++  const auto add = [&](const std::u16string& name, MediaPart part) {
++    row->AddChildView(std::make_unique<PartButton>(
++        name, media_part_ == part,
++        base::BindRepeating(
++            [](LibraryView* self, MediaPart chosen) {
++              self->media_part_ = chosen;
++              // Not now: it takes the clicked button away.
++              self->RebuildSoon();
++            },
++            base::Unretained(this), part)));
++  };
++  add(u"All", MediaPart::kAll);
++  add(u"Downloads", MediaPart::kDownloads);
++  add(u"Screenshots", MediaPart::kScreenshots);
+ }
+ 
+ void LibraryView::AddMedia(const std::u16string& query) {
+-  const std::vector<download::DownloadItem*> items =
+-      FindDownloads(query, /*only_media=*/true);
++  AddMediaParts();
++  const std::vector<LibraryFile> files = FindFiles(query, /*only_media=*/true);
+   std::u16string age;
+   views::BoxLayoutView* row = nullptr;
+   size_t in_row = 0;
+@@ -1215,8 +1364,8 @@ void LibraryView::AddMedia(const std::u1
+                           1);
+     }
+   };
+-  for (download::DownloadItem* item : items) {
+-    if (std::u16string next = AgeOf(item->GetStartTime()); next != age) {
++  for (const LibraryFile& file : files) {
++    if (std::u16string next = AgeOf(file.file.time); next != age) {
+       fill_row();
+       row = nullptr;
+       age = std::move(next);
+@@ -1229,32 +1378,42 @@ void LibraryView::AddMedia(const std::u1
+       in_row = 0;
+     }
+     auto* const tile =
+-        row->AddChildView(std::make_unique<MediaTile>(browser_, item));
++        row->AddChildView(std::make_unique<MediaTile>(browser_, file));
+     row->SetFlexForView(tile, 1);
+     download_rows_.push_back(tile);
+     ++in_row;
+   }
+   fill_row();
+-  if (items.empty()) {
+-    ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
+-              query.empty() ? u"Pictures and videos you download show up here."
+-                            : u"Try another word.");
++  if (!files.empty()) {
++    return;
++  }
++  if (!query.empty()) {
++    ShowEmpty(u"No matches", u"Try another word.");
++  } else if (media_part_ == MediaPart::kScreenshots) {
++    ShowEmpty(u"Nothing here yet",
++              MacFiles::Get()->screenshots_refused()
++                  ? u"brow may not see your screenshots yet. Allow it in "
++                    u"System Settings \u203a Privacy & Security \u203a Files & "
++                    u"Folders."
++                  : u"Screenshots you take show up here.");
++  } else {
++    ShowEmpty(u"Nothing here yet",
++              u"Pictures and videos you download show up here.");
+   }
+ }
+ 
+ void LibraryView::AddDownloads(const std::u16string& query) {
+-  const std::vector<download::DownloadItem*> items =
+-      FindDownloads(query, /*only_media=*/false);
++  const std::vector<LibraryFile> files = FindFiles(query, /*only_media=*/false);
+   std::u16string age;
+-  for (download::DownloadItem* item : items) {
+-    if (std::u16string next = AgeOf(item->GetStartTime()); next != age) {
++  for (const LibraryFile& file : files) {
++    if (std::u16string next = AgeOf(file.file.time); next != age) {
+       age = std::move(next);
+       AddHeader(age);
+     }
+     download_rows_.push_back(
+-        list_->AddChildView(std::make_unique<DownloadRow>(browser_, item)));
++        list_->AddChildView(std::make_unique<DownloadRow>(browser_, file)));
+   }
+-  if (items.empty()) {
++  if (files.empty()) {
+     ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
+               query.empty() ? u"Files you download show up here."
+                             : u"Try another word.");
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/mac_files.h
+@@ -0,0 +1,89 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MAC_FILES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MAC_FILES_H_
++
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/files/file_path.h"
++#include "base/no_destructor.h"
++#include "base/time/time.h"
++
++namespace brow {
++
++// A file or folder brow didn't download itself.
++struct MacFile {
++  base::FilePath path;
++  // When it came into its folder.
++  base::Time time;
++  bool folder = false;
++  // One of the Mac's own screenshots or screen recordings.
++  bool screenshot = false;
++  bool in_downloads = false;
++
++  bool operator==(const MacFile&) const = default;
++};
++
++// One of brow's own downloads (with a `guid`) or another file.
++struct LibraryFile {
++  std::string guid;
++  MacFile file;
++};
++
++// "Screenshot 1:12 PM", or the file's name.
++std::u16string GetFileLabel(const MacFile& file);
++
++// brow: what's in the Mac's Downloads folder, whichever app put it there, and
++// the screenshots taken with the Mac's own shortcuts, for the Library and the
++// list of recent files. Only names and dates are read, only of the folder's top
++// level, on this Mac and off the main thread, and only when one of those lists
++// opens: macOS then asks once whether brow may see the folders.
++class MacFiles {
++ public:
++  static MacFiles* Get();
++  MacFiles(const MacFiles&) = delete;
++  MacFiles& operator=(const MacFiles&) = delete;
++
++  // Reads them (again). What's found shows up in files() a moment later.
++  void Read();
++  // Newest first, without the ones taken off the Library.
++  const std::vector<MacFile>& files() const { return files_; }
++  // macOS doesn't let brow see the folder screenshots are saved in.
++  bool screenshots_refused() const { return screenshots_refused_; }
++  // Takes it off the Library; the file stays where it is.
++  void Hide(const base::FilePath& path);
++  bool IsHidden(const base::FilePath& path) const;
++
++  base::CallbackListSubscription AddChangedCallback(
++      base::RepeatingClosure callback);
++
++  struct Found {
++    Found();
++    Found(Found&&);
++    Found& operator=(Found&&);
++    ~Found();
++    std::vector<MacFile> files;
++    bool screenshots_refused = false;
++  };
++
++ private:
++  friend class base::NoDestructor<MacFiles>;
++  MacFiles();
++  ~MacFiles();
++
++  void OnFound(Found found);
++
++  std::vector<MacFile> files_;
++  bool screenshots_refused_ = false;
++  bool reading_ = false;
++  bool read_again_ = false;
++  base::RepeatingClosureList callbacks_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MAC_FILES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/mac_files.mm
+@@ -0,0 +1,241 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/mac_files.h"
++
++#import <Foundation/Foundation.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++#include <sys/xattr.h>
++
++#include <algorithm>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/i18n/time_formatting.h"
++#include "base/strings/strcat.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++
++namespace brow {
++
++namespace {
++
++constexpr char kHiddenPref[] = "brow.library.hidden";
++constexpr size_t kMaxHidden = 500;
++// How many of each are kept, the newest.
++constexpr size_t kMaxFiles = 200;
++
++base::FilePath PathOf(NSURL* url) {
++  return base::FilePath(base::SysNSStringToUTF8(url.path));
++}
++
++// macOS marks them when it saves them, whatever their name or folder.
++bool IsScreenshot(const base::FilePath& path) {
++  constexpr const char* kMarks[] = {
++      "com.apple.metadata:kMDItemIsScreenCapture",
++      "com.apple.metadata:kMDItemScreenCaptureType"};
++  return std::ranges::any_of(kMarks, [&path](const char* mark) {
++    return getxattr(path.value().c_str(), mark, nullptr, 0, 0, 0) >= 0;
++  });
++}
++
++bool MayBeScreenshot(NSURL* url) {
++  UTType* const type =
++      url.pathExtension.length
++          ? [UTType typeWithFilenameExtension:url.pathExtension]
++          : nil;
++  return [type conformsToType:UTTypeImage] ||
++         [type conformsToType:UTTypeAudiovisualContent] ||
++         [type conformsToType:UTTypePDF];
++}
++
++NSURL* DownloadsFolder() {
++  return [NSFileManager.defaultManager URLsForDirectory:NSDownloadsDirectory
++                                              inDomains:NSUserDomainMask]
++      .firstObject;
++}
++
++// Where the Mac saves screenshots: the place chosen in its Screenshot app, or
++// the Desktop.
++NSURL* ScreenshotsFolder() {
++  NSString* const chosen = CFBridgingRelease(CFPreferencesCopyAppValue(
++      CFSTR("location"), CFSTR("com.apple.screencapture")));
++  if ([chosen isKindOfClass:NSString.class] && chosen.length) {
++    NSString* const path = chosen.stringByExpandingTildeInPath;
++    BOOL folder = NO;
++    if ([NSFileManager.defaultManager fileExistsAtPath:path
++                                           isDirectory:&folder] &&
++        folder) {
++      return [NSURL fileURLWithPath:path isDirectory:YES];
++    }
++  }
++  return [NSFileManager.defaultManager URLsForDirectory:NSDesktopDirectory
++                                              inDomains:NSUserDomainMask]
++      .firstObject;
++}
++
++// Returns false if macOS refused.
++bool ReadFolder(NSURL* folder,
++                bool only_screenshots,
++                std::vector<MacFile>* files) {
++  NSArray<NSURLResourceKey>* const keys = @[
++    NSURLIsDirectoryKey, NSURLIsSymbolicLinkKey, NSURLAddedToDirectoryDateKey,
++    NSURLCreationDateKey, NSURLContentModificationDateKey
++  ];
++  NSError* error = nil;
++  NSArray<NSURL*>* const found = [NSFileManager.defaultManager
++        contentsOfDirectoryAtURL:folder
++      includingPropertiesForKeys:keys
++                         options:NSDirectoryEnumerationSkipsHiddenFiles
++                           error:&error];
++  if (!found) {
++    return error.code != NSFileReadNoPermissionError;
++  }
++  std::vector<MacFile> all;
++  for (NSURL* url in found) {
++    @autoreleasepool {
++      // A download still on its way has its own row.
++      if ([url.pathExtension.lowercaseString isEqualToString:@"crdownload"] ||
++          (only_screenshots && !MayBeScreenshot(url))) {
++        continue;
++      }
++      NSDictionary<NSURLResourceKey, id>* const about =
++          [url resourceValuesForKeys:keys error:nil];
++      if (!about || [about[NSURLIsSymbolicLinkKey] boolValue]) {
++        continue;
++      }
++      MacFile file;
++      file.path = PathOf(url);
++      file.folder = [about[NSURLIsDirectoryKey] boolValue];
++      file.in_downloads = !only_screenshots;
++      file.screenshot =
++          !file.folder && MayBeScreenshot(url) && IsScreenshot(file.path);
++      if (only_screenshots && !file.screenshot) {
++        continue;
++      }
++      NSDate* const date =
++          (file.screenshot ? about[NSURLCreationDateKey] : nil)
++              ?: (about[NSURLAddedToDirectoryDateKey]
++                      ?: about[NSURLContentModificationDateKey]);
++      if (date) {
++        file.time = base::Time::FromNSDate(date);
++      }
++      all.push_back(std::move(file));
++    }
++  }
++  std::ranges::sort(all, std::ranges::greater(), &MacFile::time);
++  if (all.size() > kMaxFiles) {
++    all.resize(kMaxFiles);
++  }
++  files->insert(files->end(), std::make_move_iterator(all.begin()),
++                std::make_move_iterator(all.end()));
++  return true;
++}
++
++MacFiles::Found FindFiles() {
++  MacFiles::Found found;
++  @autoreleasepool {
++    NSURL* const downloads = DownloadsFolder();
++    NSURL* const screenshots = ScreenshotsFolder();
++    if (downloads) {
++      ReadFolder(downloads, /*only_screenshots=*/false, &found.files);
++    }
++    if (screenshots && ![screenshots.path.stringByStandardizingPath
++                           isEqualToString:downloads.path
++                                               .stringByStandardizingPath]) {
++      found.screenshots_refused = !ReadFolder(
++          screenshots, /*only_screenshots=*/true, &found.files);
++    }
++  }
++  std::ranges::sort(found.files, std::ranges::greater(), &MacFile::time);
++  return found;
++}
++
++}  // namespace
++
++std::u16string GetFileLabel(const MacFile& file) {
++  if (file.screenshot) {
++    const bool recording = file.path.MatchesExtension(".mov") ||
++                           file.path.MatchesExtension(".mp4");
++    return base::StrCat({recording ? u"Recording " : u"Screenshot ",
++                         base::TimeFormatTimeOfDay(file.time)});
++  }
++  return file.path.BaseName().LossyDisplayName();
++}
++
++MacFiles::Found::Found() = default;
++MacFiles::Found::Found(Found&&) = default;
++MacFiles::Found& MacFiles::Found::operator=(Found&&) = default;
++MacFiles::Found::~Found() = default;
++
++// static
++MacFiles* MacFiles::Get() {
++  static base::NoDestructor<MacFiles> instance;
++  return instance.get();
++}
++
++MacFiles::MacFiles() = default;
++MacFiles::~MacFiles() = default;
++
++void MacFiles::Read() {
++  if (reading_) {
++    read_again_ = true;
++    return;
++  }
++  reading_ = true;
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE,
++      {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++       base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++      base::BindOnce(&FindFiles),
++      base::BindOnce(&MacFiles::OnFound, base::Unretained(this)));
++}
++
++void MacFiles::OnFound(Found found) {
++  reading_ = false;
++  std::erase_if(found.files, [this](const MacFile& file) {
++    return IsHidden(file.path);
++  });
++  if (found.files != files_ ||
++      found.screenshots_refused != screenshots_refused_) {
++    files_ = std::move(found.files);
++    screenshots_refused_ = found.screenshots_refused;
++    callbacks_.Notify();
++  }
++  if (std::exchange(read_again_, false)) {
++    Read();
++  }
++}
++
++void MacFiles::Hide(const base::FilePath& path) {
++  if (!IsHidden(path)) {
++    ScopedListPrefUpdate update(g_browser_process->local_state(), kHiddenPref);
++    update->Append(path.value());
++    while (update->size() > kMaxHidden) {
++      update->erase(update->begin());
++    }
++  }
++  if (std::erase_if(files_, [&path](const MacFile& file) {
++        return file.path == path;
++      })) {
++    callbacks_.Notify();
++  }
++}
++
++bool MacFiles::IsHidden(const base::FilePath& path) const {
++  return g_browser_process->local_state()
++      ->GetList(kHiddenPref)
++      .contains(path.value());
++}
++
++base::CallbackListSubscription MacFiles::AddChangedCallback(
++    base::RepeatingClosure callback) {
++  return callbacks_.Add(std::move(callback));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.h
+@@ -9,6 +9,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/timer/timer.h"
+@@ -27,7 +28,8 @@ class SidebarDownloadRow;
+ 
+ // brow: Arc's downloads list, drawn inside the sidebar itself (no popup): a
+ // column of recent downloads that rises out of the corner button, over the
+-// tabs, which fade out behind it. Newest at the bottom. Each row shows what's
++// tabs, which fade out behind it. The Mac's screenshots and whatever else came
++// into the Downloads folder are among them. Newest at the bottom. Each row shows what's
+ // in the file (or its Finder icon), its name and "3 hours ago" or live
+ // progress; in-progress rows have a ✕ to cancel. Click a finished file to open
+ // it, or drag it into a page or any app. Two fingers up and down scroll through
+@@ -83,7 +85,8 @@ class SidebarDownloadsView : public view
+   // The thin scroll bar, on show while scrolling.
+   views::BrowFade bar_{this, base::Milliseconds(200)};
+   base::OneShotTimer bar_timer_;
+-  std::vector<std::string> guids_;
++  // What the rows are for: downloads by their guid, other files by path.
++  std::vector<std::string> keys_;
+   std::vector<raw_ptr<SidebarDownloadRow>> rows_;
+   bool expanded_ = false;
+   bool hangs_down_ = false;
+@@ -96,6 +99,7 @@ class SidebarDownloadsView : public view
+   // 0 = closed, 1 = open, as a whole.
+   double GetReveal() const;
+   base::RepeatingTimer refresh_timer_;
++  base::CallbackListSubscription files_changed_;
+   base::WeakPtrFactory<SidebarDownloadsView> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
+@@ -11,6 +11,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <memory>
++#include <set>
+ #include <utility>
+ 
+ #include "base/byte_size.h"
+@@ -20,8 +21,10 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/download/drag_download_item.h"
++#include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/brow/mac_files.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/download_manager.h"
+@@ -88,33 +91,48 @@ content::DownloadManager* GetManager(Bro
+   return profile ? profile->GetDownloadManager() : nullptr;
+ }
+ 
+-// Recent downloads to show, oldest first (the newest sits at the bottom,
+-// next to the corner button).
+-std::vector<download::DownloadItem*> RecentDownloads(
+-    content::DownloadManager* manager) {
+-  std::vector<download::DownloadItem*> items;
+-  if (!manager) {
+-    return items;
+-  }
+-  download::SimpleDownloadManager::DownloadVector all;
+-  manager->GetAllDownloads(&all);
++// Recent files to show, oldest first (the newest sits at the bottom, next to
++// the corner button).
++std::vector<LibraryFile> RecentFiles(content::DownloadManager* manager) {
++  std::vector<LibraryFile> files;
+   const base::Time cutoff = base::Time::Now() - kListWindow;
+-  for (download::DownloadItem* item : all) {
+-    if (item->IsTemporary() || item->IsTransient() ||
+-        item->GetState() == download::DownloadItem::CANCELLED ||
+-        item->GetFileExternallyRemoved() || item->GetStartTime() < cutoff ||
+-        item->GetTargetFilePath().empty()) {
+-      continue;
++  // brow's own, so that none shows up twice.
++  std::set<base::FilePath> own;
++  if (manager) {
++    download::SimpleDownloadManager::DownloadVector all;
++    manager->GetAllDownloads(&all);
++    for (download::DownloadItem* item : all) {
++      const base::FilePath path = item->GetTargetFilePath();
++      if (path.empty() || item->IsTemporary() || item->IsTransient() ||
++          item->GetState() == download::DownloadItem::CANCELLED) {
++        continue;
++      }
++      own.insert(path);
++      if (item->GetFileExternallyRemoved() || item->GetStartTime() < cutoff) {
++        continue;
++      }
++      LibraryFile file;
++      file.guid = item->GetGuid();
++      file.file.path = path;
++      file.file.time = item->GetStartTime();
++      files.push_back(std::move(file));
+     }
+-    items.push_back(item);
+   }
+-  std::sort(items.begin(), items.end(), [](auto* a, auto* b) {
+-    return a->GetStartTime() < b->GetStartTime();
++  for (const MacFile& file : MacFiles::Get()->files()) {
++    if (file.time < cutoff) {
++      break;  // They come newest first.
++    }
++    if (!own.contains(file.path)) {
++      files.push_back({std::string(), file});
++    }
++  }
++  std::ranges::stable_sort(files, [](const auto& a, const auto& b) {
++    return a.file.time < b.file.time;
+   });
+-  if (items.size() > kMaxRows) {
+-    items.erase(items.begin(), items.end() - kMaxRows);
++  if (files.size() > kMaxRows) {
++    files.erase(files.begin(), files.end() - kMaxRows);
+   }
+-  return items;
++  return files;
+ }
+ 
+ // The file's Finder icon: of the file itself when it exists, else of its type.
+@@ -177,12 +195,18 @@ gfx::Image ProgressPicture(int percent)
+       }]);
+ }
+ 
++std::u16string TimeSince(base::Time time) {
++  const base::TimeDelta since = base::Time::Now() - time;
++  return since < base::Minutes(1)
++             ? u"Just now"
++             : ui::TimeFormat::Simple(ui::TimeFormat::FORMAT_ELAPSED,
++                                      ui::TimeFormat::LENGTH_SHORT, since);
++}
++
+ std::u16string StatusText(download::DownloadItem* item) {
+   switch (item->GetState()) {
+     case download::DownloadItem::COMPLETE:
+-      return ui::TimeFormat::Simple(
+-          ui::TimeFormat::FORMAT_ELAPSED, ui::TimeFormat::LENGTH_SHORT,
+-          base::Time::Now() - item->GetEndTime());
++      return TimeSince(item->GetEndTime());
+     case download::DownloadItem::INTERRUPTED:
+       return u"Failed";
+     case download::DownloadItem::CANCELLED:
+@@ -216,11 +240,12 @@ class SidebarDownloadRow : public views:
+   METADATA_HEADER(SidebarDownloadRow, views::Button)
+ 
+  public:
+-  SidebarDownloadRow(BrowserWindowInterface* browser, std::string guid)
++  SidebarDownloadRow(BrowserWindowInterface* browser, const LibraryFile& file)
+       : views::Button(base::BindRepeating(&SidebarDownloadRow::Open,
+                                           base::Unretained(this))),
+         browser_(browser),
+-        guid_(std::move(guid)) {
++        guid_(file.guid),
++        file_(file.file) {
+     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kHorizontal, gfx::Insets::TLBR(0, kPictureInset, 0, 8), kPictureToName));
+     layout->set_cross_axis_alignment(
+@@ -266,22 +291,22 @@ class SidebarDownloadRow : public views:
+     SetNotifyEnterExitOnChild(true);
+   }
+ 
+-  const std::string& guid() const { return guid_; }
+-
+   void Update() {
+     download::DownloadItem* item = GetItem();
+-    if (!item) {
++    if (!item && !guid_.empty()) {
+       return;
+     }
+     const std::u16string name =
+-        item->GetFileNameToReportUser().LossyDisplayName();
++        item ? item->GetFileNameToReportUser().LossyDisplayName()
++             : GetFileLabel(file_);
+     name_->SetText(name);
+-    status_->SetText(StatusText(item));
++    status_->SetText(item ? StatusText(item) : TimeSince(file_.time));
+     const bool in_progress =
+-        item->GetState() == download::DownloadItem::IN_PROGRESS;
++        item && item->GetState() == download::DownloadItem::IN_PROGRESS;
+     cancel_->SetVisible(in_progress);
+-    const base::FilePath path = item->GetTargetFilePath();
+-    const bool complete = item->GetState() == download::DownloadItem::COMPLETE;
++    const base::FilePath path = item ? item->GetTargetFilePath() : file_.path;
++    const bool complete =
++        !item || item->GetState() == download::DownloadItem::COMPLETE;
+     if (in_progress) {
+       icon_image_ = ProgressPicture(item->PercentComplete());
+       icon_->SetImage(ui::ImageModel::FromImage(icon_image_));
+@@ -388,32 +413,44 @@ class SidebarDownloadRow : public views:
+     return views::Button::OnMousePressed(event);
+   }
+   bool OnMouseDragged(const ui::MouseEvent& event) override {
+-    download::DownloadItem* item = GetItem();
+-    if (!dragging_ && item &&
+-        item->GetState() == download::DownloadItem::COMPLETE &&
++    if (!dragging_ && HasFile() &&
+         ExceededDragThreshold(event.location() - press_point_)) {
+       dragging_ = true;
+       SetState(STATE_NORMAL);
+-      DragDownloadItem(item, icon_image_.IsEmpty() ? nullptr : &icon_image_,
+-                       GetWidget()->GetNativeView());
++      download::DownloadItem* const item = GetItem();
++      DragFile(item ? item->GetTargetFilePath() : file_.path,
++               icon_image_.IsEmpty() ? nullptr : &icon_image_,
++               GetWidget()->GetNativeView());
+       return true;
+     }
+     return views::Button::OnMouseDragged(event);
+   }
+ 
+  private:
++  bool HasFile() {
++    download::DownloadItem* const item = GetItem();
++    return item ? item->GetState() == download::DownloadItem::COMPLETE
++                : guid_.empty();
++  }
+   download::DownloadItem* GetItem() {
+     content::DownloadManager* manager = GetManager(browser_);
+-    return manager ? manager->GetDownloadByGuid(guid_) : nullptr;
++    return manager && !guid_.empty() ? manager->GetDownloadByGuid(guid_) : nullptr;
+   }
+ 
+   void Open() {
+     if (dragging_) {
+       return;
+     }
+-    download::DownloadItem* item = GetItem();
+-    if (item && item->GetState() == download::DownloadItem::COMPLETE) {
++    if (!HasFile()) {
++      return;
++    }
++    if (download::DownloadItem* const item = GetItem()) {
+       item->OpenDownload();
++    } else {
++      platform_util::OpenItem(
++          browser_->GetProfile(), file_.path,
++          file_.folder ? platform_util::OPEN_FOLDER : platform_util::OPEN_FILE,
++          platform_util::OpenOperationCallback());
+     }
+   }
+ 
+@@ -424,7 +461,8 @@ class SidebarDownloadRow : public views:
+   }
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+-  std::string guid_;
++  const std::string guid_;
++  const MacFile file_;
+   raw_ptr<views::ImageView> icon_;
+   raw_ptr<views::Label> name_;
+   raw_ptr<views::Label> status_;
+@@ -451,6 +489,13 @@ SidebarDownloadsView::SidebarDownloadsVi
+   animation_.SetTweenType(gfx::Tween::LINEAR);  // Each row eases by itself.
+   GetViewAccessibility().SetRole(ax::mojom::Role::kList);
+   GetViewAccessibility().SetName(u"Downloads");
++  files_changed_ = MacFiles::Get()->AddChangedCallback(base::BindRepeating(
++      [](SidebarDownloadsView* self) {
++        if (self->expanded_) {
++          self->Refresh();
++        }
++      },
++      base::Unretained(this)));
+ }
+ 
+ SidebarDownloadsView::~SidebarDownloadsView() = default;
+@@ -469,6 +514,7 @@ void SidebarDownloadsView::SetExpanded(b
+       parent()->ReorderChildView(this, parent()->children().size());
+     }
+     scroll_ = 0;  // Opens at the newest.
++    MacFiles::Get()->Read();
+     Refresh();
+     refresh_timer_.Start(FROM_HERE, kRefreshInterval,
+                          base::BindRepeating(&SidebarDownloadsView::Refresh,
+@@ -721,18 +767,17 @@ void SidebarDownloadsView::AnimationEnde
+ }
+ 
+ void SidebarDownloadsView::Refresh() {
+-  std::vector<download::DownloadItem*> items =
+-      RecentDownloads(GetManager(browser_));
+-  std::vector<std::string> guids;
+-  for (auto* item : items) {
+-    guids.push_back(item->GetGuid());
++  const std::vector<LibraryFile> files = RecentFiles(GetManager(browser_));
++  std::vector<std::string> keys;
++  for (const LibraryFile& file : files) {
++    keys.push_back(file.guid.empty() ? file.file.path.value() : file.guid);
+   }
+-  if (guids != guids_) {
+-    guids_ = std::move(guids);
++  if (keys != keys_) {
++    keys_ = std::move(keys);
+     rows_.clear();
+     empty_ = nullptr;
+     RemoveAllChildViews();
+-    if (guids_.empty()) {
++    if (keys_.empty()) {
+       auto* empty = AddChildView(std::make_unique<views::Label>(
+           u"Files you download appear here", views::style::CONTEXT_LABEL,
+           views::style::STYLE_SECONDARY));
+@@ -740,9 +785,9 @@ void SidebarDownloadsView::Refresh() {
+       empty->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(10, 8)));
+       empty_ = empty;
+     }
+-    for (const std::string& guid : guids_) {
++    for (const LibraryFile& file : files) {
+       auto* row =
+-          AddChildView(std::make_unique<SidebarDownloadRow>(browser_, guid));
++          AddChildView(std::make_unique<SidebarDownloadRow>(browser_, file));
+       row->SetVisible(false);  // Until Layout() finds it in sight.
+       rows_.push_back(row);
+     }
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -633,6 +633,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/library_spaces.mm",
+       "../brow/library_view.h",
+       "../brow/library_view.mm",
++      "../brow/mac_files.h",
++      "../brow/mac_files.mm",
+       "../brow/settings_kit.h",
+       "../brow/settings_kit.mm",
+       "../brow/settings_sync.cc",
+--- a/chrome/tools/build/mac/infoplist_strings_util.cc
++++ b/chrome/tools/build/mac/infoplist_strings_util.cc
+@@ -189,6 +189,11 @@ int main(int argc, char* const argv[]) {
+         {"NSBluetoothAlwaysUsageDescription", permission_reason},
+         {"NSBluetoothPeripheralUsageDescription", permission_reason},
+         {"NSCameraUsageDescription", permission_reason},
++        // brow: see chrome/browser/ui/views/brow/mac_files.h.
++        {"NSDesktopFolderUsageDescription",
++         "Screenshots you take with your Mac show up in the Library."},
++        {"NSDownloadsFolderUsageDescription",
++         "Everything in your Downloads folder shows up in the Library."},
+         {"NSLocalNetworkUsageDescription",
+          local_network_access_permission_description},
+         {"NSLocationUsageDescription", permission_reason},

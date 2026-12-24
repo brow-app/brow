@@ -245,10 +245,13 @@
  #include "chrome/browser/ui/cocoa/confirm_quit.h"
  #include "chrome/common/pref_names.h"
  #include "chrome/grit/generated_resources.h"
-@@ -34,91 +35,6 @@ const NSTimeInterval kTimeDeltaFuzzFacto
- // Time to wait between KeyUp events before checking the keyboard state again.
- constexpr NSTimeInterval kEventQueueWaitTime = 0.1;
+@@ -31,93 +32,11 @@
+ // quit.
+ const NSTimeInterval kTimeDeltaFuzzFactor = 1.0;
  
+-// Time to wait between KeyUp events before checking the keyboard state again.
+-constexpr NSTimeInterval kEventQueueWaitTime = 0.1;
+-
 -namespace {
 -
 -CGFloat ConfirmQuitFrameCornerRadius() {
@@ -323,7 +326,9 @@
 -  if (NSWidth(messageFrame) > NSWidth(frameInViewSpace)) {
 -    frameInViewSpace.size.width = NSWidth(messageFrame) + kHorizontalPadding;
 -  }
--
++// brow: how long the full capsule stays before brow goes, keys down or not.
++constexpr NSTimeInterval kFullTime = 0.5;
+ 
 -  messageFrame.origin.x = NSWidth(frameInViewSpace) / 2 - NSMidX(messageFrame);
 -  messageFrame.origin.y = NSHeight(frameInViewSpace) / 2 - NSMidY(messageFrame);
 -
@@ -333,11 +338,20 @@
 -}
 -
 -@end
--
++// Time to wait between KeyUp events before checking the keyboard state again.
++constexpr NSTimeInterval kEventQueueWaitTime = 0.05;
+ 
  typedef NS_ENUM(NSInteger, FadeWindowsOperation) { kHide, kShow };
  
- // Animation ///////////////////////////////////////////////////////////////////
-@@ -190,8 +106,8 @@ BOOL isKeyDownForKeyCode(unsigned short
+@@ -173,6 +92,7 @@ typedef NS_ENUM(NSInteger, FadeWindowsOp
+ - (void)animateFadeOut;
+ - (NSEvent*)waitForKeyEventUpWithTimeout:(NSTimeInterval)timeout;
+ - (void)hideAllWindowsWithDuration:(NSTimeInterval)duration;
++- (void)goWithAllWindows;
+ - (void)sendAccessibilityAnnouncement;
+ @end
+ 
+@@ -190,8 +110,8 @@ BOOL isKeyDownForKeyCode(unsigned short
  
  @implementation ConfirmQuitPanelController {
   @private
@@ -348,7 +362,7 @@
    // Whether we've hidden all windows and initiated the quitting process.
    BOOL _didHideWindows;
    // Invoked when the panel has finished dismissing.
-@@ -207,9 +123,10 @@ BOOL isKeyDownForKeyCode(unsigned short
+@@ -207,9 +127,10 @@ BOOL isKeyDownForKeyCode(unsigned short
  }
  
  - (instancetype)init {
@@ -361,7 +375,7 @@
                                    styleMask:NSWindowStyleMaskBorderless
                                      backing:NSBackingStoreBuffered
                                        defer:NO];
-@@ -217,20 +134,11 @@ BOOL isKeyDownForKeyCode(unsigned short
+@@ -217,20 +138,11 @@ BOOL isKeyDownForKeyCode(unsigned short
      window.delegate = self;
      window.backgroundColor = NSColor.clearColor;
      window.opaque = NO;
@@ -385,15 +399,119 @@
    }
    return self;
  }
-@@ -321,6 +229,7 @@ BOOL isKeyDownForKeyCode(unsigned short
+@@ -241,39 +153,8 @@ BOOL isKeyDownForKeyCode(unsigned short
+   [[maybe_unused]] NS_VALID_UNTIL_END_OF_SCOPE ConfirmQuitPanelController*
+       keepAlive = self;
+ 
+-  // If this is the second of two such attempts to quit within a certain time
+-  // interval, then just quit.
+-  // Time of last quit attempt, if any.
+-  static NSDate* lastQuitAttempt;  // Initially nil, as it's static.
+-  NSDate* timeNow = NSDate.date;
+-  if (lastQuitAttempt &&
+-      [timeNow timeIntervalSinceDate:lastQuitAttempt] < kTimeDeltaFuzzFactor) {
+-    // The panel tells users to Hold Cmd+Q. However, we also want to have a
+-    // double-tap shortcut that allows for a quick quit path. For the users who
+-    // tap Cmd+Q and then hold it with the window still open, this double-tap
+-    // logic will run and cause the quit to get committed. If the key
+-    // combination held down, the system will start sending the Cmd+Q event to
+-    // the next key application, and so on. This is bad, so instead we hide all
+-    // the windows (without animation) to look like we've "quit" and then wait
+-    // for the KeyUp event to commit the quit.
+-    [self hideAllWindowsWithDuration:0];
+-    NSEvent* nextEvent = nil;
+-    do {
+-      nextEvent = [self waitForKeyEventUpWithTimeout:kEventQueueWaitTime];
+-    } while (isKeyDownForKeyCode(event.keyCode));
+-    [NSApp discardEventsMatchingMask:NSEventMaskAny beforeEvent:nextEvent];
+-
+-    // Based on how long the user held the keys, record the metric.
+-    if ([NSDate.date timeIntervalSinceDate:timeNow] <
+-        confirm_quit::kDoubleTapTimeDelta.InSecondsF()) {
+-      confirm_quit::RecordHistogram(confirm_quit::kDoubleTap);
+-    } else {
+-      confirm_quit::RecordHistogram(confirm_quit::kTapHold);
+-    }
+-    return YES;
+-  } else {
+-    lastQuitAttempt = timeNow;  // Record this attempt for next time.
+-  }
++  // brow: a second tap doesn't quit at once, as it does in Chromium: only a
++  // full capsule does.
+ 
+   // Show the info panel that explains what the user must to do confirm quit.
+   [self showWindow:self];
+@@ -285,31 +166,29 @@ BOOL isKeyDownForKeyCode(unsigned short
+   // their quit hotkey seems not to work.
+   [self sendAccessibilityAnnouncement];
+ 
+-  // Spin a nested run loop until the |targetDate| is reached or a KeyUp event
+-  // is sent.
+-  NSDate* targetDate = [NSDate
+-      dateWithTimeIntervalSinceNow:confirm_quit::kShowDuration.InSecondsF()];
++  // Spin a nested run loop until the capsule is full or a KeyUp event is sent.
++  const NSTimeInterval fillTime =
++      confirm_quit::kShowDuration.InSecondsF() - kTimeDeltaFuzzFactor;
++  NSDate* fullDate = [NSDate dateWithTimeIntervalSinceNow:fillTime];
++  NSDate* goneDate = [fullDate dateByAddingTimeInterval:kFullTime];
++  BOOL gone = NO;
+   BOOL willQuit = NO;
+   NSEvent* nextEvent = nil;
+   do {
+     nextEvent = [self waitForKeyEventUpWithTimeout:kEventQueueWaitTime];
+ 
+-    // Wait for the time expiry to happen. Once past the hold threshold,
+-    // commit to quitting and hide all the open windows.
+-    if (!willQuit) {
+-      NSDate* now = NSDate.date;
+-      NSTimeInterval difference = [targetDate timeIntervalSinceDate:now];
+-      if (difference < kTimeDeltaFuzzFactor) {
+-        willQuit = YES;
+-
+-        // At this point, the quit has been confirmed and windows should all
+-        // fade out to convince the user to release the key combo to finalize
+-        // the quit.
+-        [self hideAllWindowsWithDuration:confirm_quit::kWindowFadeDuration
+-                                             .InSecondsF()];
+-      }
++    // Once the capsule is full it is decided. It stays a moment to be seen,
++    // then everything goes, the capsule too: for you brow has quit. What is
++    // left of it waits for the keys, or the ⌘Q still held down would go to the
++    // app behind and quit that as well.
++    willQuit = willQuit || fullDate.timeIntervalSinceNow <= 0;
++    if (willQuit && !gone && goneDate.timeIntervalSinceNow <= 0) {
++      gone = YES;
++      [self goWithAllWindows];
+     }
+-  } while (isKeyDownForKeyCode(event.keyCode));
++    // (Let go and pressed again in between counts as let go.)
++  } while (!(nextEvent && nextEvent.keyCode == event.keyCode) &&
++           isKeyDownForKeyCode(event.keyCode));
+ 
+   // The user has released the key combo. Discard any events (i.e. the
+   // repeated KeyDown Cmd+Q).
+@@ -319,8 +198,12 @@ BOOL isKeyDownForKeyCode(unsigned short
+     // The user held down the combination long enough that quitting should
+     // happen.
      confirm_quit::RecordHistogram(confirm_quit::kHoldDuration);
++    if (!gone) {
++      [self goWithAllWindows];
++    }
      return YES;
    }
 +  [_capsule drain];
    // Slowly fade the confirm window out in case the user doesn't
    // understand what they have to do to quit.
    [self dismissPanel];
-@@ -347,6 +256,10 @@ BOOL isKeyDownForKeyCode(unsigned short
+@@ -343,10 +226,18 @@ BOOL isKeyDownForKeyCode(unsigned short
+   [[maybe_unused]] NS_VALID_UNTIL_END_OF_SCOPE ConfirmQuitPanelController*
+       keepAlive = self;
+ 
++  // Nor does the fade-out of the try before end this one.
++  [NSObject cancelPreviousPerformRequestsWithTarget:self
++                                           selector:@selector(animateFadeOut)
++                                             object:nil];
+   self.window.animations = @{};
    [self.window center];
    self.window.alphaValue = 1.0;
    [super showWindow:sender];
@@ -404,6 +522,19 @@
  }
  
  - (void)dismissPanel {
+@@ -404,6 +295,12 @@ BOOL isKeyDownForKeyCode(unsigned short
+                               dequeue:YES];
+ }
+ 
++- (void)goWithAllWindows {
++  self.window.animator.alphaValue = 0.0;
++  [self hideAllWindowsWithDuration:confirm_quit::kWindowFadeDuration
++                                       .InSecondsF()];
++}
++
+ // Iterates through the list of open windows and hides them all.
+ - (void)hideAllWindowsWithDuration:(NSTimeInterval)duration {
+   _didHideWindows = YES;
 --- a/chrome/browser/ui/exclusive_access/exclusive_access_bubble_type.cc
 +++ b/chrome/browser/ui/exclusive_access/exclusive_access_bubble_type.cc
 @@ -4,7 +4,9 @@

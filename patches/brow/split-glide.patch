@@ -1,0 +1,179 @@
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -4751,6 +4751,7 @@ void BrowserView::OnSplitTabChanged(cons
+       const tabs::TabInterface* active_tab =
+           browser_->GetTabStripModel()->GetActiveTab();
+       if (active_tab->IsSplit()) {
++        multi_contents_view_->GlideBrowPanes();
+         ShowSplitView(GetActiveContentsWebView()->HasFocus() ||
+                       !GetFocusManager()->GetFocusedView());
+       }
+@@ -4784,6 +4785,7 @@ void BrowserView::OnSplitTabChanged(cons
+           browser_->GetTabStripModel()->GetActiveTab();
+ 
+       if (active_tab->GetSplit() == change.split_id) {
++        multi_contents_view_->GlideBrowPanes();
+         multi_contents_view_->SwapContentsInSplitView();
+         UpdateBrowSplitBars();
+       }
+@@ -4800,6 +4802,7 @@ void BrowserView::OnSplitTabChanged(cons
+                           const std::pair<tabs::TabInterface*, int>& pair) {
+                         return pair.first->GetContents() == active_web_contents;
+                       })) {
++        multi_contents_view_->GlideBrowPanes();
+         HideSplitView();
+       }
+       break;
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -67,6 +67,7 @@
+ #include "ui/gfx/animation/animation_delegate.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/animation/tween.h"
++#include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/canvas.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/views/frame/brow_film_swipe_mac.h"
+@@ -908,7 +909,99 @@ views::ProposedLayout MultiContentsView:
+   return layouts;
+ }
+ 
++void MultiContentsView::GlideBrowPanes() {
++#if BUILDFLAG(IS_MAC)
++  if (IsInBrowFilm() || !GetWidget() || !GetWidget()->IsVisible() ||
++      gfx::Animation::PrefersReducedMotion()) {
++    return;
++  }
++  if (brow_glide_) {
++    OnBrowGlide(0);
++  }
++  for (size_t i = 0; i < 2; ++i) {
++    ContentsContainerView* const pane = contents_container_views_[i];
++    if (pane->layer()) {
++      return;
++    }
++  }
++  brow_gliders_.clear();
++  for (size_t i = 0; i < 2; ++i) {
++    ContentsContainerView* const pane = contents_container_views_[i];
++    pane->SetPaintToLayer();
++    pane->layer()->SetFillsBoundsOpaquely(false);
++    brow_gliders_.push_back(
++        {pane,
++         pane->GetVisible() ? std::make_optional(pane->bounds()) : std::nullopt,
++         gfx::Vector2dF()});
++  }
++  brow_glide_waiting_ = true;
++  InvalidateLayout();
++#endif
++}
++
++void MultiContentsView::StartBrowGlide(const views::ProposedLayout& layout) {
++  // How far away a new pane starts.
++  constexpr float kNewPaneShift = 72;
++  brow_glide_waiting_ = false;
++  for (BrowGlider& glider : brow_gliders_) {
++    const views::ChildLayout* const child = layout.GetLayoutFor(glider.pane);
++    if (!child || !child->visible) {
++      continue;
++    }
++    if (glider.before) {
++      glider.from = gfx::Vector2dF(glider.before->origin() -
++                                   child->bounds.origin());
++    } else if (child->bounds.y() > 0 &&
++               child->bounds.width() >= width() - 2 * kNewPaneShift) {
++      glider.from = gfx::Vector2dF(0, kNewPaneShift);
++    } else if (child->bounds.x() > kNewPaneShift) {
++      glider.from = gfx::Vector2dF(kNewPaneShift, 0);
++    }
++  }
++  if (!brow_glide_) {
++    brow_glide_ = std::make_unique<views::BrowSpringAnimation>(
++        this, /*response=*/0.32, /*damping=*/0.95,
++        base::BindRepeating(&MultiContentsView::OnBrowGlide,
++                            base::Unretained(this)));
++  }
++  brow_glide_->Reset(1);
++  for (BrowGlider& glider : brow_gliders_) {
++    glider.pane->layer()->SetTransform(
++        gfx::Transform::MakeTranslation(glider.from));
++    glider.pane->layer()->SetOpacity(glider.before ? 1.0f : 0.0f);
++  }
++  brow_glide_->AnimateTo(0);
++}
++
++void MultiContentsView::OnBrowGlide(double left) {
++  for (BrowGlider& glider : brow_gliders_) {
++    ui::Layer* const layer = glider.pane->layer();
++    if (!layer) {
++      continue;
++    }
++    if (left == 0) {
++      layer->SetTransform(gfx::Transform());
++      layer->SetOpacity(1.0f);
++      glider.pane->DestroyLayer();
++      continue;
++    }
++    const float part = static_cast<float>(left);
++    layer->SetTransform(gfx::Transform::MakeTranslation(
++        gfx::ScaleVector2d(glider.from, part)));
++    if (!glider.before) {
++      layer->SetOpacity(std::clamp(1.0f - part, 0.0f, 1.0f));
++    }
++  }
++  if (left == 0) {
++    brow_gliders_.clear();
++    brow_glide_->Reset(0);
++  }
++}
++
+ void MultiContentsView::BeforeApplyLayout(const views::ProposedLayout& layout) {
++  if (brow_glide_waiting_) {
++    StartBrowGlide(layout);
++  }
+   if (!target_content_bounds_) {
+     for (auto& contents : contents_container_views_) {
+       contents->SetTargetContentBounds(std::nullopt);
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -19,7 +19,9 @@
+ #include "components/split_tabs/split_tab_visual_data.h"
+ #include "ui/base/interaction/element_identifier.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/geometry/vector2d_f.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/resize_area_delegate.h"
+ #include "ui/views/layout/proposed_layout.h"
+ #include "ui/views/view.h"
+@@ -116,6 +118,10 @@ class MultiContentsView
+   // hierarchy and updating active_index_.
+   void SwapContentsInSplitView();
+ 
++  // brow: the panes glide to where the next layout puts them. To be called
++  // right before a split opens, closes or changes sides.
++  void GlideBrowPanes();
++
+   // Assigns the given |web_contents| to the ContentsContainerView's
+   // ContentsWebView at |index| in contents_container_views_. |index| must be
+   // either 0 or 1 as we currently only support two contents. If |index| is 1
+@@ -421,6 +427,19 @@ class MultiContentsView
+                       views::ProposedLayout& layouts) const;
+   bool IsSplitOrBrowFilm() const { return IsInSplitView() || IsInBrowFilm(); }
+ 
++  struct BrowGlider {
++    raw_ptr<ContentsContainerView> pane;
++    // Where it was; nothing if it's new.
++    std::optional<gfx::Rect> before;
++    // How far from its new place it starts.
++    gfx::Vector2dF from;
++  };
++  void StartBrowGlide(const views::ProposedLayout& layout);
++  void OnBrowGlide(double left);
++  std::vector<BrowGlider> brow_gliders_;
++  bool brow_glide_waiting_ = false;
++  std::unique_ptr<views::BrowSpringAnimation> brow_glide_;
++
+   size_t brow_film_count_ = 0;
+   std::vector<double> brow_film_widths_;
+   int brow_film_active_ = 0;

@@ -1,0 +1,138 @@
+--- a/chrome/browser/ui/toasts/toast_view.cc
++++ b/chrome/browser/ui/toasts/toast_view.cc
+@@ -11,6 +11,7 @@
+ #include "base/functional/bind.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "build/build_config.h"
++#include "cc/paint/paint_flags.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -26,9 +27,14 @@
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/color/color_variant.h"
+ #include "ui/compositor/layer.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/rect_f.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/animation_builder.h"
++#include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/image_button.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+@@ -60,6 +66,7 @@ namespace {
+ // More than half its height: the glass rounds that to a capsule.
+ constexpr int kGlassCornerRadius = 24;
+ constexpr int kGlassWindowMargin = 10;
++constexpr int kGlassButtonHeight = 26;
+ 
+ bool IsGlassToast() {
+ #if BUILDFLAG(IS_MAC)
+@@ -69,6 +76,29 @@ bool IsGlassToast() {
+ #endif
+ }
+ 
++// The page behind the glass is only a hint of light, or its words and buttons
++// would mix with the message's.
++class Frost : public views::Background {
++ public:
++  explicit Frost(float radius) : radius_(radius) {}
++
++  // views::Background:
++  void Paint(gfx::Canvas* canvas, views::View* view) const override {
++    if (!view->GetColorProvider()) {
++      return;
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(
++        view->GetColorProvider()->GetColor(ui::kColorSysBase), 0xB8));
++    canvas->DrawRoundRect(gfx::RectF(view->GetLocalBounds()),
++                          std::min(radius_, view->height() / 2.0f), flags);
++  }
++
++ private:
++  const float radius_;
++};
++
+ constexpr int kAnimationEntryDuration = 300;
+ constexpr int kAnimationExitDuration = 150;
+ constexpr float kAnimationHeightScale = 0.5;
+@@ -223,6 +253,7 @@ views::ClientView* ToastView::CreateClie
+     // The glass has its own bright edge.
+     client_view->SetBorder(
+         views::CreateEmptyBorder(gfx::Insets(kBubbleStrokeWidth)));
++    client_view->SetBackground(std::make_unique<Frost>(kGlassCornerRadius));
+     return client_view;
+   }
+   client_view->SetBorder(views::CreateRoundedRectBorder(
+@@ -295,15 +326,24 @@ void ToastView::Init() {
+         action_button_text_));
+     action_button_->SetEnabledTextColors(kToastForegroundColorId);
+     if (IsGlassToast()) {
+-      action_button_->SetBgColorOverride(SK_ColorTRANSPARENT);
++      // A quiet capsule, like the buttons of brow's other popups.
++      action_button_->SetBgColorOverride(
++          ui::ColorVariant(ui::kColorSysStateHoverOnSubtle));
++      action_button_->SetStrokeColorOverride(
++          ui::ColorVariant(SK_ColorTRANSPARENT));
++      action_button_->SetCornerRadius(kGlassButtonHeight / 2);
++      action_button_->SetCustomPadding(gfx::Insets::VH(0, 13));
+     } else {
+       action_button_->SetBgColorOverride(ui::kColorSysOmniboxContainer);
++      action_button_->SetStrokeColorOverride(kToastForegroundColorId);
+     }
+-    action_button_->SetStrokeColorOverride(kToastForegroundColorId);
+     action_button_->SetPreferredSize(gfx::Size(
+         action_button_->GetPreferredSize().width(),
+-        lp->GetDistanceMetric(DISTANCE_TOAST_BUBBLE_HEIGHT_ACTION_BUTTON)));
+-    action_button_->SetStyle(ui::ButtonStyle::kProminent);
++        IsGlassToast() ? kGlassButtonHeight
++                       : lp->GetDistanceMetric(
++                             DISTANCE_TOAST_BUBBLE_HEIGHT_ACTION_BUTTON)));
++    action_button_->SetStyle(IsGlassToast() ? ui::ButtonStyle::kTonal
++                                            : ui::ButtonStyle::kProminent);
+     action_button_->GetViewAccessibility().SetRole(ax::mojom::Role::kAlert);
+     action_button_->SetProperty(views::kElementIdentifierKey,
+                                 kToastActionButton);
+--- a/chrome/browser/ui/views/brow/passwords_panel.cc
++++ b/chrome/browser/ui/views/brow/passwords_panel.cc
+@@ -1406,7 +1406,21 @@ class PasswordsPanel
+     auto* buttons = card_->AddChildView(MakeLine(8));
+     buttons->SetMainAxisAlignment(views::BoxLayout::MainAxisAlignment::kEnd);
+     // Not from inside the click: the button goes away with the form.
+-    buttons->AddChildView(std::make_unique<views::MdTextButton>(
++    const auto style = [](views::MdTextButton* button, bool main) {
++      // Capsules, as in brow's other popups.
++      button->SetStyle(main ? ui::ButtonStyle::kProminent
++                            : ui::ButtonStyle::kTonal);
++      button->SetCornerRadius(14);
++      button->SetCustomPadding(gfx::Insets::VH(0, 16));
++      button->SetMinSize(gfx::Size(76, 28));
++      button->SetStrokeColorOverride(ui::ColorVariant(SK_ColorTRANSPARENT));
++      button->SetBgColorOverride(ui::ColorVariant(
++          main ? ui::kColorAccent : ui::kColorSysStateHoverOnSubtle));
++      button->SetEnabledTextColors(main ? ui::ColorVariant(SK_ColorWHITE)
++                                        : ui::ColorVariant(
++                                              ui::kColorSysOnSurface));
++    };
++    auto* cancel = buttons->AddChildView(std::make_unique<views::MdTextButton>(
+         base::BindRepeating(
+             [](base::WeakPtr<PasswordsPanel> panel) {
+               base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+@@ -1415,10 +1429,11 @@ class PasswordsPanel
+             },
+             weak_factory_.GetWeakPtr()),
+         u"Cancel"));
++    style(cancel, /*main=*/false);
+     auto* save = buttons->AddChildView(std::make_unique<views::MdTextButton>(
+         base::BindRepeating(&PasswordsPanel::Save, base::Unretained(this)),
+         u"Save"));
+-    save->SetStyle(ui::ButtonStyle::kProminent);
++    style(save, /*main=*/true);
+     card_->InvalidateLayout();
+     // The site is usually right already.
+     (website_->GetText().empty() ? website_ : new_username_)->RequestFocus();

@@ -1,0 +1,175 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/fresh_start.h
+@@ -0,0 +1,17 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_FRESH_START_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_FRESH_START_H_
++
++namespace brow {
++
++// Quits brow, puts everything it keeps on this Mac in the Trash and opens it
++// again. Nothing happens if the user stops it from quitting (a download is
++// still running, say).
++void StartFresh();
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_FRESH_START_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/fresh_start.mm
+@@ -0,0 +1,100 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/fresh_start.h"
++
++#import <Foundation/Foundation.h>
++#include <unistd.h>
++
++#include <string>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/path_service.h"
++#include "base/process/launch.h"
++#include "base/process/process.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/lifetime/application_lifetime.h"
++#include "chrome/browser/lifetime/application_lifetime_desktop.h"
++#include "chrome/common/chrome_paths.h"
++#include "chrome/common/chrome_paths_internal.h"
++#include "chrome/common/chrome_switches.h"
++
++namespace brow {
++
++namespace {
++
++// Runs by itself once brow is quitting: brow writes its data back until its
++// very end. $1: brow's process, $2: its data, $3: its cache, $4: the app to
++// open again, $5: its settings in macOS ("" for both: leave that).
++constexpr char kScript[] = R"sh(
++n=0
++while kill -0 "$1" 2>/dev/null; do
++  n=$((n + 1))
++  [ "$n" -gt 300 ] && exit 1
++  sleep 0.2
++done
++away() {
++  [ -e "$1" ] || return 0
++  /usr/bin/trash "$1" 2>/dev/null && return 0
++  mv "$1" "$1 (old, $(date '+%Y-%m-%d %H.%M.%S'))"
++}
++away "$2" && away "$3" && [ -n "$5" ] && defaults delete "$5" 2>/dev/null
++[ -n "$4" ] && open "$4"
++)sh";
++
++base::Process Launch() {
++  base::FilePath data;
++  if (!base::PathService::Get(chrome::DIR_USER_DATA, &data) || data.empty()) {
++    return base::Process();
++  }
++  base::FilePath cache;
++  chrome::GetUserCacheDirectory(data, &cache);
++  // A copy that keeps its data elsewhere (the test copy) was opened with
++  // switches; opened without them it would be another brow.
++  const bool own_place =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kUserDataDir);
++  const std::string app =
++      own_place ? std::string()
++                : base::SysNSStringToUTF8(NSBundle.mainBundle.bundlePath);
++  const std::string settings =
++      own_place ? std::string()
++                : base::SysNSStringToUTF8(NSBundle.mainBundle.bundleIdentifier);
++  base::LaunchOptions options;
++  options.new_process_group = true;
++  return base::LaunchProcess(
++      std::vector<std::string>{"/bin/sh", "-c", kScript, "brow",
++                               base::NumberToString(getpid()), data.value(),
++                               cache == data ? std::string() : cache.value(),
++                               app, settings},
++      options);
++}
++
++}  // namespace
++
++void StartFresh() {
++  // Closing begins (true), or something stopped it after all (false).
++  static base::NoDestructor<base::CallbackListSubscription> subscription;
++  static base::NoDestructor<base::Process> helper;
++  static bool wanted = false;
++  wanted = true;
++  *subscription = chrome::AddClosingAllBrowsersCallback(
++      base::BindRepeating([](bool closing) {
++        if (closing && wanted) {
++          *helper = Launch();
++        } else if (!closing && helper->IsValid()) {
++          helper->Terminate(/*exit_code=*/0, /*wait=*/false);
++          helper->Close();
++        }
++        wanted = false;
++      }));
++  chrome::AttemptUserExit();
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/ui/singleton_tabs.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
++#include "chrome/browser/ui/views/brow/fresh_start.h"
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/link_rules.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+@@ -2190,6 +2191,30 @@ class SettingsWindow : public ProfileObs
+               @"Puts brow's own settings back to how they came. Tabs, spaces, "
+               @"your bangs and your data stay.",
+               @"Reset…", &SettingsWindow::ResetAll);
++    AddButton(form, @"Start fresh",
++              @"Clears everything brow keeps on this Mac and opens it again as "
++              @"if it were new.",
++              @"Start Fresh…", &SettingsWindow::AskForFreshStart);
++  }
++
++  void AskForFreshStart() {
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:@"sign.delete"
++               title:@"Start fresh?"
++                text:@"This clears your spaces, tabs, folders, history, "
++                     @"passwords, sign-ins, extensions and settings, in every "
++                     @"profile. Downloaded files stay. Everything goes to the "
++                     @"Trash, so export your passwords first if you want to "
++                     @"keep them. brow quits and opens again."];
++    notice.destructive = YES;
++    [notice addButton:@"Start Fresh"];
++    [notice addButton:@"Cancel"];
++    [notice showFor:shell_.window
++           answered:^(NSInteger button) {
++             if (button == 0) {
++               StartFresh();
++             }
++           }];
+   }
+ 
+   void ResetAll() {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -597,6 +597,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+       "../brow/manage_profiles.mm",
++      "../brow/fresh_start.h",
++      "../brow/fresh_start.mm",
+       "../brow/icon_melt.h",
+       "../brow/icon_melt.mm",
+       "../brow/motion_clock.cc",

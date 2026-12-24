@@ -1,0 +1,818 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -57,6 +57,7 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterIntegerPref("brow.little_window.height", 0);
+   // brow: settings that are the same in every profile (settings_sync.h).
+   registry->RegisterDictionaryPref("brow.settings.shared");
++  registry->RegisterStringPref("brow.settings.engine", std::string());
+   // brow: what was answered in the welcome setup (welcome_window.h).
+   registry->RegisterDictionaryPref("brow.welcome.answers");
+   registry->RegisterBooleanPref(prefs::kAllowFileSelectionDialogs, true);
+@@ -145,6 +146,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   brow::RegisterTabArchivePrefs(registry);
+   // brow: window takes the page's colour (true) or is plain glass (false).
+   registry->RegisterBooleanPref("brow.window.page_colour", true);
++  registry->RegisterStringPref("brow.settings.engine_taken", std::string());
+   // brow: the film strip's first-time note was turned off.
+   registry->RegisterBooleanPref("brow.film.notice_hidden", false);
+   // brow: the address bar in the sidebar: brow's own look (false) or
+--- a/chrome/browser/ui/views/brow/settings_kit.h
++++ b/chrome/browser/ui/views/brow/settings_kit.h
+@@ -103,6 +103,8 @@
+ - (void)addNote:(NSString*)text;
+ // A view of your own, as wide as the page.
+ - (void)addWide:(NSView*)view gap:(CGFloat)gap;
++// At the right of the page's title line, for example BrowMakeCapsule.
++@property(nonatomic, strong) NSView* corner;
+ // Instead of all of the above: a view that fills the whole page, its title
+ // line too.
+ @property(nonatomic, strong) NSView* whole;
+@@ -120,6 +122,13 @@ NSButton* BrowMakeButton(NSString* title
+ NSButton* BrowMakeIconButton(NSString* symbol,
+                              NSString* description,
+                              void (^action)(void));
++// A picture, a name and a double arrow in a capsule, 28 high. The click opens
++// the menu under it.
++NSButton* BrowMakeCapsule(NSString* name,
++                          NSImage* image,
++                          CGFloat width,
++                          NSMenu* (^menu)(void));
++void BrowSetCapsuleImage(NSButton* capsule, NSImage* image);
+ // A picture you can change: a pencil over it under the pointer. The click gets
+ // its place on the screen.
+ NSView* BrowMakeEditablePicture(NSImage* image,
+--- a/chrome/browser/ui/views/brow/settings_kit.mm
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -1024,6 +1024,141 @@ NSColor* Tone(CGFloat strength, CGFloat
+ }
+ @end
+ 
++@interface BrowSettingsCapsule : NSButton
++@property(nonatomic, copy) NSString* name;
++@property(nonatomic, strong) NSImage* picture;
++@property(nonatomic, copy) NSMenu* (^choices)(void);
++@end
++@implementation BrowSettingsCapsule {
++  BOOL _hot;
++}
++@synthesize name = _name;
++@synthesize picture = _picture;
++@synthesize choices = _choices;
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in [self.trackingAreas copy]) {
++    if (area.owner == self) {
++      [self removeTrackingArea:area];
++    }
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:NSZeroRect
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveInActiveApp |
++                                         NSTrackingInVisibleRect
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hot = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hot = NO;
++  self.needsDisplay = YES;
++}
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++- (void)open:(id)sender {
++  if (_choices) {
++    [_choices()
++        popUpMenuPositioningItem:nil
++                      atLocation:NSMakePoint(0, self.flipped
++                                                    ? NSHeight(self.bounds) + 5
++                                                    : -5)
++                          inView:self];
++  }
++}
++- (void)drawRect:(NSRect)dirty {
++  const NSRect box = self.bounds;
++  const BOOL dark =
++      [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[
++        NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++      ]] isEqual:NSAppearanceNameDarkAqua];
++  const auto ink = [&](CGFloat alpha) {
++    return [NSColor colorWithWhite:dark ? 1 : 0 alpha:alpha];
++  };
++  [ink(self.highlighted ? 0.16
++       : _hot           ? 0.12
++                        : 0.07) setFill];
++  const CGFloat radius = NSHeight(box) / 2;
++  [[NSBezierPath bezierPathWithRoundedRect:box xRadius:radius
++                                   yRadius:radius] fill];
++  const CGFloat middle = NSMidY(box);
++  [_picture drawInRect:NSMakeRect(8, middle - 8, 16, 16)
++              fromRect:NSZeroRect
++             operation:NSCompositingOperationSourceOver
++              fraction:1
++        respectFlipped:YES
++                 hints:nil];
++  NSMutableParagraphStyle* const line = [[NSMutableParagraphStyle alloc] init];
++  line.lineBreakMode = NSLineBreakByTruncatingTail;
++  NSDictionary* const look = @{
++    NSFontAttributeName : [NSFont systemFontOfSize:13
++                                            weight:NSFontWeightMedium],
++    NSForegroundColorAttributeName : ink(0.88),
++    NSParagraphStyleAttributeName : line,
++  };
++  const CGFloat height = [_name sizeWithAttributes:look].height;
++  [_name drawInRect:NSMakeRect(31, middle - height / 2, NSWidth(box) - 53,
++                               height)
++      withAttributes:look];
++  NSImage* const arrows = [[NSImage
++      imageWithSystemSymbolName:@"chevron.up.chevron.down"
++       accessibilityDescription:nil]
++      imageWithSymbolConfiguration:
++          [[NSImageSymbolConfiguration
++              configurationWithPointSize:9
++                                  weight:NSFontWeightSemibold]
++              configurationByApplyingConfiguration:
++                  [NSImageSymbolConfiguration
++                      configurationWithPaletteColors:@[ ink(0.6) ]]]];
++  const NSSize size = arrows.size;
++  [arrows drawInRect:NSMakeRect(NSMaxX(box) - 14 - size.width / 2,
++                                middle - size.height / 2, size.width,
++                                size.height)
++            fromRect:NSZeroRect
++           operation:NSCompositingOperationSourceOver
++            fraction:1
++      respectFlipped:YES
++               hints:nil];
++}
++- (void)drawFocusRingMask {
++  const CGFloat radius = NSHeight(self.bounds) / 2;
++  [[NSBezierPath bezierPathWithRoundedRect:self.bounds
++                                   xRadius:radius
++                                   yRadius:radius] fill];
++}
++- (NSRect)focusRingMaskBounds {
++  return self.bounds;
++}
++@end
++
++NSButton* BrowMakeCapsule(NSString* name,
++                          NSImage* image,
++                          CGFloat width,
++                          NSMenu* (^menu)(void)) {
++  BrowSettingsCapsule* const capsule =
++      [[BrowSettingsCapsule alloc] initWithFrame:NSMakeRect(0, 0, width, 28)];
++  capsule.title = @"";
++  capsule.bordered = NO;
++  capsule.buttonType = NSButtonTypeMomentaryChange;
++  capsule.name = name;
++  capsule.picture = image;
++  capsule.choices = menu;
++  capsule.accessibilityLabel = [@"Profile: " stringByAppendingString:name];
++  capsule.target = capsule;
++  capsule.action = @selector(open:);
++  return capsule;
++}
++
++void BrowSetCapsuleImage(NSButton* capsule, NSImage* image) {
++  static_cast<BrowSettingsCapsule*>(capsule).picture = image;
++  capsule.needsDisplay = YES;
++}
++
+ @interface BrowSettingsForm ()
+ - (instancetype)initWithStack:(NSStackView*)page;
+ // See setAside.
+@@ -1039,6 +1174,7 @@ NSColor* Tone(CGFloat strength, CGFloat
+ }
+ @synthesize aside = _aside;
+ @synthesize lastItemName = _lastItemName;
++@synthesize corner = _corner;
+ @synthesize whole = _whole;
+ 
+ - (instancetype)initWithStack:(NSStackView*)page {
+@@ -1520,6 +1656,9 @@ NSColor* Tone(CGFloat strength, CGFloat
+   BrowFill* __strong _background;
+   // The one lit in the list on the left.
+   NSString* __strong _parentId;
++  // Beside the title.
++  NSView* __strong _header;
++  NSView* __strong _corner;
+   BOOL _reloadPending;
+ }
+ @synthesize window = _window;
+@@ -1638,6 +1777,7 @@ NSColor* Tone(CGFloat strength, CGFloat
+     view.translatesAutoresizingMaskIntoConstraints = NO;
+   }
+   [background addSubview:header];
++  _header = header;
+   [header addSubview:_line];
+   [header addSubview:_title];
+   [NSLayoutConstraint activateConstraints:@[
+@@ -1749,6 +1889,21 @@ NSColor* Tone(CGFloat strength, CGFloat
+   if (_fillPage) {
+     _fillPage(pageId, form);
+   }
++  [_corner removeFromSuperview];
++  _corner = form.corner;
++  if (_corner) {
++    _corner.translatesAutoresizingMaskIntoConstraints = NO;
++    [_header addSubview:_corner];
++    [NSLayoutConstraint activateConstraints:@[
++      [_corner.trailingAnchor constraintEqualToAnchor:_header.trailingAnchor
++                                             constant:-kPageMargin],
++      [_corner.centerYAnchor constraintEqualToAnchor:_header.centerYAnchor],
++      [_corner.widthAnchor
++          constraintEqualToConstant:NSWidth(_corner.frame)],
++      [_corner.heightAnchor
++          constraintEqualToConstant:NSHeight(_corner.frame)],
++    ]];
++  }
+   if (form.whole != _whole) {
+     [_whole removeFromSuperview];
+     _whole = form.whole;
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/helium_services/pref_names.h"
++#include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+@@ -68,6 +69,29 @@ constexpr const char* kSharedNames[] = {
+     "helium.browser.custom_accelerators",
+ };
+ 
++// Chromium's and Helium's own that are the same everywhere too. "Start over"
++// leaves them alone.
++constexpr const char* kAlsoShared[] = {
++    password_manager::prefs::kCredentialsEnableService,
++    prefs::kDownloadDefaultDirectory,
++    prefs::kHeliumServicesEnabled,
++    prefs::kPromptForDownload,
++    prefs::kSaveFileDefaultDirectory,
++    prefs::kSearchSuggestEnabled,
++};
++
++std::vector<const char*> AllShared() {
++  std::vector<const char*> names(std::begin(kSharedNames),
++                                 std::end(kSharedNames));
++  names.insert(names.end(), std::begin(kAlsoShared), std::end(kAlsoShared));
++  return names;
++}
++
++// The search engine you chose for all profiles, by its keyword, and in each
++// profile the one it took over.
++constexpr char kEnginePref[] = "brow.settings.engine";
++constexpr char kTakenEnginePref[] = "brow.settings.engine_taken";
++
+ }  // namespace
+ 
+ std::vector<OwnBang> GetOwnBangs(const PrefService& prefs) {
+@@ -123,7 +147,7 @@ void SettingsSync::OnWindowCreated(Brows
+   observations_.AddObservation(profile);
+   auto registrar = std::make_unique<PrefChangeRegistrar>();
+   registrar->Init(profile->GetPrefs());
+-  for (const char* name : kSharedNames) {
++  for (const char* name : AllShared()) {
+     registrar->Add(name, base::BindRepeating(&SettingsSync::OnChanged,
+                                              base::Unretained(this), profile,
+                                              std::string(name)));
+@@ -133,7 +157,7 @@ void SettingsSync::OnWindowCreated(Brows
+   // What was chosen while this profile was closed. A copy: setting one can
+   // write to the original.
+   const base::DictValue shared = local_state->GetDict(kSharedPref).Clone();
+-  for (const char* name : kSharedNames) {
++  for (const char* name : AllShared()) {
+     if (const base::Value* const value = shared.Find(name);
+         value && profile->GetPrefs()->GetValue(name) != *value &&
+         profile->GetPrefs()->IsUserModifiablePreference(name)) {
+@@ -145,6 +169,7 @@ void SettingsSync::OnWindowCreated(Brows
+   if (!shared.Find(kSidebar) && profile->GetPrefs()->HasPrefPath(kSidebar)) {
+     OnChanged(profile, kSidebar);
+   }
++  TakeEngine(profile);
+   if (!profile->GetPrefs()->GetList(kBangsPref).empty() &&
+       profile->GetPrefs()->GetList(kInstalledBangsPref).empty()) {
+     InstallBangs(profile);
+@@ -153,6 +178,7 @@ void SettingsSync::OnWindowCreated(Brows
+ 
+ void SettingsSync::OnProfileWillBeDestroyed(Profile* profile) {
+   waiting_for_engines_.erase(profile);
++  waiting_to_choose_.erase(profile);
+   profiles_.erase(profile);
+   observations_.RemoveObservation(profile);
+ }
+@@ -193,6 +219,53 @@ void SettingsSync::OnChanged(Profile* pr
+   }
+ }
+ 
++void SettingsSync::UseEngine(Profile* profile, TemplateURL* engine) {
++  const std::string keyword = base::UTF16ToUTF8(engine->keyword());
++  TemplateURLServiceFactory::GetForProfile(profile)
++      ->SetUserSelectedDefaultSearchProvider(engine);
++  profile->GetPrefs()->SetString(kTakenEnginePref, keyword);
++  g_browser_process->local_state()->SetString(kEnginePref, keyword);
++  std::vector<Profile*> others;
++  for (const auto& [other, registrar] : profiles_) {
++    if (other != profile) {
++      others.push_back(other);
++    }
++  }
++  for (Profile* other : others) {
++    TakeEngine(other);
++  }
++}
++
++void SettingsSync::TakeEngine(Profile* profile) {
++  const std::string keyword =
++      g_browser_process->local_state()->GetString(kEnginePref);
++  // Once for every choice: Chromium's own page can still give a profile
++  // another one.
++  if (keyword.empty() ||
++      profile->GetPrefs()->GetString(kTakenEnginePref) == keyword) {
++    return;
++  }
++  TemplateURLService* const engines =
++      TemplateURLServiceFactory::GetForProfile(profile);
++  if (!engines) {
++    return;
++  }
++  if (!engines->loaded()) {
++    waiting_to_choose_[profile] =
++        engines->RegisterOnLoadedCallback(base::BindOnce(
++            &SettingsSync::TakeEngine, base::Unretained(this), profile));
++    engines->Load();
++    return;
++  }
++  TemplateURL* const engine =
++      engines->GetTemplateURLForKeyword(base::UTF8ToUTF16(keyword));
++  // One you added in a single profile isn't in the others.
++  if (engine && engines->CanMakeDefault(engine)) {
++    engines->SetUserSelectedDefaultSearchProvider(engine);
++  }
++  profile->GetPrefs()->SetString(kTakenEnginePref, keyword);
++}
++
+ void SettingsSync::InstallBangs(Profile* profile) {
+   TemplateURLService* const engines =
+       TemplateURLServiceFactory::GetForProfile(profile);
+--- a/chrome/browser/ui/views/brow/settings_sync.h
++++ b/chrome/browser/ui/views/brow/settings_sync.h
+@@ -19,6 +19,7 @@
+ 
+ class BrowserWindowInterface;
+ class PrefChangeRegistrar;
++class TemplateURL;
+ 
+ namespace brow {
+ 
+@@ -36,17 +37,21 @@ void SetOwnBangs(PrefService* prefs, con
+ // brow: spaces can have different profiles, and Chromium keeps every setting
+ // per profile. How brow looks and works should be the same in all of them, so
+ // when one of those settings changes in a profile (in Settings, a menu or
+-// anywhere else), the others follow, also those opened later. Sign-ins,
+-// search engine, downloads and the like stay per profile. All on this Mac.
++// anywhere else), the others follow, also those opened later. The search engine
++// follows once you choose it in brow's Settings. Sign-ins and the like stay per
++// profile. All on this Mac.
+ class SettingsSync : public ProfileObserver {
+  public:
+   static SettingsSync* Get();
+   SettingsSync(const SettingsSync&) = delete;
+   SettingsSync& operator=(const SettingsSync&) = delete;
+ 
+-  // The names of the settings that are the same everywhere.
++  // The names of brow's own settings, the same everywhere.
+   static base::span<const char* const> GetSharedNames();
+ 
++  // Makes it the search engine of every profile.
++  void UseEngine(Profile* profile, TemplateURL* engine);
++
+   void OnWindowCreated(BrowserWindowInterface* browser);
+ 
+   // ProfileObserver:
+@@ -60,9 +65,12 @@ class SettingsSync : public ProfileObser
+   void OnChanged(Profile* profile, const std::string& name);
+   // Makes this profile's search engines match your own bangs.
+   void InstallBangs(Profile* profile);
++  // Takes over the search engine chosen in another profile.
++  void TakeEngine(Profile* profile);
+ 
+   std::map<Profile*, std::unique_ptr<PrefChangeRegistrar>> profiles_;
+   std::map<Profile*, base::CallbackListSubscription> waiting_for_engines_;
++  std::map<Profile*, base::CallbackListSubscription> waiting_to_choose_;
+   base::ScopedMultiSourceObservation<Profile, ProfileObserver> observations_{
+       this};
+ };
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -332,7 +332,6 @@ class SettingsWindow : public ProfileObs
+   }
+ 
+   PrefService* main_prefs() { return main_->GetPrefs(); }
+-  PrefService* chosen_prefs() { return chosen_->GetPrefs(); }
+ 
+   // ---- Building pages.
+ 
+@@ -386,23 +385,20 @@ class SettingsWindow : public ProfileObs
+                  NSString* title,
+                  NSString* detail,
+                  std::string name) {
+-    AddSwitchFor(form, title, detail, std::move(name), /*chosen=*/false);
++    AddSwitchFor(form, title, detail, std::move(name));
+   }
+ 
+   void AddSwitchFor(BrowSettingsForm* form,
+                     NSString* title,
+                     NSString* detail,
+-                    std::string name,
+-                    bool chosen) {
++                    std::string name) {
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    PrefService* const prefs = chosen ? chosen_prefs() : main_prefs();
+     [form addSwitch:title
+              detail:detail
+-                 on:prefs->GetBoolean(name)
++                 on:main_prefs()->GetBoolean(name)
+              action:^(BOOL on) {
+                if (weak && weak->main_) {
+-                 (chosen ? weak->chosen_prefs() : weak->main_prefs())
+-                     ->SetBoolean(name, on);
++                 weak->main_prefs()->SetBoolean(name, on);
+                }
+              }];
+   }
+@@ -466,15 +462,18 @@ class SettingsWindow : public ProfileObs
+     [form addLink:title
+            detail:detail
+            action:^{
+-             if (weak && weak->chosen_) {
+-               ShowWelcomeWindow(weak->chosen_);
++             if (weak && weak->main_) {
++               ShowWelcomeWindow(weak->main_);
+              }
+            }];
+   }
+ 
+   void OpenPage(const std::string& page) {
+-    if (chosen_) {
+-      OpenWith(chosen_, page);
++    // The other pages are about all profiles.
++    Profile* const profile =
++        [shell_.pageId isEqualToString:@"profiles"] ? chosen_ : main_;
++    if (profile) {
++      OpenWith(profile, page);
+     }
+   }
+ 
+@@ -521,35 +520,93 @@ class SettingsWindow : public ProfileObs
+ 
+   // The profiles side by side, when there's more than one; what follows on
+   // the page is about the chosen one.
+-  void AddProfiles(BrowSettingsForm* form) {
+-    ProfileManager* const manager = g_browser_process->profile_manager();
+-    std::vector<ProfileAttributesEntry*> entries =
+-        manager->GetProfileAttributesStorage()
+-            .GetAllProfilesAttributesSortedByNameWithCheck();
+-    std::vector<base::FilePath> paths;
+-    NSMutableArray<NSString*>* names = [NSMutableArray array];
+-    NSInteger selected = -1;
+-    for (ProfileAttributesEntry* entry : entries) {
++  // The profiles as a menu, `chosen` ticked. `run` gets the folder.
++  static NSMenu* MakeProfileMenu(const base::FilePath& chosen,
++                                 void (^run)(base::FilePath path)) {
++    NSMenu* const menu = [[NSMenu alloc] init];
++    menu.autoenablesItems = NO;
++    for (ProfileAttributesEntry* entry :
++         Storage().GetAllProfilesAttributesSortedByNameWithCheck()) {
+       if (entry->IsOmitted()) {
+         continue;
+       }
+-      if (entry->GetPath() == chosen_->GetPath()) {
+-        selected = paths.size();
+-      }
+-      paths.push_back(entry->GetPath());
+-      [names addObject:base::SysUTF16ToNSString(entry->GetName())];
++      const base::FilePath path = entry->GetPath();
++      NSMenuItem* const item =
++          BrowMakeMenuItem(base::SysUTF16ToNSString(entry->GetName()), ^{
++            run(path);
++          });
++      item.image = BrowProfilePicture(entry, 16);
++      item.state =
++          path == chosen ? NSControlStateValueOn : NSControlStateValueOff;
++      [menu addItem:item];
+     }
+-    if (paths.size() < 2) {
++    return menu;
++  }
++
++  // Which profile the page is about, beside its title.
++  void AddProfilePicker(BrowSettingsForm* form) {
++    ProfileAttributesEntry* const entry =
++        Storage().GetProfileAttributesWithPath(chosen_->GetPath());
++    if (!entry) {
+       return;
+     }
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    [form addSegments:names
+-             selected:selected
+-               action:^(NSInteger index) {
+-                 if (weak && index >= 0) {
+-                   weak->ChooseProfile(paths.at(index));
+-                 }
+-               }];
++    NSImage* const face = BrowProfilePicture(entry, 16);
++    NSButton* const capsule =
++        BrowMakeCapsule(base::SysUTF16ToNSString(entry->GetName()), face, 150,
++                        ^{
++                          NSMenu* const menu = MakeProfileMenu(
++                              weak && weak->chosen_ ? weak->chosen_->GetPath()
++                                                    : base::FilePath(),
++                              ^(base::FilePath path) {
++                                if (weak) {
++                                  weak->ChooseProfile(path);
++                                }
++                              });
++                          [menu addItem:[NSMenuItem separatorItem]];
++                          [menu addItem:BrowMakeMenuItem(@"New Profile…", ^{
++                                  ShowNewProfileInNewSpace();
++                                })];
++                          return menu;
++                        });
++    if (!corner_melt_) {
++      corner_melt_ = [[BrowIconMelt alloc] init];
++    }
++    __weak NSButton* const weak_capsule = capsule;
++    corner_melt_.show = ^(NSImage* image) {
++      if (NSButton* const button = weak_capsule) {
++        BrowSetCapsuleImage(button, image);
++      }
++    };
++    [corner_melt_ changeTo:face];
++    form.corner = capsule;
++  }
++
++  // Asks which profile, if there are several, and opens it if it isn't.
++  void AskForProfile(NSString* question, void (^run)(Profile* profile)) {
++    const auto load = ^(base::FilePath path) {
++      g_browser_process->profile_manager()->CreateProfileAsync(
++          path, base::BindOnce(
++                    [](void (^__strong run)(Profile*), Profile* profile) {
++                      if (profile) {
++                        run(profile);
++                      }
++                    },
++                    run));
++    };
++    NSMenu* const menu = MakeProfileMenu(base::FilePath(), load);
++    if (menu.numberOfItems < 2) {
++      load(main_->GetPath());
++      return;
++    }
++    NSMenuItem* const title = [[NSMenuItem alloc] initWithTitle:question
++                                                         action:nil
++                                                  keyEquivalent:@""];
++    title.enabled = NO;
++    [menu insertItem:title atIndex:0];
++    [menu popUpMenuPositioningItem:nil
++                        atLocation:NSEvent.mouseLocation
++                            inView:nil];
+   }
+ 
+   void ChooseProfile(const base::FilePath& path) {
+@@ -633,28 +690,27 @@ class SettingsWindow : public ProfileObs
+                    prefs::kConfirmToQuitEnabled, on);
+              }];
+ 
+-    [form beginGroup:@"Set up"];
+-    const base::WeakPtr<SettingsWindow> importer = weak_factory_.GetWeakPtr();
+-    [form addLink:@"Import from another browser"
+-           detail:@"Bookmarks become saved tabs in a space."
+-           action:^{
+-             if (importer && importer->chosen_) {
+-               ShowImportWindow(importer->chosen_);
+-             }
+-           }];
+-    AddWelcomeLink(form, @"Welcome setup", nil);
+-
+-    AddProfiles(form);
+     [form beginGroup:@"Downloads"];
+     DownloadPrefs* const downloads =
+-        DownloadPrefs::FromBrowserContext(chosen_.get());
++        DownloadPrefs::FromBrowserContext(main_.get());
+     NSString* const folder =
+         base::SysUTF8ToNSString(downloads->DownloadPath().value());
+     AddButton(form, @"Save files to",
+               folder.stringByAbbreviatingWithTildeInPath, @"Choose…",
+               &SettingsWindow::ChooseDownloadsFolder);
+     AddSwitchFor(form, @"Ask where to save each file", nil,
+-                 prefs::kPromptForDownload, /*chosen=*/true);
++                 prefs::kPromptForDownload);
++
++    [form beginGroup:@"Set up"];
++    const base::WeakPtr<SettingsWindow> importer = weak_factory_.GetWeakPtr();
++    [form addLink:@"Import from another browser"
++           detail:@"Bookmarks become saved tabs in a space."
++           action:^{
++             if (importer && importer->main_) {
++               ShowImportWindow(importer->main_);
++             }
++           }];
++    AddWelcomeLink(form, @"Welcome setup", nil);
+   }
+ 
+   void CheckDefaultBrowser() {
+@@ -677,7 +733,7 @@ class SettingsWindow : public ProfileObs
+ 
+   void AddSearchEngine(BrowSettingsForm* form) {
+     TemplateURLService* const engines =
+-        TemplateURLServiceFactory::GetForProfile(chosen_);
++        TemplateURLServiceFactory::GetForProfile(main_);
+     if (!engines) {
+       return;
+     }
+@@ -705,23 +761,23 @@ class SettingsWindow : public ProfileObs
+               items:names
+            selected:selected
+              action:^(NSInteger index) {
+-               if (weak && weak->chosen_ && index >= 0) {
++               if (weak && weak->main_ && index >= 0) {
+                  weak->UseEngine(guids.at(index));
+                }
+              }];
+     AddSwitchFor(form, @"Suggestions while typing",
+                  @"Sends what you type to your search engine, letter by "
+                  @"letter.",
+-                 prefs::kSearchSuggestEnabled, /*chosen=*/true);
++                 prefs::kSearchSuggestEnabled);
+   }
+ 
+   void UseEngine(const std::string& guid) {
+     TemplateURLService* const engines =
+-        TemplateURLServiceFactory::GetForProfile(chosen_);
++        TemplateURLServiceFactory::GetForProfile(main_);
+     TemplateURL* const engine =
+         engines ? engines->GetTemplateURLForGUID(guid) : nullptr;
+     if (engine && engines->CanMakeDefault(engine)) {
+-      engines->SetUserSelectedDefaultSearchProvider(engine);
++      SettingsSync::Get()->UseEngine(main_, engine);
+     }
+     Reload();
+   }
+@@ -743,14 +799,11 @@ class SettingsWindow : public ProfileObs
+                  weak->ReloadAfterSwitch();
+                }
+              }];
+-    AddProfiles(form);
+-    [form beginGroup:nil];
+     if (on) {
+       AddSwitchFor(
+           form, @"Offer to save passwords",
+           @"They stay on this Mac, locked with a key in your keychain.",
+-          password_manager::prefs::kCredentialsEnableService,
+-          /*chosen=*/true);
++          password_manager::prefs::kCredentialsEnableService);
+     }
+     [form addLink:@"All passwords"
+            detail:@"See, change or add them, in all your profiles."
+@@ -770,36 +823,53 @@ class SettingsWindow : public ProfileObs
+               @"Makes a .csv file that anyone can read. Delete it when you're "
+               @"done.",
+               @"Export…", &SettingsWindow::ExportPasswords);
++    [form addNote:@"Import and Export ask which profile you mean."];
+   }
+ 
+   void ImportPasswords() {
+-    ImportPasswordsFile(chosen_, gfx::NativeWindow(shell_.window),
+-                        base::DoNothing());
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    AskForProfile(@"Bring them into", ^(Profile* profile) {
++      if (weak && weak->main_) {
++        ImportPasswordsFile(profile, gfx::NativeWindow(weak->shell_.window),
++                            base::DoNothing());
++      }
++    });
+   }
+ 
+-  // Touch ID or the Mac's password first, every time.
+   void ExportPasswords() {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    AskForProfile(@"Take out those of", ^(Profile* profile) {
++      if (weak && weak->main_) {
++        weak->ExportPasswordsOf(profile);
++      }
++    });
++  }
++
++  // Touch ID or the Mac's password first, every time.
++  void ExportPasswordsOf(Profile* profile) {
+     if (authenticator_) {
+       return;
+     }
++    Observe(profile);
+     authenticator_ = ChromeDeviceAuthenticatorFactory::GetForProfile(
+-        chosen_, device_reauth::DeviceAuthParams(
++        profile, device_reauth::DeviceAuthParams(
+                      base::Seconds(0),
+                      device_reauth::DeviceAuthSource::kPasswordManager));
+     authenticator_->AuthenticateWithMessage(
+         l10n_util::GetStringUTF16(
+             IDS_PASSWORDS_PAGE_EXPORT_AUTHENTICATION_PROMPT_BIOMETRIC_SUFFIX),
+         base::BindOnce(&SettingsWindow::OnMayExport, weak_factory_.GetWeakPtr(),
+-                       chosen_->GetPath()));
++                       profile->GetPath()));
+   }
+ 
+-  void OnMayExport(const base::FilePath& profile, bool success) {
++  void OnMayExport(const base::FilePath& path, bool success) {
+     // Not from inside its own answer.
+     base::SequencedTaskRunner::GetCurrentDefault()->DeleteSoon(
+         FROM_HERE, std::move(authenticator_));
+-    // Another profile picked meanwhile: this was not meant for it.
+-    if (success && chosen_ && chosen_->GetPath() == profile) {
+-      ExportPasswordsFile(chosen_, gfx::NativeWindow(shell_.window));
++    Profile* const profile =
++        g_browser_process->profile_manager()->GetProfileByPath(path);
++    if (success && profile) {
++      ExportPasswordsFile(profile, gfx::NativeWindow(shell_.window));
+     }
+   }
+ 
+@@ -813,18 +883,17 @@ class SettingsWindow : public ProfileObs
+     panel.prompt = @"Choose";
+     panel.directoryURL = [NSURL
+         fileURLWithPath:base::SysUTF8ToNSString(
+-                            DownloadPrefs::FromBrowserContext(chosen_.get())
++                            DownloadPrefs::FromBrowserContext(main_.get())
+                                 ->DownloadPath()
+                                 .value())];
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+-    const base::FilePath profile = chosen_->GetPath();
+     [panel beginSheetModalForWindow:shell_.window
+                   completionHandler:^(NSModalResponse response) {
+                     if (response != NSModalResponseOK || !weak ||
+-                        !weak->chosen_ || weak->chosen_->GetPath() != profile) {
++                        !weak->main_) {
+                       return;
+                     }
+-                    DownloadPrefs::FromBrowserContext(weak->chosen_.get())
++                    DownloadPrefs::FromBrowserContext(weak->main_.get())
+                         ->SetDownloadPath(base::FilePath(
+                             base::SysNSStringToUTF8(panel.URL.path)));
+                     weak->Reload();
+@@ -998,9 +1067,16 @@ class SettingsWindow : public ProfileObs
+           chosen_, base::BindRepeating(&SettingsWindow::Reload,
+                                        weak_factory_.GetWeakPtr()));
+     }
+-    AddProfiles(form);
++    AddProfilePicker(form);
+     [form beginGroup:nil];
+     AddProfileCard(form);
++    [form addLink:@"Import from another browser"
++           detail:@"Its bookmarks, history and extensions come to this profile."
++           action:^{
++             if (weak && weak->chosen_) {
++               ShowImportWindow(weak->chosen_);
++             }
++           }];
+ 
+     const std::vector<ProfileData::Extension> extensions =
+         data_->GetExtensions();
+@@ -1660,7 +1736,6 @@ class SettingsWindow : public ProfileObs
+                 }
+               }];
+ 
+-    AddProfiles(form);
+     [form beginGroup:nil];
+     AddSearchEngine(form);
+     AddLink(form, @"All search engines", nil, chrome::kSearchEnginesSubPage);
+@@ -1818,13 +1893,12 @@ class SettingsWindow : public ProfileObs
+   // ---- Privacy.
+ 
+   void FillPrivacy(BrowSettingsForm* form) {
+-    AddProfiles(form);
+     [form beginGroup:@"Services"];
+-    if (chosen_prefs()->GetBoolean(prefs::kHeliumServicesConsented)) {
++    if (main_prefs()->GetBoolean(prefs::kHeliumServicesConsented)) {
+       AddSwitchFor(form, @"Use Helium's services",
+                    @"Extensions, ad-block lists, bangs and spell check are "
+                    @"downloaded through Helium's servers.",
+-                   prefs::kHeliumServicesEnabled, /*chosen=*/true);
++                   prefs::kHeliumServicesEnabled);
+       AddLink(form, @"Choose which ones", nil, chrome::kHeliumServicesSubPage);
+     } else {
+       AddWelcomeLink(form, @"Finish setup",
+@@ -1924,6 +1998,7 @@ class SettingsWindow : public ProfileObs
+   // Below it.
+   std::unique_ptr<SettingsSpaces> spaces_;
+   // The icon on the profile card.
++  BrowIconMelt* __strong corner_melt_ = nil;
+   BrowIconMelt* __strong card_melt_ = nil;
+   std::unique_ptr<PasswordsPage> passwords_page_;
+   base::OneShotTimer reload_timer_;

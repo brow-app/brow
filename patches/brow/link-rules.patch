@@ -1,0 +1,855 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -722,6 +722,8 @@ class AppControllerProfileObserver : pub
+   StartupTabs _startupTabs;
+   // brow: which of them were passed over with Handoff.
+   std::vector<GURL> _browHandoffUrls;
++  // brow: the app they were clicked in.
++  std::string _browLinkApp;
+   BOOL _startupComplete;
+ 
+   // Outlets for testing close tab/window menu items.
+@@ -1273,6 +1275,24 @@ class AppControllerProfileObserver : pub
+     return;
+   }
+ 
++  // brow: some have a rule of their own (Settings > Little Windows).
++  if (brow::g_open_by_link_rule_hook) {
++    StartupTabs others;
++    for (auto& tab : tabs) {
++      if (!brow::g_open_by_link_rule_hook(
++              tab.url, _browLinkApp,
++              base::BindOnce(&OpenStartupTabsInBrowser, StartupTabs{tab}))) {
++        others.push_back(std::move(tab));
++      }
++    }
++    tabs = std::move(others);
++  }
++  _browLinkApp.clear();
++  if (tabs.empty()) {
++    _browHandoffUrls.clear();
++    return;
++  }
++
+   // brow: links from other apps open in little windows, unless that's switched
+   // off. (A whole pile at once goes to the main window.)
+   constexpr size_t kMostLittleWindows = 5;
+@@ -2123,6 +2143,19 @@ class AppControllerProfileObserver : pub
+     }
+   }
+ 
++  // brow: who asks, for the link rules.
++  _browLinkApp.clear();
++  const pid_t asking_pid =
++      [[NSAppleEventManager.sharedAppleEventManager currentAppleEvent]
++          attributeDescriptorForKeyword:keySenderPIDAttr]
++          .int32Value;
++  if (asking_pid > 0) {
++    _browLinkApp = base::SysNSStringToUTF8(
++        [NSRunningApplication
++            runningApplicationWithProcessIdentifier:asking_pid]
++            .bundleIdentifier);
++  }
++
+   if (!startupTabs.empty()) {
+     [self openStartupTabsReplacingNTP:std::move(startupTabs)];
+   }
+--- /dev/null
++++ b/chrome/browser/ui/brow_clean_link.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_CLEAN_LINK_H_
++#define CHROME_BROWSER_UI_BROW_CLEAN_LINK_H_
++
++#include <algorithm>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/containers/fixed_flat_set.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++inline constexpr char kCleanLinksPref[] = "brow.clean_links.enabled";
++
++// brow: `url` without what only tells a site where you clicked it (utm_source,
++// fbclid...). Whatever the page itself might need stays, in its old order.
++inline GURL CleanLink(const GURL& url) {
++  static constexpr auto kTrackers = base::MakeFixedFlatSet<std::string_view>({
++      "_hsenc",       "_hsmi",       "_openstat", "dclid",     "fbclid",
++      "gad_campaignid", "gad_source", "gbraid",   "gclid",     "gclsrc",
++      "igsh",         "igshid",      "mc_cid",    "mc_eid",    "mkt_tok",
++      "ml_subscriber", "ml_subscriber_hash",      "msclkid",   "oly_anon_id",
++      "oly_enc_id",   "rb_clickid",  "s_cid",     "s_kwcid",   "srsltid",
++      "ttclid",       "twclid",      "vero_conv", "vero_id",   "wbraid",
++      "wickedid",     "yclid",
++  });
++  if (!url.SchemeIsHTTPOrHTTPS() || !url.has_query()) {
++    return url;
++  }
++  // "si" is who shared it on these; elsewhere it may be anything.
++  const bool shares = url.DomainIs("youtube.com") || url.DomainIs("youtu.be") ||
++                      url.DomainIs("spotify.com");
++  const std::string query(url.query());
++  std::vector<std::string_view> parts = base::SplitStringPiece(
++      query, "&", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
++  const size_t gone = std::erase_if(parts, [shares](std::string_view part) {
++    const std::string name =
++        base::ToLowerASCII(part.substr(0, part.find('=')));
++    return name.starts_with("utm_") || kTrackers.contains(name) ||
++           (shares && name == "si");
++  });
++  if (!gone) {
++    return url;
++  }
++  const std::string rest = base::JoinString(parts, "&");
++  GURL::Replacements change;
++  if (rest.empty()) {
++    change.ClearQuery();
++  } else {
++    change.SetQueryStr(rest);
++  }
++  return url.ReplaceComponents(change);
++}
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_CLEAN_LINK_H_
+--- a/chrome/browser/ui/brow_little_window_hook.h
++++ b/chrome/browser/ui/brow_little_window_hook.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_UI_BROW_LITTLE_WINDOW_HOOK_H_
+ #define CHROME_BROWSER_UI_BROW_LITTLE_WINDOW_HOOK_H_
+ 
++#include <string>
++
+ #include "base/functional/callback_forward.h"
+ 
+ class BrowserWindowInterface;
+@@ -22,6 +24,14 @@ using OpenLittleWindowHook = bool (*)(co
+                                       base::OnceClosure otherwise);
+ extern OpenLittleWindowHook g_open_little_window_hook;
+ 
++// A link from another app that has a rule of its own (link_rules.h) opens where
++// that says. `app`: the bundle id of the app it comes from, or "". False if no
++// rule fits.
++using OpenByLinkRuleHook = bool (*)(const GURL& url,
++                                    const std::string& app,
++                                    base::OnceClosure otherwise);
++extern OpenByLinkRuleHook g_open_by_link_rule_hook;
++
+ // ⌘O in a little window puts its page in the current space. False in any
+ // other window.
+ using LittleWindowToSpaceHook = bool (*)(BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -27,6 +27,7 @@ brow::NewTabHook brow::g_new_tab_hook =
+ brow::AddressMenuHook brow::g_address_menu_hook = nullptr;
+ brow::SpaceSearchHook brow::g_space_search_hook = nullptr;
+ brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
++brow::OpenByLinkRuleHook brow::g_open_by_link_rule_hook = nullptr;
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_profile_settings_hook = nullptr;
+--- a/chrome/browser/ui/browser_commands.cc
++++ b/chrome/browser/ui/browser_commands.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
++#include "chrome/browser/ui/brow_clean_link.h"
+ 
+ #include <algorithm>
+ #include <memory>
+@@ -300,7 +301,15 @@ const char kOsOverrideForTabletSite[] =
+ const char kChPlatformOverrideForTabletSite[] = "Android";
+ 
+ std::u16string FormatURLForCopy(content::WebContents* web_contents) {
+-  return url_formatter::FormatUrl(web_contents->GetVisibleURL(),
++  GURL url = web_contents->GetVisibleURL();
++#if BUILDFLAG(IS_MAC)
++  if (Profile::FromBrowserContext(web_contents->GetBrowserContext())
++          ->GetPrefs()
++          ->GetBoolean(brow::kCleanLinksPref)) {
++    url = brow::CleanLink(url);
++  }
++#endif
++  return url_formatter::FormatUrl(url,
+                                   url_formatter::kFormatReplaceChromeProtocol,
+                                   base::UnescapeRule::NORMAL, nullptr, nullptr,
+                                   nullptr);
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -45,6 +45,8 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   // brow: the spaces list and the last space used (all profiles share them).
+   registry->RegisterListPref("brow.spaces.list");
+   registry->RegisterStringPref("brow.spaces.current", std::string());
++  // brow: which space links from other apps open in (link_rules.h).
++  registry->RegisterListPref("brow.link_rules");
+   registry->RegisterDictionaryPref("brow.spaces.parked");
+   registry->RegisterBooleanPref("brow.spaces.in_colour", false);
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+@@ -186,6 +188,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.previews.calendar", true);
+   registry->RegisterBooleanPref("brow.previews.countdown", true);
+   registry->RegisterBooleanPref("brow.previews.pages", true);
++  // Copied links go without trackers (brow_clean_link.h).
++  registry->RegisterBooleanPref("brow.clean_links.enabled", true);
+   registry->RegisterBooleanPref("brow.peek.enabled", true);
+   registry->RegisterBooleanPref("brow.peek.other_sites", true);
+   registry->RegisterBooleanPref("brow.peek.shift_click", true);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/link_rules.h
+@@ -0,0 +1,47 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LINK_RULES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LINK_RULES_H_
++
++#include <string>
++#include <vector>
++
++#include "base/functional/callback_forward.h"
++
++class GURL;
++
++namespace brow {
++
++// Where links from other apps open: "github.com goes to Work", "what I click in
++// Mail goes to Home". Links inside brow aren't touched.
++struct LinkRule {
++  // "github.com" (with everything below it) or "github.com/work"; empty: any.
++  std::string site;
++  // The app the link was clicked in (its bundle id); empty: any.
++  std::string app;
++  // For the settings, as the app may be gone by then.
++  std::string app_name;
++  // A space's id, or one of the two below.
++  std::string to;
++};
++
++inline constexpr char kLinkRulesPref[] = "brow.link_rules";
++inline constexpr char kToCurrentSpace[] = "current";
++inline constexpr char kToLittleWindow[] = "little";
++
++std::vector<LinkRule> GetLinkRules();
++void SetLinkRules(const std::vector<LinkRule>& rules);
++// "https://www.GitHub.com/work/" -> "github.com/work"; empty if that is no
++// website.
++std::string TidyRuleSite(const std::string& typed);
++
++// See brow_little_window_hook.h.
++bool OpenByLinkRule(const GURL& url,
++                    const std::string& app,
++                    base::OnceClosure otherwise);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LINK_RULES_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/link_rules.mm
+@@ -0,0 +1,129 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/link_rules.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/functional/callback.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_util.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/ui/views/brow/little_window.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "components/prefs/pref_service.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++std::string Get(const base::DictValue& dict, const char* key) {
++  const std::string* const value = dict.FindString(key);
++  return value ? *value : std::string();
++}
++
++bool FitsSite(const GURL& url, const std::string& site) {
++  const size_t slash = site.find('/');
++  if (!url.DomainIs(site.substr(0, slash))) {
++    return false;
++  }
++  if (slash == std::string::npos) {
++    return true;
++  }
++  // "/work" is for /work and /work/browser, not for /workshop.
++  const std::string path = base::ToLowerASCII(url.path());
++  const std::string start = site.substr(slash);
++  return path == start || path.starts_with(base::StrCat({start, "/"}));
++}
++
++}  // namespace
++
++std::vector<LinkRule> GetLinkRules() {
++  std::vector<LinkRule> rules;
++  if (!g_browser_process || !g_browser_process->local_state()) {
++    return rules;
++  }
++  for (const base::Value& value :
++       g_browser_process->local_state()->GetList(kLinkRulesPref)) {
++    if (const base::DictValue* const dict = value.GetIfDict()) {
++      rules.push_back({Get(*dict, "site"), Get(*dict, "app"),
++                       Get(*dict, "app_name"), Get(*dict, "to")});
++    }
++  }
++  return rules;
++}
++
++void SetLinkRules(const std::vector<LinkRule>& rules) {
++  base::ListValue list;
++  for (const LinkRule& rule : rules) {
++    list.Append(base::DictValue()
++                    .Set("site", rule.site)
++                    .Set("app", rule.app)
++                    .Set("app_name", rule.app_name)
++                    .Set("to", rule.to));
++  }
++  g_browser_process->local_state()->SetList(kLinkRulesPref, std::move(list));
++}
++
++std::string TidyRuleSite(const std::string& typed) {
++  std::string text(base::TrimWhitespaceASCII(typed, base::TRIM_ALL));
++  if (text.find("://") == std::string::npos) {
++    text = base::StrCat({"https://", text});
++  }
++  const GURL url(text);
++  if (!url.SchemeIsHTTPOrHTTPS() ||
++      url.host().find('.') == std::string::npos) {
++    return std::string();
++  }
++  std::string site(url.host());
++  if (site.starts_with("www.")) {
++    site.erase(0, 4);
++  }
++  std::string path = base::ToLowerASCII(url.path());
++  while (path.ends_with('/')) {
++    path.pop_back();
++  }
++  return base::StrCat({site, path});
++}
++
++bool OpenByLinkRule(const GURL& url,
++                    const std::string& app,
++                    base::OnceClosure otherwise) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return false;
++  }
++  // The most exact one counts: a longer address first, then the app.
++  std::optional<LinkRule> best;
++  size_t best_score = 0;
++  for (LinkRule& rule : GetLinkRules()) {
++    if ((rule.site.empty() && rule.app.empty()) ||
++        (!rule.site.empty() && !FitsSite(url, rule.site)) ||
++        (!rule.app.empty() && rule.app != app)) {
++      continue;
++    }
++    const size_t score = rule.site.size() * 2 + (rule.app.empty() ? 0 : 1);
++    if (score > best_score) {
++      best_score = score;
++      best = std::move(rule);
++    }
++  }
++  if (!best) {
++    return false;
++  }
++  if (best->to == kToLittleWindow) {
++    return OpenLittleWindowAnyway(url, std::move(otherwise));
++  }
++  SpacesController* const spaces = SpacesController::Get();
++  if (best->to == kToCurrentSpace) {
++    const std::optional<Space> current = spaces->GetCurrentSpace();
++    return current && spaces->OpenIn(current->id, url);
++  }
++  // (Its space may have been deleted.)
++  return spaces->OpenIn(best->to, url);
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/little_window.h
++++ b/chrome/browser/ui/views/brow/little_window.h
+@@ -42,6 +42,8 @@ namespace brow {
+ bool OpenLittleWindow(const GURL& url,
+                       bool handoff,
+                       base::OnceClosure otherwise);
++// The same without asking the settings.
++bool OpenLittleWindowAnyway(const GURL& url, base::OnceClosure otherwise);
+ bool PutLittleWindowInCurrentSpace(BrowserWindowInterface* browser);
+ 
+ bool IsLittleWindow(const BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/views/brow/little_window.mm
++++ b/chrome/browser/ui/views/brow/little_window.mm
+@@ -284,17 +284,22 @@ void CreateLittleWindow(const GURL& url,
+ bool OpenLittleWindow(const GURL& url,
+                       bool handoff,
+                       base::OnceClosure otherwise) {
+-  PrefService* const prefs = LocalState();
+-  ProfileManager* const manager =
+-      g_browser_process ? g_browser_process->profile_manager() : nullptr;
+-  if (!prefs || !manager || !url.SchemeIsHTTPOrHTTPS() ||
+-      !SharedSettings().FindBool(kLittleWindowPref).value_or(true)) {
++  if (!LocalState() || !SharedSettings().FindBool(kLittleWindowPref).value_or(true)) {
+     return false;
+   }
+   if (handoff &&
+       !SharedSettings().FindBool(kLittleWindowHandoffPref).value_or(false)) {
+     return false;
+   }
++  return OpenLittleWindowAnyway(url, std::move(otherwise));
++}
++
++bool OpenLittleWindowAnyway(const GURL& url, base::OnceClosure otherwise) {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!LocalState() || !manager || !url.SchemeIsHTTPOrHTTPS()) {
++    return false;
++  }
+   const std::optional<Space> space = SpacesController::Get()->GetCurrentSpace();
+   if (!space) {
+     return false;
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -49,6 +49,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.address_bar.original",
+     "brow.archive.after_hours",
+     "brow.auto_pip.enabled",
++    "brow.clean_links.enabled",
+     "brow.command_bar.open_tabs",
+     "brow.film.default_percent",
+     "brow.film.enabled",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -43,6 +43,7 @@
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/shell_integration.h"
+ #include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/ui/brow_clean_link.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -52,6 +53,7 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
++#include "chrome/browser/ui/views/brow/link_rules.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/music_notes.h"
+@@ -67,6 +69,7 @@
+ #include "chrome/browser/ui/views/brow/site_previews.h"
+ #import "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
++#import "chrome/browser/ui/views/brow/space_icons.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
+@@ -1648,6 +1651,7 @@ class SettingsWindow : public ProfileObs
+              }
+            }];
+     if (!on) {
++      AddLinkRules(form);
+       return;
+     }
+     [form addChoice:@"Pages from Handoff"
+@@ -1660,6 +1664,7 @@ class SettingsWindow : public ProfileObs
+                                                 index == 1);
+                }
+              }];
++    AddLinkRules(form);
+     [form beginGroup:@"The window"];
+     AddNumbers(form, @"Opens at", nil, kLittleWindowPlacePref,
+                @[ @"Top right", @"Top left", @"Middle of the screen" ],
+@@ -1673,6 +1678,239 @@ class SettingsWindow : public ProfileObs
+                   @"that profile's sign-ins."];
+   }
+ 
++  // Links with a place of their own.
++  void AddLinkRules(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [form beginGroup:@"Links with their own place"];
++    const std::vector<LinkRule> rules = GetLinkRules();
++    for (size_t i = 0; i < rules.size(); ++i) {
++      const LinkRule& rule = rules[i];
++      NSString* const app = rule.app.empty()
++                                ? @"From any app"
++                                : [@"From " stringByAppendingString:
++                                                ToNS(rule.app_name)];
++      [form addItem:rule.site.empty() ? @"Every website" : ToNS(rule.site)
++             detail:[NSString stringWithFormat:@"%@, opens in %@", app,
++                                               NameOfPlace(rule.to)]
++            leading:nil
++              views:@[
++                BrowMakeButton(@"Edit…",
++                               ^{
++                                 if (weak && weak->main_) {
++                                   weak->AskForLinkRule(i);
++                                 }
++                               }),
++                BrowMakeIconButton(@"trash", @"Delete",
++                                   ^{
++                                     if (weak && weak->main_) {
++                                       weak->DeleteLinkRule(i);
++                                     }
++                                   }),
++              ]];
++    }
++    [form addPlusRow:@"Add Rule…"
++              action:^{
++                if (weak && weak->main_) {
++                  weak->AskForLinkRule(std::nullopt);
++                }
++              }];
++    [form addNote:@"For links you click in other apps: github.com always in "
++                  @"Work, say, or everything from Mail in Home. If two fit, "
++                  @"the more exact one counts."];
++  }
++
++  static NSString* NameOfPlace(const std::string& to) {
++    if (to == kToCurrentSpace) {
++      return @"the space you're in";
++    }
++    if (to == kToLittleWindow) {
++      return @"a little window";
++    }
++    const std::optional<Space> space = SpacesController::Get()->FindSpace(to);
++    return space ? ToNS(space->name) : @"a space that is gone (rule is off)";
++  }
++
++  void DeleteLinkRule(size_t index) {
++    std::vector<LinkRule> rules = GetLinkRules();
++    if (index < rules.size()) {
++      rules.erase(rules.begin() + static_cast<ptrdiff_t>(index));
++      SetLinkRules(rules);
++    }
++    Reload();
++  }
++
++  // A name in front of a menu.
++  static NSView* MenuLine(NSString* name, NSPopUpButton* menu) {
++    NSTextField* const label = [NSTextField labelWithString:name];
++    label.font = [NSFont systemFontOfSize:12];
++    label.textColor = NSColor.secondaryLabelColor;
++    NSStackView* const line =
++        [NSStackView stackViewWithViews:@[ label, menu ]];
++    line.spacing = 8;
++    [label.widthAnchor constraintEqualToConstant:70].active = YES;
++    [menu setContentHuggingPriority:NSLayoutPriorityDefaultLow
++                     forOrientation:NSLayoutConstraintOrientationHorizontal];
++    [menu setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
++                                   forOrientation:
++                                       NSLayoutConstraintOrientationHorizontal];
++    return line;
++  }
++
++  // The apps links usually come from, and those that are open now.
++  static void FillWithApps(NSPopUpButton* menu, const LinkRule& rule) {
++    [menu addItemWithTitle:@"Any app"];
++    menu.lastItem.representedObject = @"";
++    [menu.menu addItem:[NSMenuItem separatorItem]];
++    NSMutableDictionary<NSString*, NSURL*>* const apps =
++        [NSMutableDictionary dictionary];
++    for (NSString* app in @[
++           @"com.apple.mail", @"com.apple.MobileSMS", @"com.apple.Notes",
++           @"com.apple.iCal", @"com.apple.reminders",
++           @"com.tinyspeck.slackmacgap", @"com.hnc.Discord",
++           @"com.microsoft.teams2", @"com.microsoft.Outlook",
++           @"net.whatsapp.WhatsApp", @"ru.keepcoder.Telegram", @"notion.id",
++           @"com.linear", @"us.zoom.xos"
++         ]) {
++      NSURL* const place = [NSWorkspace.sharedWorkspace
++          URLForApplicationWithBundleIdentifier:app];
++      if (place) {
++        apps[app] = place;
++      }
++    }
++    for (NSRunningApplication* app in NSWorkspace.sharedWorkspace
++             .runningApplications) {
++      if (app.activationPolicy == NSApplicationActivationPolicyRegular &&
++          app.bundleIdentifier && app.bundleURL &&
++          ![app isEqual:NSRunningApplication.currentApplication]) {
++        apps[app.bundleIdentifier] = app.bundleURL;
++      }
++    }
++    NSString* const chosen = ToNS(rule.app);
++    NSArray<NSString*>* const ids = [apps.allKeys
++        sortedArrayUsingComparator:^(NSString* a, NSString* b) {
++          return [apps[a].lastPathComponent
++              localizedCaseInsensitiveCompare:apps[b].lastPathComponent];
++        }];
++    const auto add = [menu](NSString* title, NSString* app, NSImage* icon) {
++      NSMenuItem* const item = [[NSMenuItem alloc] initWithTitle:title
++                                                          action:nil
++                                                   keyEquivalent:@""];
++      item.representedObject = app;
++      icon.size = NSMakeSize(16, 16);
++      item.image = icon;
++      [menu.menu addItem:item];
++    };
++    if (chosen.length && !apps[chosen]) {
++      add(ToNS(rule.app_name), chosen, nil);
++    }
++    for (NSString* app in ids) {
++      NSString* const path = apps[app].path;
++      add([NSFileManager.defaultManager displayNameAtPath:path]
++              .stringByDeletingPathExtension,
++          app, [[NSWorkspace.sharedWorkspace iconForFile:path] copy]);
++    }
++    for (NSMenuItem* item in menu.itemArray) {
++      if (chosen.length && [item.representedObject isEqual:chosen]) {
++        [menu selectItem:item];
++      }
++    }
++  }
++
++  static void FillWithPlaces(NSPopUpButton* menu, const LinkRule& rule) {
++    const auto add = [menu](NSString* title, NSString* to, NSImage* icon) {
++      NSMenuItem* const item = [[NSMenuItem alloc] initWithTitle:title
++                                                          action:nil
++                                                   keyEquivalent:@""];
++      item.representedObject = to;
++      item.image = icon;
++      [menu.menu addItem:item];
++    };
++    for (const Space& space : SpacesController::Get()->GetSpaces()) {
++      add(ToNS(space.name), ToNS(space.id),
++          BrowSpaceMarkImage(ToNS(space.icon), 15));
++    }
++    [menu.menu addItem:[NSMenuItem separatorItem]];
++    add(@"The space you're in", ToNS(kToCurrentSpace), nil);
++    add(@"A little window", ToNS(kToLittleWindow), nil);
++    for (NSMenuItem* item in menu.itemArray) {
++      if ([item.representedObject isEqual:ToNS(rule.to)]) {
++        [menu selectItem:item];
++      }
++    }
++  }
++
++  // Without an `index`: a new one.
++  void AskForLinkRule(std::optional<size_t> index) {
++    const std::vector<LinkRule> rules = GetLinkRules();
++    const bool is_new = !index || *index >= rules.size();
++    const LinkRule rule = is_new ? LinkRule() : rules[*index];
++    BrowNotice* const notice = [[BrowNotice alloc]
++        initWithIcon:@"link"
++               title:is_new ? @"Add a rule" : @"Edit rule"
++                text:@"Choose a website, an app, or both. An app that isn't in "
++                     @"the menu shows up there while it's open."];
++    NSTextField* const site =
++        Field(@"Website, e.g. github.com (empty: every one)", rule.site);
++    NSPopUpButton* const app = [[NSPopUpButton alloc] init];
++    FillWithApps(app, rule);
++    NSPopUpButton* const place = [[NSPopUpButton alloc] init];
++    FillWithPlaces(place, rule);
++    NSView* const field = [BrowNotice stackFields:@[ site ]];
++    NSView* const app_line = MenuLine(@"Clicked in", app);
++    NSView* const place_line = MenuLine(@"Opens in", place);
++    NSStackView* const stack = [NSStackView
++        stackViewWithViews:@[ field, app_line, place_line ]];
++    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
++    stack.spacing = 10;
++    for (NSView* line in @[ field, app_line, place_line ]) {
++      [line.widthAnchor constraintEqualToAnchor:stack.widthAnchor].active = YES;
++    }
++    notice.accessory = stack;
++    notice.firstField = site;
++    [notice addButton:is_new ? @"Add" : @"Save"];
++    [notice addButton:@"Cancel"];
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const size_t at = is_new ? rules.size() : *index;
++    __weak BrowNotice* weak_notice = notice;
++    notice.mayClose = ^BOOL(NSInteger button) {
++      if (button != 0 || !weak || !weak->main_) {
++        return YES;
++      }
++      LinkRule made;
++      const std::string typed = Trimmed(site.stringValue);
++      made.site = typed.empty() ? typed : TidyRuleSite(typed);
++      made.app = base::SysNSStringToUTF8(app.selectedItem.representedObject);
++      if (!made.app.empty()) {
++        made.app_name = base::SysNSStringToUTF8(app.selectedItem.title);
++      }
++      made.to = base::SysNSStringToUTF8(place.selectedItem.representedObject);
++      NSString* problem = nil;
++      if (!typed.empty() && made.site.empty()) {
++        problem = @"That doesn't look like a website.";
++      } else if (made.site.empty() && made.app.empty()) {
++        problem = @"Choose a website or an app.";
++      }
++      [weak_notice setProblem:problem];
++      if (problem) {
++        return NO;
++      }
++      std::vector<LinkRule> now = GetLinkRules();
++      if (at < now.size()) {
++        now[at] = made;
++      } else {
++        now.push_back(made);
++      }
++      SetLinkRules(now);
++      return YES;
++    };
++    [notice showFor:shell_.window
++           answered:^(NSInteger button) {
++             if (button == 0 && weak && weak->main_) {
++               weak->Reload();
++             }
++           }];
++  }
++
+   void ResetLittleWindowSize() {
+     RememberLittleWindowSize(gfx::Size());
+     Say(@"The next little window opens at its normal size.", nil);
+@@ -1914,6 +2152,11 @@ class SettingsWindow : public ProfileObs
+       AddWelcomeLink(form, @"Finish setup",
+                      @"Extensions can't be installed until you do.");
+     }
++    [form beginGroup:@"Links"];
++    AddSwitch(form, @"Copy links without trackers",
++              @"⇧⌘C and Copy Link leave out what only tells a site where the "
++              @"link was clicked.",
++              kCleanLinksPref);
+     [form beginGroup:@"Your data"];
+     AddLink(form, @"Clear browsing data", nil,
+             chrome::kClearBrowserDataSubPage);
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -39,6 +39,8 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_pins.h"
+@@ -1121,6 +1123,46 @@ void SpacesController::PutInSpace(Browse
+   }
+ }
+ 
++bool SpacesController::OpenIn(const std::string& id, const GURL& url) {
++  if (!FindSpace(id)) {
++    return false;
++  }
++  // The window on show now, which gives way if it is another space's.
++  const std::optional<Space> current = GetCurrentSpace();
++  BrowserWindowInterface* const shown =
++      current ? FindWindow(current->id, nullptr) : nullptr;
++  BrowserWindowInterface* const target = FindWindow(id, nullptr);
++  if (!target) {
++    sessions::SerializedNavigationEntry page;
++    page.set_index(0);
++    page.set_virtual_url(url);
++    page.set_original_request_url(url);
++    page.set_timestamp(base::Time::Now());
++    MovedTab tab;
++    tab.pages.push_back(std::move(page));
++    tab.last_active = base::Time::Now();
++    tab.active = true;
++    std::vector<MovedTab> tabs;
++    tabs.push_back(std::move(tab));
++    OpenWindow(id, shown ? shown->GetWindow()->GetBounds() : gfx::Rect(),
++               std::move(tabs), /*show=*/true, shown);
++    return true;
++  }
++  NavigateParams params(target, url, ui::PAGE_TRANSITION_LINK);
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  params.window_action = NavigateParams::WindowAction::kNoAction;
++  Navigate(&params);
++  if (shown && shown != target) {
++    SwitchTo(shown, id);
++  } else {
++    target->GetWindow()->Show();
++    target->GetWindow()->Activate();
++    SetCurrent(id);
++    NotifyChanged();
++  }
++  return true;
++}
++
+ void SpacesController::MoveTabTo(BrowserWindowInterface* from,
+                                  const std::string& id) {
+   const std::optional<Space> space = FindSpace(id);
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -111,6 +111,9 @@ class SpacesController {
+   // there. In a space with another profile it loads again, signed in as that
+   // profile. The little window closes.
+   void PutInSpace(BrowserWindowInterface* little, const std::string& id);
++  // Opens `url` as a new tab in that space and goes there. False if there is no
++  // such space.
++  bool OpenIn(const std::string& id, const GURL& url);
+   // Moves the tab in front of `from` (with the split it is in) to the space
+   // `id` and goes along. The page itself moves if both have the same profile;
+   // else it loads again there. Not for pinned tabs.
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -591,6 +591,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/arc_import.h",
+       "../brow/bookmarks_import.cc",
+       "../brow/bookmarks_import.h",
++      "../brow/link_rules.h",
++      "../brow/link_rules.mm",
+       "../brow/little_window.h",
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -206,6 +206,7 @@
+ #include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/views/brow/command_bar.h"
+ #include "chrome/browser/ui/views/brow/new_tab_view.h"
++#include "chrome/browser/ui/views/brow/link_rules.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+@@ -1097,6 +1098,7 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_space_search_hook = &brow::UseSpaceSearch;
+   // brow: a link from another app opens in a little window.
+   brow::g_open_little_window_hook = &brow::OpenLittleWindow;
++  brow::g_open_by_link_rule_hook = &brow::OpenByLinkRule;
+   brow::g_little_window_to_space_hook = &brow::PutLittleWindowInCurrentSpace;
+   // brow: Settings opens brow's own window.
+   brow::g_show_settings_hook = &brow::ShowSettingsWindow;
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -34,6 +34,7 @@
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
++#include "chrome/browser/ui/brow_clean_link.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/browser_actions.h"
+@@ -2744,7 +2745,11 @@ void LocationBarView::CopyBrowLink() {
+   }
+   {
+     ui::ScopedClipboardWriter writer(ui::ClipboardBuffer::kCopyPaste);
+-    writer.WriteText(base::UTF8ToUTF16(contents->GetVisibleURL().spec()));
++    const GURL& url = contents->GetVisibleURL();
++    writer.WriteText(base::UTF8ToUTF16(
++        profile_->GetPrefs()->GetBoolean(brow::kCleanLinksPref)
++            ? brow::CleanLink(url).spec()
++            : url.spec()));
+   }
+   ShowBrowLinkCopied();
+ }

@@ -1,0 +1,2047 @@
+--- /dev/null
++++ b/chrome/browser/ui/brow_peek_hook.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_PEEK_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_PEEK_HOOK_H_
++
++#include <memory>
++#include <optional>
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/gfx/image/image.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace content {
++class NavigationThrottleRegistry;
++class WebContents;
++struct OpenURLParams;
++}  // namespace content
++
++namespace tabs {
++class TabInterface;
++}
++
++namespace brow {
++
++// brow: Peek, a link that opens over the page you're on. Its page belongs to
++// the window but isn't a tab of it, so the places where Chromium takes a page
++// for a tab ask here first. Set by the browser window (views/brow/peek.mm);
++// defined in browser_command_controller.cc.
++class PeekHost {
++ public:
++  virtual ~PeekHost() = default;
++
++  // A page of `browser` opens a link, other than in itself. True if a Peek took
++  // it. Else it may turn it into a new tab (Shift-click), or put the tab that a
++  // Peek belongs to in the place of the Peek's page as the one that asks.
++  virtual bool OpenLink(BrowserWindowInterface* browser,
++                        content::WebContents*& source,
++                        content::OpenURLParams& params) = 0;
++  // The same for a page that comes ready-made: links that ask for a new tab, and
++  // window.open(). Returns it if a Peek took it.
++  virtual content::WebContents* TakeNewPage(
++      BrowserWindowInterface* browser,
++      content::WebContents*& source,
++      std::unique_ptr<content::WebContents>& page,
++      const GURL& url,
++      WindowOpenDisposition disposition,
++      bool user_gesture) = 0;
++  // Links that would load in a saved tab itself.
++  virtual void MaybeAddThrottle(
++      content::NavigationThrottleRegistry& registry) = 0;
++
++  // The page of a Peek...
++  virtual bool IsPeek(content::WebContents* page) = 0;
++  // ...that is on the screen, in the window in front.
++  virtual bool IsInFront(content::WebContents* page) = 0;
++  // ...closes itself. True if that was one.
++  virtual bool ClosePage(content::WebContents* page) = 0;
++  // ...was asked whether it can go. True if that was one.
++  virtual bool BeforeUnloadFired(content::WebContents* page, bool proceed) = 0;
++  // ...wants the whole screen, which only a tab can have: makes it one.
++  virtual void BecomeTab(content::WebContents* page) = 0;
++
++  // True if the command was meant for the Peek on the screen.
++  virtual bool ExecuteCommand(BrowserWindowInterface* browser, int command) = 0;
++
++  // The logo of the page that is open over `tab`; nullopt without a Peek.
++  virtual std::optional<gfx::Image> GetLogo(tabs::TabInterface* tab) = 0;
++  virtual base::CallbackListSubscription AddLogoChangedCallback(
++      base::RepeatingClosure callback) = 0;
++};
++
++extern PeekHost* g_peek_host;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_PEEK_HOOK_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_peek_mark.cc
+@@ -0,0 +1,120 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/tabs/common/brow_peek_mark.h"
++
++#include <algorithm>
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/scoped_canvas.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/shadow_value.h"
++#include "ui/gfx/skia_paint_util.h"
++
++namespace brow {
++
++namespace {
++constexpr int kSize = 18;
++constexpr int kRadius = 5;
++constexpr int kLogoSize = 12;
++// For its shadow and the bounce.
++constexpr int kRoom = 6;
++}  // namespace
++
++PeekMark::PeekMark(tabs::TabHandle tab, base::RepeatingClosure changed)
++    : tab_(tab),
++      changed_(std::move(changed)),
++      pop_(this,
++           0.32,
++           0.62,
++           base::BindRepeating(
++               [](PeekMark* mark, double value) {
++                 mark->SetVisible(mark->showing_ || value > 0.01);
++                 mark->SchedulePaint();
++               },
++               base::Unretained(this))) {
++  SetCanProcessEventsWithinSubtree(false);
++  SetVisible(false);
++  if (g_peek_host) {
++    subscription_ = g_peek_host->AddLogoChangedCallback(
++        base::BindRepeating(&PeekMark::Update, base::Unretained(this)));
++  }
++  // (Not `changed_` yet: its owner is still being made.)
++  if (std::optional<gfx::Image> logo =
++          g_peek_host ? g_peek_host->GetLogo(tab_.Get()) : std::nullopt) {
++    showing_ = true;
++    logo_ = logo->AsImageSkia();
++    pop_.Reset(1);
++    SetVisible(true);
++  }
++}
++
++PeekMark::~PeekMark() = default;
++
++gfx::Rect PeekMark::GetBoundsIn(const gfx::Size& size, bool corner) const {
++  gfx::Rect bounds(size.width() - (corner ? kSize + 3 : kSize + 9),
++                   corner ? 3 : (size.height() - kSize) / 2, kSize, kSize);
++  bounds.Outset(kRoom);
++  return bounds;
++}
++
++void PeekMark::Update() {
++  const std::optional<gfx::Image> logo =
++      g_peek_host ? g_peek_host->GetLogo(tab_.Get()) : std::nullopt;
++  if (logo) {
++    logo_ = logo->AsImageSkia();
++    SchedulePaint();
++  }
++  if (showing_ == logo.has_value()) {
++    return;
++  }
++  showing_ = logo.has_value();
++  if (showing_) {
++    SetVisible(true);
++    pop_.SetSpring(0.32, 0.62);
++    pop_.AnimateTo(1);
++  } else {
++    pop_.SetSpring(0.16, 1);
++    pop_.AnimateTo(0);
++  }
++  changed_.Run();
++}
++
++void PeekMark::OnPaint(gfx::Canvas* canvas) {
++  const float scale = static_cast<float>(pop_.value());
++  if (scale <= 0.01f || !GetColorProvider()) {
++    return;
++  }
++  gfx::ScopedCanvas scoped(canvas);
++  canvas->Translate(gfx::Vector2d(width() / 2, height() / 2));
++  canvas->Scale(scale, scale);
++  const bool dark = !color_utils::IsDark(
++      GetColorProvider()->GetColor(kColorToolbarButtonIcon));
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(dark ? SkColorSetRGB(0x3A, 0x3A, 0x3F) : SK_ColorWHITE);
++  flags.setLooper(gfx::CreateShadowDrawLooper(
++      {{gfx::Vector2d(0, 1), 6, SkColorSetA(SK_ColorBLACK, 0x47)}}));
++  canvas->DrawRoundRect(gfx::RectF(-kSize / 2.f, -kSize / 2.f, kSize, kSize),
++                        kRadius, flags);
++  if (!logo_.isNull()) {
++    canvas->DrawImageInt(logo_, 0, 0, logo_.width(), logo_.height(),
++                         -kLogoSize / 2, -kLogoSize / 2, kLogoSize, kLogoSize,
++                         /*filter=*/true);
++  }
++}
++
++BEGIN_METADATA(PeekMark)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/brow_peek_mark.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PEEK_MARK_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PEEK_MARK_H_
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "components/tabs/public/tab_interface.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/view.h"
++
++namespace brow {
++
++// The small logo on a tab that has a Peek open: at the end of a row, in the
++// corner of a tile. It pops in and shrinks away.
++class PeekMark : public views::View {
++  METADATA_HEADER(PeekMark, views::View)
++
++ public:
++  // Room that a row leaves for it.
++  static constexpr int kRowRoom = 26;
++
++  // `changed` runs when it comes or goes; its owner then places it.
++  PeekMark(tabs::TabHandle tab, base::RepeatingClosure changed);
++  PeekMark(const PeekMark&) = delete;
++  PeekMark& operator=(const PeekMark&) = delete;
++  ~PeekMark() override;
++
++  bool IsShowing() const { return showing_; }
++  // Its bounds in a view of `size`: in the top right corner, else at the end.
++  gfx::Rect GetBoundsIn(const gfx::Size& size, bool corner) const;
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override;
++
++ private:
++  void Update();
++
++  const tabs::TabHandle tab_;
++  const base::RepeatingClosure changed_;
++  bool showing_ = false;
++  gfx::ImageSkia logo_;
++  views::BrowSpringAnimation pop_;
++  base::CallbackListSubscription subscription_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_TABS_COMMON_BROW_PEEK_MARK_H_
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/supervised_user/supervised_user_google_auth_navigation_throttle.h"
+ #include "chrome/browser/ui/blocked_content/ad_script_navigation_throttle.h"
+ #include "chrome/browser/ui/blocked_content/tab_under_navigation_throttle.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/login/login_navigation_throttle.h"
+ #include "chrome/browser/ui/passwords/password_manager_navigation_throttle.h"
+ #include "chrome/browser/ui/passwords/well_known_change_password_navigation_throttle.h"
+@@ -504,6 +505,9 @@ void CreateAndAddChromeThrottlesForNavig
+ #endif
+ 
+ #if !BUILDFLAG(IS_ANDROID)
++  if (brow::g_peek_host) {
++    brow::g_peek_host->MaybeAddThrottle(registry);
++  }
+   helium_pins::HeliumPinsNavigationThrottle::MaybeCreateAndAdd(registry);
+   web_app::TabbedWebAppNavigationThrottle::MaybeCreateAndAdd(registry);
+ 
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
+ 
+@@ -38,6 +39,7 @@ brow::LinkCopiedHook brow::g_link_copied
+ base::TimeTicks brow::g_bar_for_next_window;
+ brow::SitePreviewHook brow::g_site_preview_hook = nullptr;
+ brow::TileCountdownHook brow::g_tile_countdown_hook = nullptr;
++brow::PeekHost* brow::g_peek_host = nullptr;
+ brow::AskNowHook brow::g_ask_now_hook = nullptr;
+ brow::AskHook brow::g_ask_hook = nullptr;
+ brow::KeepDownloadingHook brow::g_keep_downloading_hook = nullptr;
+@@ -736,6 +738,11 @@ bool BrowserCommandController::ExecuteCo
+     ui::mojom::WindowOpenDisposition disposition,
+     std::optional<actions::ActionInvocationContext> context,
+     base::TimeTicks time_stamp) {
++  // brow: a Peek on the screen gets the keys first.
++  if (brow::g_peek_host &&
++      brow::g_peek_host->ExecuteCommand(&*browser_, id)) {
++    return true;
++  }
+   if (!SupportsCommand(id) || !IsCommandEnabled(id)) {
+     return false;
+   }
+--- a/chrome/browser/ui/browser_ui_controller/browser_ui_controller.cc
++++ b/chrome/browser/ui/browser_ui_controller/browser_ui_controller.cc
+@@ -14,6 +14,7 @@
+ #include "base/trace_event/trace_event.h"
+ #include "chrome/browser/app_mode/app_mode_utils.h"
+ #include "chrome/browser/ui/bookmarks/bookmark_bar_controller.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -114,6 +115,10 @@ void BrowserUiController::UpdateUIForNav
+ void BrowserUiController::ScheduleUIUpdate(content::WebContents* source,
+                                            unsigned changed_flags) {
+   CHECK(source, base::NotFatalUntil::M162);
++  // brow: the page of a Peek isn't a tab.
++  if (brow::g_peek_host && brow::g_peek_host->IsPeek(source)) {
++    return;
++  }
+   // WebContents may in some rare cases send updates after they've been detached
+   // from the tabstrip but before they are deleted, causing a potential crash if
+   // we proceed. For now bail out.
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -186,6 +186,9 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.previews.calendar", true);
+   registry->RegisterBooleanPref("brow.previews.countdown", true);
+   registry->RegisterBooleanPref("brow.previews.pages", true);
++  registry->RegisterBooleanPref("brow.peek.enabled", true);
++  registry->RegisterBooleanPref("brow.peek.other_sites", true);
++  registry->RegisterBooleanPref("brow.peek.shift_click", true);
+   // Your own bangs, and which search engines of this profile stand for them.
+   registry->RegisterListPref("brow.bangs");
+   registry->RegisterListPref("brow.bangs.installed");
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -30,6 +30,7 @@
+ #include "chrome/browser/sessions/session_tab_helper_factory.h"
+ #include "chrome/browser/ui/blocked_content/chrome_popup_navigation_delegate.h"
+ #include "chrome/browser/ui/blocked_content/framebust_block_tab_helper.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/browser_command_controller.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -600,11 +601,17 @@ bool BrowserWebContentsDelegate::ShouldS
+ 
+ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
+     content::WebContents* source,
+-    const content::OpenURLParams& params,
++    const content::OpenURLParams& original_params,
+     base::OnceCallback<void(content::NavigationHandle&)>
+         navigation_handle_callback) {
+   TRACE_EVENT1("navigation", "BrowserWebContentsDelegate::OpenURLFromTab",
+                "source", source);
++  // brow: a Peek may take the link, or change what it asks for.
++  content::OpenURLParams params = original_params;
++  if (brow::g_peek_host &&
++      brow::g_peek_host->OpenLink(&browser_.get(), source, params)) {
++    return nullptr;
++  }
+ #if DCHECK_IS_ON()
+   CHECK(params.Valid(), base::NotFatalUntil::M162);
+ #endif
+@@ -767,6 +774,15 @@ content::WebContents* BrowserWebContents
+     disposition = ui::mojom::WindowOpenDisposition::kNewForegroundTab;
+   }
+ 
++  // brow: links that ask for a new tab, from pinned and saved tabs.
++  if (brow::g_peek_host) {
++    if (content::WebContents* peek = brow::g_peek_host->TakeNewPage(
++            &browser_.get(), source, new_contents, target_url, disposition,
++            user_gesture)) {
++      return peek;
++    }
++  }
++
+   // At this point the |new_contents| is beyond the popup blocker, but we use
+   // the same logic for determining if the popup tracker needs to be attached.
+   if (source && blocked_content::ConsiderForPopupBlocking(disposition)) {
+@@ -842,6 +858,9 @@ void BrowserWebContentsDelegate::Loading
+ }
+ 
+ void BrowserWebContentsDelegate::CloseContents(content::WebContents* source) {
++  if (brow::g_peek_host && brow::g_peek_host->ClosePage(source)) {
++    return;
++  }
+   unload_controller_->CloseContents(source);
+ }
+ 
+@@ -942,6 +961,12 @@ void BrowserWebContentsDelegate::BeforeU
+     content::WebContents* web_contents,
+     bool proceed,
+     bool* proceed_to_fire_unload) {
++  if (brow::g_peek_host &&
++      brow::g_peek_host->BeforeUnloadFired(web_contents, proceed)) {
++    // It closes by itself.
++    *proceed_to_fire_unload = false;
++    return;
++  }
+   unload_controller_->BeforeUnloadFired(web_contents, proceed,
+                                         proceed_to_fire_unload);
+ }
+@@ -1271,6 +1296,10 @@ bool BrowserWebContentsDelegate::CanEnte
+ void BrowserWebContentsDelegate::EnterFullscreenModeForTab(
+     content::RenderFrameHost* requesting_frame,
+     const blink::mojom::FullscreenOptions& options) {
++  if (brow::g_peek_host) {
++    brow::g_peek_host->BecomeTab(
++        content::WebContents::FromRenderFrameHost(requesting_frame));
++  }
+   exclusive_access_manager_->fullscreen_controller()->EnterFullscreenModeForTab(
+       requesting_frame, FullscreenTabParams{options.display_id});
+ }
+--- a/chrome/browser/ui/javascript_dialogs/javascript_tab_modal_dialog_manager_delegate_desktop.cc
++++ b/chrome/browser/ui/javascript_dialogs/javascript_tab_modal_dialog_manager_delegate_desktop.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/tab_modal_confirm_dialog.h"
+@@ -81,6 +82,9 @@ void JavaScriptTabModalDialogManagerDele
+ }
+ 
+ bool JavaScriptTabModalDialogManagerDelegateDesktop::IsWebContentsForemost() {
++  if (brow::g_peek_host && brow::g_peek_host->IsPeek(web_contents_)) {
++    return brow::g_peek_host->IsInFront(web_contents_);
++  }
+   BrowserWindowInterface* browser =
+       GetLastActiveBrowserWindowInterfaceWithAnyProfile();
+   if (!browser) {
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -60,6 +60,9 @@ constexpr const char* kSharedNames[] = {
+     "brow.now_playing.enabled",
+     "brow.now_playing.notes",
+     "brow.passwords.enabled",
++    "brow.peek.enabled",
++    "brow.peek.other_sites",
++    "brow.peek.shift_click",
+     "brow.previews.calendar",
+     "brow.previews.countdown",
+     "brow.previews.mail",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -58,6 +58,7 @@
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/passwords_page.h"
++#include "chrome/browser/ui/views/brow/peek.h"
+ #include "chrome/browser/ui/views/brow/profile_data.h"
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
+ #include "chrome/browser/ui/views/brow/settings_spaces.h"
+@@ -1043,6 +1044,15 @@ class SettingsWindow : public ProfileObs
+               @"For Notion, Figma, Linear and Confluence, from the history on "
+               @"this Mac.",
+               kPagesPreviewPref);
++    [form beginGroup:@"Peek"];
++    AddSwitch(form, @"Peek",
++              @"Opens links over the page you're on. Turned off, Shift-click "
++              @"opens a new tab.",
++              kPeekPref);
++    AddSwitch(form, @"Links to other websites", @"From pinned and saved tabs.",
++              kPeekOtherSitesPref);
++    AddSwitch(form, @"Shift-click on any link", @"From every tab.",
++              kPeekShiftClickPref);
+     if (UserTuning::HasInstance()) {
+       [form beginGroup:@"Hibernation"];
+       [form addSwitch:@"Hibernate tabs you aren't using"
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -204,6 +204,11 @@ std::unique_ptr<views::View> SplitPaneBa
+   return RemoveChildViewT(toolbar);
+ }
+ 
++void SplitPaneBar::SetForPeek() {
++  for_peek_ = true;
++  field_->SetCanProcessEventsWithinSubtree(false);
++}
++
+ void SplitPaneBar::ShowAddressOf(content::WebContents* contents) {
+   Observe(contents);
+   field_->SetLook(IsBrowLook());
+@@ -236,12 +241,17 @@ void SplitPaneBar::Layout(PassKey) {
+   }
+   left += 5;
+   int right = width() - kSidePadding;
+-  close_button_->SetBounds(right - kButtonSize, button_y, kButtonSize,
+-                           kButtonSize);
+-  right -= kButtonSize + 2;
+-  separate_button_->SetBounds(right - kButtonSize, button_y, kButtonSize,
+-                              kButtonSize);
+-  right -= kButtonSize + 6;
++  if (for_peek_) {
++    close_button_->SetBoundsRect(gfx::Rect());
++    separate_button_->SetBoundsRect(gfx::Rect());
++  } else {
++    close_button_->SetBounds(right - kButtonSize, button_y, kButtonSize,
++                             kButtonSize);
++    right -= kButtonSize + 2;
++    separate_button_->SetBounds(right - kButtonSize, button_y, kButtonSize,
++                                kButtonSize);
++    right -= kButtonSize + 6;
++  }
+   if (toolbar_) {
+     // The toolbar is laid out for the sidebar's width; give it the pane's.
+     const int bar_height =
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -43,6 +43,9 @@ class SplitPaneBar : public views::View,
+   void HostToolbar(std::unique_ptr<views::View> toolbar);
+   // Gives the toolbar back, or null if this bar doesn't hold it.
+   std::unique_ptr<views::View> TakeToolbar();
++  // On the card of a Peek: no Separate, no close (they're beside the card), and
++  // the address is only shown.
++  void SetForPeek();
+   bool HasToolbar() const { return toolbar_ != nullptr; }
+ 
+   // Follows `contents` (the pane's page): its address unless this bar holds
+@@ -88,6 +91,7 @@ class SplitPaneBar : public views::View,
+   raw_ptr<views::ImageButton> forward_button_ = nullptr;
+   raw_ptr<views::ImageButton> reload_button_ = nullptr;
+   bool showing_stop_ = false;
++  bool for_peek_ = false;
+   raw_ptr<views::View> close_button_ = nullptr;
+   base::CallbackListSubscription website_colour_subscription_;
+ };
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -677,6 +677,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/preview_data.mm",
+       "../brow/site_preview_card.h",
+       "../brow/site_preview_card.mm",
++      "../brow/peek.h",
++      "../brow/peek.mm",
+       "../brow/site_previews.h",
+       "../brow/site_previews.mm",
+       "../brow/brow_notice.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -44,6 +44,7 @@
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
++#include "chrome/browser/ui/views/brow/peek.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/page_panel.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+@@ -1107,6 +1108,7 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_screenshot_hook = &brow::ToggleScreenshotTool;
+   // brow: resting on a pinned or saved tab shows what's new there.
+   brow::g_site_preview_hook = &brow::OfferSitePreview;
++  brow::InstallPeekHost();
+   brow::g_tile_countdown_hook = &brow::GetTileCountdown;
+   brow::g_saved_pages_hook = [](BrowserWindowInterface* browser) {
+     std::vector<brow::GuessPage> pages;
+@@ -1348,6 +1350,7 @@ BrowserView::BrowserView(BrowserWindowIn
+ 
+ BrowserView::~BrowserView() {
+ #if BUILDFLAG(IS_MAC)
++  brow_peeks_.reset();
+   brow::SpacesController::Get()->OnWindowDestroyed(browser_.get());
+ #endif
+   if (browser_shortcut_service_) {
+@@ -6288,6 +6291,9 @@ void BrowserView::Layout(PassKey) {
+     UpdateBrowTrafficLights();
+   }
+   PlaceBrowInfoBars();
++  if (brow_peeks_) {
++    brow_peeks_->Place(multi_contents_view_->bounds());
++  }
+   if (brow_empty_page_) {
+     brow_empty_page_->SetBoundsRect(multi_contents_view_->bounds());
+   }
+@@ -6472,6 +6478,8 @@ void BrowserView::AddedToWidget() {
+   }
+   if (browser()->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
+     brow_film_controller_ = std::make_unique<brow::FilmController>(browser());
++    brow_peeks_ = std::make_unique<brow::Peeks>(this);
++    brow_peeks_->Place(multi_contents_view_->bounds());
+     brow_film_subscription_ = brow::AddFilmChangedCallback(base::BindRepeating(
+         &BrowserView::PostBrowFilmUpdate, weak_ptr_factory_.GetWeakPtr()));
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -144,6 +144,7 @@ class BrowPopupHold;
+ namespace brow {
+ class SavedTabsController;
+ class FilmController;
++class Peeks;
+ }
+ 
+ class BrowserView : public BrowserWindow,
+@@ -1601,6 +1602,7 @@ class BrowserView : public BrowserWindow
+   // brow: saved tabs (above the line) of this window's space.
+   std::unique_ptr<brow::SavedTabsController> brow_saved_tabs_;
+   std::unique_ptr<brow::FilmController> brow_film_controller_;
++  std::unique_ptr<brow::Peeks> brow_peeks_;
+   base::CallbackListSubscription brow_film_subscription_;
+   bool brow_film_update_posted_ = false;
+   // The last ShowBrowFilmFor() found the strip on show already.
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -53,6 +53,8 @@ source_set("impl") {
+     "brow_pin_hint_view.h",
+     "brow_tile_flow.cc",
+     "brow_tile_flow.h",
++    "brow_peek_mark.cc",
++    "brow_peek_mark.h",
+     "brow_pin_tile.h",
+     "brow_pinned_tab_container_view_vertical_layout.cc",
+     "child_view_targeter_delegate.cc",
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/brow_peek_mark.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ 
+ #include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
+@@ -536,6 +537,13 @@ TabView::TabView(TabCollectionNode* coll
+   brow_saved_page_subscription_ =
+       brow::AddSavedPageChangedCallback(base::BindRepeating(
+           &TabView::OnBrowSavedPageChanged, base::Unretained(this)));
++  if (tab) {
++    brow_peek_mark_ = AddChildView(std::make_unique<brow::PeekMark>(
++        tab->GetHandle(),
++        base::BindRepeating([](TabView* view) { view->InvalidateLayout(); },
++                            base::Unretained(this))));
++    brow_peek_mark_->SetProperty(views::kViewIgnoredByLayoutKey, true);
++  }
+ }
+ 
+ TabView::~TabView() = default;
+@@ -726,6 +734,10 @@ SkPath TabView::GetPath() const {
+ 
+ void TabView::Layout(PassKey) {
+   LayoutSuperclass<views::View>(this);
++  if (brow_peek_mark_) {
++    brow_peek_mark_->SetBoundsRect(
++        brow_peek_mark_->GetBoundsIn(size(), pinned_ || collapsed_));
++  }
+   alert_indicator_->UpdateAlertIndicatorAnimation();
+   // Click-to-mute depends on the tab width and the close button, which can
+   // change without moving the alert indicator on the leading edge.
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -52,6 +52,10 @@ namespace glic {
+ class TabUnderlineView;
+ }  // namespace glic
+ 
++namespace brow {
++class PeekMark;
++}
++
+ // The view class for the tab. It is responsible for painting the
+ // tab background and displaying the favicon, title, alert indicators and close
+ // button. It handles data changed event and view hierarchy changes to updates
+@@ -267,6 +271,8 @@ class TabView : public views::View,
+   void UpdateBrowSavedLogo();
+   void OnBrowSavedPageChanged(content::WebContents* contents);
+   base::CallbackListSubscription brow_saved_page_subscription_;
++  // The logo of the page open over this tab.
++  raw_ptr<brow::PeekMark> brow_peek_mark_ = nullptr;
+   void SetBrowHoverSide(BrowSide side);
+   gfx::Rect GetBrowSideBounds(BrowSide side) const;
+   // The clickable side at `point`: none unless the tab is the selected one.
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
+ 
++#include "chrome/browser/ui/views/tabs/common/brow_peek_mark.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
+ 
+ #include "build/build_config.h"
+@@ -114,7 +115,10 @@ views::ProposedLayout TabViewVerticalLay
+   gfx::Rect bounds_remaining = gfx::Rect(layouts.host_size);
+   bounds_remaining.Inset(TabView().tab_styling()->GetContentsInsets());
+   if (!TabView().pinned_ && !TabView().collapsed_) {
+-    bounds_remaining.Inset(gfx::Insets::TLBR(0, kBrowLeadingInset, 0, 2));
++    const bool has_mark =
++        TabView().brow_peek_mark_ && TabView().brow_peek_mark_->IsShowing();
++    bounds_remaining.Inset(gfx::Insets::TLBR(
++        0, kBrowLeadingInset, 0, has_mark ? brow::PeekMark::kRowRoom : 2));
+   }
+ 
+   // If the tab is collapsed but animating with a wider width then we shouldn't
+--- a/chrome/browser/ui/views/tabs/tab.cc
++++ b/chrome/browser/ui/views/tabs/tab.cc
+@@ -45,6 +45,7 @@
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/tabs/browser_tab_strip_controller.h"
++#include "chrome/browser/ui/views/tabs/common/brow_peek_mark.h"
+ #include "chrome/browser/ui/views/tabs/container_tab_accent.h"
+ #include "chrome/browser/ui/views/tabs/dragging/tab_drag_controller.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+@@ -458,6 +459,11 @@ Tab::Tab(tabs::TabHandle handle, TabSlot
+     tab_data_change_subscription_ =
+         tab_data_observer_->RegisterTabDataChangedCallback(base::BindRepeating(
+             &Tab::OnTabDataChanged, base::Unretained(this)));
++    // brow: the logo of the page open over this tab.
++    brow_peek_mark_ = AddChildView(std::make_unique<brow::PeekMark>(
++        tab_handle_,
++        base::BindRepeating([](Tab* tab) { tab->InvalidateLayout(); },
++                            base::Unretained(this))));
+   }
+ }
+ 
+@@ -505,7 +511,19 @@ bool Tab::GetHitTestMask(SkPath* mask) c
+ }
+ 
+ void Tab::Layout(PassKey) {
+-  const gfx::Rect contents_rect = GetContentsBounds();
++  gfx::Rect contents_rect = GetContentsBounds();
++  if (brow_peek_mark_) {
++    const bool corner = !ShouldRenderAsNormalTab();
++    gfx::Rect mark = brow_peek_mark_->GetBoundsIn(size(), corner);
++    if (!corner) {
++      mark.set_x(contents_rect.right() - mark.width() + 6);
++      if (brow_peek_mark_->IsShowing()) {
++        contents_rect.Inset(gfx::Insets().set_right(
++            std::min(contents_rect.width(), brow::PeekMark::kRowRoom - 4)));
++      }
++    }
++    brow_peek_mark_->SetBoundsRect(mark);
++  }
+ 
+   const bool was_showing_icon = showing_icon_;
+   UpdateIconVisibility();
+--- a/chrome/browser/ui/views/tabs/tab.h
++++ b/chrome/browser/ui/views/tabs/tab.h
+@@ -60,6 +60,10 @@ namespace glic {
+ class TabUnderlineView;
+ }  // namespace glic
+ 
++namespace brow {
++class PeekMark;
++}
++
+ ///////////////////////////////////////////////////////////////////////////////
+ //
+ //  A View that renders a Tab in a TabStrip.
+@@ -369,6 +373,8 @@ class Tab : public gfx::AnimationDelegat
+ 
+   std::unique_ptr<TabCloseButtonObserver> tab_close_button_observer_;
+ 
++  // brow: see brow_peek_mark.h.
++  raw_ptr<brow::PeekMark> brow_peek_mark_ = nullptr;
+   std::unique_ptr<tabs::TabDataObserver> tab_data_observer_;
+ 
+   std::optional<performance_manager::freezing::FreezingVote>& GetFreezingVote(
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -13,7 +13,7 @@ Motion figures and icon drawings from th
+ in chrome/browser/ui/views/brow: library_glyph, library_icons, download_throw,
+ new_space_pull, music_notes, the way the now-playing card opens
+ (sidebar_now_playing_view.mm) and the way little windows open
+-(little_window.mm). Where the mails and events on pinned tabs are read from, and
++(little_window.mm). The card of a Peek and how it opens (peek.mm). Where the mails and events on pinned tabs are read from, and
+ the measures of those cards (preview_data.mm, site_preview_card.mm). How a
+ space's colours are mixed and laid over its window (space_colour_math.h) and the
+ swatches and handles of its palette (space_palette.mm). The measures of the menu
+--- a/chrome/browser/ui/tabs/tab_model.cc
++++ b/chrome/browser/ui/tabs/tab_model.cc
+@@ -250,7 +250,8 @@ bool TabModel::IsVisible() const {
+ bool TabModel::IsSelected() const {
+   TabStripModel* tab_strip = GetModelForTabInterface();
+   const int index = tab_strip->GetIndexOfTab(this);
+-  return GetModelForTabInterface()->IsTabSelected(index);
++  // brow: the page of a Peek belongs to the window but isn't in its strip.
++  return index != TabStripModel::kNoTab && tab_strip->IsTabSelected(index);
+ }
+ 
+ base::CallbackListSubscription TabModel::RegisterDidBecomeVisible(
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/peek.h
+@@ -0,0 +1,88 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PEEK_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PEEK_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "ui/gfx/geometry/rect.h"
++
++class BrowserView;
++class BrowserWindowInterface;
++class GURL;
++
++namespace content {
++class WebContents;
++struct OpenURLParams;
++}  // namespace content
++
++namespace tabs {
++class TabInterface;
++}
++
++namespace brow {
++
++inline constexpr char kPeekPref[] = "brow.peek.enabled";
++inline constexpr char kPeekOtherSitesPref[] = "brow.peek.other_sites";
++inline constexpr char kPeekShiftClickPref[] = "brow.peek.shift_click";
++
++class Peek;
++
++// The Peeks of one window: links opened over the page they're on. Each stays
++// with its tab, and is only on the screen while that tab is.
++class Peeks : public TabStripModelObserver {
++ public:
++  explicit Peeks(BrowserView* browser_view);
++  Peeks(const Peeks&) = delete;
++  Peeks& operator=(const Peeks&) = delete;
++  ~Peeks() override;
++
++  // Over the pages of the window, whose place is `bounds`.
++  void Place(const gfx::Rect& bounds);
++
++  void Open(tabs::TabInterface* opener, const content::OpenURLParams& params);
++  void OpenPage(tabs::TabInterface* opener,
++                std::unique_ptr<content::WebContents> page);
++
++  Peek* Find(const content::WebContents* page) const;
++  Peek* FindFor(const tabs::TabInterface* opener) const;
++  // The one on the screen, if any.
++  Peek* GetShown() const;
++
++  void Remove(Peek* peek);
++  void OpenAsTab(Peek* peek);
++  void OpenSideBySide(Peek* peek);
++
++  BrowserView* browser_view() { return browser_view_; }
++  BrowserWindowInterface* browser();
++  base::WeakPtr<Peeks> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override;
++
++ private:
++  void Show();
++  // After the tabs changed.
++  void Settle();
++
++  const raw_ptr<BrowserView> browser_view_;
++  gfx::Rect bounds_;
++  std::vector<std::unique_ptr<Peek>> peeks_;
++  base::WeakPtrFactory<Peeks> weak_factory_{this};
++};
++
++// Makes Chromium ask here about links (brow_peek_hook.h).
++void InstallPeekHost();
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PEEK_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/peek.mm
+@@ -0,0 +1,1158 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// The card's measures and the figures of its springs are those of Cra's Peek
++// (MIT, see third_party/cra).
++
++#include "chrome/browser/ui/views/brow/peek.h"
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/scoped_observation.h"
++#include "base/strings/string_util.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/printing/print_view_manager_common.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/tab_contents/tab_util.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_ui_controller/browser_ui_controller.h"
++#include "chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/find_bar/find_bar_controller.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/search_commands.h"
++#include "chrome/browser/ui/views/brow/split_pane_bar.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#include "chrome/browser/ui/web_modal/browser_window_modal_dialog_delegate.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "components/favicon/core/favicon_driver_observer.h"
++#include "components/find_in_page/find_tab_helper.h"
++#include "components/prefs/pref_service.h"
++#include "components/tabs/public/split_tab_collection.h"
++#include "components/tabs/public/tab_interface.h"
++#include "components/web_modal/web_contents_modal_dialog_manager.h"
++#include "components/zoom/page_zoom.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/navigation_throttle.h"
++#include "content/public/browser/navigation_throttle_registry.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/reload_type.h"
++#include "content/public/browser/restore_type.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_solid_color.h"
++#include "ui/display/screen.h"
++#include "ui/events/event.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/image/image.h"
++#include "ui/gfx/paint_vector_icon.h"
++#include "ui/gfx/shadow_value.h"
++#include "ui/gfx/skia_paint_util.h"
++#include "ui/gfx/text_utils.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/background.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/webview/webview.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kCardRadius = 12;
++constexpr int kCardMargin = 12;
++constexpr double kCardShare = 0.8;
++// Beside the card.
++constexpr int kButtonSize = 34;
++constexpr int kButtonGap = 13;
++constexpr int kButtonStep = 44;
++// Around a button and the card, for their shadows.
++constexpr int kButtonRoom = 14;
++constexpr int kCardRoom = 60;
++// How much of the page behind goes.
++constexpr double kVeil = 0.7;
++
++double Mix(double from, double to, double part) {
++  return from + (to - from) * part;
++}
++
++bool IsDarkInk(const views::View* view) {
++  return color_utils::IsDark(
++      view->GetColorProvider()->GetColor(ui::kColorSysBase));
++}
++
++// Addresses where one signs in; those stay in the tab, it needs the answer.
++bool IsSignIn(const GURL& url) {
++  for (const char* start :
++       {"accounts.", "login.", "auth.", "signin.", "sso.", "id."}) {
++    if (base::StartsWith(url.host(), start)) {
++      return true;
++    }
++  }
++  for (const char* part :
++       {"/oauth", "/authorize", "/login", "/signin", "/saml"}) {
++    if (url.path().find(part) != std::string::npos) {
++      return true;
++    }
++  }
++  return false;
++}
++
++// A round button beside the card that says what it does under the pointer.
++class PeekButton : public views::Button {
++  METADATA_HEADER(PeekButton, views::Button)
++
++ public:
++  PeekButton(PressedCallback callback,
++             const char* symbol,
++             const std::u16string& name,
++             const std::u16string& key)
++      : views::Button(std::move(callback)),
++        icon_(GetSymbolIcon(symbol)),
++        name_(name),
++        key_(key),
++        name_font_(gfx::FontList().Derive(12 - gfx::FontList().GetFontSize(),
++                                          gfx::Font::NORMAL,
++                                          gfx::Font::Weight::MEDIUM)),
++        key_font_(gfx::FontList().Derive(12 - gfx::FontList().GetFontSize(),
++                                         gfx::Font::NORMAL,
++                                         gfx::Font::Weight::NORMAL)),
++        open_(this,
++              0.26,
++              0.86,
++              base::BindRepeating(
++                  [](PeekButton* button, double) { button->Update(); },
++                  base::Unretained(this))) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    GetViewAccessibility().SetName(name);
++    text_width_ = gfx::GetStringWidth(name_, name_font_) + 16 +
++                  (key_.empty() ? 0 : gfx::GetStringWidth(key_, key_font_) + 8);
++  }
++
++  // The middle of the round button, in the parent.
++  void SetSpot(const gfx::Point& spot) {
++    spot_ = spot;
++    Update();
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override {
++    const bool over =
++        GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
++    open_.AnimateTo(over ? 1 : 0);
++    SchedulePaint();
++  }
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const bool dark = IsDarkInk(this);
++    const float open = std::clamp(static_cast<float>(open_.value()), 0.f, 1.f);
++    gfx::RectF shape(GetLocalBounds());
++    shape.Inset(kButtonRoom);
++    if (GetState() == STATE_PRESSED) {
++      shape.Inset(1);
++    }
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(dark ? SkColorSetRGB(0x3A, 0x3A, 0x3F) : SK_ColorWHITE);
++    flags.setLooper(gfx::CreateShadowDrawLooper(
++        {{gfx::Vector2d(0, 1), Mix(12, 18, open),
++          SkColorSetA(SK_ColorBLACK, dark ? 0x80 : 0x38)}}));
++    canvas->DrawRoundRect(shape, shape.height() / 2, flags);
++    const SkColor ink = dark ? SK_ColorWHITE : SkColorSetRGB(0x1D, 0x1D, 0x20);
++    const gfx::ImageSkia image =
++        gfx::CreateVectorIcon(*icon_, 16, SkColorSetA(ink, 0xCC));
++    // The symbol stays where it is, at the right end.
++    const int middle = width() - kButtonRoom - kButtonSize / 2;
++    canvas->DrawImageInt(image, middle - image.width() / 2,
++                         (height() - image.height()) / 2);
++    if (open < 0.05f) {
++      return;
++    }
++    canvas->ClipRect(gfx::ToEnclosingRect(shape));
++    int x = middle - kButtonSize / 2 - text_width_ + 16;
++    auto draw = [&](const std::u16string& text, const gfx::FontList& font,
++                    float alpha) {
++      const int text_width = gfx::GetStringWidth(text, font);
++      canvas->DrawStringRectWithFlags(
++          text, font, SkColorSetA(ink, std::lround(255 * alpha * open)),
++          gfx::Rect(x, 0, text_width + 2, height()),
++          gfx::Canvas::NO_SUBPIXEL_RENDERING);
++      x += text_width + 8;
++    };
++    draw(name_, name_font_, 0.9f);
++    if (!key_.empty()) {
++      draw(key_, key_font_, 0.45f);
++    }
++  }
++
++ private:
++  void Update() {
++    const int extra = std::lround(text_width_ * open_.value());
++    gfx::Rect bounds(spot_.x() - kButtonSize / 2 - extra,
++                     spot_.y() - kButtonSize / 2, kButtonSize + extra,
++                     kButtonSize);
++    bounds.Outset(kButtonRoom);
++    SetBoundsRect(bounds);
++    SchedulePaint();
++  }
++
++  const raw_ref<const gfx::VectorIcon> icon_;
++  const std::u16string name_;
++  const std::u16string key_;
++  const gfx::FontList name_font_;
++  const gfx::FontList key_font_;
++  int text_width_ = 0;
++  gfx::Point spot_;
++  views::BrowSpringAnimation open_;
++};
++
++BEGIN_METADATA(PeekButton)
++END_METADATA
++
++// What lies under the card: its shadow.
++class CardShadow : public views::View {
++  METADATA_HEADER(CardShadow, views::View)
++
++ public:
++  CardShadow() {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetCanProcessEventsWithinSubtree(false);
++  }
++
++  // views::View:
++  void OnPaint(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    gfx::RectF shape(GetLocalBounds());
++    shape.Inset(kCardRoom);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(GetColorProvider()->GetColor(ui::kColorSysBase));
++    flags.setLooper(gfx::CreateShadowDrawLooper(
++        {{gfx::Vector2d(0, 6), 52,
++          SkColorSetA(SK_ColorBLACK, IsDarkInk(this) ? 0x8C : 0x42)}}));
++    canvas->DrawRoundRect(shape, kCardRadius, flags);
++  }
++};
++
++BEGIN_METADATA(CardShadow)
++END_METADATA
++
++// The card itself. Presses on it go no further.
++class Card : public views::View {
++  METADATA_HEADER(Card, views::View)
++
++ public:
++  bool OnMousePressed(const ui::MouseEvent& event) override { return true; }
++};
++
++BEGIN_METADATA(Card)
++END_METADATA
++
++}  // namespace
++
++// Everything of one Peek on the screen: the veil over the page, the card and
++// its buttons.
++class PeekView : public views::View {
++  METADATA_HEADER(PeekView, views::View)
++
++ public:
++  PeekView(BrowserView* browser_view,
++           bool side_by_side,
++           base::RepeatingClosure close,
++           base::RepeatingClosure as_tab,
++           base::RepeatingClosure beside)
++      : close_(close),
++        colour_(browser_view->brow_bar_colour()),
++        grow_(this,
++              0.245,
++              0.865,
++              base::BindRepeating(&PeekView::Step, base::Unretained(this))) {
++    SetPaintToLayer(ui::LAYER_NOT_DRAWN);
++    veil_ = AddChildView(std::make_unique<views::View>());
++    veil_->SetPaintToLayer(ui::LAYER_SOLID_COLOR);
++    veil_->layer()->SetOpacity(0);
++    veil_->SetCanProcessEventsWithinSubtree(false);
++    shadow_ = AddChildView(std::make_unique<CardShadow>());
++    card_ = AddChildView(std::make_unique<Card>());
++    card_->SetPaintToLayer();
++    card_->layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(kCardRadius));
++    card_->layer()->SetIsFastRoundedCorner(true);
++    card_->SetBackground(views::CreateSolidBackground(ui::kColorSysBase));
++    bar_ = card_->AddChildView(
++        std::make_unique<SplitPaneBar>(browser_view->browser()));
++    bar_->SetForPeek();
++    web_view_ = card_->AddChildView(std::make_unique<views::WebView>(
++        browser_view->browser()->GetProfile()));
++    buttons_.push_back(AddChildView(std::make_unique<PeekButton>(
++        base::BindRepeating(close), "xmark", u"Close", u"esc")));
++    buttons_.push_back(AddChildView(std::make_unique<PeekButton>(
++        base::BindRepeating(as_tab), "arrow.up.left.and.arrow.down.right",
++        u"Open as Tab", u"\u2318O")));
++    if (side_by_side) {
++      buttons_.push_back(AddChildView(std::make_unique<PeekButton>(
++          base::BindRepeating(beside), "rectangle.split.2x1", u"Side by Side",
++          u"")));
++    }
++    for (views::View* button : buttons_) {
++      button->layer()->SetOpacity(0);
++    }
++  }
++  PeekView(const PeekView&) = delete;
++  PeekView& operator=(const PeekView&) = delete;
++  ~PeekView() override = default;
++
++  SplitPaneBar* bar() { return bar_; }
++
++  // The page is only in the view while it's on the screen: then it lies above
++  // the page of the tab.
++  void Attach(content::WebContents* page) {
++    web_view_->SetWebContents(page);
++    if (page && GetWidget()) {
++      GetWidget()->ReorderNativeViews();
++    }
++  }
++  void FocusPage() { web_view_->RequestFocus(); }
++
++  void GrowFrom(const gfx::Point& on_screen) {
++    gfx::Point point = on_screen;
++    views::View::ConvertPointFromScreen(this, &point);
++    from_ = GetLocalBounds().Contains(point) ? point
++                                             : GetLocalBounds().CenterPoint();
++    DeprecatedLayoutImmediately();
++    Step(0);
++    grow_.AnimateTo(1);
++  }
++  void ShrinkThen(base::OnceClosure done) {
++    if (gone_) {
++      return;
++    }
++    gone_ = std::move(done);
++    SetCanProcessEventsWithinSubtree(false);
++    grow_.SetSpring(0.2, 1);
++    grow_.AnimateTo(0);
++  }
++  bool is_closing() const { return !gone_.is_null(); }
++
++  // views::View:
++  void Layout(PassKey) override {
++    const gfx::Rect area = GetLocalBounds();
++    veil_->SetBoundsRect(area);
++    // Room for the buttons in a narrow window.
++    const int card_width = std::max(
++        0, std::min<int>(std::lround(area.width() * kCardShare),
++                         area.width() - 2 * (kButtonGap + kButtonSize + 7)));
++    const gfx::Rect card((area.width() - card_width) / 2, kCardMargin,
++                         card_width,
++                         std::max(0, area.height() - 2 * kCardMargin));
++    gfx::Rect with_room = card;
++    with_room.Outset(kCardRoom);
++    shadow_->SetBoundsRect(with_room);
++    card_->SetBoundsRect(card);
++    bar_->SetBounds(0, 0, card.width(), SplitPaneBar::kHeight);
++    web_view_->SetBounds(0, SplitPaneBar::kHeight, card.width(),
++                         std::max(0, card.height() - SplitPaneBar::kHeight));
++    gfx::Point spot(card.right() + kButtonGap + kButtonSize / 2,
++                    card.y() + 7 + kButtonSize / 2);
++    for (PeekButton* button : buttons_) {
++      button->SetSpot(spot);
++      spot.Offset(0, kButtonStep);
++    }
++  }
++  void OnThemeChanged() override {
++    views::View::OnThemeChanged();
++    veil_->layer()->AsSolidColor()->SetColor(SkColor4f::FromColor(SkColorSetA(
++        colour_.value_or(GetColorProvider()->GetColor(ui::kColorSysBase)),
++        0xFF)));
++  }
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    // Not at the very edge, where one grabs the window to resize it.
++    gfx::Rect inner = GetLocalBounds();
++    inner.Inset(3);
++    if (inner.Contains(event.location())) {
++      close_.Run();
++    }
++    return true;
++  }
++  void OnScrollEvent(ui::ScrollEvent* event) override {
++    // Two fingers to the right beside the card.
++    if (event->momentum_phase() == ui::EventMomentumPhase::NONE) {
++      swiped_ = event->x_offset() > std::abs(event->y_offset())
++                    ? swiped_ + event->x_offset()
++                    : 0;
++      if (swiped_ > 75) {
++        swiped_ = 0;
++        close_.Run();
++      }
++    }
++    event->SetHandled();
++  }
++
++ private:
++  void Step(double part) {
++    const double shown = std::clamp(part, 0.0, 1.0);
++    if (gfx::Animation::PrefersReducedMotion()) {
++      card_->layer()->SetOpacity(shown);
++      shadow_->layer()->SetOpacity(shown);
++    } else {
++      // Out of the link, or back into it.
++      const double scale = std::max(0.02, Mix(0.04, 1, part));
++      const gfx::Point middle = card_->bounds().CenterPoint();
++      auto place = [&](views::View* view) {
++        const gfx::Vector2dF half(view->width() / 2.f, view->height() / 2.f);
++        gfx::Transform transform;
++        if (part != 1) {
++          transform.Translate(
++              (from_.x() - middle.x()) * (1 - part) + half.x() * (1 - scale),
++              (from_.y() - middle.y()) * (1 - part) + half.y() * (1 - scale));
++          transform.Scale(scale, scale);
++        }
++        view->SetTransform(transform);
++        view->layer()->SetOpacity(std::clamp(part * 6, 0.0, 1.0));
++      };
++      place(shadow_);
++      place(card_);
++      if (part == 1) {
++        web_view_->InvalidateLayout();
++      }
++    }
++    veil_->layer()->SetOpacity(kVeil * shown);
++    for (views::View* button : buttons_) {
++      button->layer()->SetOpacity(std::clamp((shown - 0.7) / 0.3, 0.0, 1.0));
++    }
++    if (gone_ && part <= 0.01) {
++      // Not from within the animation: it goes along with this view.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, std::exchange(gone_, base::DoNothing()));
++    }
++  }
++
++  const base::RepeatingClosure close_;
++  const std::optional<SkColor> colour_;
++  raw_ptr<views::View> veil_ = nullptr;
++  raw_ptr<views::View> shadow_ = nullptr;
++  raw_ptr<views::View> card_ = nullptr;
++  raw_ptr<SplitPaneBar> bar_ = nullptr;
++  raw_ptr<views::WebView> web_view_ = nullptr;
++  std::vector<raw_ptr<PeekButton>> buttons_;
++  gfx::Point from_;
++  float swiped_ = 0;
++  base::OnceClosure gone_;
++  views::BrowSpringAnimation grow_;
++};
++
++BEGIN_METADATA(PeekView)
++END_METADATA
++
++// One page over one tab. Watches the page of that tab: going on there closes
++// the Peek.
++class Peek : public content::WebContentsObserver,
++             public favicon::FaviconDriverObserver {
++ public:
++  Peek(Peeks* peeks,
++       tabs::TabInterface* opener,
++       std::unique_ptr<content::WebContents> page)
++      : content::WebContentsObserver(opener->GetContents()),
++        peeks_(peeks),
++        opener_(opener->GetHandle()),
++        page_(page.get()) {
++    BrowserWindowInterface* browser = peeks->browser();
++    tab_ = std::make_unique<tabs::TabModel>(std::move(page),
++                                            browser->GetTabStripModel());
++    page_->SetDelegate(BrowserWebContentsDelegate::From(browser));
++    if (auto* manager =
++            web_modal::WebContentsModalDialogManager::FromWebContents(page_)) {
++      manager->SetDelegate(BrowserWindowModalDialogDelegate::From(browser));
++    }
++    if (auto* driver = favicon::ContentFaviconDriver::FromWebContents(page_)) {
++      favicon_.Observe(driver);
++    }
++    const bool beside = !opener->IsPinned() && !opener->IsSplit() &&
++                        !opener->GetGroup() &&
++                        !HasFilmMark(opener->GetContents());
++    auto run = [this](void (Peek::*action)()) {
++      return base::BindRepeating(action, weak_factory_.GetWeakPtr());
++    };
++    BrowserView* const browser_view = peeks->browser_view();
++    const std::optional<size_t> below =
++        browser_view->GetIndexOf(browser_view->multi_contents_view());
++    view_ = browser_view->AddChildViewAt(
++        std::make_unique<PeekView>(browser_view, beside, run(&Peek::Close),
++                                   run(&Peek::OpenAsTab),
++                                   run(&Peek::OpenSideBySide)),
++        below.value_or(0) + 1);
++    view_->SetVisible(false);
++    view_->bar()->ShowAddressOf(page_);
++  }
++  Peek(const Peek&) = delete;
++  Peek& operator=(const Peek&) = delete;
++  ~Peek() override {
++    if (tab_) {
++      TakeTab()->DestroyTabFeatures();
++    }
++  }
++
++  tabs::TabInterface* opener() const { return opener_.Get(); }
++  content::WebContents* page() const { return page_; }
++  PeekView* view() const { return view_; }
++  bool shown() const { return shown_; }
++
++  void SetShown(bool shown) {
++    if (shown_ == shown) {
++      return;
++    }
++    shown_ = shown;
++    view_->SetVisible(shown);
++    if (!shown) {
++      view_->Attach(nullptr);
++      return;
++    }
++    // After the page of the tab got its place.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&Peek::AttachPage, weak_factory_.GetWeakPtr()));
++  }
++  void Grow() {
++    view_->Attach(page_);
++    view_->GrowFrom(display::Screen::Get()->GetCursorScreenPoint());
++    view_->FocusPage();
++  }
++
++  void Close() {
++    if (closing_) {
++      return;
++    }
++    if (page_->NeedToFireBeforeUnloadOrUnloadEvents() && !asked_) {
++      asked_ = true;
++      page_->DispatchBeforeUnload(/*auto_cancel=*/false);
++      return;
++    }
++    CloseNow();
++  }
++  void OnAsked(bool proceed) {
++    asked_ = false;
++    if (proceed) {
++      CloseNow();
++    }
++  }
++  void CloseNow() {
++    if (closing_) {
++      return;
++    }
++    closing_ = true;
++    if (FindBarController* find = FindBarController::From(peeks_->browser());
++        find && find->web_contents() == page_) {
++      find->ChangeWebContents(
++          peeks_->browser()->GetTabStripModel()->GetActiveWebContents());
++    }
++    view_->ShrinkThen(
++        base::BindOnce(&Peek::RemoveSelf, weak_factory_.GetWeakPtr()));
++  }
++  void OpenAsTab() { Post(&Peek::OpenAsTabNow); }
++  void OpenSideBySide() { Post(&Peek::OpenSideBySideNow); }
++
++  // The page, for good; the view goes.
++  std::unique_ptr<tabs::TabModel> TakeTab() {
++    BrowserWindowInterface* browser = peeks_->browser();
++    favicon_.Reset();
++    Observe(nullptr);
++    if (FindBarController* find = FindBarController::From(browser);
++        find && find->web_contents() == page_) {
++      find->ChangeWebContents(nullptr);
++    }
++    view_->Attach(nullptr);
++    view_->bar()->ShowAddressOf(nullptr);
++    page_->SetDelegate(nullptr);
++    if (auto* manager =
++            web_modal::WebContentsModalDialogManager::FromWebContents(page_)) {
++      manager->SetDelegate(nullptr);
++    }
++    if (auto* const updates = BrowserUiController::From(browser)) {
++      updates->RemoveScheduledUpdatesFor(page_);
++    }
++    page_ = nullptr;
++    PeekView* const view = std::exchange(view_, nullptr);
++    peeks_->browser_view()->RemoveChildViewT(view);
++    return std::move(tab_);
++  }
++
++  // content::WebContentsObserver (the page of the tab):
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (handle->IsInPrimaryMainFrame() && handle->HasCommitted() &&
++        !handle->IsSameDocument() &&
++        (handle->HasUserGesture() || !handle->IsRendererInitiated())) {
++      Post(&Peek::CloseNow);
++    }
++  }
++
++  // favicon::FaviconDriverObserver:
++  void OnFaviconUpdated(favicon::FaviconDriver* driver,
++                        NotificationIconType type,
++                        const GURL& icon_url,
++                        bool icon_url_changed,
++                        const gfx::Image& image) override;
++
++ private:
++  void Post(void (Peek::*action)()) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(action, weak_factory_.GetWeakPtr()));
++  }
++  void AttachPage() {
++    if (shown_ && page_) {
++      view_->Attach(page_);
++      view_->FocusPage();
++    }
++  }
++  void RemoveSelf() { peeks_->Remove(this); }
++  void OpenAsTabNow() { peeks_->OpenAsTab(this); }
++  void OpenSideBySideNow() { peeks_->OpenSideBySide(this); }
++
++  const raw_ptr<Peeks> peeks_;
++  const tabs::TabHandle opener_;
++  raw_ptr<content::WebContents> page_;
++  std::unique_ptr<tabs::TabModel> tab_;
++  raw_ptr<PeekView> view_ = nullptr;
++  bool shown_ = false;
++  bool closing_ = false;
++  bool asked_ = false;
++  base::ScopedObservation<favicon::FaviconDriver,
++                          favicon::FaviconDriverObserver>
++      favicon_{this};
++  base::WeakPtrFactory<Peek> weak_factory_{this};
++};
++
++namespace {
++
++std::vector<raw_ptr<Peeks>>& AllPeeks() {
++  static base::NoDestructor<std::vector<raw_ptr<Peeks>>> all;
++  return *all;
++}
++
++base::RepeatingClosureList& LogoCallbacks() {
++  static base::NoDestructor<base::RepeatingClosureList> callbacks;
++  return *callbacks;
++}
++
++Peeks* PeeksOf(const BrowserWindowInterface* browser) {
++  for (Peeks* peeks : AllPeeks()) {
++    if (peeks->browser() == browser) {
++      return peeks;
++    }
++  }
++  return nullptr;
++}
++
++Peek* FindPeek(const content::WebContents* page) {
++  for (Peeks* peeks : AllPeeks()) {
++    if (Peek* peek = peeks->Find(page)) {
++      return peek;
++    }
++  }
++  return nullptr;
++}
++
++bool IsOn(content::WebContents* page, const char* pref) {
++  const PrefService* prefs =
++      Profile::FromBrowserContext(page->GetBrowserContext())->GetPrefs();
++  return prefs->GetBoolean(kPeekPref) && prefs->GetBoolean(pref);
++}
++
++// The tab of `page` if links in it open in a Peek by themselves.
++tabs::TabInterface* GetKeptTab(content::WebContents* page) {
++  tabs::TabInterface* tab = tabs::TabInterface::MaybeGetFromContents(page);
++  return tab && (tab->IsPinned() || IsSavedTab(tab)) ? tab : nullptr;
++}
++
++// Links to another website, in a pinned or saved tab.
++class PeekThrottle : public content::NavigationThrottle {
++ public:
++  explicit PeekThrottle(content::NavigationThrottleRegistry& registry)
++      : content::NavigationThrottle(registry) {}
++
++  // content::NavigationThrottle:
++  ThrottleCheckResult WillStartRequest() override {
++    content::NavigationHandle& handle = *navigation_handle();
++    content::WebContents* const page = handle.GetWebContents();
++    const GURL& url = handle.GetURL();
++    if (!handle.IsInPrimaryMainFrame() || handle.IsPost() ||
++        !handle.IsRendererInitiated() || !handle.HasUserGesture() ||
++        handle.IsSameDocument() || handle.IsHistory() ||
++        handle.GetReloadType() != content::ReloadType::NONE ||
++        handle.GetRestoreType() == content::RestoreType::kRestored ||
++        !url.SchemeIsHTTPOrHTTPS() ||
++        !ui::PageTransitionCoreTypeIs(handle.GetPageTransition(),
++                                      ui::PAGE_TRANSITION_LINK) ||
++        !IsOn(page, kPeekOtherSitesPref)) {
++      return PROCEED;
++    }
++    tabs::TabInterface* const tab = GetKeptTab(page);
++    Peeks* const peeks =
++        tab ? PeeksOf(tab->GetBrowserWindowInterface()) : nullptr;
++    if (!peeks || peeks->Find(page)) {
++      return PROCEED;
++    }
++    const bool leaves =
++        tab->IsPinned()
++            ? helium_pins::IsOutsidePin(tab, url)
++            : !IsSignIn(url) &&
++                  page->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() &&
++                  !net::registry_controlled_domains::SameDomainOrHost(
++                      page->GetLastCommittedURL(), url,
++                      net::registry_controlled_domains::
++                          INCLUDE_PRIVATE_REGISTRIES);
++    if (!leaves) {
++      return PROCEED;
++    }
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<Peeks> peeks, tabs::TabHandle tab,
++                          const content::OpenURLParams& params) {
++                         if (peeks && tab.Get()) {
++                           peeks->Open(tab.Get(), params);
++                         }
++                       },
++                       peeks->GetWeakPtr(), tab->GetHandle(),
++                       content::OpenURLParams::FromNavigationHandle(&handle)));
++    return CANCEL_AND_IGNORE;
++  }
++  const char* GetNameForLogging() override { return "BrowPeekThrottle"; }
++};
++
++class PeekHostImpl : public PeekHost {
++ public:
++  bool OpenLink(BrowserWindowInterface* browser,
++                content::WebContents*& source,
++                content::OpenURLParams& params) override {
++    if (!source) {
++      return false;
++    }
++    const bool shift_click =
++        params.disposition == WindowOpenDisposition::kNewWindow &&
++        params.is_renderer_initiated && params.user_gesture &&
++        params.triggering_event_info !=
++            blink::mojom::TriggeringEventInfo::kUnknown;
++    if (Peek* peek = FindPeek(source)) {
++      if (params.disposition == WindowOpenDisposition::kCurrentTab) {
++        source->GetController().LoadURLWithParams(
++            content::NavigationController::LoadURLParams(params));
++        return true;
++      }
++      if (shift_click) {
++        params.disposition = WindowOpenDisposition::kNewForegroundTab;
++      }
++      if (peek->opener()) {
++        source = peek->opener()->GetContents();
++      }
++      return false;
++    }
++    Peeks* const peeks = PeeksOf(browser);
++    if (!peeks || !shift_click) {
++      return false;
++    }
++    tabs::TabInterface* const tab =
++        tabs::TabInterface::MaybeGetFromContents(source);
++    if (tab && params.url.SchemeIsHTTPOrHTTPS() &&
++        IsOn(source, kPeekShiftClickPref)) {
++      peeks->Open(tab, params);
++      return true;
++    }
++    params.disposition = WindowOpenDisposition::kNewForegroundTab;
++    return false;
++  }
++
++  content::WebContents* TakeNewPage(BrowserWindowInterface* browser,
++                                    content::WebContents*& source,
++                                    std::unique_ptr<content::WebContents>& page,
++                                    const GURL& url,
++                                    WindowOpenDisposition disposition,
++                                    bool user_gesture) override {
++    if (!source) {
++      return nullptr;
++    }
++    if (Peek* peek = FindPeek(source)) {
++      if (peek->opener()) {
++        source = peek->opener()->GetContents();
++      }
++      return nullptr;
++    }
++    Peeks* const peeks = PeeksOf(browser);
++    tabs::TabInterface* const tab = GetKeptTab(source);
++    if (!peeks || !tab || !user_gesture ||
++        (disposition != WindowOpenDisposition::kNewForegroundTab &&
++         disposition != WindowOpenDisposition::kNewPopup) ||
++        !IsOn(source, kPeekOtherSitesPref)) {
++      return nullptr;
++    }
++    content::WebContents* const taken = page.get();
++    peeks->OpenPage(tab, std::move(page));
++    return taken;
++  }
++
++  void MaybeAddThrottle(
++      content::NavigationThrottleRegistry& registry) override {
++    if (registry.GetNavigationHandle().IsInPrimaryMainFrame()) {
++      registry.AddThrottle(std::make_unique<PeekThrottle>(registry));
++    }
++  }
++
++  bool IsPeek(content::WebContents* page) override { return FindPeek(page); }
++  bool IsInFront(content::WebContents* page) override {
++    Peek* const peek = FindPeek(page);
++    return peek && peek->shown() && peek->view()->GetWidget() &&
++           peek->view()->GetWidget()->IsActive();
++  }
++  bool ClosePage(content::WebContents* page) override {
++    Peek* const peek = FindPeek(page);
++    if (peek) {
++      peek->CloseNow();
++    }
++    return peek;
++  }
++  bool BeforeUnloadFired(content::WebContents* page, bool proceed) override {
++    Peek* const peek = FindPeek(page);
++    if (peek) {
++      peek->OnAsked(proceed);
++    }
++    return peek;
++  }
++  void BecomeTab(content::WebContents* page) override {
++    for (Peeks* peeks : AllPeeks()) {
++      if (Peek* peek = peeks->Find(page)) {
++        peeks->OpenAsTab(peek);
++        return;
++      }
++    }
++  }
++
++  bool ExecuteCommand(BrowserWindowInterface* browser, int command) override {
++    Peeks* const peeks = PeeksOf(browser);
++    Peek* const peek = peeks ? peeks->GetShown() : nullptr;
++    if (!peek) {
++      return false;
++    }
++    content::WebContents* const page = peek->page();
++    content::NavigationController& controller = page->GetController();
++    switch (command) {
++      case IDC_CLOSE_FIND_OR_STOP: {
++        auto* const find = find_in_page::FindTabHelper::FromWebContents(page);
++        if (find && find->find_ui_active()) {
++          chrome::CloseFind(browser);
++          return true;
++        }
++        peek->Close();
++        return true;
++      }
++      case IDC_CLOSE_TAB:
++        peek->Close();
++        return true;
++      case IDC_OPEN_FILE:
++        peek->OpenAsTab();
++        return true;
++      case IDC_RELOAD:
++        controller.Reload(content::ReloadType::NORMAL, true);
++        return true;
++      case IDC_RELOAD_BYPASSING_CACHE:
++        controller.Reload(content::ReloadType::BYPASSING_CACHE, true);
++        return true;
++      case IDC_STOP:
++        page->Stop();
++        return true;
++      case IDC_BACK:
++        if (controller.CanGoBack()) {
++          controller.GoBack();
++        }
++        return true;
++      case IDC_FORWARD:
++        if (controller.CanGoForward()) {
++          controller.GoForward();
++        }
++        return true;
++      case IDC_ZOOM_PLUS:
++        zoom::PageZoom::Zoom(page, content::PAGE_ZOOM_IN);
++        return true;
++      case IDC_ZOOM_MINUS:
++        zoom::PageZoom::Zoom(page, content::PAGE_ZOOM_OUT);
++        return true;
++      case IDC_ZOOM_NORMAL:
++        zoom::PageZoom::Zoom(page, content::PAGE_ZOOM_RESET);
++        return true;
++      case IDC_COPY_URL:
++        chrome::CopyURL(browser, page);
++        return true;
++      case IDC_PRINT:
++        printing::StartPrint(page, /*print_preview_disabled=*/false,
++                             /*has_selection=*/false);
++        return true;
++      case IDC_FIND:
++      case IDC_FIND_NEXT:
++      case IDC_FIND_PREVIOUS:
++        FindBarController::From(browser)->ChangeWebContents(page);
++        return false;
++      default:
++        return false;
++    }
++  }
++
++  std::optional<gfx::Image> GetLogo(tabs::TabInterface* tab) override {
++    if (!tab) {
++      return std::nullopt;
++    }
++    for (Peeks* peeks : AllPeeks()) {
++      Peek* const peek = peeks->FindFor(tab);
++      if (peek && peek->page() && !peek->view()->is_closing()) {
++        auto* const driver =
++            favicon::ContentFaviconDriver::FromWebContents(peek->page());
++        return driver ? driver->GetFavicon() : gfx::Image();
++      }
++    }
++    return std::nullopt;
++  }
++  base::CallbackListSubscription AddLogoChangedCallback(
++      base::RepeatingClosure callback) override {
++    return LogoCallbacks().Add(std::move(callback));
++  }
++};
++
++}  // namespace
++
++void Peek::OnFaviconUpdated(favicon::FaviconDriver* driver,
++                            NotificationIconType type,
++                            const GURL& icon_url,
++                            bool icon_url_changed,
++                            const gfx::Image& image) {
++  LogoCallbacks().Notify();
++}
++
++Peeks::Peeks(BrowserView* browser_view) : browser_view_(browser_view) {
++  AllPeeks().push_back(this);
++  browser()->GetTabStripModel()->AddObserver(this);
++}
++
++Peeks::~Peeks() {
++  browser()->GetTabStripModel()->RemoveObserver(this);
++  peeks_.clear();
++  std::erase(AllPeeks(), this);
++}
++
++BrowserWindowInterface* Peeks::browser() {
++  return browser_view_->browser();
++}
++
++void Peeks::Place(const gfx::Rect& bounds) {
++  bounds_ = bounds;
++  for (const auto& peek : peeks_) {
++    peek->view()->SetBoundsRect(bounds);
++  }
++}
++
++void Peeks::Open(tabs::TabInterface* opener,
++                 const content::OpenURLParams& params) {
++  Profile* const profile = browser()->GetProfile();
++  content::WebContents::CreateParams create(
++      profile, tab_util::GetSiteInstanceForNewTab(profile, params.url));
++  std::unique_ptr<content::WebContents> page =
++      content::WebContents::Create(create);
++  content::WebContents* const loading = page.get();
++  OpenPage(opener, std::move(page));
++  content::OpenURLParams here = params;
++  here.frame_tree_node_id = content::FrameTreeNodeId();
++  loading->GetController().LoadURLWithParams(
++      content::NavigationController::LoadURLParams(here));
++}
++
++void Peeks::OpenPage(tabs::TabInterface* opener,
++                     std::unique_ptr<content::WebContents> page) {
++  if (Peek* old = FindFor(opener)) {
++    Remove(old);
++  }
++  peeks_.push_back(std::make_unique<Peek>(this, opener, std::move(page)));
++  Peek* const peek = peeks_.back().get();
++  peek->view()->SetBoundsRect(bounds_);
++  Show();
++  if (peek->shown()) {
++    peek->Grow();
++  }
++  LogoCallbacks().Notify();
++}
++
++Peek* Peeks::Find(const content::WebContents* page) const {
++  for (const auto& peek : peeks_) {
++    if (page && peek->page() == page) {
++      return peek.get();
++    }
++  }
++  return nullptr;
++}
++
++Peek* Peeks::FindFor(const tabs::TabInterface* opener) const {
++  for (const auto& peek : peeks_) {
++    if (opener && peek->opener() == opener) {
++      return peek.get();
++    }
++  }
++  return nullptr;
++}
++
++Peek* Peeks::GetShown() const {
++  for (const auto& peek : peeks_) {
++    if (peek->shown() && !peek->view()->is_closing()) {
++      return peek.get();
++    }
++  }
++  return nullptr;
++}
++
++void Peeks::Show() {
++  const tabs::TabInterface* const active =
++      browser()->GetTabStripModel()->GetActiveTab();
++  for (const auto& peek : peeks_) {
++    peek->SetShown(active && peek->opener() == active);
++  }
++}
++
++void Peeks::Remove(Peek* peek) {
++  auto it = std::ranges::find(peeks_, peek, &std::unique_ptr<Peek>::get);
++  if (it == peeks_.end()) {
++    return;
++  }
++  const bool shown = peek->shown();
++  std::unique_ptr<Peek> gone = std::move(*it);
++  peeks_.erase(it);
++  gone.reset();
++  LogoCallbacks().Notify();
++  content::WebContents* const active =
++      browser()->GetTabStripModel()->GetActiveWebContents();
++  if (shown && active) {
++    active->Focus();
++  }
++}
++
++void Peeks::OpenAsTab(Peek* peek) {
++  TabStripModel* const model = browser()->GetTabStripModel();
++  const tabs::TabInterface* const opener = peek->opener();
++  int index = opener ? model->GetIndexOfTab(opener) : TabStripModel::kNoTab;
++  if (index == TabStripModel::kNoTab) {
++    return;
++  }
++  if (opener->IsPinned() || IsSavedTab(opener)) {
++    // A tab of this session: right below the saved ones.
++    index = model->IndexOfFirstNonPinnedTab() + GetSavedTabCount(*model);
++  } else {
++    // Never in the middle of a split, a strip or a group.
++    const std::string film = GetFilmId(opener->GetContents());
++    do {
++      ++index;
++    } while (
++        index < model->count() &&
++        ((opener->IsSplit() &&
++          model->GetTabAtIndex(index)->GetSplit() == opener->GetSplit()) ||
++         (opener->GetGroup() &&
++          model->GetTabAtIndex(index)->GetGroup() == opener->GetGroup()) ||
++         (!film.empty() && GetFilmId(model->GetWebContentsAt(index)) == film)));
++  }
++  std::unique_ptr<tabs::TabModel> tab = peek->TakeTab();
++  std::erase_if(peeks_, [&](const auto& other) { return other.get() == peek; });
++  LogoCallbacks().Notify();
++  model->InsertDetachedTabAt(std::min(index, model->count()), std::move(tab),
++                             AddTabTypes::ADD_ACTIVE);
++}
++
++void Peeks::OpenSideBySide(Peek* peek) {
++  TabStripModel* const model = browser()->GetTabStripModel();
++  tabs::TabInterface* const opener = peek->opener();
++  const int index =
++      opener ? model->GetIndexOfTab(opener) : TabStripModel::kNoTab;
++  if (index == TabStripModel::kNoTab || opener->IsSplit() ||
++      opener->IsPinned()) {
++    OpenAsTab(peek);
++    return;
++  }
++  std::unique_ptr<tabs::TabModel> tab = peek->TakeTab();
++  tabs::TabInterface* const beside = tab.get();
++  std::erase_if(peeks_, [&](const auto& other) { return other.get() == peek; });
++  LogoCallbacks().Notify();
++  model->InsertDetachedTabAt(index + 1, std::move(tab), AddTabTypes::ADD_NONE);
++  MatchSavedState(beside, opener);
++  model->AddToNewSplit(
++      {model->GetIndexOfTab(opener), model->GetIndexOfTab(beside)},
++      split_tabs::SplitTabVisualData(),
++      split_tabs::SplitTabCreatedSource::kDragAndDropTab);
++}
++
++void Peeks::OnTabStripModelChanged(TabStripModel* model,
++                                   const TabStripModelChange& change,
++                                   const TabStripSelectionChange& selection) {
++  if (peeks_.empty()) {
++    return;
++  }
++  if (model->empty()) {
++    // The window goes, and what a page needs of it with it.
++    peeks_.clear();
++    return;
++  }
++  // Not from in here: hiding or removing a page moves the keys to another one,
++  // and that may activate its tab while the strip is still changing.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&Peeks::Settle, weak_factory_.GetWeakPtr()));
++}
++
++void Peeks::Settle() {
++  // A tab that went (also to another window), or whose page is another one now,
++  // takes its Peek along.
++  std::vector<Peek*> gone;
++  for (const auto& peek : peeks_) {
++    tabs::TabInterface* const opener = peek->opener();
++    if (!opener || opener->GetBrowserWindowInterface() != browser() ||
++        opener->GetContents() != peek->web_contents()) {
++      gone.push_back(peek.get());
++    }
++  }
++  for (Peek* peek : gone) {
++    Remove(peek);
++  }
++  Show();
++}
++
++void InstallPeekHost() {
++  static base::NoDestructor<PeekHostImpl> host;
++  g_peek_host = host.get();
++}
++
++}  // namespace brow

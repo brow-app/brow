@@ -1,0 +1,331 @@
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -18,6 +18,8 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/scoped_observation.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "cc/paint/paint_flags.h"
+@@ -47,7 +49,10 @@
+ #include "components/omnibox/browser/location_bar_model.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/security_state/core/security_state.h"
++#include "components/zoom/page_zoom.h"
++#include "components/zoom/zoom_controller.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/common/page_zoom.h"
+ #include "extensions/common/extension_urls.h"
+ #include "net/base/apple/url_conversions.h"
+ #include "ui/actions/actions.h"
+@@ -168,6 +173,8 @@ class Tile : public views::Button {
+   }
+ 
+   void SetSymbol(const char* symbol, int size) {
++    // Drawn only once the colours are known, but its size counts before.
++    icon_->SetPreferredSize(gfx::Size(size, size));
+     symbol_ = &GetSymbolIcon(symbol);
+     symbol_size_ = size;
+     UpdateColours();
+@@ -410,13 +417,18 @@ class SettingRow : public views::Button
+                        kCircle / 2.0f, flags);
+   }
+ 
+- private:
+-  void Change() {
+-    set_.Run(!state_.on);
++ protected:
++  void Refresh() {
+     state_ = get_state_.Run();
+     Show();
+     SchedulePaint();
+   }
++
++ private:
++  void Change() {
++    set_.Run(!state_.on);
++    Refresh();
++  }
+   void Show() {
+     if (!GetColorProvider()) {
+       return;
+@@ -446,6 +458,77 @@ class SettingRow : public views::Button
+ BEGIN_METADATA(SettingRow)
+ END_METADATA
+ 
++// How large the website is shown, with − and + at its end. A click on the
++// rest goes back to its own size.
++class ZoomRow : public SettingRow {
++  METADATA_HEADER(ZoomRow, SettingRow)
++
++ public:
++  explicit ZoomRow(base::WeakPtr<content::WebContents> page)
++      : SettingRow("plus.magnifyingglass",
++                   u"Zoom",
++                   base::BindRepeating(&ZoomRow::Read, page),
++                   base::BindRepeating(
++                       [](base::WeakPtr<content::WebContents> contents, bool) {
++                         Change(contents.get(), content::PAGE_ZOOM_RESET);
++                       },
++                       page)),
++        page_(page) {
++    less_ = AddTile("minus", u"Smaller", content::PAGE_ZOOM_OUT);
++    more_ = AddTile("plus", u"Larger", content::PAGE_ZOOM_IN);
++  }
++
++  // views::Button:
++  void Layout(PassKey) override {
++    LayoutSuperclass<SettingRow>(this);
++    constexpr int kSize = 28;
++    const int y = (height() - kSize) / 2;
++    more_->SetBounds(width() - kSize, y, kSize, kSize);
++    less_->SetBounds(width() - 2 * kSize - 6, y, kSize, kSize);
++  }
++
++ private:
++  static State Read(base::WeakPtr<content::WebContents> page) {
++    const auto* const zoom =
++        page ? zoom::ZoomController::FromWebContents(page.get()) : nullptr;
++    const int percent = zoom ? zoom->GetZoomPercent() : 100;
++    return {.on = percent != 100,
++            .text = base::StrCat({base::NumberToString16(percent), u"%"})};
++  }
++  static void Change(content::WebContents* page, content::PageZoom zoom) {
++    auto* const controller =
++        page ? zoom::ZoomController::FromWebContents(page) : nullptr;
++    if (!controller) {
++      return;
++    }
++    // This row says it already.
++    controller->SetShowsNotificationBubble(false);
++    zoom::PageZoom::Zoom(page, zoom);
++    controller->SetShowsNotificationBubble(true);
++  }
++  Tile* AddTile(const char* symbol,
++                const std::u16string& name,
++                content::PageZoom zoom) {
++    auto* const tile = AddChildView(std::make_unique<Tile>(
++        base::BindRepeating(
++            [](ZoomRow* row, content::PageZoom way) {
++              Change(row->page_.get(), way);
++              row->Refresh();
++            },
++            base::Unretained(this), zoom),
++        name, 14));
++    tile->SetSymbol(symbol, 14);
++    return tile;
++  }
++
++  const base::WeakPtr<content::WebContents> page_;
++  raw_ptr<Tile> less_;
++  raw_ptr<Tile> more_;
++};
++
++BEGIN_METADATA(ZoomRow)
++END_METADATA
++
+ class Line : public views::View {
+   METADATA_HEADER(Line, views::View)
+ 
+@@ -582,11 +665,16 @@ class PagePanel : public views::BubbleDi
+     switch (id) {
+       case kFind:
+       case kPrint:
++      case kViewSource:
++      case kDeveloperTools:
+         Leave(base::BindOnce(
+             [](BrowserWindowInterface* browser, int command) {
+               chrome::ExecuteCommand(browser, command);
+             },
+-            browser_, id == kFind ? IDC_FIND : IDC_PRINT));
++            browser_, id == kFind         ? IDC_FIND
++                      : id == kPrint      ? IDC_PRINT
++                      : id == kViewSource ? IDC_VIEW_SOURCE
++                                          : IDC_DEV_TOOLS));
+         return;
+       case kSiteSettings:
+         Leave(base::BindOnce(
+@@ -609,6 +697,8 @@ class PagePanel : public views::BubbleDi
+   enum MenuCommand {
+     kFind = 1,
+     kPrint,
++    kViewSource,
++    kDeveloperTools,
+     kSiteSettings,
+     kManageExtensions,
+     // One of Chromium's address bar icons is kFirstAction + i.
+@@ -816,6 +906,7 @@ class PagePanel : public views::BubbleDi
+   void AddSettings() {
+     PrefService* const prefs = browser_->GetProfile()->GetPrefs();
+     AddChildView(std::make_unique<Heading>(u"This Website", 2));
++    AddChildView(std::make_unique<ZoomRow>(contents_));
+     if (prefs->GetBoolean("brow.auto_pip.enabled")) {
+       AddSetting("pip", u"Pop Videos Out",
+                  ContentSettingsType::AUTO_PICTURE_IN_PICTURE,
+@@ -844,6 +935,9 @@ class PagePanel : public views::BubbleDi
+                /*on_unless_blocked=*/false, u"On");
+     AddSetting("speaker.wave.2.fill", u"Sound", ContentSettingsType::SOUND,
+                /*on_unless_blocked=*/true, u"On");
++    AddSetting("macwindow.on.rectangle", u"Pop-Up Windows",
++               ContentSettingsType::POPUPS,
++               /*on_unless_blocked=*/false, u"Allowed");
+   }
+ 
+   void AddFooter() {
+@@ -905,6 +999,9 @@ class PagePanel : public views::BubbleDi
+     menu_->AddItem(kFind, u"Find in Page\u2026");
+     menu_->AddItem(kPrint, u"Print\u2026");
+     menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++    menu_->AddItem(kViewSource, u"View Source");
++    menu_->AddItem(kDeveloperTools, u"Developer Tools");
++    menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+     if (url_.SchemeIsHTTPOrHTTPS()) {
+       menu_->AddItem(kSiteSettings, u"Website Settings\u2026");
+     }
+--- a/chrome/browser/ui/views/brow/space_creation.mm
++++ b/chrome/browser/ui/views/brow/space_creation.mm
+@@ -27,6 +27,7 @@
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
++#include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/space_drop_down.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+@@ -86,7 +87,12 @@ constexpr int kFullHeight = 540;
+ // For icons that melt: this one belongs to no space yet.
+ constexpr char kDraftId[] = "brow-new-space";
+ 
+-enum MenuId { kProfileSearch = 1, kEngineFirst = 100, kProfileFirst = 1000 };
++enum MenuId {
++  kProfileSearch = 1,
++  kNewProfile,
++  kEngineFirst = 100,
++  kProfileFirst = 1000,
++};
+ 
+ gfx::FontList MakeFont(int size, gfx::Font::Weight weight) {
+   const gfx::FontList base;
+@@ -703,6 +709,8 @@ void SpaceCreation::ChooseProfile() {
+       profiles_.push_back(entry->GetPath().BaseName());
+     }
+   }
++  menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++  menu_->AddItem(kNewProfile, u"New Profile\u2026");
+   RunMenu(profile_);
+ }
+ 
+@@ -739,6 +747,22 @@ bool SpaceCreation::IsCommandIdChecked(i
+ }
+ 
+ void SpaceCreation::ExecuteCommand(int id, int event_flags) {
++  if (id == kNewProfile) {
++    ShowNewProfile(
++        GetWidget()->GetNativeWindow(),
++        u"Its own sign-ins and cookies, for the space you\u2019re creating",
++        base::BindOnce(
++            [](base::WeakPtr<SpaceCreation> self,
++               const base::FilePath& folder) {
++              if (self) {
++                self->draft_.profile_dir = folder;
++                self->draft_.search.clear();
++                self->UpdateRows();
++              }
++            },
++            weak_factory_.GetWeakPtr()));
++    return;
++  }
+   if (id >= kProfileFirst) {
+     if (draft_.profile_dir != profiles_[id - kProfileFirst]) {
+       draft_.profile_dir = profiles_[id - kProfileFirst];
+--- a/chrome/browser/ui/views/brow/welcome_scenery.h
++++ b/chrome/browser/ui/views/brow/welcome_scenery.h
+@@ -7,6 +7,8 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
++
+ // brow: the picture beside the welcome's questions about your profile, your
+ // first space and your pinned websites. Life-size, shows the answers as you
+ // give them, and the pinned websites can be tried: resting the pointer on
+@@ -41,6 +43,8 @@ typedef NS_ENUM(NSInteger, BrowSceneryCa
+ @property(nonatomic) BOOL tinted;
+ // The space's own colours. Empty: clear glass. nil: the website's.
+ @property(nonatomic, copy) NSArray<NSColor*>* colours;
++// Those colours with everything else you set: how strong, how much noise.
++@property(nonatomic) brow::SpaceLook look;
+ @property(nonatomic, copy) NSString* profileName;
+ // The first one is there at once, the next ones melt into each other.
+ @property(nonatomic, strong) NSImage* profilePicture;
+--- a/chrome/browser/ui/views/brow/welcome_scenery.mm
++++ b/chrome/browser/ui/views/brow/welcome_scenery.mm
+@@ -14,6 +14,7 @@
+ #import "chrome/browser/ui/views/brow/site_preview_card.h"
+ #include "chrome/browser/ui/views/brow/space_colour_math.h"
+ #import "chrome/browser/ui/views/brow/space_icons.h"
++#import "chrome/browser/ui/views/brow/space_paint.h"
+ 
+ namespace {
+ 
+@@ -415,6 +416,7 @@ BrowPreviewContent* SampleOf(BrowScenery
+ @synthesize tabsOnTop = _tabsOnTop;
+ @synthesize tinted = _tinted;
+ @synthesize colours = _colours;
++@synthesize look = _look;
+ @synthesize profileName = _profileName;
+ @synthesize spaceName = _spaceName;
+ @synthesize spaceEmoji = _spaceEmoji;
+@@ -704,6 +706,12 @@ BrowPreviewContent* SampleOf(BrowScenery
+   [[[NSGradient alloc] initWithColors:stops] drawInRect:box angle:55];
+ }
+ 
++- (void)paintLook:(NSRect)box dark:(BOOL)dark {
++  [Rgb(dark ? 0x23262f : 0xeef1f8) setFill];
++  NSRectFill(box);
++  BrowPaintSpaceLook(_look, box, 1);
++}
++
+ - (void)drawOther:(int)index in:(NSRect)box dark:(BOOL)dark {
+   // Its lower part would be behind the next one.
+   NSRect whole = box;
+@@ -746,10 +754,9 @@ BrowPreviewContent* SampleOf(BrowScenery
+ - (void)drawGround:(NSRect)box dark:(BOOL)dark {
+   const BOOL on_top = self.tabsOnTop;
+   if (self.colours.count) {
+-    [self paint:self.colours
+-             in:on_top ? NSMakeRect(0, 0, NSWidth(box), kBarHeight)
+-                       : NSMakeRect(0, 0, kSide, NSHeight(box))
+-           dark:dark];
++    [self paintLook:on_top ? NSMakeRect(0, 0, NSWidth(box), kBarHeight)
++                           : NSMakeRect(0, 0, kSide, NSHeight(box))
++               dark:dark];
+   } else {
+     [[self sideColour:dark] setFill];
+     NSRectFill(box);
+@@ -1103,6 +1110,13 @@ BrowPreviewContent* SampleOf(BrowScenery
+   _tinted = on;
+   [self redraw];
+ }
++- (void)setLook:(brow::SpaceLook)look {
++  if (look == _look) {
++    return;
++  }
++  _look = look;
++  [self redraw];
++}
+ - (void)setColours:(NSArray<NSColor*>*)colours {
+   if (colours == _colours || [colours isEqualToArray:_colours]) {
+     return;
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -976,6 +976,7 @@ class WelcomeWindow : public ProfileObse
+ 
+   // In the picture.
+   void ShowColours() {
++    shell_.stage.scenery.look = look_;
+     shell_.stage.scenery.colours = colours_ == 0   ? ColoursFor(look_)
+                                    : colours_ == 1 ? @[]
+                                                    : nil;

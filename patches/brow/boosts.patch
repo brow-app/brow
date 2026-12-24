@@ -1,0 +1,1152 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -164,6 +164,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterListPref("brow.web_app.offered");
+   // brow: websites you made dark (brow_dark_sites.h).
+   registry->RegisterListPref("brow.dark_sites");
++  // brow: your own look for websites (views/brow/boosts.mm).
++  registry->RegisterDictionaryPref("brow.boosts");
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   // brow: the rest of brow Settings.
+   registry->RegisterBooleanPref("brow.command_bar.open_tabs", true);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/boosts.h
+@@ -0,0 +1,32 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_BOOSTS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_BOOSTS_H_
++
++class BrowserWindowInterface;
++
++namespace content {
++class WebContents;
++}
++
++namespace views {
++class View;
++}
++
++namespace brow {
++
++// Boosts: a website the way you want it. Its font and colours, parts of it
++// hidden, CSS of your own. Kept per website (its host) in the profile and put
++// on every page of it as soon as that opens; nothing of it leaves the Mac.
++
++// Keeps the boost of whatever `contents` shows on it, from now on.
++void WatchForBoosts(content::WebContents* contents);
++
++// The panel for the website in front, under `anchor`.
++void ShowBoostPanel(BrowserWindowInterface* browser, views::View* anchor);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_BOOSTS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/boosts.mm
+@@ -0,0 +1,1020 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/boosts.h"
++
++#import <AppKit/AppKit.h>
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/apple/foundation_util.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/json/string_escape.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#import "chrome/browser/ui/views/brow/brow_notice.h"
++#import "chrome/browser/ui/views/brow/space_drop_down.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++// Profile pref: host -> its boost.
++constexpr char kBoostsPref[] = "brow.boosts";
++
++struct Boost {
++  bool on = true;
++  // Index into GetFonts().
++  int font = 0;
++  // The page washed in a colour: where round the wheel (0 to 1), and how
++  // strongly.
++  double hue = 0;
++  double tint = 0;
++  bool invert = false;
++  double size = 1;
++  // 0: grey, 1: as they are, 2: twice as strong.
++  double colour = 1;
++  double contrast = 1;
++  // Selectors of what you hid, oldest first.
++  std::vector<std::string> hidden;
++  std::string css;
++
++  bool IsEmpty() const {
++    return font == 0 && tint == 0 && !invert && size == 1 && colour == 1 &&
++           contrast == 1 && hidden.empty() && css.empty();
++  }
++};
++
++struct Font {
++  const char* name;
++  const char* css;
++};
++
++constexpr auto kFonts = std::to_array<Font>({
++    {"The website's own", ""},
++    {"San Francisco", "system-ui"},
++    {"New York", "ui-serif, 'New York', Georgia, serif"},
++    {"Rounded", "ui-rounded, 'SF Pro Rounded', system-ui"},
++    {"Mono", "ui-monospace, 'SF Mono', Menlo, monospace"},
++    {"Avenir", "'Avenir Next', system-ui"},
++    {"Helvetica", "'Helvetica Neue', sans-serif"},
++    {"Futura", "Futura, sans-serif"},
++    {"Charter", "Charter, serif"},
++    {"Baskerville", "Baskerville, serif"},
++    {"Palatino", "Palatino, serif"},
++    {"Times", "'Times New Roman', serif"},
++    {"Courier", "Courier, monospace"},
++    {"Chalkboard", "'Chalkboard SE', sans-serif"},
++    {"SignPainter", "SignPainter, cursive"},
++});
++
++std::string HostOf(const GURL& url) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return std::string();
++  }
++  std::string host(url.host());
++  if (host.starts_with("www.")) {
++    host.erase(0, 4);
++  }
++  return host;
++}
++
++PrefService* PrefsOf(content::WebContents* contents) {
++  return Profile::FromBrowserContext(contents->GetBrowserContext())->GetPrefs();
++}
++
++std::optional<Boost> FindBoost(const PrefService& prefs,
++                               const std::string& host) {
++  const base::DictValue* const dict =
++      host.empty() ? nullptr : prefs.GetDict(kBoostsPref).FindDict(host);
++  if (!dict) {
++    return std::nullopt;
++  }
++  Boost boost;
++  boost.on = dict->FindBool("on").value_or(true);
++  boost.font = std::clamp(dict->FindInt("font").value_or(0), 0,
++                          static_cast<int>(kFonts.size()) - 1);
++  boost.hue = dict->FindDouble("hue").value_or(0);
++  boost.tint = std::clamp(dict->FindDouble("tint").value_or(0), 0.0, 1.0);
++  boost.invert = dict->FindBool("invert").value_or(false);
++  boost.size = std::clamp(dict->FindDouble("size").value_or(1), 0.5, 2.0);
++  boost.colour = dict->FindDouble("colour").value_or(1);
++  boost.contrast = dict->FindDouble("contrast").value_or(1);
++  if (const base::ListValue* const hidden = dict->FindList("hidden")) {
++    for (const base::Value& part : *hidden) {
++      if (part.is_string()) {
++        boost.hidden.push_back(part.GetString());
++      }
++    }
++  }
++  if (const std::string* const css = dict->FindString("css")) {
++    boost.css = *css;
++  }
++  return boost;
++}
++
++void SaveBoost(PrefService* prefs,
++               const std::string& host,
++               const Boost& boost) {
++  if (host.empty()) {
++    return;
++  }
++  ScopedDictPrefUpdate update(prefs, kBoostsPref);
++  if (boost.IsEmpty()) {
++    update->Remove(host);
++    return;
++  }
++  base::ListValue hidden;
++  for (const std::string& part : boost.hidden) {
++    hidden.Append(part);
++  }
++  update->Set(host, base::DictValue()
++                        .Set("on", boost.on)
++                        .Set("font", boost.font)
++                        .Set("hue", boost.hue)
++                        .Set("tint", boost.tint)
++                        .Set("invert", boost.invert)
++                        .Set("size", boost.size)
++                        .Set("colour", boost.colour)
++                        .Set("contrast", boost.contrast)
++                        .Set("hidden", std::move(hidden))
++                        .Set("css", boost.css));
++}
++
++std::string Number(double value) {
++  return base::NumberToString(std::round(value * 100) / 100);
++}
++
++std::string MakeCss(const Boost& boost) {
++  std::string css;
++  if (boost.font > 0) {
++    // Icons are often letters of a font of their own: those keep it.
++    css += base::StrCat(
++        {"body, body :not(i, svg, svg *, code, code *, pre, pre *, kbd, "
++         "[class*='icon' i], [class*='symbol' i], [class*='glyph' i], "
++         "[aria-hidden='true']) { font-family: ",
++         kFonts[static_cast<size_t>(boost.font)].css, " !important; }\n"});
++  }
++  // The steps of the filter and their order follow Cra's Boosts (Boost.swift in
++  // github.com/crabrowser/cra, MIT, see third_party/cra).
++  std::string filter;
++  if (boost.invert) {
++    filter += " invert(1) hue-rotate(180deg)";
++  }
++  if (boost.tint > 0) {
++    filter += base::StrCat({" sepia(", Number(boost.tint), ") hue-rotate(",
++                            Number(boost.hue * 360 - 38), "deg) saturate(",
++                            Number(1 + boost.tint * 2), ")"});
++  }
++  if (boost.contrast != 1) {
++    filter += base::StrCat({" contrast(", Number(boost.contrast), ")"});
++  }
++  if (boost.colour != 1) {
++    filter += base::StrCat({" saturate(", Number(boost.colour), ")"});
++  }
++  if (!filter.empty()) {
++    css += base::StrCat({"html { filter:", filter, " !important; }\n"});
++    if (boost.invert) {
++      // Photos and videos stay as they are.
++      css +=
++          "img, video, picture, canvas, iframe, svg image { filter: invert(1) "
++          "hue-rotate(180deg) !important; }\n";
++    }
++  }
++  if (boost.size != 1) {
++    css +=
++        base::StrCat({"html { zoom: ", Number(boost.size), " !important; }\n"});
++  }
++  // A rule each: one that no longer makes sense doesn't take the others along.
++  for (const std::string& part : boost.hidden) {
++    css += base::StrCat({part, " { display: none !important; }\n"});
++  }
++  css += boost.css;
++  return css;
++}
++
++// $1: the CSS as a string, $2: how strong the colour is. Its own style sheet,
++// so nothing is added to the page that the page could trip over. White stays
++// white under a filter, black black: a thin layer of grey gives it something to
++// colour. The layer needs a background to work on, which some pages leave to
++// the browser.
++constexpr char kApply[] = R"js((() => {
++  const name = '__browBoost', tint = $2;
++  let css = $1;
++  if (css && tint > 0 && document.body) {
++    const clear = c => c === 'transparent' || c === 'rgba(0, 0, 0, 0)';
++    const colour = el => getComputedStyle(el).backgroundColor;
++    let paper = colour(document.body);
++    if (clear(paper)) paper = colour(document.documentElement);
++    if (clear(paper)) {
++      paper = getComputedStyle(document.documentElement).colorScheme === 'dark'
++          ? 'rgb(18, 18, 18)' : 'rgb(255, 255, 255)';
++      css += 'html { background: ' + paper + ' !important; }\n';
++    }
++    const [r, g, b] = (paper.match(/[\d.]+/g) || [255, 255, 255]).map(Number);
++    const dark = r * .3 + g * .6 + b * .1 < 110;
++    const wash = 'hsl(0 0% ' + (dark ? 14 * tint : 100 - 20 * tint) + '%)';
++    css += 'html::after { content: ""; position: fixed; inset: 0; ' +
++        'z-index: 2147483646; pointer-events: none; background: ' + wash +
++        '; mix-blend-mode: ' + (dark ? 'screen' : 'multiply') + '; }\n';
++  }
++  let sheet = globalThis[name];
++  if (!sheet) {
++    if (!css) return;
++    sheet = globalThis[name] = new CSSStyleSheet();
++  }
++  sheet.replaceSync(css);
++  if (!document.adoptedStyleSheets.includes(sheet))
++    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
++})())js";
++
++// Lets you click what should go. A pane of glass lies over the page meanwhile,
++// so no click gets through to it.
++constexpr char16_t kStartHiding[] = uR"js((() => {
++  if (globalThis.__browHide) return;
++  const state = globalThis.__browHide = {picked: [], done: false};
++  const host = document.createElement('div');
++  const css = (el, rules) => { for (const [k, v] of Object.entries(rules))
++      el.style.setProperty(k, v, 'important'); };
++  css(host, {all: 'initial', position: 'fixed', inset: '0', display: 'block',
++             'z-index': '2147483647', cursor: 'crosshair'});
++  const root = host.attachShadow({mode: 'closed'});
++  const box = document.createElement('div');
++  css(box, {position: 'fixed', display: 'none', 'box-sizing': 'border-box',
++            border: '2px solid AccentColor', 'border-radius': '6px',
++            background: 'color-mix(in srgb, AccentColor 18%, transparent)',
++            'pointer-events': 'none'});
++  const bar = document.createElement('div');
++  css(bar, {position: 'fixed', bottom: '22px', left: '50%',
++            transform: 'translateX(-50%)', display: 'flex', gap: '12px',
++            'align-items': 'center', padding: '7px 8px 7px 16px',
++            'border-radius': '99px', font: '500 13px system-ui',
++            color: '#fff', background: 'rgba(38,38,40,.86)',
++            'backdrop-filter': 'blur(20px)', cursor: 'default',
++            'white-space': 'nowrap',
++            'box-shadow': '0 6px 24px rgba(0,0,0,.3)'});
++  bar.append('Click what you want to hide');
++  const done = document.createElement('div');
++  css(done, {padding: '4px 12px', 'border-radius': '99px',
++             background: 'rgba(255,255,255,.18)'});
++  done.textContent = 'Done';
++  bar.append(done);
++  root.append(box, bar);
++  document.documentElement.append(host);
++
++  const steady = s => s && s.length < 40 && !/\d{3,}/.test(s);
++  const count = s => { try { return document.querySelectorAll(s).length; }
++                       catch { return 0; } };
++  const describe = el => {
++    const path = [];
++    for (let cur = el; cur && cur !== document.body &&
++         cur !== document.documentElement && path.length < 7;
++         cur = cur.parentElement) {
++      if (steady(cur.id) && count('#' + CSS.escape(cur.id)) === 1) {
++        path.unshift('#' + CSS.escape(cur.id));
++        break;
++      }
++      let part = CSS.escape(cur.localName) + [...cur.classList].filter(steady)
++          .slice(0, 3).map(c => '.' + CSS.escape(c)).join('');
++      const all = cur.parentElement ? [...cur.parentElement.children] : [];
++      if (all.filter(e => e.matches(part)).length > 1)
++        part += `:nth-child(${all.indexOf(cur) + 1})`;
++      path.unshift(part);
++      if (count(path.join(' > ')) === 1) break;
++    }
++    return path.join(' > ');
++  };
++  let found = null;
++  const look = e => {
++    const under = document.elementsFromPoint(e.clientX, e.clientY)
++        .find(el => el !== host);
++    found = under && under !== document.body &&
++            under !== document.documentElement ? under : null;
++    if (bar.contains(root.elementFromPoint(e.clientX, e.clientY))) found = null;
++    if (!found) { css(box, {display: 'none'}); return; }
++    const r = found.getBoundingClientRect();
++    css(box, {display: 'block', left: r.left + 'px', top: r.top + 'px',
++              width: r.width + 'px', height: r.height + 'px'});
++  };
++  const end = () => {
++    state.done = true;
++    host.remove();
++    window.removeEventListener('keydown', key, true);
++    if (globalThis.__browHide === state) globalThis.__browHide = null;
++    globalThis.__browHideLast = state;
++  };
++  const key = e => {
++    if (e.key !== 'Escape') return;
++    e.preventDefault();
++    e.stopImmediatePropagation();
++    end();
++  };
++  host.addEventListener('mousemove', look);
++  host.addEventListener('click', e => {
++    e.preventDefault();
++    e.stopPropagation();
++    const inside = root.elementFromPoint(e.clientX, e.clientY);
++    if (inside === done) { end(); return; }
++    if (inside === bar) return;
++    look(e);
++    if (!found) return;
++    const what = describe(found);
++    if (what) state.picked.push(what);
++    css(box, {display: 'none'});
++  });
++  window.addEventListener('keydown', key, true);
++})())js";
++
++// What was clicked since the last time, and whether that was it.
++constexpr char16_t kAskHiding[] = uR"js((() => {
++  const s = globalThis.__browHide || globalThis.__browHideLast;
++  if (!s) return {picked: [], done: true};
++  return {picked: s.picked.splice(0), done: s.done};
++})())js";
++
++constexpr char16_t kStopHiding[] =
++    u"globalThis.__browHide && window.dispatchEvent(new KeyboardEvent("
++    u"'keydown', {key: 'Escape'}))";
++
++class BoostHelper : public content::WebContentsObserver,
++                    public content::WebContentsUserData<BoostHelper> {
++ public:
++  ~BoostHelper() override = default;
++
++  void StartHiding() {
++    content::RenderFrameHost* const frame = LiveFrame();
++    if (!frame) {
++      return;
++    }
++    frame->ExecuteJavaScriptInIsolatedWorld(kStartHiding, base::DoNothing(),
++                                            ISOLATED_WORLD_ID_CHROME_INTERNAL);
++    web_contents()->Focus();
++    ask_.Start(FROM_HERE, base::Milliseconds(150), this, &BoostHelper::Ask);
++  }
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted() ||
++        handle->IsSameDocument()) {
++      return;
++    }
++    ask_.Stop();
++    applied_ = false;
++    Apply();
++  }
++  // Again, in case the page put its own list of style sheets in place.
++  void DOMContentLoaded(content::RenderFrameHost* frame) override {
++    if (frame->IsInPrimaryMainFrame()) {
++      Apply();
++    }
++  }
++  void OnVisibilityChanged(content::Visibility visibility) override {
++    if (visibility == content::Visibility::HIDDEN && ask_.IsRunning()) {
++      if (content::RenderFrameHost* const frame = LiveFrame()) {
++        frame->ExecuteJavaScriptInIsolatedWorld(
++            kStopHiding, base::DoNothing(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
++      }
++    }
++  }
++
++ private:
++  friend class content::WebContentsUserData<BoostHelper>;
++
++  explicit BoostHelper(content::WebContents* contents)
++      : content::WebContentsObserver(contents),
++        content::WebContentsUserData<BoostHelper>(*contents) {
++    changes_.Init(PrefsOf(contents));
++    changes_.Add(kBoostsPref, base::BindRepeating(&BoostHelper::Apply,
++                                                  base::Unretained(this)));
++    Apply();
++  }
++
++  content::RenderFrameHost* LiveFrame() {
++    content::RenderFrameHost* const frame =
++        web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
++    return frame && frame->IsRenderFrameLive() ? frame : nullptr;
++  }
++
++  void Apply() {
++    content::RenderFrameHost* const frame = LiveFrame();
++    if (!frame) {
++      return;
++    }
++    const std::optional<Boost> boost = FindBoost(
++        *PrefsOf(web_contents()), HostOf(frame->GetLastCommittedURL()));
++    const std::string css =
++        boost && boost->on ? MakeCss(*boost) : std::string();
++    if (css.empty() && !applied_) {
++      return;
++    }
++    applied_ = true;
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        base::UTF8ToUTF16(base::ReplaceStringPlaceholders(
++            kApply,
++            {base::GetQuotedJSONString(css), Number(boost ? boost->tint : 0)},
++            nullptr)),
++        base::DoNothing(), ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void Ask() {
++    content::RenderFrameHost* const frame = LiveFrame();
++    if (!frame) {
++      ask_.Stop();
++      return;
++    }
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        kAskHiding,
++        base::BindOnce(&BoostHelper::OnAnswer, weak_factory_.GetWeakPtr(),
++                       HostOf(frame->GetLastCommittedURL())),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void OnAnswer(const std::string& host, base::Value answer) {
++    const base::DictValue* const dict = answer.GetIfDict();
++    if (!dict || !web_contents()) {
++      return;
++    }
++    if (const base::ListValue* const picked = dict->FindList("picked");
++        picked && !picked->empty()) {
++      PrefService* const prefs = PrefsOf(web_contents());
++      Boost boost = FindBoost(*prefs, host).value_or(Boost());
++      boost.on = true;
++      for (const base::Value& part : *picked) {
++        // Only a selector: it goes into a style sheet.
++        if (part.is_string() &&
++            part.GetString().find_first_of("{}") == std::string::npos &&
++            !std::ranges::contains(boost.hidden, part.GetString())) {
++          boost.hidden.push_back(part.GetString());
++        }
++      }
++      SaveBoost(prefs, host, boost);
++    }
++    if (dict->FindBool("done").value_or(true)) {
++      ask_.Stop();
++    }
++  }
++
++  PrefChangeRegistrar changes_;
++  base::RepeatingTimer ask_;
++  // This page has had a boost on it.
++  bool applied_ = false;
++  base::WeakPtrFactory<BoostHelper> weak_factory_{this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(BoostHelper);
++
++}  // namespace
++
++}  // namespace brow
++
++// A target for controls that runs a block.
++@interface BrowBoostAction : NSObject
++- (instancetype)initWithBlock:(void (^)(void))block;
++- (void)run:(id)sender;
++@end
++
++@implementation BrowBoostAction {
++  void (^_block)(void);
++}
++- (instancetype)initWithBlock:(void (^)(void))block {
++  if ((self = [super init])) {
++    _block = [block copy];
++  }
++  return self;
++}
++- (void)run:(id)sender {
++  _block();
++}
++@end
++
++namespace brow {
++
++namespace {
++
++constexpr CGFloat kPanelWidth = 292;
++constexpr CGFloat kPanelMargin = 18;
++constexpr CGFloat kInside = kPanelWidth - 2 * kPanelMargin;
++
++}  // namespace
++
++}  // namespace brow
++
++// The colours in a ring round their grey middle, with a handle: which way it is
++// from the middle is the colour, how far the strength. Double-click: none.
++@interface BrowBoostWheel : NSView
++@property(nonatomic, readonly) double hue;
++@property(nonatomic, readonly) double strength;
++@property(nonatomic, copy) void (^changed)(void);
++- (void)setHue:(double)hue strength:(double)strength;
++@end
++
++@implementation BrowBoostWheel {
++  CALayer* _handle;
++  CAGradientLayer* _ring;
++  CAGradientLayer* _middle;
++}
++
++@synthesize hue = _hue;
++@synthesize strength = _strength;
++@synthesize changed = _changed;
++
++static constexpr CGFloat kWheel = 128;
++static constexpr CGFloat kReach = 50;
++
++- (instancetype)init {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    self.wantsLayer = YES;
++    [self.widthAnchor constraintEqualToConstant:brow::kInside].active = YES;
++    [self.heightAnchor constraintEqualToConstant:kWheel].active = YES;
++    _ring = [CAGradientLayer layer];
++    _ring.type = kCAGradientLayerConic;
++    _ring.startPoint = CGPointMake(0.5, 0.5);
++    _ring.endPoint = CGPointMake(1, 0.5);
++    NSMutableArray* const colours = [NSMutableArray array];
++    for (int i = 0; i <= 24; ++i) {
++      [colours addObject:(__bridge id)[NSColor colorWithHue:i % 24 / 24.0
++                                                 saturation:0.62
++                                                 brightness:0.96
++                                                      alpha:1]
++                             .CGColor];
++    }
++    _ring.colors = colours;
++    _middle = [CAGradientLayer layer];
++    _middle.type = kCAGradientLayerRadial;
++    _middle.startPoint = CGPointMake(0.5, 0.5);
++    _middle.endPoint = CGPointMake(1, 1);
++    _middle.colors = @[
++      (__bridge id)[NSColor colorWithWhite:0.96 alpha:1].CGColor,
++      (__bridge id)[NSColor colorWithWhite:0.96 alpha:0].CGColor
++    ];
++    const CGRect round =
++        CGRectMake((brow::kInside - kWheel) / 2, 0, kWheel, kWheel);
++    for (CAGradientLayer* layer in @[ _ring, _middle ]) {
++      layer.frame = round;
++      layer.cornerRadius = kWheel / 2;
++      [self.layer addSublayer:layer];
++    }
++    _handle = [CALayer layer];
++    _handle.bounds = CGRectMake(0, 0, 26, 26);
++    _handle.cornerRadius = 13;
++    _handle.borderWidth = 3;
++    _handle.borderColor = NSColor.whiteColor.CGColor;
++    _handle.shadowOpacity = 0.28;
++    _handle.shadowRadius = 4;
++    _handle.shadowOffset = CGSizeMake(0, 1);
++    [self.layer addSublayer:_handle];
++    self.toolTip = @"Double-click for no colour";
++    self.accessibilityElement = YES;
++    self.accessibilityRole = NSAccessibilityColorWellRole;
++    self.accessibilityLabel = @"Colour of the page";
++  }
++  return self;
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++
++- (void)setHue:(double)hue strength:(double)strength {
++  _hue = hue;
++  _strength = strength;
++  const double turn = hue * 2 * M_PI;
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
++  _handle.position =
++      CGPointMake(brow::kInside / 2 + cos(turn) * strength * kReach,
++                  kWheel / 2 + sin(turn) * strength * kReach);
++  _handle.backgroundColor = [NSColor colorWithHue:hue
++                                       saturation:0.62 * strength
++                                       brightness:0.96
++                                            alpha:1]
++                                .CGColor;
++  [CATransaction commit];
++}
++
++- (void)take:(NSEvent*)event {
++  const NSPoint at = [self convertPoint:event.locationInWindow fromView:nil];
++  const double x = at.x - brow::kInside / 2;
++  const double y = at.y - kWheel / 2;
++  double strength = std::min(1.0, std::hypot(x, y) / kReach);
++  // The middle, where nothing changes, is easy to hit.
++  strength = strength < 0.1 ? 0 : strength;
++  double hue = strength > 0 ? atan2(y, x) / (2 * M_PI) : _hue;
++  hue -= std::floor(hue);
++  [self setHue:hue strength:strength];
++  if (_changed) {
++    _changed();
++  }
++}
++
++- (void)mouseDown:(NSEvent*)event {
++  if (event.clickCount == 2) {
++    [self setHue:_hue strength:0];
++    if (_changed) {
++      _changed();
++    }
++    return;
++  }
++  [self take:event];
++}
++
++- (void)mouseDragged:(NSEvent*)event {
++  [self take:event];
++}
++
++@end
++
++@interface BrowBoostView : NSView
++@property(nonatomic, weak) BrowDropDown* panel;
++- (instancetype)initWithPage:(base::WeakPtr<content::WebContents>)page
++                        host:(std::string)host;
++@end
++
++@implementation BrowBoostView {
++  base::WeakPtr<content::WebContents> _page;
++  std::string _host;
++  brow::Boost _boost;
++  NSMutableArray* _actions;
++  NSSwitch* _on;
++  NSPopUpButton* _font;
++  BrowBoostWheel* _wheel;
++  NSSwitch* _invert;
++  NSSlider* _size;
++  NSSlider* _colour;
++  NSSlider* _contrast;
++  NSTextField* _hiddenCount;
++  NSButton* _undo;
++  NSButton* _remove;
++}
++
++@synthesize panel = _panel;
++
++- (instancetype)initWithPage:(base::WeakPtr<content::WebContents>)page
++                        host:(std::string)host {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    _page = page;
++    _host = host;
++    _boost = brow::FindBoost(*brow::PrefsOf(page.get()), host)
++                 .value_or(brow::Boost());
++    _actions = [NSMutableArray array];
++    [self build];
++    [self show];
++  }
++  return self;
++}
++
++- (void)on:(NSControl*)control run:(void (^)(void))block {
++  BrowBoostAction* const action = [[BrowBoostAction alloc] initWithBlock:block];
++  [_actions addObject:action];
++  control.target = action;
++  control.action = @selector(run:);
++}
++
++- (NSTextField*)text:(NSString*)text size:(CGFloat)size weight:(CGFloat)weight {
++  NSTextField* const label = [NSTextField labelWithString:text];
++  label.font = [NSFont systemFontOfSize:size weight:weight];
++  label.lineBreakMode = NSLineBreakByTruncatingTail;
++  [label setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
++                                  forOrientation:
++                                      NSLayoutConstraintOrientationHorizontal];
++  return label;
++}
++
++// A name on the left and a control on the right.
++- (NSView*)line:(NSView*)name control:(NSArray<NSView*>*)controls {
++  NSStackView* const line = [[NSStackView alloc] init];
++  line.spacing = 8;
++  line.distribution = NSStackViewDistributionFill;
++  [line addView:name inGravity:NSStackViewGravityLeading];
++  for (NSView* control in controls) {
++    [line addView:control inGravity:NSStackViewGravityTrailing];
++  }
++  [line.widthAnchor constraintEqualToConstant:brow::kInside].active = YES;
++  return line;
++}
++
++- (NSSlider*)sliderFrom:(double)from to:(double)to {
++  NSSlider* const slider = [NSSlider sliderWithValue:from
++                                            minValue:from
++                                            maxValue:to
++                                              target:nil
++                                              action:nil];
++  slider.controlSize = NSControlSizeSmall;
++  slider.continuous = YES;
++  [slider.widthAnchor constraintEqualToConstant:150].active = YES;
++  __weak BrowBoostView* weak = self;
++  [self on:slider
++       run:^{
++         [weak sliderMoved];
++       }];
++  return slider;
++}
++
++- (NSButton*)button:(NSString*)title run:(void (^)(void))block {
++  NSButton* const button = [NSButton buttonWithTitle:title
++                                              target:nil
++                                              action:nil];
++  button.bezelStyle = NSBezelStylePush;
++  button.controlSize = NSControlSizeRegular;
++  [self on:button run:block];
++  return button;
++}
++
++- (void)build {
++  __weak BrowBoostView* weak = self;
++  _on = [[NSSwitch alloc] init];
++  _on.controlSize = NSControlSizeSmall;
++  _on.accessibilityLabel = @"Boost";
++  [self on:_on
++       run:^{
++         [weak switched];
++       }];
++  NSTextField* const site = [self text:base::SysUTF8ToNSString(_host)
++                                  size:12
++                                weight:NSFontWeightRegular];
++  site.textColor = NSColor.secondaryLabelColor;
++  NSStackView* const names = [NSStackView stackViewWithViews:@[
++    [self text:@"Boost" size:14 weight:NSFontWeightSemibold], site
++  ]];
++  names.orientation = NSUserInterfaceLayoutOrientationVertical;
++  names.alignment = NSLayoutAttributeLeading;
++  names.spacing = 1;
++
++  _font = [[NSPopUpButton alloc] init];
++  for (const brow::Font& font : brow::kFonts) {
++    [_font addItemWithTitle:base::SysUTF8ToNSString(font.name)];
++  }
++  [self on:_font
++       run:^{
++         [weak fontChosen];
++       }];
++  _wheel = [[BrowBoostWheel alloc] init];
++  _wheel.changed = ^{
++    [weak wheelMoved];
++  };
++  _invert = [[NSSwitch alloc] init];
++  _invert.controlSize = NSControlSizeSmall;
++  _invert.accessibilityLabel = @"Invert";
++  [self on:_invert
++       run:^{
++         [weak inverted];
++       }];
++  _size = [self sliderFrom:0.8 to:1.4];
++  _colour = [self sliderFrom:0 to:2];
++  _contrast = [self sliderFrom:0.6 to:1.4];
++
++  _hiddenCount = [self text:@"" size:13 weight:NSFontWeightRegular];
++  _undo = [self button:@"Undo"
++                   run:^{
++                     [weak undoHiding];
++                   }];
++  NSButton* const hide = [self button:@"Hide Parts…"
++                                  run:^{
++                                    [weak startHiding];
++                                  }];
++  NSButton* const css = [self button:@"Edit…"
++                                 run:^{
++                                   [weak editCss];
++                                 }];
++  _remove = [self button:@"Remove Boost"
++                     run:^{
++                       [weak removeBoost];
++                     }];
++
++  const auto name = [self](NSString* text) {
++    return [self text:text size:13 weight:NSFontWeightRegular];
++  };
++  NSStackView* const all = [NSStackView stackViewWithViews:@[
++    [self line:names control:@[ _on ]],
++    _wheel,
++    [self line:name(@"Font") control:@[ _font ]],
++    [self line:name(@"Size") control:@[ _size ]],
++    [self line:name(@"Colour") control:@[ _colour ]],
++    [self line:name(@"Contrast") control:@[ _contrast ]],
++    [self line:name(@"Invert") control:@[ _invert ]],
++    [self line:_hiddenCount control:@[ _undo, hide ]],
++    [self line:name(@"Your own CSS") control:@[ css ]],
++    _remove,
++  ]];
++  all.orientation = NSUserInterfaceLayoutOrientationVertical;
++  all.alignment = NSLayoutAttributeLeading;
++  all.spacing = 12;
++  [all setCustomSpacing:16 afterView:all.arrangedSubviews[0]];
++  [all setCustomSpacing:16 afterView:_wheel];
++  [all setCustomSpacing:16 afterView:all.arrangedSubviews[6]];
++  [all setCustomSpacing:16 afterView:all.arrangedSubviews[8]];
++  all.translatesAutoresizingMaskIntoConstraints = NO;
++  [self addSubview:all];
++  [NSLayoutConstraint activateConstraints:@[
++    [all.leadingAnchor constraintEqualToAnchor:self.leadingAnchor
++                                      constant:brow::kPanelMargin],
++    [all.topAnchor constraintEqualToAnchor:self.topAnchor
++                                  constant:brow::kPanelMargin],
++  ]];
++  [all layoutSubtreeIfNeeded];
++  self.frame =
++      NSMakeRect(0, 0, brow::kPanelWidth,
++                 ceil(all.fittingSize.height) + 2 * brow::kPanelMargin);
++}
++
++- (void)show {
++  _on.state = _boost.on && !_boost.IsEmpty() ? NSControlStateValueOn
++                                             : NSControlStateValueOff;
++  _on.enabled = !_boost.IsEmpty();
++  [_font selectItemAtIndex:_boost.font];
++  [_wheel setHue:_boost.hue strength:_boost.tint];
++  _invert.state =
++      _boost.invert ? NSControlStateValueOn : NSControlStateValueOff;
++  _size.doubleValue = _boost.size;
++  _colour.doubleValue = _boost.colour;
++  _contrast.doubleValue = _boost.contrast;
++  const size_t hidden = _boost.hidden.size();
++  _hiddenCount.stringValue =
++      hidden ? [NSString stringWithFormat:@"%zu hidden", hidden] : @"";
++  _undo.hidden = !hidden;
++  _remove.enabled = !_boost.IsEmpty();
++}
++
++- (void)save {
++  if (_page) {
++    brow::SaveBoost(brow::PrefsOf(_page.get()), _host, _boost);
++  }
++  [self show];
++}
++
++- (void)switched {
++  _boost.on = _on.state == NSControlStateValueOn;
++  [self save];
++}
++
++- (void)fontChosen {
++  _boost.font = static_cast<int>(_font.indexOfSelectedItem);
++  _boost.on = true;
++  [self save];
++}
++
++- (void)sliderMoved {
++  // The middle, where nothing changes, is easy to hit.
++  const auto near = [](double value, double middle, double reach) {
++    return std::abs(value - middle) < reach ? middle : value;
++  };
++  _boost.size = near(std::round(_size.doubleValue * 20) / 20, 1, 0.03);
++  _boost.colour = near(_colour.doubleValue, 1, 0.06);
++  _boost.contrast = near(_contrast.doubleValue, 1, 0.025);
++  _boost.on = true;
++  [self save];
++}
++
++- (void)wheelMoved {
++  _boost.hue = _wheel.hue;
++  _boost.tint = _wheel.strength;
++  _boost.on = true;
++  [self save];
++}
++
++- (void)inverted {
++  _boost.invert = _invert.state == NSControlStateValueOn;
++  _boost.on = true;
++  [self save];
++}
++
++- (void)undoHiding {
++  if (!_boost.hidden.empty()) {
++    _boost.hidden.pop_back();
++    [self save];
++  }
++}
++
++- (void)startHiding {
++  const base::WeakPtr<content::WebContents> page = _page;
++  [self.panel dismiss:YES];
++  if (page) {
++    brow::BoostHelper::GetOrCreateForWebContents(page.get())->StartHiding();
++  }
++}
++
++- (void)removeBoost {
++  _boost = brow::Boost();
++  [self save];
++}
++
++- (void)editCss {
++  const base::WeakPtr<content::WebContents> page = _page;
++  const std::string host = _host;
++  NSWindow* const owner = self.panel.browOwner;
++  [self.panel dismiss:YES];
++
++  BrowNotice* const notice = [[BrowNotice alloc]
++      initWithIcon:@"code"
++             title:[NSString stringWithFormat:@"CSS for %@",
++                                              base::SysUTF8ToNSString(host)]
++              text:@"Goes on every page of this website, after everything the "
++                   @"website has itself."];
++  NSScrollView* const scroll = [NSTextView scrollableTextView];
++  NSTextView* const text =
++      base::apple::ObjCCastStrict<NSTextView>(scroll.documentView);
++  text.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
++  text.richText = NO;
++  text.automaticQuoteSubstitutionEnabled = NO;
++  text.automaticDashSubstitutionEnabled = NO;
++  text.automaticTextReplacementEnabled = NO;
++  text.automaticSpellingCorrectionEnabled = NO;
++  text.allowsUndo = YES;
++  text.drawsBackground = NO;
++  text.textContainerInset = NSMakeSize(4, 8);
++  text.string = base::SysUTF8ToNSString(_boost.css);
++  scroll.drawsBackground = NO;
++  scroll.wantsLayer = YES;
++  scroll.layer.cornerRadius = 10;
++  scroll.layer.borderWidth = 1;
++  scroll.layer.borderColor = NSColor.separatorColor.CGColor;
++  [scroll.heightAnchor constraintEqualToConstant:170].active = YES;
++  notice.accessory = scroll;
++  notice.firstField = text;
++  [notice addButton:@"Save"];
++  [notice addButton:@"Cancel"];
++  [notice showFor:owner
++         answered:^(NSInteger button) {
++           if (button != 0 || !page) {
++             return;
++           }
++           PrefService* const prefs = brow::PrefsOf(page.get());
++           brow::Boost boost =
++               brow::FindBoost(*prefs, host).value_or(brow::Boost());
++           boost.css = base::SysNSStringToUTF8(text.string);
++           boost.on = true;
++           brow::SaveBoost(prefs, host, boost);
++         }];
++}
++
++@end
++
++namespace brow {
++
++void WatchForBoosts(content::WebContents* contents) {
++  if (contents) {
++    BoostHelper::CreateForWebContents(contents);
++  }
++}
++
++void ShowBoostPanel(BrowserWindowInterface* browser, views::View* anchor) {
++  content::WebContents* const contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents || !anchor || !anchor->GetWidget()) {
++    return;
++  }
++  const std::string host = HostOf(contents->GetLastCommittedURL());
++  if (host.empty()) {
++    return;
++  }
++  BrowBoostView* const view =
++      [[BrowBoostView alloc] initWithPage:contents->GetWeakPtr() host:host];
++  BrowDropDown* const panel =
++      [[BrowDropDown alloc] initWithContent:view
++                                       size:view.frame.size
++                                     radius:22];
++  view.panel = panel;
++  [panel showFor:anchor->GetWidget()->GetNativeWindow().GetNativeNSWindow()
++          anchor:gfx::ScreenRectToNSRect(anchor->GetBoundsInScreen())];
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -36,6 +36,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "chrome/browser/ui/views/brow/boosts.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -773,6 +774,24 @@ class PagePanel : public views::BubbleDi
+     add("camera", u"Take a Screenshot", /*whole_page=*/false);
+     add("arrow.up.and.down.text.horizontal", u"Screenshot the Whole Page",
+         /*whole_page=*/true);
++    auto* const boost = row->AddChildView(std::make_unique<Tile>(
++        base::BindRepeating(
++            [](PagePanel* panel) {
++              panel->Leave(base::BindOnce(
++                  [](BrowserWindowInterface* browser, LocationBarView* bar) {
++                    ShowBoostPanel(
++                        browser,
++                        bar->brow_page_button()->GetVisible()
++                            ? static_cast<views::View*>(bar->brow_page_button())
++                            : bar);
++                  },
++                  panel->browser_, panel->bar()));
++            },
++            base::Unretained(this)),
++        u"Boost This Website", kTileRadius));
++    boost->SetSymbol("wand.and.stars", 18);
++    boost->SetPreferredSize(gfx::Size(0, kTileHeight));
++    row->SetFlexForView(boost, 1);
+   }
+ 
+   void AddExtensions() {
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1846,7 +1846,7 @@ class SettingsWindow : public ProfileObs
+     const bool is_new = !index || *index >= rules.size();
+     const LinkRule rule = is_new ? LinkRule() : rules[*index];
+     BrowNotice* const notice = [[BrowNotice alloc]
+-        initWithIcon:@"link"
++        initWithIcon:@"globe"
+                title:is_new ? @"Add a rule" : @"Edit rule"
+                 text:@"Choose a website, an app, or both. An app that isn't in "
+                      @"the menu shows up there while it's open."];
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -597,6 +597,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/little_window.mm",
+       "../brow/manage_profiles.h",
+       "../brow/manage_profiles.mm",
++      "../brow/boosts.h",
++      "../brow/boosts.mm",
+       "../brow/fresh_start.h",
+       "../brow/fresh_start.mm",
+       "../brow/icon_melt.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ 
+ #include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/views/brow/boosts.h"
+ #include "chrome/browser/ui/views/brow/chromium_notices.h"
+ #include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+@@ -4847,6 +4848,15 @@ void BrowserView::OnTabStripModelChanged
+       change.type() != TabStripModelChange::kSelectionOnly) {
+     StopTabCycling();
+   }
++#if BUILDFLAG(IS_MAC)
++  if (change.type() == TabStripModelChange::kInserted) {
++    for (const auto& contents : change.GetInsert()->contents) {
++      brow::WatchForBoosts(contents.contents);
++    }
++  } else if (change.type() == TabStripModelChange::kReplaced) {
++    brow::WatchForBoosts(change.GetReplace()->new_contents);
++  }
++#endif
+   // (A move only matters to the pages of a strip on show.)
+   if (change.type() != TabStripModelChange::kSelectionOnly &&
+       (change.type() != TabStripModelChange::kMoved ||

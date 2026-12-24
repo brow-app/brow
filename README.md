@@ -16,7 +16,7 @@
 ---
 
 > [!WARNING]
-> **Early release.** brow is at version 0.3 and is a personal project.
+> **Early release.** brow is at version 0.3.1 and is a personal project.
 > Many features are new and not fully tested yet, so expect bugs, odd
 > glitches and the occasional crash. There are no automatic updates: check
 > [Releases](../../releases) for new versions. Found a problem? Please
@@ -68,13 +68,26 @@ not recordings.
 - **Clear** on the line closes everything below it; ⇧⌘T brings it all back.
 - **Auto-archive**: tabs you haven't looked at in 12 hours (you can change
   this) are closed and kept in the archive.
-
+- **Live folders** fill themselves: with the newest posts of a website, or with
+  your own pull requests on GitHub.
+- A second window of a Space has the same saved tabs as the first.
 - **Previews**: rest the pointer on a pinned or saved Gmail tab to see what's
   unread, or on Google Calendar or Notion Calendar for today's events and a
   button to join the call. Notion, Figma, Linear and Confluence show your recent
   pages. All of it is read on your Mac with your own sign-in.
 - **⌘D** saves the tab you're on. brow has no bookmarks: saved tabs and folders
   take their place.
+
+### Peek
+
+<p align="center">
+  <img src="resources/brow-assets/clips/peek.webp" width="560" alt="A link in a saved tab opens as a card over the page, closes again, becomes a tab, or sits side by side with it">
+</p>
+
+- A link to another website in a pinned or saved tab opens as a card over the
+  page. Close it with Esc and you're back where you were, or keep it as a tab
+  with ⌘O. Shift-click does the same with any link.
+- You can turn it off in Settings › Tabs.
 
 ### Spaces
 
@@ -87,15 +100,20 @@ not recordings.
 
 - Each Space has its own tabs, icon and profile. Pick one of brow's own icons or
   any emoji.
+- **Colours**: give a Space its own, let it take the website's, or leave it
+  clear. Drag the colours around until they look right.
 - Switch with a two-finger swipe, or at the bottom of the sidebar: the other
-  Spaces show up as dots when you move the pointer there.
+  Spaces show up as dots when you move the pointer there. Swipe on past the last
+  one to make a new Space right in the sidebar.
+- Hold a dragged tab at the edge of the sidebar to take it to the next Space.
 - The **+** next to them makes a new tab, folder, split view, Space or profile.
 - **Profiles** keep sign-ins apart. Each has a little face or animal you choose,
   and they melt into each other when you change your mind.
 
 ### Search pop-up
 - ⌘T opens a glass search pop-up instead of an empty tab: type to search,
-  open a site or jump to an open tab. The first row is always what Enter does.
+  open a site or jump to an open tab of the Space you're in. The first row is
+  always what Enter does.
 - **Commands**: type what you want to do, such as "hibernate" or "move tab", and
   pick it from the list. Press Tab in the empty field to see them all.
 - Drag it anywhere; brow remembers where you put it.
@@ -120,6 +138,20 @@ not recordings.
 ### Little windows
 - A link you click in another app opens in a small window of its own. Keep it by
   sending it to a Space with ⌘O, or just close it. You can turn this off.
+- **Link rules** send links from other apps straight to the Space you choose, by
+  website or by the app they come from.
+
+### Websites, your way
+- **About This Page**, the button in the address bar, has everything for the page
+  you're on: share, screenshot, find, extensions and the website's settings. Pin
+  an extension to keep it in the address bar.
+- **Boosts**: change a website's colours, font and size, hide the parts you don't
+  want, or add your own CSS.
+- **Screenshots**: a part of the page, what you see, or the whole page from top to
+  bottom. Copy it, save it, send it or draw on it.
+- **Copy Link** leaves out the bits that track you.
+- **Developer mode** (⌃D) puts the full address and the web tools above a page. It
+  is on by itself for websites that run on your Mac.
 
 ### The Library
 
@@ -131,7 +163,7 @@ not recordings.
 </p>
 
 - Click the box at the bottom of the sidebar and the Library slides in:
-  your **media**, **downloads**, all your **Spaces** side by side, and
+  your **media**, your whole **Downloads** folder, all your **Spaces** side by side, and
   **archived tabs** with your history (also ⌘Y). Everything can be searched.
 - Hover the box and your recent downloads rise out of it: drag a file straight
   into any app.
@@ -154,8 +186,8 @@ not recordings.
   From Arc it can also bring your spaces, folders and pinned tabs.
 - brow's own Settings window (⌘,) has everything that is special to brow, with
   keyboard shortcuts you can change.
-- Want to begin again? **Start Fresh** in the download moves brow's data to the
-  Trash, after asking you.
+- Want to begin again? **Start Fresh** in Settings › About moves brow's data to
+  the Trash, after asking you.
 
 ### Feels like a Mac
 - Real macOS menus, glass pop-ups, SF Symbols icons, Apple text sizes and
@@ -198,10 +230,15 @@ brow wouldn't exist without:
 - [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)
   and [ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos),
 - [Chromium](https://www.chromium.org/) by The Chromium Authors,
-- [Cra](https://github.com/crabrowser/cra) (MIT) and
-  [Ardia](https://github.com/ardia-browser/ardia) (Apache-2.0), two other
-  browsers for people who miss Arc: many of brow's animations are ported from
-  theirs,
+- [Cra](https://github.com/crabrowser/cra) (MIT), another browser for people
+  who miss Arc. The Library's icons, the download that flies into its box, the
+  ring you pull to make a new space, the notes on the now-playing card, how
+  little windows open, how mail and calendar previews are read, how a space's
+  colours are mixed, how Peek opens and closes, how a boost colours a page, the
+  pull request folder and developer mode all come from it,
+- [Ardia](https://github.com/ardia-browser/ardia) (Apache-2.0), one more: the
+  tick when a link is copied, the fill that runs between pinned tabs and the
+  way a tab's speaker comes up are ported from it,
 - and [Arc](https://arc.net), whose ideas inspired it.
 
 brow is an independent project and is not made by or connected to The Browser

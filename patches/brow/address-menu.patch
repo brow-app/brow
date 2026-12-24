@@ -1,0 +1,750 @@
+--- a/chrome/browser/ui/brow_new_tab_hook.h
++++ b/chrome/browser/ui/brow_new_tab_hook.h
+@@ -29,6 +29,12 @@ enum NewTabChoice {
+ // Defined in browser_command_controller.cc.
+ extern NewTabHook g_new_tab_hook;
+ 
++// A click on the address bar (or ⌘L) opens its menu there. Returns false when
++// you type in the address bar itself (tabs on top, little windows, "Original").
++// Defined in browser_command_controller.cc.
++using AddressMenuHook = bool (*)(BrowserWindowInterface* browser);
++extern AddressMenuHook g_address_menu_hook;
++
+ // When ⌘N (or ⌘⇧N) was pressed: the window that opens right after shows the
+ // search pop-up, and what's picked there loads in its tab.
+ extern base::TimeTicks g_bar_for_next_window;
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -23,6 +23,7 @@
+ // brow: see brow_archive_hook.h.
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
+ brow::NewTabHook brow::g_new_tab_hook = nullptr;
++brow::AddressMenuHook brow::g_address_menu_hook = nullptr;
+ brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "chrome/browser/ui/views/omnibox/brow_guess.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/favicon_base/favicon_types.h"
+@@ -43,6 +44,7 @@
+ #include "components/omnibox/browser/autocomplete_match.h"
+ #include "components/omnibox/browser/autocomplete_match_type.h"
+ #include "components/omnibox/browser/autocomplete_result.h"
++#include "components/omnibox/browser/location_bar_model.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
+@@ -86,6 +88,8 @@
+ #include "ui/views/controls/textfield/textfield_controller.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_tracker.h"
++#include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace brow {
+@@ -113,6 +117,18 @@ constexpr int kTextSize = 14;
+ constexpr size_t kMaxCommandsAmongOthers = 3;
+ constexpr int kCornerRadius = 16;
+ 
++// The same over the address bar (after Cra's address menu): smaller, two lines
++// a row. The text and the logo lie exactly where the address bar has them.
++constexpr int kMenuWidth = 366;
++constexpr int kMenuOverlap = 5;
++constexpr int kMenuFieldHeight = 46;
++constexpr int kMenuGlyphX = 13;
++constexpr int kMenuTextX = 41;
++constexpr int kMenuSideInset = 6;
++constexpr int kMenuRowRadius = 11;
++constexpr int kMenuGlyphSize = 16;
++constexpr int kMenuTextSize = 13;
++
+ // Which page-type the omnibox engine is told it's on: the New Tab page, so it
+ // offers recent and most-visited sites when nothing is typed yet.
+ constexpr metrics::OmniboxEventProto::PageClassification kPageType =
+@@ -152,8 +168,9 @@ class Glyph : public views::ImageView {
+     SetCanProcessEventsWithinSubtree(false);
+   }
+ 
++  void set_symbol_size(int size) { symbol_size_ = size; }
+   void SetSymbol(const gfx::VectorIcon& icon, SkColor colour) {
+-    SetImage(ui::ImageModel::FromVectorIcon(icon, colour, kGlyphSize));
++    SetImage(ui::ImageModel::FromVectorIcon(icon, colour, symbol_size_));
+   }
+   void SetTile(std::optional<SkColor> tile) {
+     tile_ = tile;
+@@ -172,6 +189,7 @@ class Glyph : public views::ImageView {
+ 
+  private:
+   std::optional<SkColor> tile_;
++  int symbol_size_ = kGlyphSize;
+ };
+ 
+ BEGIN_METADATA(Glyph)
+@@ -230,12 +248,16 @@ class Row : public views::Button {
+   METADATA_HEADER(Row, views::Button)
+ 
+  public:
+-  // `command`: null for a page or a search.
++  // `command`: null for a page or a search. `compact`: for the address bar's
++  // menu, with the second text below the first.
+   Row(const AutocompleteMatch& match,
+       const SearchCommand* command,
++      bool compact,
+       PressedCallback on_press,
+       base::RepeatingClosure on_hover)
+-      : views::Button(std::move(on_press)), on_hover_(std::move(on_hover)) {
++      : views::Button(std::move(on_press)),
++        compact_(compact),
++        on_hover_(std::move(on_hover)) {
+     SetPreferredSize(gfx::Size(0, kRowHeight));
+     glyph_ = AddChildView(std::make_unique<Glyph>());
+     const bool is_space = command && !command->space_name.empty();
+@@ -244,6 +266,11 @@ class Row : public views::Button {
+                   ? &GetSymbolIcon("magnifyingglass")
+                   : &match.GetVectorIcon(/*is_bookmark=*/false);
+     has_tile_ = is_space;
++    if (compact_) {
++      glyph_->set_symbol_size(kMenuGlyphSize);
++      FillCompact(match, command);
++      return;
++    }
+     title_ = AddText(is_space ? command->name : match.contents,
+                      gfx::Font::Weight::SEMIBOLD);
+     if (is_space) {
+@@ -298,6 +325,10 @@ class Row : public views::Button {
+   // views::Button:
+   void Layout(PassKey) override {
+     // Long texts give way to what is at the end.
++    if (compact_) {
++      LayoutCompact();
++      return;
++    }
+     constexpr int kLeastTitle = 72;
+     constexpr int kEnd = 12;
+     constexpr int kGap = 10;
+@@ -357,13 +388,96 @@ class Row : public views::Button {
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     flags.setColor(GetColorProvider()->GetColor(ui::kColorAccent));
+-    canvas->DrawRoundRect(GetLocalBounds(), 8, flags);
++    canvas->DrawRoundRect(GetLocalBounds(), compact_ ? kMenuRowRadius : 8,
++                          flags);
+   }
+ 
+  private:
+-  views::Label* AddText(const std::u16string& text, gfx::Font::Weight weight) {
++  // The page's name with its address below it, or what is searched for.
++  void FillCompact(const AutocompleteMatch& match,
++                   const SearchCommand* command) {
++    const bool is_space = command && !command->space_name.empty();
++    std::u16string first = match.contents;
++    std::u16string second = match.description;
++    if (command) {
++      first = is_space ? command->name : first;
++      second.clear();
++    } else if (AutocompleteMatch::IsSearchType(match.type)) {
++      second = second.empty() || second == first ? u"Search" : second;
++    } else if (match.type != omnibox::AutocompleteMatchType::kHistoryKeyword) {
++      if (!second.empty() && second != first) {
++        std::swap(first, second);
++      } else {
++        second = u"Open Website";
++      }
++      if (IsOpenTab(match)) {
++        second = u"Switch to Tab";
++      }
++    }
++    title_ = AddText(first, gfx::Font::Weight::SEMIBOLD, kMenuTextSize);
++    if (is_space) {
++      pill_ = AddChildView(std::make_unique<SpacePill>(command->space_icon,
++                                                       command->space_name));
++    }
++    if (!second.empty()) {
++      description_ = AddText(second, gfx::Font::Weight::NORMAL, 11);
++    }
++    std::u16string end;
++    if (command) {
++      end = command->keys.empty() ? command->note : command->keys;
++    }
++    if (!end.empty()) {
++      end_ = AddText(end, gfx::Font::Weight::SEMIBOLD, 12);
++    }
++    arrow_ = AddChildView(std::make_unique<Glyph>());
++    arrow_->set_symbol_size(13);
++    arrow_->SetVisible(false);
++    GetViewAccessibility().SetName(
++        base::JoinString({first, second, end}, u" "));
++    SetFocusBehavior(FocusBehavior::NEVER);
++  }
++
++  void LayoutCompact() {
++    constexpr int kText = kMenuTextX;
++    constexpr int kEnd = 11;
++    constexpr int kGap = 8;
++    const auto place = [](views::View* view, int x, int middle, int width) {
++      const int height = view->GetPreferredSize().height();
++      view->SetBounds(x, middle - height / 2, std::max(0, width), height);
++    };
++    const int middle = height() / 2;
++    place(glyph_, 9, middle, kTileSize);
++    // The return key's place is kept, so texts don't jump when it shows.
++    place(arrow_, width() - kEnd - kTileSize, middle, kTileSize);
++    int right = arrow_->x() - kGap;
++    if (end_) {
++      const int wanted = end_->GetPreferredSize().width();
++      const bool fits = right - wanted - kText > 72;
++      end_->SetVisible(fits);
++      if (fits) {
++        place(end_, right - wanted, middle, wanted);
++        right -= wanted + kGap;
++      }
++    }
++    const int title = title_->GetPreferredSize().width();
++    if (description_) {
++      place(title_, kText, middle - 8, right - kText);
++      place(description_, kText, middle + 9, right - kText);
++    } else if (pill_) {
++      place(title_, kText, middle, title);
++      const int x = kText + title + kGap;
++      place(pill_, x, middle,
++            std::min(pill_->GetPreferredSize().width(), right - x));
++    } else {
++      place(title_, kText, middle, right - kText);
++    }
++  }
++
++  views::Label* AddText(const std::u16string& text,
++                        gfx::Font::Weight weight,
++                        int size = kTextSize) {
+     auto* label = AddChildView(std::make_unique<views::Label>(text));
+-    label->SetFontList(MakeFont(kTextSize, weight));
++    label->SetFontList(MakeFont(size, weight));
+     label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     label->SetElideBehavior(gfx::ELIDE_TAIL);
+     // Exact colours: Label would otherwise "fix" white on the accent.
+@@ -397,8 +511,14 @@ class Row : public views::Button {
+       pill_->SetColours(main, chosen_ ? SkColorSetA(on_accent, 0x29) : tile);
+     }
+     if (arrow_) {
+-      arrow_->SetTile(tile);
+-      arrow_->SetSymbol(GetSymbolIcon("arrow.right"), on_tile);
++      if (compact_) {
++        arrow_->SetVisible(chosen_);
++        arrow_->SetTile(SkColorSetA(on_accent, 0x33));
++        arrow_->SetSymbol(GetSymbolIcon("return"), on_accent);
++      } else {
++        arrow_->SetTile(tile);
++        arrow_->SetSymbol(GetSymbolIcon("arrow.right"), on_tile);
++      }
+     }
+     if (has_tile_) {
+       glyph_->SetTile(tile);
+@@ -408,6 +528,7 @@ class Row : public views::Button {
+     }
+   }
+ 
++  const bool compact_;
+   base::RepeatingClosure on_hover_;
+   raw_ptr<Glyph> glyph_ = nullptr;
+   raw_ptr<views::Label> title_ = nullptr;
+@@ -574,12 +695,14 @@ class SearchPanel : public SearchView,
+ 
+   // `on_resized`: the list changed. `on_open`: about to go to what was
+   // picked. `get_contents` is null in the pop-up; in a New Tab page it is the
+-  // tab, where what's picked loads.
++  // tab, where what's picked loads. `compact`: over the address bar.
+   SearchPanel(BrowserWindowInterface* browser,
++              bool compact,
+               ContentsGetter get_contents,
+               base::RepeatingClosure on_resized,
+               base::RepeatingClosure on_open)
+       : browser_(browser),
++        compact_(compact),
+         get_contents_(std::move(get_contents)),
+         on_resized_(std::move(on_resized)),
+         on_open_(std::move(on_open)) {
+@@ -592,18 +715,25 @@ class SearchPanel : public SearchView,
+     auto* field_layout =
+         field_row->SetLayoutManager(std::make_unique<views::BoxLayout>(
+             views::BoxLayout::Orientation::kHorizontal,
+-            gfx::Insets::TLBR(0, 20, 0, 16), 8));
++            compact_ ? gfx::Insets::TLBR(0, kMenuGlyphX, 0, 12)
++                     : gfx::Insets::TLBR(0, 20, 0, 16),
++            compact_ ? kMenuTextX - kMenuGlyphX - kTileSize : 8));
+     field_layout->set_cross_axis_alignment(
+         views::BoxLayout::CrossAxisAlignment::kCenter);
+-    field_row->SetPreferredSize(gfx::Size(0, kFieldHeight));
++    field_row->SetPreferredSize(
++        gfx::Size(0, compact_ ? kMenuFieldHeight : kFieldHeight));
+     glyph_ = field_row->AddChildView(std::make_unique<Glyph>());
++    if (compact_) {
++      glyph_->set_symbol_size(kMenuGlyphSize);
++    }
+     chip_ = field_row->AddChildView(std::make_unique<Chip>());
+     field_ = field_row->AddChildView(std::make_unique<Field>());
+     field_layout->SetFlexForView(field_, 1);
+     field_->set_controller(this);
+     field_->SetBorder(nullptr);
+     field_->SetBackgroundEnabled(false);
+-    field_->SetFontList(MakeFont(18, gfx::Font::Weight::MEDIUM));
++    field_->SetFontList(
++        MakeFont(compact_ ? kMenuTextSize : 18, gfx::Font::Weight::MEDIUM));
+     field_->SetPlaceholderText(u"Search or Enter URL\u2026");
+     field_->GetViewAccessibility().SetName(u"Search or Enter URL");
+ 
+@@ -618,7 +748,10 @@ class SearchPanel : public SearchView,
+     rows_ = scroll_->SetContents(std::make_unique<views::View>());
+     rows_->SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical,
+-        gfx::Insets::TLBR(kRowsTop, kSideInset, kRowsBottom, kSideInset),
++        compact_ ? gfx::Insets::TLBR(kRowsTop, kMenuSideInset, kRowsBottom,
++                                     kMenuSideInset)
++                 : gfx::Insets::TLBR(kRowsTop, kSideInset, kRowsBottom,
++                                     kSideInset),
+         kRowGap));
+ 
+     Profile* profile = browser_->GetProfile();
+@@ -647,6 +780,23 @@ class SearchPanel : public SearchView,
+   // The empty field of the pop-up already offers recent sites, like Arc.
+   void Start() { Query(std::u16string()); }
+ 
++  // For the address bar: starts with the page you are on, its address selected.
++  // Nothing is looked up until you type.
++  void StartWithPage(const std::u16string& address,
++                     const std::u16string& title,
++                     const GURL& url) {
++    AutocompleteMatch page;
++    page.type = omnibox::AutocompleteMatchType::kHistoryUrl;
++    page.destination_url = url;
++    page.contents = address;
++    page.description = title;
++    page.transition = ui::PAGE_TRANSITION_TYPED;
++    page_ = std::move(page);
++    field_->SetText(address);
++    field_->SelectAll(/*reversed=*/false);
++    UpdateMatches();
++  }
++
+   // SearchView:
+   void Reset() override {
+     SetActions(false);
+@@ -667,6 +817,7 @@ class SearchPanel : public SearchView,
+   // views::TextfieldController:
+   void ContentsChanged(views::Textfield* sender,
+                        const std::u16string& new_contents) override {
++    page_.reset();
+     Query(new_contents);
+   }
+ 
+@@ -903,6 +1054,11 @@ class SearchPanel : public SearchView,
+     row_bangs_.clear();
+     row_commands_.clear();
+     field_->SetTakesKeys(/*tab=*/CanTurnToActions(), /*escape=*/actions_);
++    if (page_) {
++      matches.push_back(*page_);
++      ShowMatches(std::move(matches), Guess());
++      return;
++    }
+     if (actions_) {
+       AddCommands(text, /*strict=*/false, kAllCommands, &matches);
+       ShowMatches(std::move(matches), Guess());
+@@ -936,6 +1092,10 @@ class SearchPanel : public SearchView,
+       page.contents = accepted_text_;
+       page.description = base::UTF8ToUTF16(accepted_page_.host());
+       page.transition = ui::PAGE_TRANSITION_TYPED;
++      if (compact_) {
++        // There the name is the second text, as in Chromium's own matches.
++        std::swap(page.contents, page.description);
++      }
+       matches.push_back(std::move(page));
+     } else if (!empty) {
+       AutocompleteMatch typed;
+@@ -1043,7 +1203,7 @@ class SearchPanel : public SearchView,
+     for (size_t i = 0; i < matches_.size(); ++i) {
+       const AutocompleteMatch& match = matches_[i];
+       auto* row = rows_->AddChildView(std::make_unique<Row>(
+-          match, GetCommand(i),
++          match, GetCommand(i), compact_,
+           base::BindRepeating(&SearchPanel::Open, base::Unretained(this), i),
+           base::BindRepeating(&SearchPanel::ChooseByPointer,
+                               base::Unretained(this), static_cast<int>(i))));
+@@ -1269,7 +1429,10 @@ class SearchPanel : public SearchView,
+   }
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
++  const bool compact_;
+   const ContentsGetter get_contents_;
++  // The page in front, until something is typed (StartWithPage).
++  std::optional<AutocompleteMatch> page_;
+   const base::RepeatingClosure on_resized_;
+   const base::RepeatingClosure on_open_;
+   base::RepeatingClosure on_turned_;
+@@ -1327,7 +1490,7 @@ class CommandBar : public views::BubbleD
+     SetLayoutManager(std::make_unique<views::BoxLayout>(
+         views::BoxLayout::Orientation::kVertical));
+     panel_ = AddChildView(std::make_unique<SearchPanel>(
+-        browser, SearchPanel::ContentsGetter(),
++        browser, /*compact=*/false, SearchPanel::ContentsGetter(),
+         base::BindRepeating(&CommandBar::OnPanelResized,
+                             base::Unretained(this)),
+         base::BindRepeating(&CommandBar::OnOpen, base::Unretained(this))));
+@@ -1427,13 +1590,85 @@ class CommandBar : public views::BubbleD
+ BEGIN_METADATA(CommandBar)
+ END_METADATA
+ 
++// Over the address bar when you click it: the address, ready to type over, and
++// below it the page you're on, then what you type finds. Loads in this tab.
++class AddressMenu : public views::BubbleDialogDelegateView {
++  METADATA_HEADER(AddressMenu, views::BubbleDialogDelegateView)
++
++ public:
++  AddressMenu(BrowserWindowInterface* browser, ToolbarView* toolbar)
++      : views::BubbleDialogDelegateView(toolbar, views::BubbleBorder::FLOAT),
++        toolbar_(toolbar) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowCloseButton(false);
++    SetShowTitle(false);
++    SetAccessibleTitle(u"Address");
++    set_margins(gfx::Insets());
++    set_corner_radius(kCornerRadius);
++    set_fixed_width(std::max(kMenuWidth, toolbar->width() + 2 * kMenuOverlap));
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical));
++    panel_ = AddChildView(std::make_unique<SearchPanel>(
++        browser, /*compact=*/true,
++        base::BindRepeating(
++            [](BrowserWindowInterface* browser) {
++              return browser->GetTabStripModel()->GetActiveWebContents();
++            },
++            browser),
++        base::BindRepeating(&AddressMenu::OnPanelResized,
++                            base::Unretained(this)),
++        base::BindRepeating(&AddressMenu::OnOpen, base::Unretained(this))));
++    SetInitiallyFocusedView(panel_->field());
++  }
++
++  ~AddressMenu() override {
++    if (auto* const toolbar =
++            views::AsViewClass<ToolbarView>(toolbar_.view())) {
++      toolbar->SetBrowMenuOpen(false);
++    }
++  }
++
++  SearchPanel* panel() { return panel_; }
++
++  // views::BubbleDialogDelegateView: a little bigger than the address bar on
++  // every side, so its text stays where it was. Never past the window.
++  gfx::Rect GetBubbleBounds() override {
++    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
++    const views::View* const anchor = GetAnchorView();
++    if (anchor && anchor->GetWidget()) {
++      const gfx::Rect field = anchor->GetBoundsInScreen();
++      const gfx::Rect window = anchor->GetWidget()->GetWindowBoundsInScreen();
++      const int most = window.right() - kMenuOverlap - bounds.width();
++      bounds.set_origin(gfx::Point(
++          std::max(window.x(), std::min(field.x() - kMenuOverlap, most)),
++          field.CenterPoint().y() - kMenuFieldHeight / 2));
++    }
++    return bounds;
++  }
++
++ private:
++  void OnPanelResized() {
++    if (GetWidget() && !GetWidget()->IsClosed()) {
++      SizeToContents();
++    }
++  }
++  void OnOpen() { GetWidget()->Close(); }
++
++  views::ViewTracker toolbar_;
++  raw_ptr<SearchPanel> panel_ = nullptr;
++};
++
++BEGIN_METADATA(AddressMenu)
++END_METADATA
++
+ std::unique_ptr<SearchView> CreateSearchView(
+     BrowserWindowInterface* browser,
+     base::RepeatingCallback<content::WebContents*()> get_contents,
+     base::RepeatingClosure on_resized,
+     base::RepeatingClosure on_focused) {
+   auto panel =
+-      std::make_unique<SearchPanel>(browser, std::move(get_contents),
++      std::make_unique<SearchPanel>(browser, /*compact=*/false,
++                                    std::move(get_contents),
+                                     std::move(on_resized), base::DoNothing());
+   panel->field()->set_on_focused(std::move(on_focused));
+   return panel;
+@@ -1447,8 +1682,56 @@ base::WeakPtr<views::Widget>& OpenBar()
+   return *bar;
+ }
+ 
++// The same for the address bar's menu.
++base::WeakPtr<views::Widget>& OpenMenu() {
++  static base::NoDestructor<base::WeakPtr<views::Widget>> menu;
++  return *menu;
++}
++
+ }  // namespace
+ 
++bool ShowAddressMenu(BrowserWindowInterface* browser) {
++  if (browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++    return false;
++  }
++  BrowserView* const browser_view =
++      BrowserView::GetBrowserViewForBrowser(browser);
++  content::WebContents* const page =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  ToolbarView* const toolbar = browser_view ? browser_view->toolbar() : nullptr;
++  if (!page || !toolbar || !toolbar->IsDrawn() ||
++      !browser_view->IsBrowAddressBarLook()) {
++    return false;
++  }
++  // An empty New Tab page has the same field in its middle.
++  if (browser_view->FocusBrowNewTab()) {
++    return true;
++  }
++  if (views::Widget* const open = OpenMenu().get(); open && !open->IsClosed()) {
++    if (open->parent() == browser_view->GetWidget()) {
++      open->Activate();
++      return true;
++    }
++    open->Close();
++  }
++  auto menu = std::make_unique<AddressMenu>(browser, toolbar);
++  AddressMenu* const menu_ptr = menu.get();
++  views::Widget* const widget =
++      views::BubbleDialogDelegateView::CreateBubble(std::move(menu));
++  OpenMenu() = widget->GetWeakPtr();
++  const GURL url = page->GetVisibleURL();
++  if (IsEmptyPage(url)) {
++    menu_ptr->panel()->Start();
++  } else {
++    menu_ptr->panel()->StartWithPage(
++        LocationBarModel::From(browser)->GetFormattedFullURL(),
++        page->GetTitle(), url);
++  }
++  toolbar->SetBrowMenuOpen(true);
++  widget->Show();
++  return true;
++}
++
+ bool ShowCommandBar(BrowserWindowInterface* browser) {
+   // Only in normal browser windows (not apps or pop-up windows).
+   if (browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+--- a/chrome/browser/ui/views/brow/command_bar.h
++++ b/chrome/browser/ui/views/brow/command_bar.h
+@@ -29,6 +29,11 @@ bool ShowCommandBar(BrowserWindowInterfa
+ // The same if `source` is set to open the pop-up (brow Settings).
+ bool OpenNewTabPopUp(BrowserWindowInterface* browser, NewTabSource source);
+ 
++// The same over the address bar: starts with the address, all selected, and the
++// page you're on; what is chosen opens in this tab. For brow's own address bar
++// in normal windows; false if it can't show there.
++bool ShowAddressMenu(BrowserWindowInterface* browser);
++
+ // How wide the field and its list are, where there is room.
+ inline constexpr int kSearchPanelWidth = 766;
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1087,6 +1087,8 @@ BrowserView::BrowserView(BrowserWindowIn
+ #if BUILDFLAG(IS_MAC)
+   // brow: New Tab may open the search pop-up.
+   brow::g_new_tab_hook = &brow::OpenNewTabPopUp;
++  // brow: a click on the address bar opens its menu.
++  brow::g_address_menu_hook = &brow::ShowAddressMenu;
+   // brow: a link from another app opens in a little window.
+   brow::g_open_little_window_hook = &brow::OpenLittleWindow;
+   brow::g_little_window_to_space_hook = &brow::PutLittleWindowInCurrentSpace;
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -34,6 +34,7 @@
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
++#include "chrome/browser/ui/brow_new_tab_hook.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+@@ -757,6 +758,9 @@ void LocationBarView::FocusLocation(bool
+       return;
+     }
+   }
++  if (is_user_initiated && OpenBrowAddressMenu()) {
++    return;
++  }
+   omnibox_view_->SetFocus(is_user_initiated);
+   if (clear_focus_if_failed && !omnibox_view_->HasFocus() &&
+       !is_full_webui_omnibox_) {
+@@ -2705,6 +2709,11 @@ int LocationBarView::GetBrowIconsWidth()
+   return width() - left;
+ }
+ 
++bool LocationBarView::OpenBrowAddressMenu() {
++  return IsBrowLook() && browser_ && brow::g_address_menu_hook &&
++         brow::g_address_menu_hook(browser_);
++}
++
+ void LocationBarView::ShowBrowSiteInfo() {
+   base::AutoReset<bool> site_info(&brow_site_info_, true);
+   ShowPageInfoDialog();
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -321,6 +321,8 @@ class LocationBarView
+   int GetBrowIconsWidth() const;
+   // brow: Chromium's own pop-up about the site (certificate, permissions).
+   void ShowBrowSiteInfo();
++  // brow: opens the address menu; false if you type in the field itself.
++  bool OpenBrowAddressMenu();
+   // brow: tells the toolbar that typing in the field started or stopped.
+   void NotifyBrowEditing(bool editing);
+ 
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -1549,6 +1549,13 @@ bool OmniboxViewViews::IsBrowAtRest() co
+ }
+ 
+ bool OmniboxViewViews::OnMousePressed(const ui::MouseEvent& event) {
++  // brow: a click on the address opens the menu over it. The rest of this
++  // press is not for the text.
++  brow_menu_press_ = event.IsOnlyLeftMouseButton() && IsBrowAtRest() &&
++                     location_bar_view_->OpenBrowAddressMenu();
++  if (brow_menu_press_) {
++    return true;
++  }
+   PermitExternalProtocolHandler();
+ 
+   // Clear focus of buttons, but do not clear keyword mode.
+@@ -1705,6 +1712,9 @@ bool OmniboxViewViews::OnMousePressed(co
+ }
+ 
+ bool OmniboxViewViews::OnMouseDragged(const ui::MouseEvent& event) {
++  if (brow_menu_press_) {
++    return true;
++  }
+   if (filter_drag_events_for_unelision_ &&
+       !ExceededDragThreshold(event.root_location() -
+                              GetLastClickRootLocation())) {
+@@ -1728,6 +1738,9 @@ bool OmniboxViewViews::OnMouseDragged(co
+ }
+ 
+ void OmniboxViewViews::OnMouseReleased(const ui::MouseEvent& event) {
++  if (std::exchange(brow_menu_press_, false)) {
++    return;
++  }
+   PermitExternalProtocolHandler();
+ 
+   views::Textfield::OnMouseReleased(event);
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.h
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.h
+@@ -477,6 +477,8 @@ class OmniboxViewViews
+   bool ShouldShowBrowGuess() const;
+ 
+   brow::Guess brow_guess_;
++  // brow: this press opened the address menu.
++  bool brow_menu_press_ = false;
+   // The text and page of a guess that was a page's title.
+   std::u16string brow_accepted_text_;
+   GURL brow_accepted_page_;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1928,7 +1928,7 @@ void ToolbarView::OnMouseEntered(const u
+     return;
+   }
+   brow_hovered_ = true;
+-  if (brow_editing_) {
++  if (brow_editing_ || brow_menu_open_) {
+     return;
+   }
+   brow_hover_.Show();
+@@ -1945,6 +1945,25 @@ void ToolbarView::OnMouseExited(const ui
+   ApplyBrowHover();
+ }
+ 
++void ToolbarView::SetBrowMenuOpen(bool open) {
++  if (brow_menu_open_ == open) {
++    return;
++  }
++  brow_menu_open_ = open;
++  if (location_bar_view_ && location_bar_view_->layer()) {
++    location_bar_view_->layer()->SetOpacity(open ? 0.0f : 1.0f);
++  }
++  if (open) {
++    brow_hover_.Reset(0.0);
++  } else {
++    brow_hovered_ = IsMouseHovered();
++    if (brow_hovered_) {
++      brow_hover_.Show();
++    }
++  }
++  ApplyBrowHover();
++}
++
+ void ToolbarView::HoldBrowHover(bool hold) {
+   brow_hover_held_ = hold;
+   if (hold && !brow_hovered_) {
+@@ -1987,14 +2006,14 @@ void ToolbarView::ApplyBrowHover() {
+     return;
+   }
+   const double amount = brow_hover_.GetCurrentValue();
+-  const bool hovered = brow_hovered_ && !brow_editing_;
++  const bool hovered = brow_hovered_ && !brow_editing_ && !brow_menu_open_;
+   for (views::View* view : std::array<views::View*, 2>{
+            extensions_container_, overflow_button_}) {
+     if (view && view->layer()) {
+       view->layer()->SetOpacity(brow_address_look_ ? amount : 1.0f);
+       // Invisible icons must not catch clicks meant for the text.
+-      view->SetCanProcessEventsWithinSubtree(!brow_address_look_ ||
+-                                             !brow_editing_);
++      view->SetCanProcessEventsWithinSubtree(
++          !brow_address_look_ || (!brow_editing_ && !brow_menu_open_));
+     }
+   }
+   if (location_bar_view_) {
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -283,6 +283,9 @@ class ToolbarView : public views::Access
+   // brow: whether the pointer is really here. A pop-up that opened under it
+   // can swallow the news that it left.
+   void UpdateBrowHover();
++  // brow: the address menu lies over the address bar, which shows nothing
++  // meanwhile (the menu is see-through).
++  void SetBrowMenuOpen(bool open);
+   // brow: keeps the address bar's icons on show while the panel that hangs
+   // from one of them is open.
+   void HoldBrowHover(bool hold);
+@@ -482,6 +485,7 @@ class ToolbarView : public views::Access
+   gfx::SlideAnimation brow_hover_{this};
+   bool brow_hovered_ = false;
+   bool brow_hover_held_ = false;
++  bool brow_menu_open_ = false;
+   bool brow_editing_ = false;
+   bool brow_address_look_ = false;
+   BooleanPrefMember brow_address_original_;
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -48,6 +48,7 @@
+ 
+ class AccountChooserDialogView;
+ namespace brow {
++class AddressMenu;  // brow: what opens over the address bar.
+ class CommandBar;  // brow: the search pop-up that replaces New Tab.
+ class PagePanel;  // brow: everything about the page in front.
+ class PasswordsPanel;  // brow: the passwords pop-up behind the key.
+@@ -916,6 +917,7 @@ class VIEWS_EXPORT BubbleDialogDelegateV
+   // These existing cases are "grandfathered in", but there shouldn't be more.
+   // See comments atop class.
+   friend class ::AccountChooserDialogView;
++  friend class ::brow::AddressMenu;
+   friend class ::brow::CommandBar;
+   friend class ::brow::PagePanel;
+   friend class ::brow::PasswordsPanel;
