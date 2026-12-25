@@ -1,0 +1,117 @@
+--- a/chrome/browser/ui/views/brow/folder_list.cc
++++ b/chrome/browser/ui/views/brow/folder_list.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/brow/folder_list.h"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <map>
+ #include <memory>
+ #include <optional>
+@@ -38,12 +39,16 @@
+ #include "ui/base/mojom/menu_source_type.mojom.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/image/image_skia_operations.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
+ #include "ui/views/border.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/context_menu_controller.h"
+@@ -457,6 +462,22 @@ class FolderList : public views::BubbleD
+     title_field_->Start();
+   }
+ 
++  // Its rows come out from under the row, as from a drawer, like the ones of a
++  // folder in the sidebar.
++  void Unfold() {
++    if (gfx::Animation::PrefersReducedMotion()) {
++      return;
++    }
++    scroll_->SetPaintToLayer();
++    scroll_->layer()->SetFillsBoundsOpaquely(false);
++    drawer_ = std::make_unique<views::BrowSpringAnimation>(
++        this, /*response=*/0.3, /*damping=*/1.0,
++        base::BindRepeating(&FolderList::OnUnfolded, base::Unretained(this)),
++        /*epsilon=*/0.004);
++    OnUnfolded(0);
++    drawer_->AnimateTo(1);
++  }
++
+   // views::BubbleDialogDelegateView: just under the row, its icons in line with
+   // the folder's.
+   gfx::Rect GetBubbleBounds() override {
+@@ -477,6 +498,19 @@ class FolderList : public views::BubbleD
+   }
+ 
+  private:
++  void OnUnfolded(double value) {
++    const double up = (1 - value) * std::min(scroll_->height(), 3 * kRowHeight);
++    gfx::Transform transform;
++    transform.Translate(0, -static_cast<float>(up));
++    scroll_->layer()->SetTransform(transform);
++    // Nothing over the folder's name.
++    const int hidden = std::max(0, static_cast<int>(std::ceil(up)));
++    scroll_->layer()->SetClipRect(
++        value >= 1 ? gfx::Rect()
++                   : gfx::Rect(0, hidden, scroll_->width(),
++                               std::max(1, scroll_->height() - hidden)));
++  }
++
+   void OnRenamed(const std::u16string& name) {
+     std::exchange(title_field_, nullptr)->RemoveSoon();
+     name_->SetEnabledColor(ui::kColorSysOnSurface);
+@@ -582,6 +616,7 @@ class FolderList : public views::BubbleD
+   raw_ptr<views::Label> name_ = nullptr;
+   raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::BoxLayoutView> rows_ = nullptr;
++  std::unique_ptr<views::BrowSpringAnimation> drawer_;
+   bool fill_posted_ = false;
+   base::CallbackListSubscription changed_;
+   base::WeakPtrFactory<FolderList> weak_factory_{this};
+@@ -611,6 +646,7 @@ bool ToggleFolderList(BrowserWindowInter
+   views::Widget* const widget =
+       views::BubbleDialogDelegateView::CreateBubble(std::move(view));
+   OpenList() = widget->GetWeakPtr();
++  list->Unfold();
+   widget->Show();
+   list->StartRename();
+   return true;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1995,6 +1995,13 @@ void BrowserView::PlayBrowSpaceArrival(i
+     slide_in(vertical_tab_strip_region_view_->GetTabStripView(),
+              direction * 70.0f, 0.0f, base::Milliseconds(280));
+   }
++  if (IsBrowTopRow() && direction != 0) {
++    // The tabs come from where the space lies; the arrows and what is at the
++    // right end stay.
++    for (views::View* view : GetBrowTopRow()->GetSpaceViews()) {
++      slide_in(view, direction * 70.0f, 0.0f, base::Milliseconds(280));
++    }
++  }
+   // (The page fades over with the window: brow::WindowCrossFade.)
+ #endif
+ }
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -658,7 +658,11 @@ void TopRowView::PlaceAddress() {
+   const double full = std::max(1, GetTabStripViewTargetBounds(tab).width());
+   const double amount =
+       std::clamp((tab->width() / full - 0.55) / 0.4, 0.0, 1.0);
+-  cover_->layer()->SetOpacity(static_cast<float>(amount * space_opacity_));
++  const float opacity = static_cast<float>(amount * space_opacity_);
++  if (cover_->layer()->GetTargetOpacity() != opacity) {
++    // (Not while it is on its way there: a new space fades in.)
++    cover_->layer()->SetOpacity(opacity);
++  }
+   tab->SetBrowCover(amount);
+ }
+ 

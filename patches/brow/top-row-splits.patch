@@ -1,0 +1,1055 @@
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -7,7 +7,6 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+-#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
+@@ -284,7 +283,7 @@ void SwitchBrowSpace(BrowserWindowInterf
+   const int count = static_cast<int>(all.size());
+   for (int i = 0; i < count; ++i) {
+     if (all[i].id == current && count > 1) {
+-      brow::SwitchSpaceWithWarning(browser, all[(i + step + count) % count].id);
++      brow::SpacesController::Get()->SwitchTo(browser, all[(i + step + count) % count].id);
+       return;
+     }
+   }
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -170,10 +170,7 @@ std::string IdAt(const TabStripModel& mo
+ std::string GetFilmId(content::WebContents* contents) {
+   const FilmTabData* data =
+       contents ? FilmTabData::FromWebContents(contents) : nullptr;
+-  return data && IsSidebarLayout(
+-                     Profile::FromBrowserContext(contents->GetBrowserContext()))
+-             ? data->id
+-             : std::string();
++  return data ? data->id : std::string();
+ }
+ 
+ bool HasFilmMark(content::WebContents* contents) {
+@@ -229,12 +226,12 @@ void SetFilmWidth(content::WebContents*
+   NotifyFilmChanged();
+ }
+ 
+-bool IsFilmAllowed(const BrowserWindowInterface* browser) {
++bool IsSidebarLayout(const BrowserWindowInterface* browser) {
+   return browser && IsSidebarLayout(browser->GetProfile());
+ }
+ 
+ bool IsFilmOn(const BrowserWindowInterface* browser) {
+-  return IsFilmAllowed(browser) &&
++  return browser &&
+          browser->GetProfile()->GetPrefs()->GetBoolean(kFilmEnabledPref);
+ }
+ 
+@@ -680,25 +677,9 @@ void FilmController::Normalize() {
+   if (!model || model->closing_all() || g_film_tab_dragging) {
+     return;
+   }
+-  // Tabs on top (in every space): the strips show as normal tabs, but nothing
+-  // is forgotten.
+-  const bool rest = !IsFilmAllowed(browser_);
+-  if (rest != resting_) {
+-    resting_ = rest;
+-    for (int index = 0; index < model->count(); ++index) {
+-      if (content::WebContents* const contents =
+-              model->GetTabAtIndex(index)->GetContents();
+-          HasFilmMark(contents)) {
+-        ApplyAutoDiscardable(contents);
+-      }
+-    }
+-    if (!rest) {
+-      RejoinFilms();
+-    }
+-    NotifyFilmChanged();
+-  }
+-  if (rest) {
+-    return;
++  if (!gathered_) {
++    gathered_ = true;
++    RejoinFilms();
+   }
+   base::AutoReset<bool> reset(&normalizing_, true);
+   bool changed = false;
+--- a/chrome/browser/ui/tabs/brow_film.h
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -18,6 +18,7 @@
+ #include "components/tabs/public/tab_interface.h"
+ 
+ class BrowserWindowInterface;
++class Profile;
+ class TabStripModel;
+ 
+ namespace content {
+@@ -40,8 +41,7 @@ inline constexpr double kDefaultFilmWidt
+ inline constexpr double kMinFilmWidth = 0.2;
+ inline constexpr double kMaxFilmWidth = 1.0;
+ 
+-// "" when the tab is in no film. With tabs on top no tab is, but the marks stay
+-// (HasFilmMark), so that the films are back with the sidebar.
++// "" when the tab is in no film.
+ std::string GetFilmId(content::WebContents* contents);
+ bool HasFilmMark(content::WebContents* contents);
+ 
+@@ -53,9 +53,10 @@ double GetFilmWidth(content::WebContents
+ void SetFilmWidth(content::WebContents* contents, double width);
+ 
+ // Whether `tab` can join the split (or film) the active tab is in.
+-// Scrolling Split View works only with the Vertical (sidebar) layout.
+-bool IsFilmAllowed(const BrowserWindowInterface* browser);
+-// The same, and it isn't turned off in brow Settings.
++// Whether the tabs are in the sidebar rather than on top.
++bool IsSidebarLayout(const Profile* profile);
++bool IsSidebarLayout(const BrowserWindowInterface* browser);
++// It isn't turned off in brow Settings.
+ inline constexpr char kFilmEnabledPref[] = "brow.film.enabled";
+ inline constexpr char kFilmDefaultPercentPref[] = "brow.film.default_percent";
+ bool IsFilmOn(const BrowserWindowInterface* browser);
+@@ -133,16 +134,16 @@ class FilmController : public TabStripMo
+  private:
+   void PostNormalize();
+   void Normalize();
+-  // Back in the sidebar: brings the tabs of each film together again.
++  // Brings the tabs of each film together again.
+   void RejoinFilms();
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   bool normalize_posted_ = false;
+   bool normalizing_ = false;
+-  // Tabs are on top: the films are only marks for now.
+-  bool resting_ = false;
++  // Up to 0.3.1 films rested while tabs were on top, and could get scattered.
++  bool gathered_ = false;
+   base::CallbackListSubscription film_changed_subscription_;
+-  // Films rest while tabs are on top.
++  // It was turned on or off.
+   PrefChangeRegistrar layout_prefs_;
+   base::WeakPtrFactory<FilmController> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -1777,7 +1777,7 @@ bool OpenNewTabPopUp(BrowserWindowInterf
+       source == NewTabSource::kShortcut ? kNewTabShortcutPref
+                                         : kNewTabButtonPref);
+   if (choice != kNewTabPopUp && choice != kNewTabPage) {
+-    choice = IsFilmAllowed(browser) ? kNewTabPopUp : kNewTabPage;
++    choice = IsSidebarLayout(browser) ? kNewTabPopUp : kNewTabPage;
+   }
+   return choice == kNewTabPopUp && ShowCommandBar(browser);
+ }
+--- a/chrome/browser/ui/views/brow/film_notice.cc
++++ b/chrome/browser/ui/views/brow/film_notice.cc
+@@ -11,15 +11,10 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/strings/strcat.h"
+ #include "base/task/sequenced_task_runner.h"
+-#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+-#include "chrome/browser/ui/tabs/brow_film.h"
+-#include "chrome/browser/ui/tabs/brow_folders.h"
+-#include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
+-#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "components/prefs/pref_service.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -67,117 +62,4 @@ void MaybeShowFilmNotice(BrowserView* br
+                  browser_view->browser()->GetProfile()->GetWeakPtr()));
+ }
+ 
+-namespace {
+-
+-// Whether the warning below is up now.
+-bool g_warning_open = false;
+-
+-// Whether the space has something that only the sidebar shows.
+-bool UsesSidebarOnly(const std::string& space) {
+-  if (HasFolders(space)) {
+-    return true;
+-  }
+-  BrowserWindowInterface* const window =
+-      SpacesController::Get()->GetWindowOf(space);
+-  TabStripModel* const model = window ? window->GetTabStripModel() : nullptr;
+-  for (int i = 0; model && i < model->count(); ++i) {
+-    if (HasFilmMark(model->GetWebContentsAt(i))) {
+-      return true;
+-    }
+-  }
+-  return false;
+-}
+-
+-void OnWarningAnswered(base::WeakPtr<BrowserWindowInterface> browser,
+-                       const std::string& space,
+-                       int button,
+-                       bool checked) {
+-  g_warning_open = false;
+-  if (button != 0) {
+-    return;
+-  }
+-  if (checked) {
+-    g_browser_process->local_state()->SetBoolean(kSidebarOnlyWarningHiddenPref,
+-                                                 true);
+-  }
+-  // Once the note is gone: this window is hidden then.
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE, base::BindOnce(
+-                     [](base::WeakPtr<BrowserWindowInterface> browser,
+-                        const std::string& space) {
+-                       if (browser) {
+-                         SpacesController::Get()->SwitchTo(browser.get(),
+-                                                           space);
+-                       }
+-                     },
+-                     browser, space));
+-}
+-
+-}  // namespace
+-
+-void SwitchSpaceWithWarning(BrowserWindowInterface* browser,
+-                            const std::string& id) {
+-  SpacesController* const spaces = SpacesController::Get();
+-  if (!browser) {
+-    return;
+-  }
+-  if (g_warning_open) {
+-    // Asked already; it hasn't been answered yet.
+-    return;
+-  }
+-  const std::string current = spaces->GetSpaceOf(browser);
+-  const std::optional<Space> from = spaces->FindSpace(current);
+-  const std::optional<Space> to = spaces->FindSpace(id);
+-  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
+-  const bool from_uses = from && UsesSidebarOnly(current);
+-  const bool to_uses = to && UsesSidebarOnly(id);
+-  if (current == id || !from || !to || IsFilmAllowed(browser) ||
+-      (!from_uses && !to_uses) || !WindowOf(view) ||
+-      g_browser_process->local_state()->GetBoolean(
+-          kSidebarOnlyWarningHiddenPref)) {
+-    spaces->SwitchTo(browser, id);
+-    return;
+-  }
+-
+-  Notice notice;
+-  notice.icon = to->icon;
+-  notice.title = from_uses && to_uses ? "Both spaces have folders"
+-                 : from_uses ? "This space has folders"
+-                             : base::StrCat({"“", to->name, "” has folders"});
+-  notice.text =
+-      "Folders and three or more pages side by side only show in the sidebar. "
+-      "They come back when your tabs are there again.\n\n"
+-      "If you move, group or unsave those tabs while they are on top, they can "
+-      "lose their place.";
+-  notice.checkbox = "Don't show this again";
+-  notice.buttons = {"Change Space", "Cancel"};
+-  g_warning_open = true;
+-  ShowNotice(WindowOf(view), notice,
+-             base::BindOnce(&OnWarningAnswered, browser->GetWeakPtr(), id));
+-}
+-
+-void MaybeShowFilmLayoutNotice(BrowserView* browser_view) {
+-  if (!browser_view || !browser_view->GetWidget()) {
+-    return;
+-  }
+-  PrefService* const prefs = g_browser_process->local_state();
+-  if (prefs->GetBoolean(kSidebarOnlyNoticeShownPref) ||
+-      std::ranges::none_of(
+-          SpacesController::Get()->GetSpaces(),
+-          [](const Space& space) { return UsesSidebarOnly(space.id); })) {
+-    return;
+-  }
+-  prefs->SetBoolean(kSidebarOnlyNoticeShownPref, true);
+-  Notice notice;
+-  notice.icon = "sign.sidebar";
+-  notice.title = "Folders need the sidebar";
+-  notice.text =
+-      "With tabs on top, your folders and three or more pages side by side "
+-      "show as normal tabs. Splitting two tabs still works.\n\n"
+-      "brow keeps them, in all your spaces. They come back when you move your "
+-      "tabs to the sidebar again.";
+-  notice.buttons = {"Got It"};
+-  ShowNotice(WindowOf(browser_view), notice, base::DoNothing());
+-}
+-
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/film_notice.h
++++ b/chrome/browser/ui/views/brow/film_notice.h
+@@ -18,22 +18,6 @@ inline constexpr char kFilmNoticeHiddenP
+ // can be hibernated. Not shown once the user asked not to see it again.
+ void MaybeShowFilmNotice(BrowserView* browser_view);
+ 
+-// Local State: the note below was shown once.
+-inline constexpr char kSidebarOnlyNoticeShownPref[] =
+-    "brow.sidebar_only.notice_shown";
+-// Local State: "Don't show this again" in the warning below.
+-inline constexpr char kSidebarOnlyWarningHiddenPref[] =
+-    "brow.sidebar_only.warning_hidden";
+-
+-// Changes to the space `id`. With tabs on top it warns first if this space or
+-// that one has folders or strips of pages, which only the sidebar shows.
+-void SwitchSpaceWithWarning(BrowserWindowInterface* browser,
+-                            const std::string& id);
+-
+-// Once, when the user leaves the Vertical layout: folders and Scrolling Split
+-// View only show in the sidebar, are kept, and come back with it.
+-void MaybeShowFilmLayoutNotice(BrowserView* browser_view);
+-
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_FILM_NOTICE_H_
+--- a/chrome/browser/ui/views/brow/manage_profiles.mm
++++ b/chrome/browser/ui/views/brow/manage_profiles.mm
+@@ -30,7 +30,6 @@
+ #include "chrome/browser/profiles/profiles_state.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+-#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #import "chrome/browser/ui/views/brow/profiles_panel.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -135,7 +134,7 @@ void Open(const base::FilePath& folder)
+     }
+   }
+   if (from && !target.empty()) {
+-    SwitchSpaceWithWarning(from, target);
++    SpacesController::Get()->SwitchTo(from, target);
+   } else {
+     OpenInNewSpace(folder);
+   }
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -36,7 +36,6 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
+-#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #include "chrome/browser/ui/views/brow/space_creation.h"
+@@ -358,7 +357,7 @@ class Collector {
+                      "arrow.down.to.line", {u"close tabs"});
+     }
+     BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser_);
+-    if (view && IsFilmAllowed(browser_)) {
++    if (view && IsSidebarLayout(browser_)) {
+       AddNumberedOne(IDC_CTRL_S_SHORTCUT,
+                      view->zen_mode().IsSideChromePinned() ? u"Hide Sidebar"
+                                                            : u"Show Sidebar",
+@@ -409,7 +408,7 @@ class Collector {
+               {name, u"go to " + name, u"switch to " + name},
+               base::BindRepeating(
+                   [](const std::string& id, Browser* browser) {
+-                    SwitchSpaceWithWarning(browser, id);
++                    SpacesController::Get()->SwitchTo(browser, id);
+                   },
+                   space.id));
+       focus.space_icon = space.icon;
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1626,7 +1626,7 @@ class SettingsWindow : public ProfileObs
+     const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+     [form beginGroup:@"Scrolling Split View"];
+     [form addSwitch:@"Three or more pages in one strip"
+-             detail:@"You swipe through them. Only with tabs in the sidebar. "
++             detail:@"You swipe through them. "
+                     @"Turning it off makes open strips normal tabs again."
+                  on:main_prefs()->GetBoolean(kFilmEnabledPref)
+              action:^(BOOL on) {
+@@ -1967,9 +1967,6 @@ class SettingsWindow : public ProfileObs
+       prefs->ClearPref("brow.film.notice_hidden");
+       prefs->ClearPref("brow.pin_hint.closed");
+     });
+-    PrefService* const state = g_browser_process->local_state();
+-    state->ClearPref("brow.sidebar_only.notice_shown");
+-    state->ClearPref("brow.sidebar_only.warning_hidden");
+     Say(@"The tips will show again.", nil);
+   }
+ 
+--- a/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
++++ b/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
+@@ -13,7 +13,6 @@
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+-#include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -149,7 +148,7 @@ void SpacesToolbarButton::ExecuteCommand
+             if (id.empty()) {
+               SpacesController::Get()->AddSpace(self->browser_);
+             } else {
+-              SwitchSpaceWithWarning(self->browser_, id);
++              SpacesController::Get()->SwitchTo(self->browser_, id);
+             }
+           },
+           weak_factory_.GetWeakPtr(), target));
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -585,14 +585,16 @@ void TopRowView::PlaceAddress() {
+   const int start = tab->GetBrowRowStartRoom();
+   const int end = tab->GetBrowRowEndRoom();
+   const int x = place.x() - clip.x();
+-  toolbar_->SetBounds(x + start, 0, std::max(0, tab->width() - start - end),
++  // (In a split's box the tab is a little lower.)
++  toolbar_->SetBounds(x + start, (place.height() - kTopRowFieldHeight) / 2,
++                      std::max(0, tab->width() - start - end),
+                       kTopRowFieldHeight);
+   if (reload_) {
+     // Beside the tab's close button (see TabViewTopRowLayout).
+     const int middle =
+         x + tab->width() - 16 - (tab->pinned() ? 0 : kTopRowButtonWidth);
+     reload_->SetBounds(middle - kTopRowButtonWidth / 2,
+-                       (kTopRowFieldHeight - kTopRowButtonWidth) / 2,
++                       (place.height() - kTopRowButtonWidth) / 2,
+                        kTopRowButtonWidth, kTopRowButtonWidth);
+   }
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1934,18 +1934,6 @@ void BrowserView::OnVerticalTabStripMode
+ 
+ void BrowserView::OnToolbarTabStripStateChanged(
+     HeliumLayoutStateController* controller) {
+-#if BUILDFLAG(IS_MAC)
+-  // brow: leaving the Vertical layout turns Scrolling Split View off; the
+-  // window you're in says so (once).
+-  if (controller && GetIsNormalType()) {
+-    const bool vertical = controller->IsVerticalLayout();
+-    if (brow_was_vertical_.value_or(false) && !vertical && GetWidget() &&
+-        GetWidget()->IsActive()) {
+-      brow::MaybeShowFilmLayoutNotice(this);
+-    }
+-    brow_was_vertical_ = vertical;
+-  }
+-#endif
+   if (!horizontal_tab_strip_region_view_) {
+     return;
+   }
+@@ -2046,6 +2034,7 @@ void BrowserView::UpdateBrowSplitBars()
+   ContentsContainerView* active =
+       multi_contents_view_->GetActiveContentsContainerView();
+   AddBrowNewTabs();  // A longer strip has new panes.
++  multi_contents_view_->BrowUpdateOutlines();
+   // Where the toolbar is now, if lent.
+   brow::SplitPaneBar* holder = nullptr;
+   for (ContentsContainerView* container :
+@@ -6691,7 +6680,7 @@ bool BrowserView::FocusBrowNewTab() {
+ void BrowserView::ShowBrowBarWhenReady(int tries) {
+   // The window takes a moment to appear: try again shortly until it can.
+   // With tabs on top, incognito windows keep Chromium's New Tab page.
+-  if (FocusBrowNewTab() || tries <= 0 || !brow::IsFilmAllowed(browser()) ||
++  if (FocusBrowNewTab() || tries <= 0 || !brow::IsSidebarLayout(browser()) ||
+       brow::ShowCommandBar(browser())) {
+     return;
+   }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1062,7 +1062,6 @@ class BrowserView : public BrowserWindow
+   base::CallbackListSubscription brow_website_colour_subscription_;
+   base::CallbackListSubscription brow_space_look_subscription_;
+   // brow: the layout last seen, to notice leaving the Vertical layout.
+-  std::optional<bool> brow_was_vertical_;
+   // brow: the colour the bars take from the page (the middle of the window's
+   // wash), for things that hang off them; nullopt = plain glass.
+   std::optional<SkColor> brow_bar_colour() const { return brow_bar_colour_; }
+--- a/chrome/browser/ui/views/frame/contents_container_outline.cc
++++ b/chrome/browser/ui/views/frame/contents_container_outline.cc
+@@ -113,13 +113,16 @@ void ContentsContainerOutline::UpdateSta
+ void ContentsContainerOutline::OnPaint(gfx::Canvas* canvas) {
+   // Draw the bordering stroke.
+   cc::PaintFlags flags;
+-  flags.setStrokeWidth(GetThickness(is_highlighted_));
+-  flags.setColor(GetColorProvider()->GetColor(stroke_color_));
++  const bool ring = brow_ring_ && !is_highlighted_;
++  const int thickness = ring ? 2 : GetThickness(is_highlighted_);
++  flags.setStrokeWidth(thickness);
++  flags.setColor(GetColorProvider()->GetColor(
++      ring ? ui::ColorId(ui::kColorSysPrimary) : stroke_color_));
+   flags.setStyle(cc::PaintFlags::kStroke_Style);
+   flags.setAntiAlias(true);
+ 
+   gfx::RectF local_bounds(GetLocalBounds());
+-  const float half_thickness = GetThickness(is_highlighted_) / 2.0f;
++  const float half_thickness = thickness / 2.0f;
+   local_bounds.Inset(half_thickness);
+ 
+   const gfx::RoundedCornersF corner_radii(
+--- a/chrome/browser/ui/views/frame/contents_container_outline.h
++++ b/chrome/browser/ui/views/frame/contents_container_outline.h
+@@ -37,6 +37,8 @@ class ContentsContainerOutline : public
+ 
+   bool is_highlighted() const { return is_highlighted_; }
+ 
++  // brow: thin, in the accent colour.
++  void SetBrowRing(bool ring) { brow_ring_ = ring; }
+   void SetCornerRadii(const gfx::RoundedCornersF& radii);
+   void UpdateState(bool is_active, bool is_highlighted);
+   void UpdateState(bool is_highlighted, ui::ColorId stroke_color);
+@@ -50,6 +52,7 @@ class ContentsContainerOutline : public
+   void OnViewIsDeleting(views::View* observed_view) override;
+ 
+   bool is_highlighted_ = false;
++  bool brow_ring_ = false;
+   ui::ColorId stroke_color_ = kColorMultiContentsViewInactiveContentOutline;
+   gfx::RoundedCornersF corner_radii_{kCornerRadius};
+   base::ScopedObservation<views::View, views::ViewObserver>
+--- a/chrome/browser/ui/views/frame/contents_container_view.cc
++++ b/chrome/browser/ui/views/frame/contents_container_view.cc
+@@ -239,6 +239,10 @@ void ContentsContainerView::UpdateBorder
+     }
+ 
+     if (is_in_split) {
++#if BUILDFLAG(IS_MAC)
++      container_outline_->SetBrowRing(is_active &&
++                                      browser_view_->IsBrowTopRow());
++#endif
+       container_outline_->UpdateState(is_active, is_highlighted);
+     } else if (browser_view_->GetIsNormalType()) {
+       container_outline_->UpdateState(false, kColorToolbarContentAreaSeparator);
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -99,6 +99,8 @@ class MultiContentsView
+   const gfx::RoundedCornersF& GetBackgroundRadii() const;
+ 
+   void MaybeUpdateContentsBorderAndOverlay();
++  // brow: with tabs on top the page you're in is outlined (it has no bar).
++  void BrowUpdateOutlines() { UpdateContentsBorderAndOverlay(); }
+   void MaybeUpdateBorderForZenReveal();
+ 
+   // Returns true if more than one WebContents is displayed.
+--- a/chrome/browser/ui/views/tabs/common/brow_top_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_top_row.h
+@@ -23,9 +23,17 @@ inline constexpr int kTopRowActiveMinWid
+ inline constexpr int kTopRowActivePaneWidth = 272;
+ inline constexpr int kTopRowOtherPaneWidth = 150;
+ // Pages of a split you're not in, or of a longer strip: just their logos.
+-inline constexpr int kTopRowSmallPaneWidth = 25;
++inline constexpr int kTopRowSmallPaneWidth = 22;
+ inline constexpr int kTopRowLogoPaneWidth = 34;
+ 
++// A split's box: how much lower its tabs are than the box, and the room before
++// and after them (with the mark), while you're in it and folded up.
++inline constexpr int kTopRowBoxInset = 2;
++inline constexpr int kTopRowBoxStart = 3;
++inline constexpr int kTopRowBoxEnd = 28;
++inline constexpr int kTopRowFoldedStart = 6;
++inline constexpr int kTopRowFoldedEnd = 31;
++
+ inline constexpr int kTopRowTabWidth = 170;
+ inline constexpr int kTopRowTabMinWidth = 40;
+ inline constexpr int kTopRowTabGap = 3;
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -812,7 +812,7 @@ void DraggedTabsContainer::HandleTabDrag
+           base::to_address(host_view_));
+       row && row->IsBrowRow()) {
+     const views::View* before = nullptr;
+-    if (row->BrowPlaceInRow(dragged_tab_bounds, &before)) {
++    if (row->BrowPlaceInRow(dragged_tab_bounds, point_in_container, &before)) {
+       return;
+     }
+     if (GetDragHandler().HandleDraggedTabsIntoPosition(
+--- a/chrome/browser/ui/views/tabs/common/split_tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/split_tab_view.cc
+@@ -333,7 +333,12 @@ views::ProposedLayout SplitTabView::Calc
+     return layouts;
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  const int height =
++      size_bounds.height().value_or(TabStyle::Get()->GetStandardHeight());
++#else
+   const int height = TabStyle::Get()->GetStandardHeight();
++#endif
+   const int tab_overlap = TabStyle::Get()->GetTabOverlap();
+ 
+ #if BUILDFLAG(IS_MAC)
+--- a/chrome/browser/ui/views/tabs/common/tab_view_top_row_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_top_row_layout.cc
+@@ -33,16 +33,16 @@ views::ProposedLayout TabViewTopRowLayou
+   const class TabView& tab = TabView();
+   const int width =
+       size_bounds.width().value_or(tab.GetBrowRowWidths().preferred);
+-  constexpr int kHeight = brow::kTopRowFieldHeight;
++  const int height = size_bounds.height().value_or(brow::kTopRowFieldHeight);
+   views::ProposedLayout layouts;
+-  layouts.host_size = gfx::Size(width, kHeight);
++  layouts.host_size = gfx::Size(width, height);
+ 
+   // `child` with its middle at `middle`. (Some are larger than they look.)
+   const auto place = [&](views::View* child, bool show, int middle) {
+     const gfx::Size size = child->GetPreferredSize();
+     layouts.child_layouts.emplace_back(
+         child, show,
+-        show ? gfx::Rect(middle - size.width() / 2, (kHeight - size.height()) / 2,
++        show ? gfx::Rect(middle - size.width() / 2, (height - size.height()) / 2,
+                          size.width(), size.height())
+              : gfx::Rect());
+   };
+@@ -106,7 +106,7 @@ views::ProposedLayout TabViewTopRowLayou
+   const auto place_slash = [&] {
+     layouts.child_layouts.emplace_back(
+         tab.brow_slash_.get(), away,
+-        away ? gfx::Rect(left, 0, kSlashWidth, kHeight) : gfx::Rect());
++        away ? gfx::Rect(left, 0, kSlashWidth, height) : gfx::Rect());
+     if (away) {
+       left += kSlashWidth + kSlashGap;
+     }
+@@ -131,6 +131,6 @@ views::ProposedLayout TabViewTopRowLayou
+   const int title_width = std::max(0, right - left);
+   layouts.child_layouts.emplace_back(tab.title_.get(),
+                                      title_width > 8 && !covered,
+-                                     gfx::Rect(left, 0, title_width, kHeight));
++                                     gfx::Rect(left, 0, title_width, height));
+   return layouts;
+ }
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -896,10 +896,14 @@ void UnpinnedTabContainerView::BrowPinCl
+                      brow_weak_factory_.GetWeakPtr(), tab->GetHandle()));
+ }
+ 
+-// static
+-gfx::Rect UnpinnedTabContainerView::BrowBoxPinBounds(const gfx::Rect& box) {
++gfx::Rect UnpinnedTabContainerView::BrowBoxPinBounds(
++    const gfx::Rect& box) const {
+   // In the column right of the tabs, halfway down.
+   constexpr int kSize = kBrowBoxMark;
++  if (brow::IsTopRow(orientation_)) {
++    return gfx::Rect(box.right() - 17 - kSize / 2,
++                     box.CenterPoint().y() - kSize / 2, kSize, kSize);
++  }
+   return gfx::Rect(box.right() - kSize - 1, box.CenterPoint().y() - kSize / 2,
+                    kSize, kSize);
+ }
+@@ -933,7 +937,47 @@ tabs::TabInterface* UnpinnedTabContainer
+   return nullptr;
+ }
+ 
++gfx::Rect UnpinnedTabContainerView::BrowLiveBox(const BrowBox& box) const {
++  if (!collection_node_) {
++    return box.bounds;
++  }
++  std::optional<int> left;
++  int right = 0;
++  for (const views::View* child : collection_node_->GetDirectChildren()) {
++    const views::ChildLayout* const target =
++        BrowBoxKeyOf(child) == box.key && !IsViewDragging(*child)
++            ? layout_manager_->target_layout().GetLayoutFor(child)
++            : nullptr;
++    if (target && target->visible) {
++      if (!left) {
++        left = child->x() - target->bounds.x();
++      }
++      right = child->bounds().right() - target->bounds.right();
++    }
++  }
++  gfx::Rect live = box.bounds;
++  live.set_x(live.x() + left.value_or(0));
++  live.set_width(std::max(0, box.bounds.right() + right - live.x()));
++  return live;
++}
++
+ gfx::Rect UnpinnedTabContainerView::BrowFloatingBounds() const {
++  if (brow::IsTopRow(orientation_)) {
++    std::optional<int> left;
++    if (brow_floating_box_ && collection_node_) {
++      for (const views::View* child : collection_node_->GetDirectChildren()) {
++        if (IsViewDragging(*child)) {
++          const int x =
++              child->x() +
++              base::ClampRound(child->GetTransform().To2dTranslation().x());
++          left = left ? std::min(*left, x) : x;
++        }
++      }
++    }
++    return left ? gfx::Rect(gfx::Point(*left - brow::kTopRowBoxStart, 0),
++                            brow_floating_box_->bounds.size())
++                : gfx::Rect();
++  }
+   std::optional<int> top;
+   if (brow_floating_box_ && collection_node_) {
+     for (const views::View* child : collection_node_->GetDirectChildren()) {
+@@ -956,7 +1000,7 @@ bool UnpinnedTabContainerView::OnMousePr
+   brow_box_pressed_ = false;
+   const std::optional<gfx::Rect> box = BrowFilmBlockAt(event.location());
+   tabs::TabInterface* const tab =
+-      box && event.IsOnlyLeftMouseButton() && IsBrowListMode()
++      box && event.IsOnlyLeftMouseButton() && (IsBrowListMode() || IsBrowRow())
+           ? BrowTabInBox(*box)
+           : nullptr;
+   TabStripModel* const model =
+@@ -1291,6 +1335,7 @@ bool UnpinnedTabContainerView::ShowFolde
+ }
+ 
+ bool UnpinnedTabContainerView::BrowPlaceInRow(const gfx::Rect& dragged,
++                                              const gfx::Point& pointer,
+                                               const views::View** before) {
+   *before = nullptr;
+   brow_folder_into_.clear();
+@@ -1303,9 +1348,19 @@ bool UnpinnedTabContainerView::BrowPlace
+   const views::ProposedLayout& target = layout_manager_->target_layout();
+ 
+   std::vector<tabs::TabInterface*> dragged_tabs;
++  // One tab on its own; it may be part of a strip.
++  tabs::TabInterface* single = nullptr;
++  int dragged_views = 0;
++  const bool box_drag = BrowIsDraggingBox();
+   for (const views::ChildLayout& layout : target.child_layouts) {
+     const tabs::TabInterface* const tab = GetTabOfChild(layout.child_view);
+     if (tab && IsViewDragging(*layout.child_view)) {
++      ++dragged_views;
++      if (!box_drag && views::IsViewClass<TabView>(layout.child_view.get())) {
++        single = const_cast<tabs::TabInterface*>(tab);
++        dragged_tabs.push_back(single);
++        continue;
++      }
+       for (tabs::TabInterface* t :
+            brow::GetSplitUnit(*model, const_cast<tabs::TabInterface*>(tab))) {
+         if (!std::ranges::contains(dragged_tabs, t)) {
+@@ -1317,6 +1372,65 @@ bool UnpinnedTabContainerView::BrowPlace
+   if (dragged_tabs.empty()) {
+     return false;
+   }
++  if (dragged_views != 1) {
++    single = nullptr;
++  }
++
++  // A strip's tab: over its own box it changes places there; the moment the
++  // pointer is off the box it leaves the strip, and rejoins if it comes back.
++  std::string film =
++      single ? brow::GetFilmId(single->GetContents()) : std::string();
++  const bool member = !film.empty();
++  if (member) {
++    BrowRememberDragFilm(film, brow::GetFilmWidth(single->GetContents()));
++  } else if (single) {
++    film = brow_drag_film_;
++  }
++  const auto own = film.empty()
++                       ? brow_boxes_.end()
++                       : std::ranges::find(brow_boxes_, film, &BrowBox::key);
++  if (single && own != brow_boxes_.end()) {
++    const bool over =
++        pointer.x() >= own->bounds.x() && pointer.x() < own->bounds.right();
++    if (over != member) {
++      brow::SetFilmDuringDrag(single, over ? film : std::string(),
++                              over ? brow_drag_film_width_ : 0);
++      InvalidateLayout();
++    }
++    if (over) {
++      drag_handler.SetBrowMergeTarget(nullptr);
++      BrowSetMergeBounds(std::nullopt);
++      bool after_dragged = false;
++      bool in_box = false;
++      for (const views::View* child : collection_node_->GetDirectChildren()) {
++        if (IsViewDragging(*child)) {
++          after_dragged = true;
++          continue;
++        }
++        if (BrowFilmIdOf(child) != film) {
++          if (in_box) {
++            *before = child;  // Last in the box.
++            break;
++          }
++          continue;
++        }
++        if (!in_box) {
++          brow_drop_zone_ = IsBrowSavedChild(child) ? brow::DropZone::kSaved
++                            : IsBrowStuckChild(child)
++                                ? brow::DropZone::kPinned
++                                : brow::DropZone::kSession;
++        }
++        in_box = true;
++        const views::ChildLayout* const layout = target.GetLayoutFor(child);
++        if (layout && (after_dragged ? dragged.right() - 6 : dragged.x() + 6) <
++                          layout->bounds.CenterPoint().x()) {
++          *before = child;
++          break;
++        }
++      }
++      return false;
++    }
++  }
+ 
+   // Before the line: saved. A tab pinned to the top of the open ones keeps
+   // its pin among them.
+@@ -1359,20 +1473,36 @@ bool UnpinnedTabContainerView::BrowPlace
+   bool after_dragged = false;
+   const views::ChildLayout* next = nullptr;
+   const views::ChildLayout* onto = nullptr;
++  gfx::Rect onto_bounds;
++  std::string last_box;
+   for (const views::ChildLayout& layout : target.child_layouts) {
+     if (IsViewDragging(*layout.child_view)) {
+       after_dragged = true;
+       continue;
+     }
+-    if (!layout.visible || layout.bounds.width() <= 0) {
++    if (!layout.visible || layout.bounds.width() <= 0 ||
++        (!GetTabOfChild(layout.child_view) &&
++         !views::IsViewClass<brow::FolderRowView>(layout.child_view.get()))) {
+       continue;
+     }
+-    const gfx::Rect& b = layout.bounds;
++    gfx::Rect b = layout.bounds;
++    // A split's box is one thing: nothing lands between its tabs.
++    const std::string key = BrowBoxKeyOf(layout.child_view);
++    if (const auto box = std::ranges::find(brow_boxes_, key, &BrowBox::key);
++        !key.empty() && box != brow_boxes_.end()) {
++      if (key == last_box) {
++        continue;
++      }
++      b = box->bounds;
++    }
++    last_box = key;
+     const int edge =
+         after_dragged ? dragged.right() - kSlack : dragged.x() + kSlack;
+     const int quarter = b.width() / 4;
+-    if (!onto && edge >= b.x() + quarter && edge <= b.right() - quarter) {
++    if (!onto && edge >= b.x() + quarter && edge <= b.right() - quarter &&
++        (key.empty() || key != film)) {
+       onto = &layout;
++      onto_bounds = b;
+     }
+     if (!next &&
+         edge < (after_dragged ? b.right() - quarter : b.x() + quarter)) {
+@@ -1387,13 +1517,13 @@ bool UnpinnedTabContainerView::BrowPlace
+       brow_folder_into_ = folder->id();
+       // (It is a saved tab once it is in there.)
+       brow_drop_zone_ = brow::DropZone::kSaved;
+-      BrowSetMergeBounds(onto->bounds);
++      BrowSetMergeBounds(onto_bounds);
+       return true;
+     }
+     const TabCollectionNode* const node =
+         GetCollectionNodeFromView(*onto->child_view);
+     if (node && drag_handler.SetBrowMergeTarget(node)) {
+-      BrowSetMergeBounds(onto->bounds);
++      BrowSetMergeBounds(onto_bounds);
+       return true;
+     }
+   }
+@@ -1776,7 +1906,9 @@ void UnpinnedTabContainerView::BrowPaint
+   stroke.setColor(SkColorSetA(fg, fade(0x2A)));
+   gfx::RectF edge(block);
+   edge.Inset(0.5f);
+-  canvas->DrawRoundRect(edge, 11.5f, stroke);
++  if (!brow::IsTopRow(orientation_)) {
++    canvas->DrawRoundRect(edge, 11.5f, stroke);
++  }
+ 
+   if (floating) {
+     // Its pin button stays behind while the box is dragged: just the mark.
+@@ -1795,6 +1927,30 @@ void UnpinnedTabContainerView::BrowPaint
+ void UnpinnedTabContainerView::OnPaint(gfx::Canvas* canvas) {
+   TabCollectionZOrderManager::OnPaint(canvas);
+   const ui::ColorProvider* colors = GetColorProvider();
++  if (colors && brow::IsTopRow(orientation_) && brow_card_motion_) {
++    // brow: the splits' boxes, and the ring around what a tab would be dropped
++    // onto.
++    for (BrowCardMotion::Card& card : brow_card_motion_->Cards()) {
++      if (std::ranges::contains(brow_boxes_, card.box.key, &BrowBox::key)) {
++        BrowBox box = card.box;
++        box.bounds = card.target;
++        card.box.bounds = BrowLiveBox(box);
++      }
++      BrowPaintBox(canvas, card.box, card.alpha, false);
++    }
++    if (brow_card_motion_->ring_alpha() > 0 && IsHandlingDrag()) {
++      cc::PaintFlags ring;
++      ring.setAntiAlias(true);
++      ring.setStyle(cc::PaintFlags::kStroke_Style);
++      ring.setStrokeWidth(2);
++      ring.setColor(SkColorSetA(
++          colors->GetColor(ui::kColorSysPrimary),
++          static_cast<U8CPU>(255 * brow_card_motion_->ring_alpha())));
++      gfx::RectF ring_bounds(brow_card_motion_->ring_bounds());
++      ring_bounds.Inset(1);
++      canvas->DrawRoundRect(ring_bounds, 10, ring);
++    }
++  }
+   if (colors && orientation_ == TabStripOrientation::kHorizontal &&
+       brow_divider_x_ >= 0) {
+     const SkColor fg = colors->GetColor(kColorTabForegroundInactiveFrameActive);
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -175,7 +175,9 @@ class UnpinnedTabContainerView
+   // left to right. Returns whether dragged tabs would go into a folder (or
+   // onto a tab); otherwise `before` is what they'd be in front of.
+   bool IsBrowRow() const;
+-  bool BrowPlaceInRow(const gfx::Rect& dragged, const views::View** before);
++  bool BrowPlaceInRow(const gfx::Rect& dragged,
++                      const gfx::Point& pointer,
++                      const views::View** before);
+   void BrowDragFolderInRow(const std::string& id,
+                            const gfx::Point& point_in_screen);
+   // In the top row: starts listening for changed folders, once it can.
+@@ -328,6 +330,8 @@ class UnpinnedTabContainerView
+                     std::optional<BrowBox> floating);
+   // Whether a split is being dragged by its box in this list.
+   bool BrowIsDraggingBox() const;
++  // In the top row: `box` where its tabs are right now, on their way.
++  gfx::Rect BrowLiveBox(const BrowBox& box) const;
+   static std::string BrowBoxKeyOf(const views::View* child);
+   // The tab of a row, or the first tab of a two-tab split.
+   static const tabs::TabInterface* BrowTabOf(const views::View* child);
+@@ -344,7 +348,7 @@ class UnpinnedTabContainerView
+                     const BrowBox& box,
+                     double alpha,
+                     bool floating);
+-  static gfx::Rect BrowBoxPinBounds(const gfx::Rect& box);
++  gfx::Rect BrowBoxPinBounds(const gfx::Rect& box) const;
+   // The first tab of the split in `box`.
+   tabs::TabInterface* BrowTabInBox(const gfx::Rect& box) const;
+   gfx::Rect BrowFloatingBounds() const;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_top_row_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_top_row_layout.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_drag_handler.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
++#include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/horizontal/horizontal_tab_closing_helper.h"
+ #include "components/tab_groups/tab_group_id.h"
+@@ -109,6 +110,7 @@ UnpinnedTabContainerViewTopRowLayout::Me
+       }
+     }
+     if (item.visible) {
++      item.box = UnpinnedTabContainerView::BrowBoxKeyOf(child);
+       if (const auto* const tab_view = views::AsViewClass<TabView>(child)) {
+         const TabView::BrowRowWidths widths = tab_view->GetBrowRowWidths();
+         item.width = widths.preferred;
+@@ -122,6 +124,29 @@ UnpinnedTabContainerViewTopRowLayout::Me
+   }
+   place_folders(folder_rows.size());
+ 
++  // Each split has a box around its tabs.
++  for (size_t i = 0; i < row.items.size();) {
++    size_t end = i + 1;
++    if (row.items[i].box.empty()) {
++      i = end;
++      continue;
++    }
++    while (end < row.items.size() && row.items[end].box == row.items[i].box) {
++      ++end;
++    }
++    if (end == i + 1 && !views::IsViewClass<SplitTabView>(row.items[i].view)) {
++      // The last one left while another is being dragged out.
++      row.items[i].box.clear();
++    } else {
++      const bool here = row.items[i].here;
++      row.items[i].lead =
++          here ? brow::kTopRowBoxStart : brow::kTopRowFoldedStart;
++      row.items[end - 1].trail =
++          here ? brow::kTopRowBoxEnd : brow::kTopRowFoldedEnd;
++    }
++    i = end;
++  }
++
+   // The room between them, and where the line is.
+   bool any = false;
+   bool any_saved = false;
+@@ -137,8 +162,9 @@ UnpinnedTabContainerViewTopRowLayout::Me
+     }
+     item.gap = row.line_before == i ? kLineRoom : any ? brow::kTopRowTabGap : 0;
+     any = true;
+-    row.width += item.gap + item.width;
+-    row.minimum += item.gap + item.minimum;
++    const int around = item.gap + item.lead + item.trail;
++    row.width += around + item.width;
++    row.minimum += around + item.minimum;
+   }
+   if (any_saved && !row.line_before && !focused_group_id.has_value()) {
+     // Nothing after it but the plus.
+@@ -236,6 +262,10 @@ UnpinnedTabContainerViewTopRowLayout::Ca
+ 
+   int line_x = -1;
+   std::set<std::string> placed;
++  const bool box_drag = host.BrowIsDraggingBox();
++  std::vector<UnpinnedTabContainerView::BrowBox> boxes;
++  std::optional<UnpinnedTabContainerView::BrowBox> floating;
++  int box_start = 0;
+   for (size_t i = 0; i < row.items.size(); ++i) {
+     const Item& item = row.items[i];
+     const auto drag = item.folder.empty()
+@@ -251,9 +281,27 @@ UnpinnedTabContainerViewTopRowLayout::Ca
+       line_x = x + brow::kTopRowLineBefore;
+     }
+     x += item.gap;
++    if (item.lead) {
++      box_start = x;
++      x += item.lead;
++    }
++    const int inset = item.box.empty() ? 0 : brow::kTopRowBoxInset;
+     layouts.child_layouts.emplace_back(
+         item.view.get(), true,
+-        gfx::Rect(drag ? drag->offset.x() : x, 0, item.width, kHeight));
++        gfx::Rect(drag ? drag->offset.x() : x, inset, item.width,
++                  kHeight - 2 * inset));
++    if (item.trail) {
++      const UnpinnedTabContainerView::BrowBox box = {
++          gfx::Rect(box_start, 0, x + item.width + item.trail - box_start,
++                    kHeight),
++          /*pair=*/views::IsViewClass<SplitTabView>(item.view), item.box};
++      if (drag && box_drag) {
++        floating = box;
++      } else {
++        boxes.push_back(box);
++      }
++      x += item.trail;
++    }
+     if (!item.folder.empty()) {
+       placed.insert(item.folder);
+     }
+@@ -269,6 +317,19 @@ UnpinnedTabContainerViewTopRowLayout::Ca
+     }
+   }
+ 
++  // The mark at the right end of each box, which is its pin.
++  for (const auto& [key, pin] : host.brow_pins_) {
++    const auto box = std::ranges::find(boxes, key,
++                                       &UnpinnedTabContainerView::BrowBox::key);
++    const bool show = box != boxes.end();
++    layouts.child_layouts.emplace_back(
++        host.BrowPinFor(key), show,
++        show ? host.BrowBoxPinBounds(box->bounds) : gfx::Rect());
++  }
++  if (!focused_group_id.has_value()) {
++    host.BrowSetBoxes(std::move(boxes), floating);
++  }
++
+   if (host.IsHandlingDrag()) {
+     int right = host.GetDraggingViewsBounds().right();
+     if (size_bounds.width().is_bounded()) {
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_top_row_layout.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_top_row_layout.h
+@@ -49,6 +49,11 @@ class UnpinnedTabContainerViewTopRowLayo
+     bool saved = false;
+     // The tab you're on, or its split.
+     bool here = false;
++    // Which split's box it is in, and the box's own room before its first tab
++    // and after its last one.
++    std::string box;
++    int lead = 0;
++    int trail = 0;
+     // Room before it.
+     int gap = 0;
+     bool visible = true;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -443,7 +443,7 @@ UnpinnedTabContainerViewVerticalLayout::
+     const bool show = box != brow_boxes.end();
+     layouts.child_layouts.emplace_back(
+         host.BrowPinFor(key), show,
+-        show ? UnpinnedTabContainerView::BrowBoxPinBounds(box->bounds)
++        show ? host.BrowBoxPinBounds(box->bounds)
+              : gfx::Rect());
+   }
+   if (!focused_group_id.has_value()) {

@@ -1,0 +1,1010 @@
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -1700,6 +1700,18 @@ void BrowserCommandController::HandleCom
+       // instead of collapsing the tab strip.
+       PrefService* prefs = profile()->GetPrefs();
+       auto* browser_view = BrowserView::GetBrowserViewForBrowser(browser_);
++#if BUILDFLAG(IS_MAC)
++      // brow: for those who chose it, this changes between the sidebar and
++      // tabs on top.
++      if (browser_view && prefs->GetBoolean("brow.layout.one_click") &&
++          (browser_view->IsBrowTopRow() ||
++           browser_view->IsBrowToolbarInSidebar())) {
++        if (!browser_view->CloseBrowLibrary()) {
++          browser_view->SwitchBrowLayout();
++        }
++        break;
++      }
++#endif
+       if (browser_view && browser_view->zen_mode().IsEnabled() &&
+           browser_view->ShouldDrawVerticalTabStrip() &&
+           ShouldToggleVerticalCollapse(prefs)) {
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -199,6 +199,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.peek.enabled", true);
+   registry->RegisterBooleanPref("brow.peek.other_sites", true);
+   registry->RegisterBooleanPref("brow.peek.shift_click", true);
++  registry->RegisterBooleanPref("brow.layout.one_click", false);
+   // Your own bangs, and which search engines of this profile stand for them.
+   registry->RegisterListPref("brow.bangs");
+   registry->RegisterListPref("brow.bangs.installed");
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/layout_switch.h
+@@ -0,0 +1,114 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LAYOUT_SWITCH_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LAYOUT_SWITCH_H_
++
++#include <memory>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "ui/gfx/geometry/point.h"
++#include "ui/gfx/geometry/vector2d.h"
++#include "ui/gfx/geometry/vector2d_f.h"
++#include "ui/views/view_tracker.h"
++
++class BrowserView;
++
++namespace views {
++class View;
++}  // namespace views
++
++namespace brow {
++
++class MotionClock;
++
++// On: the sidebar button (and ⌘S) turns the sidebar into tabs on top and back,
++// instead of hiding it.
++inline constexpr char kOneClickLayoutPref[] = "brow.layout.one_click";
++
++// The motion of that, as in Arc: the page glides to its new place while its
++// new size fades in, the tabs that leave slip away one after the other, and
++// the new ones arrive the same way. All of what moves are pictures; the window
++// is in its new layout from the start.
++class LayoutSwitch {
++ public:
++  explicit LayoutSwitch(BrowserView* browser_view);
++  LayoutSwitch(const LayoutSwitch&) = delete;
++  LayoutSwitch& operator=(const LayoutSwitch&) = delete;
++  ~LayoutSwitch();
++
++  // Before the layout changes: takes the pictures of what is there.
++  void Leave();
++  // After it changed: the window still looks as before while the new list gets
++  // its last rows (they are added right after the first layout), then it goes.
++  void Settle();
++  // At once.
++  void Finish();
++
++  bool running() const { return running_; }
++
++ private:
++  // A slice of the sidebar or the row, or the old page.
++  struct Piece {
++    raw_ptr<views::View> view;
++    // Where it comes from, or goes to.
++    gfx::Vector2d shift;
++    double delay = 0;
++    bool fades = false;
++    // How much it is stretched, to reach where no other page does.
++    gfx::Vector2dF stretch = {1, 1};
++  };
++  // A live view that is moved or faded, and may go away meanwhile.
++  struct Live {
++    std::unique_ptr<views::ViewTracker> view;
++    bool made_layer = false;
++  };
++  struct MovedPage {
++    Live pane;
++    // From where it lies now back to where its page was.
++    gfx::Vector2d back;
++    // Not in a strip that is scrolled on: it would slide past the window.
++    bool seen = true;
++  };
++  // Where the page of each pane was (split view has several).
++  struct OldPlace {
++    std::unique_ptr<views::ViewTracker> pane;
++    gfx::Point origin;
++    // Its last frame, if it had one: once over the new page, where it fades,
++    // and once under it, for what the new page doesn't reach while it moves.
++    raw_ptr<views::View> over;
++    raw_ptr<views::View> under;
++  };
++
++  // Cuts a picture of `chrome` between its tabs and buttons.
++  std::vector<Piece> Cut(views::View* chrome, bool in_column);
++  views::View* chrome() const;
++  static Live Hide(views::View* view);
++  static void Show(Live& live);
++  void Wait(int rounds);
++  void Arrive();
++  void Step();
++
++  const raw_ptr<BrowserView> browser_view_;
++  std::vector<Piece> leaving_;
++  std::vector<Piece> arriving_;
++  std::vector<OldPlace> old_places_;
++  std::vector<Piece> old_pages_;
++  std::vector<MovedPage> pages_;
++  // The live sidebar or row, unseen until its pictures have arrived.
++  Live hidden_;
++  // The thin lines beside the page: there once it has arrived.
++  std::vector<Live> lines_;
++  // Of the whole page area.
++  gfx::Point old_origin_;
++  bool running_ = false;
++  std::unique_ptr<MotionClock> clock_;
++  base::WeakPtrFactory<LayoutSwitch> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LAYOUT_SWITCH_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/layout_switch.mm
+@@ -0,0 +1,533 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/layout_switch.h"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/views/brow/motion_clock.h"
++#include "chrome/browser/ui/views/brow/space_swipe_mac.h"
++#include "chrome/browser/ui/views/brow/top_row_view.h"
++#include "chrome/browser/ui/views/frame/base_tab_strip_region_view.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/contents_container_view.h"
++#include "chrome/browser/ui/views/frame/contents_separator.h"
++#include "chrome/browser/ui/views/frame/contents_web_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
++#include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
++#include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/compositor/compositor.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_surface.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/native/native_view_host.h"
++#include "ui/views/view.h"
++#include "ui/views/view_class_properties.h"
++#include "ui/views/view_tracker.h"
++#include "ui/views/view_utils.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++// Arc's, timed frame by frame: the page is halfway after 70 ms and as good as
++// there after a quarter of a second.
++constexpr double kPageSpeed = 25;
++constexpr double kPieceSpeed = 27;
++constexpr double kPageFade = 0.17;
++constexpr double kLeaveTime = 0.11;
++constexpr double kArriveAfter = 0.05;
++constexpr double kStagger = 0.012;
++constexpr int kMostStaggered = 10;
++constexpr base::TimeDelta kLength = base::Milliseconds(460);
++
++// How far a critically damped spring has come after `seconds`.
++double Spring(double seconds, double speed) {
++  const double x = std::max(0.0, seconds) * speed;
++  return 1 - (1 + x) * std::exp(-x);
++}
++
++double Smooth(double x) {
++  x = std::clamp(x, 0.0, 1.0);
++  return x * x * (3 - 2 * x);
++}
++
++// Part of a picture.
++class Slice : public views::View {
++  METADATA_HEADER(Slice, views::View)
++
++ public:
++  Slice(gfx::ImageSkia image, const gfx::Rect& part)
++      : image_(std::move(image)), part_(part) {
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    SetCanProcessEventsWithinSubtree(false);
++    SetProperty(views::kViewIgnoredByLayoutKey, true);
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    canvas->DrawImageInt(image_, part_.x(), part_.y(), part_.width(),
++                         part_.height(), 0, 0, part_.width(), part_.height(),
++                         /*filter=*/false);
++  }
++
++ private:
++  const gfx::ImageSkia image_;
++  const gfx::Rect part_;
++};
++
++BEGIN_METADATA(Slice)
++END_METADATA
++
++// The page as it was: the frame it drew last.
++class OldPage : public views::View {
++  METADATA_HEADER(OldPage, views::View)
++
++ public:
++  explicit OldPage(std::unique_ptr<ui::Layer> frame) : frame_(std::move(frame)) {
++    SetPaintToLayer(ui::LAYER_NOT_DRAWN);
++    layer()->SetMasksToBounds(true);
++    layer()->Add(frame_.get());
++    SetCanProcessEventsWithinSubtree(false);
++    SetProperty(views::kViewIgnoredByLayoutKey, true);
++  }
++
++ private:
++  const std::unique_ptr<ui::Layer> frame_;
++};
++
++BEGIN_METADATA(OldPage)
++END_METADATA
++
++const ui::Layer* FindFrame(const ui::Layer* layer) {
++  if (!layer || !layer->visible() || layer->opacity() <= 0) {
++    return nullptr;
++  }
++  if (const ui::LayerSurface* const surface = layer->AsSurface();
++      surface && surface->GetSurfaceId() && surface->GetSurfaceId()->is_valid()) {
++    return layer;
++  }
++  for (const ui::Layer* child : layer->children()) {
++    if (const ui::Layer* const found = FindFrame(child)) {
++      return found;
++    }
++  }
++  return nullptr;
++}
++
++gfx::Rect BoundsIn(const views::View* view, const views::View* host) {
++  return gfx::ToEnclosedRect(views::View::ConvertRectToTarget(
++      view, host, gfx::RectF(view->GetLocalBounds())));
++}
++
++// The part of `page` that `pages` (the whole page area) shows.
++gfx::Rect SeenIn(const views::View* page,
++                 const views::View* pages,
++                 const views::View* host) {
++  return gfx::IntersectRects(BoundsIn(page, host), BoundsIn(pages, host));
++}
++
++// From where to where each tab and each button reaches, along the list.
++void Collect(const views::View* view,
++             const views::View* host,
++             bool in_column,
++             std::vector<std::pair<int, int>>* spans) {
++  for (const views::View* child : view->children()) {
++    if (!child->GetVisible() || child->size().IsEmpty()) {
++      continue;
++    }
++    if (views::IsViewClass<TabView>(child) ||
++        views::IsViewClass<SplitTabView>(child) ||
++        views::IsViewClass<FolderRowView>(child) ||
++        views::IsViewClass<ToolbarView>(child) ||
++        views::Button::AsButton(child)) {
++      gfx::Rect bounds = BoundsIn(child, host);
++      bounds.Intersect(host->GetLocalBounds());
++      if (!bounds.IsEmpty()) {
++        spans->emplace_back(in_column ? bounds.y() : bounds.x(),
++                            in_column ? bounds.bottom() : bounds.right());
++      }
++      continue;
++    }
++    Collect(child, host, in_column, spans);
++  }
++}
++
++void SetLook(views::View* view, const gfx::Vector2dF& shift, double opacity) {
++  view->layer()->SetTransform(gfx::Transform::MakeTranslation(shift));
++  view->layer()->SetOpacity(static_cast<float>(std::clamp(opacity, 0.0, 1.0)));
++}
++
++// The thin lines that part the page from what is around it.
++void FindLines(views::View* view, std::vector<views::View*>* found) {
++  for (views::View* child : view->children()) {
++    if (!child->GetVisible()) {
++      continue;
++    }
++    if (views::IsViewClass<ContentsSeparator>(child)) {
++      found->push_back(child);
++    } else {
++      FindLines(child, found);
++    }
++  }
++}
++
++}  // namespace
++
++LayoutSwitch::LayoutSwitch(BrowserView* browser_view)
++    : browser_view_(browser_view),
++      clock_(std::make_unique<MotionClock>(
++          browser_view,
++          kLength,
++          base::BindRepeating(&LayoutSwitch::Step, base::Unretained(this)))) {}
++
++LayoutSwitch::~LayoutSwitch() = default;
++
++views::View* LayoutSwitch::chrome() const {
++  if (browser_view_->IsBrowTopRow()) {
++    return browser_view_->GetBrowTopRow();
++  }
++  return browser_view_->IsBrowToolbarInSidebar()
++             ? browser_view_->GetBrowSidebar()
++             : nullptr;
++}
++
++std::vector<LayoutSwitch::Piece> LayoutSwitch::Cut(views::View* chrome,
++                                                   bool in_column) {
++  std::vector<Piece> pieces;
++  if (chrome->size().IsEmpty()) {
++    return pieces;
++  }
++  ui::Compositor* const compositor = chrome->GetWidget()->GetCompositor();
++  const float scale = compositor ? compositor->device_scale_factor() : 2.0f;
++  gfx::Canvas canvas(chrome->size(), scale, /*is_opaque=*/false);
++  DrawViewPicture(chrome, &canvas, scale);
++  const gfx::ImageSkia picture =
++      gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), scale);
++
++  std::vector<std::pair<int, int>> spans;
++  Collect(chrome, chrome, in_column, &spans);
++  std::ranges::sort(spans);
++  const int length = in_column ? chrome->height() : chrome->width();
++  std::vector<int> cuts = {0};
++  int reached = -1;
++  for (const auto& [from, to] : spans) {
++    if (reached >= 0 && from >= reached) {
++      cuts.push_back((from + reached) / 2);
++    }
++    reached = std::max(reached, to);
++  }
++  cuts.push_back(length);
++
++  const gfx::Point origin = BoundsIn(chrome, browser_view_).origin();
++  for (size_t i = 0; i + 1 < cuts.size(); ++i) {
++    const int size = cuts[i + 1] - cuts[i];
++    if (size <= 0) {
++      continue;
++    }
++    const gfx::Rect part = in_column
++                               ? gfx::Rect(0, cuts[i], chrome->width(), size)
++                               : gfx::Rect(cuts[i], 0, size, chrome->height());
++    auto slice = std::make_unique<Slice>(picture, part);
++    slice->SetBoundsRect(part + origin.OffsetFromOrigin());
++    // Under the page, which comes over them or uncovers them.
++    pieces.push_back(
++        {.view = browser_view_->AddChildViewAt(std::move(slice), 0)});
++  }
++  return pieces;
++}
++
++void LayoutSwitch::Leave() {
++  Finish();
++  views::View* const old = chrome();
++  MultiContentsView* const pages = browser_view_->multi_contents_view();
++  if (!old || !pages || !browser_view_->GetWidget()) {
++    return;
++  }
++  const bool column = browser_view_->IsBrowToolbarInSidebar();
++  old_origin_ = BoundsIn(pages, browser_view_).origin();
++  leaving_ = Cut(old, column);
++  const int side =
++      column && browser_view_->IsVerticalTabStripRightAligned() ? -1 : 1;
++  for (size_t i = 0; i < leaving_.size(); ++i) {
++    const int step = std::min<int>(i, kMostStaggered);
++    // (The first one holds the button that was pressed: it stays.)
++    if (i > 0) {
++      leaving_[i].shift = column ? gfx::Vector2d(side * (8 + 5 * step), 0)
++                                 : gfx::Vector2d(0, 10);
++    }
++  }
++  for (ContentsContainerView* pane : pages->contents_container_views()) {
++    if (!pane->GetVisible()) {
++      continue;
++    }
++    views::NativeViewHost* const host = pane->contents_view()->holder();
++    old_places_.push_back({std::make_unique<views::ViewTracker>(pane),
++                           BoundsIn(host, browser_view_).origin(), nullptr,
++                           nullptr});
++    const ui::Layer* const frame = FindFrame(host->layer());
++    if (!frame) {
++      continue;
++    }
++    // Only what can be seen of it: a strip's pages reach out of the window.
++    const gfx::Rect seen = SeenIn(host, pages, browser_view_);
++    if (seen.IsEmpty()) {
++      continue;
++    }
++    const auto copy = [&]() {
++      std::unique_ptr<ui::Layer> layer = frame->Clone();
++      layer->SetBounds(gfx::Rect(
++          BoundsIn(host, browser_view_).origin() - seen.OffsetFromOrigin(),
++          frame->size()));
++      auto page = std::make_unique<OldPage>(std::move(layer));
++      page->SetBoundsRect(seen);
++      return browser_view_->AddChildView(std::move(page));
++    };
++    old_places_.back().under = copy();
++    old_places_.back().over = copy();
++  }
++}
++
++// static
++LayoutSwitch::Live LayoutSwitch::Hide(views::View* view) {
++  Live live{std::make_unique<views::ViewTracker>(view), !view->layer()};
++  if (live.made_layer) {
++    view->SetPaintToLayer();
++    view->layer()->SetFillsBoundsOpaquely(false);
++  }
++  view->layer()->SetOpacity(0);
++  return live;
++}
++
++// static
++void LayoutSwitch::Show(Live& live) {
++  views::View* const view = live.view ? live.view->view() : nullptr;
++  if (view && view->layer()) {
++    SetLook(view, gfx::Vector2dF(), 1);
++    if (live.made_layer) {
++      view->DestroyLayer();
++    }
++  }
++  live = Live();
++}
++
++void LayoutSwitch::Settle() {
++  browser_view_->GetWidget()->LayoutRootViewIfNecessary();
++  views::View* const now = chrome();
++  MultiContentsView* const pages = browser_view_->multi_contents_view();
++  if (!now || !pages) {
++    Finish();
++    return;
++  }
++  hidden_ = Hide(now);
++  for (ContentsContainerView* pane : pages->contents_container_views()) {
++    if (pane->GetVisible()) {
++      pages_.push_back({Hide(pane)});
++    }
++  }
++  Wait(3);
++}
++
++void LayoutSwitch::Wait(int rounds) {
++  if (!hidden_.view) {
++    return;
++  }
++  if (rounds == 0) {
++    Arrive();
++    return;
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&LayoutSwitch::Wait, weak_factory_.GetWeakPtr(),
++                                rounds - 1));
++}
++
++void LayoutSwitch::Arrive() {
++  views::View* const now = chrome();
++  MultiContentsView* const pages = browser_view_->multi_contents_view();
++  if (!now || now != hidden_.view->view() || !pages ||
++      !browser_view_->GetWidget()) {
++    Finish();
++    return;
++  }
++  // What was added last is in its place, too, before its picture is taken.
++  BaseTabStripRegionView* const strip =
++      views::AsViewClass<BaseTabStripRegionView>(now);
++  for (int i = 0; i < 2; ++i) {
++    browser_view_->GetWidget()->LayoutRootViewIfNecessary();
++    if (strip && strip->GetTabStripCollectionController()) {
++      strip->GetTabStripCollectionController()
++          ->animation_coordinator()
++          .FinishNow();
++    }
++  }
++  browser_view_->GetWidget()->LayoutRootViewIfNecessary();
++
++  const bool column = browser_view_->IsBrowToolbarInSidebar();
++  const gfx::Vector2d travel =
++      BoundsIn(pages, browser_view_).origin() - old_origin_;
++  arriving_ = Cut(now, column);
++  const int side =
++      column && browser_view_->IsVerticalTabStripRightAligned() ? -1 : 1;
++  for (size_t i = 0; i < arriving_.size(); ++i) {
++    const int step = std::min<int>(i, kMostStaggered);
++    if (i > 0) {
++      arriving_[i].shift = column ? gfx::Vector2d(side * (10 + 6 * step), 0)
++                                  : gfx::Vector2d(0, 10);
++      arriving_[i].delay = kArriveAfter + step * kStagger;
++    }
++    arriving_[i].view->layer()->SetOpacity(0);
++  }
++
++  const auto take = [this](OldPlace& was, const gfx::Vector2d& shift,
++                           const gfx::Size& size) {
++    const gfx::Size old = was.under->size();
++    old_pages_.push_back({.view = std::exchange(was.over, nullptr),
++                          .shift = shift,
++                          .fades = true});
++    old_pages_.push_back(
++        {.view = std::exchange(was.under, nullptr),
++         .shift = shift,
++         .stretch = gfx::Vector2dF(
++             std::max(1.0f, size.width() / std::max(1.0f, 1.0f * old.width())),
++             std::max(1.0f,
++                      size.height() / std::max(1.0f, 1.0f * old.height())))});
++  };
++  for (MovedPage& page : pages_) {
++    auto* const pane =
++        static_cast<ContentsContainerView*>(page.pane.view->view());
++    if (!pane) {
++      continue;
++    }
++    page.back = -travel;
++    page.seen = !SeenIn(pane->contents_view()->holder(), pages, browser_view_)
++                     .IsEmpty();
++    const auto was = std::ranges::find_if(
++        old_places_,
++        [pane](const OldPlace& old) { return old.pane->view() == pane; });
++    if (was == old_places_.end()) {
++      continue;
++    }
++    page.back =
++        was->origin -
++        BoundsIn(pane->contents_view()->holder(), browser_view_).origin();
++    if (was->over) {
++      take(*was, -page.back,
++           SeenIn(pane->contents_view()->holder(), pages, browser_view_)
++               .size());
++    }
++  }
++  for (OldPlace& was : old_places_) {
++    if (was.over) {
++      take(was, travel, gfx::Size());
++    }
++  }
++  old_places_.clear();
++  for (const Piece& page : old_pages_) {
++    if (!page.fades) {
++      browser_view_->ReorderChildView(page.view,
++                                      leaving_.size() + arriving_.size());
++    }
++  }
++  std::vector<views::View*> lines;
++  FindLines(browser_view_, &lines);
++  for (views::View* line : lines) {
++    lines_.push_back(Hide(line));
++  }
++  running_ = true;
++  clock_->Start();
++  Step();
++}
++
++void LayoutSwitch::Step() {
++  if (!running_) {
++    return;
++  }
++  if (!clock_->running() || !browser_view_->GetWidget()) {
++    Finish();
++    return;
++  }
++  const double t = clock_->seconds();
++  const double moved = Spring(t, kPageSpeed);
++  for (const MovedPage& page : pages_) {
++    if (views::View* const pane = page.pane.view->view();
++        pane && pane->layer()) {
++      SetLook(pane, gfx::ScaleVector2d(page.back, 1 - moved),
++              page.seen ? 1 : 0);
++    }
++  }
++  for (const Piece& page : old_pages_) {
++    SetLook(page.view, gfx::ScaleVector2d(page.shift, moved),
++            page.fades ? 1 - Smooth(t / kPageFade) : 1);
++    if (!page.fades) {
++      gfx::Transform look = page.view->layer()->transform();
++      look.Scale(page.stretch.x(), 1 + (page.stretch.y() - 1) * moved);
++      page.view->layer()->SetTransform(look);
++    }
++  }
++  for (const Live& line : lines_) {
++    if (views::View* const view = line.view->view(); view && view->layer()) {
++      view->layer()->SetOpacity(
++          static_cast<float>(std::clamp((moved - 0.94) / 0.06, 0.0, 1.0)));
++    }
++  }
++  for (const Piece& piece : leaving_) {
++    const double gone = t / kLeaveTime;
++    SetLook(piece.view,
++            gfx::ScaleVector2d(piece.shift, Smooth(gone)),
++            piece.shift.IsZero() ? (gone < 0.5 ? 1 : 0) : 1 - Smooth(gone));
++  }
++  for (const Piece& piece : arriving_) {
++    const double here = Spring(t - piece.delay, kPieceSpeed);
++    SetLook(piece.view, gfx::ScaleVector2d(piece.shift, 1 - here),
++            piece.shift.IsZero() ? (t / kLeaveTime < 0.5 ? 0 : 1)
++                                 : here * 1.4);
++  }
++}
++
++void LayoutSwitch::Finish() {
++  running_ = false;
++  weak_factory_.InvalidateWeakPtrs();
++  clock_->Stop();
++  for (MovedPage& page : pages_) {
++    Show(page.pane);
++  }
++  pages_.clear();
++  Show(hidden_);
++  for (Live& line : lines_) {
++    Show(line);
++  }
++  lines_.clear();
++  for (OldPlace& was : old_places_) {
++    for (raw_ptr<views::View>* page : {&was.over, &was.under}) {
++      if (views::View* const view = std::exchange(*page, nullptr)) {
++        browser_view_->RemoveChildViewT(view);
++      }
++    }
++  }
++  old_places_.clear();
++  for (std::vector<Piece>* pieces : {&leaving_, &arriving_, &old_pages_}) {
++    for (Piece& piece : *pieces) {
++      views::View* const view = std::exchange(piece.view, nullptr);
++      browser_view_->RemoveChildViewT(view);
++    }
++    pieces->clear();
++  }
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/brow/layout_switch.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+@@ -357,7 +358,14 @@ class Collector {
+                      "arrow.down.to.line", {u"close tabs"});
+     }
+     BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser_);
+-    if (view && IsSidebarLayout(browser_)) {
++    if (view && browser_->GetProfile()->GetPrefs()->GetBoolean(
++                    kOneClickLayoutPref)) {
++      const bool sidebar = IsSidebarLayout(browser_);
++      AddNumberedOne(IDC_CTRL_S_SHORTCUT,
++                     sidebar ? u"Tabs on Top" : u"Tabs in the Sidebar",
++                     sidebar ? "menubar.rectangle" : "sidebar.left",
++                     {u"toggle sidebar", u"change layout"});
++    } else if (view && IsSidebarLayout(browser_)) {
+       AddNumberedOne(IDC_CTRL_S_SHORTCUT,
+                      view->zen_mode().IsSideChromePinned() ? u"Hide Sidebar"
+                                                            : u"Show Sidebar",
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -53,6 +53,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.command_bar.open_tabs",
+     "brow.film.default_percent",
+     "brow.film.enabled",
++    "brow.layout.one_click",
+     "brow.little_window.enabled",
+     "brow.little_window.handoff",
+     "brow.little_window.place",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -933,6 +933,10 @@ class SettingsWindow : public ProfileObs
+                  weak->Reload();
+                }
+              }];
++    AddSwitch(form, @"Change it with one click",
++              @"The sidebar button and \u2318S turn the sidebar into tabs on "
++              @"top, and back again, instead of hiding it.",
++              "brow.layout.one_click");
+     if (layout == 2) {
+       [form
+           addChoice:@"Sidebar"
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.h
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.h
+@@ -9,6 +9,10 @@
+ 
+ class BrowserWindowInterface;
+ 
++namespace gfx {
++class Canvas;
++}
++
+ namespace views {
+ class View;
+ }
+@@ -29,6 +33,9 @@ std::unique_ptr<SpaceSwipeMonitor> Creat
+     views::View* area,
+     BrowserWindowInterface* browser);
+ 
++// A picture of `view` as it is right now, with everything in it.
++void DrawViewPicture(views::View* view, gfx::Canvas* canvas, float scale);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_SPACE_SWIPE_MAC_H_
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -802,4 +802,8 @@ std::unique_ptr<SpaceSwipeMonitor> Creat
+   return std::make_unique<SpaceSwipeMonitorImpl>(area, browser);
+ }
+ 
++void DrawViewPicture(views::View* view, gfx::Canvas* canvas, float scale) {
++  DrawViewTree(view, canvas, scale);
++}
++
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -12,12 +12,15 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_actions.h"
++#include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
++#include "chrome/browser/ui/brow_nav_icons.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/ui/views/brow/layout_switch.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+ #include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+@@ -198,6 +201,17 @@ TopRowView::TopRowView(BrowserView* brow
+       GetSymbolIcon("arrow.down"), u"Close the tabs after the line");
+ 
+   Profile* const profile = browser->GetProfile();
++  sidebar_button_ = add_button(
++      base::BindRepeating(
++          [](BrowserWindowInterface* browser) {
++            chrome::ExecuteCommand(browser, IDC_CTRL_S_SHORTCUT);
++          },
++          browser),
++      NavSidebarIcon(), u"Tabs in the sidebar (\u2318S)");
++  sidebar_button_->EnableBrowPress(/*slide=*/0, /*turn=*/0);
++  one_click_layout_.Init(kOneClickLayoutPref, profile->GetPrefs(),
++                         base::BindRepeating(&TopRowView::InvalidateLayout,
++                                             base::Unretained(this), false));
+   if (!profile->IsOffTheRecord()) {
+     key_button_ = add_button(
+         base::BindRepeating(
+@@ -412,6 +426,12 @@ void TopRowView::Layout(PassKey) {
+   LayoutSuperclass<BaseTabStripRegionView>(this);
+ 
+   int middle = kBackX;
++  sidebar_button_->SetVisible(one_click_layout_.GetValue());
++  if (sidebar_button_->GetVisible()) {
++    // Where the sidebar has it, so it can be pressed again right away.
++    PlaceAt(sidebar_button_, middle);
++    middle += kNavStep;
++  }
+   for (views::View* button : nav_buttons_) {
+     if (button->GetVisible()) {
+       PlaceAt(button, middle);
+@@ -484,7 +504,7 @@ void TopRowView::ChildPreferredSizeChang
+ }
+ 
+ gfx::Size TopRowView::GetMinimumSize() const {
+-  return gfx::Size(kBackX + 2 * kNavStep + kSpaceButtonWidth + kAfterSpace +
++  return gfx::Size(kBackX + 3 * kNavStep + kSpaceButtonWidth + kAfterSpace +
+                        kTopRowActiveMinWidth + kTabsEndRoom + kRightEnd + kKeyWidth +
+                        2 * kBeforeRight,
+                    kTopRowHeight);
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -113,6 +113,9 @@ class TopRowView : public BaseTabStripRe
+ 
+   std::vector<raw_ptr<views::View>> nav_buttons_;
+   raw_ptr<views::View> reload_ = nullptr;
++  // Back to the sidebar, for those who change with one click.
++  raw_ptr<ToolbarButton> sidebar_button_ = nullptr;
++  BooleanPrefMember one_click_layout_;
+   raw_ptr<views::View> toolbar_ = nullptr;
+   // Clips the address bar to the part of the row that scrolls.
+   raw_ptr<Cover> cover_ = nullptr;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -671,6 +671,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/sidebar_downloads_view.mm",
+       "../brow/sidebar_now_playing_view.h",
+       "../brow/sidebar_now_playing_view.mm",
++      "../brow/layout_switch.h",
++      "../brow/layout_switch.mm",
+       "../brow/space_swipe_mac.h",
+       "../brow/space_swipe_mac.mm",
+       "../brow/site_logos.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -213,6 +213,7 @@
+ #include "chrome/browser/ui/views/brow/command_bar.h"
+ #include "chrome/browser/ui/views/brow/new_tab_view.h"
+ #include "chrome/browser/ui/views/brow/link_rules.h"
++#include "chrome/browser/ui/views/brow/layout_switch.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/live_folders.h"
+ #include "chrome/browser/ui/views/brow/developer_mode.h"
+@@ -1366,6 +1367,7 @@ BrowserView::BrowserView(BrowserWindowIn
+ 
+ BrowserView::~BrowserView() {
+ #if BUILDFLAG(IS_MAC)
++  brow_layout_switch_.reset();
+   brow_peeks_.reset();
+   brow::SpacesController::Get()->OnWindowDestroyed(browser_.get());
+ #endif
+@@ -2613,6 +2615,42 @@ void BrowserView::CheckBrowSpaceHold() {
+   InvalidateLayout();
+ }
+ 
++void BrowserView::SwitchBrowLayout() {
++  // Not in the middle of a click: the button that was clicked goes away.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<BrowserView> self) {
++            if (!self || !self->GetWidget() || !self->browser_) {
++              return;
++            }
++            const bool to_top = self->IsBrowToolbarInSidebar();
++            if (!to_top && !self->IsBrowTopRow()) {
++              return;
++            }
++            self->CloseBrowSpaceCard(/*animate=*/false);
++            if (!self->brow_layout_switch_) {
++              self->brow_layout_switch_ =
++                  std::make_unique<brow::LayoutSwitch>(self.get());
++            }
++            const bool moves = self->GetWidget()->IsVisible() &&
++                               !gfx::Animation::PrefersReducedMotion();
++            if (moves) {
++              self->brow_layout_switch_->Leave();
++            }
++            PrefService* const prefs = self->browser_->GetProfile()->GetPrefs();
++            if (!to_top) {
++              prefs->SetBoolean(prefs::kHeliumZenModeSidebarPinned, true);
++            }
++            // 2 and 0 are HeliumLayoutType::kVertical and kClassic.
++            prefs->SetInteger(prefs::kHeliumLayout, to_top ? 0 : 2);
++            if (moves) {
++              self->brow_layout_switch_->Settle();
++            }
++          },
++          GetAsWeakPtr()));
++}
++
+ void BrowserView::ToggleBrowSidebar() {
+   VerticalTabStripRegionView* const region = vertical_tab_strip_region_view_;
+   const bool was_pinned = zen_mode_.IsSideChromePinned();
+@@ -3052,6 +3090,9 @@ void BrowserView::LayInBrowTopRow() {
+   GetBrowTopRow()->SetSpaceSwipe(
+       brow::CreateSpaceSwipeMonitor(GetBrowTopRow(), browser_.get()));
+   toolbar_->UpdateToolbarLayout();
++  if (LocationBarView* const address = GetLocationBarView()) {
++    address->UpdateBrowLogo();
++  }
+   UpdateBrowTrafficLights();
+   InvalidateLayout();
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -146,6 +146,7 @@ namespace brow {
+ class SavedTabsController;
+ class FilmController;
+ class Peeks;
++class LayoutSwitch;
+ class SpaceCreation;
+ class TopRowView;
+ }
+@@ -1033,6 +1034,11 @@ class BrowserView : public BrowserWindow
+   bool CloseBrowLibrary();
+   // brow: ⌘S. Slides the sidebar in or out, and the page along with it.
+   void ToggleBrowSidebar();
++  // brow: the sidebar turns into tabs on top, or the other way round.
++  void SwitchBrowLayout();
++  VerticalTabStripRegionView* GetBrowSidebar() const {
++    return vertical_tab_strip_region_view_;
++  }
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
+@@ -1613,6 +1619,7 @@ class BrowserView : public BrowserWindow
+   raw_ptr<brow::SpaceCreation> brow_creation_ = nullptr;
+   bool brow_page_had_layer_ = false;
+   std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
++  std::unique_ptr<brow::LayoutSwitch> brow_layout_switch_;
+   // Keeps the floating sidebar out while one space's window takes over from
+   // another's.
+   void HoldBrowSidebarForSpaceChange();
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ 
+ #include "chrome/browser/ui/brow_nav_icons.h"
+@@ -28,6 +29,7 @@
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
++#include "components/prefs/pref_service.h"
+ #include "ui/color/color_id.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -473,8 +475,14 @@ VerticalTabStripRegionView::MakeBrowSide
+           base::Unretained(this)));
+   toggle->SetVectorIcon(brow::NavSidebarIcon());
+   toggle->EnableBrowPress(/*slide=*/0, /*turn=*/0);
+-  toggle->SetTooltipText(u"Show or hide the sidebar (\u2318S)");
+-  toggle->GetViewAccessibility().SetName(u"Show or hide the sidebar");
++  const bool changes_layout =
++      browser_view() &&
++      browser_view()->browser()->GetProfile()->GetPrefs()->GetBoolean(
++          "brow.layout.one_click");
++  toggle->SetTooltipText(changes_layout ? u"Tabs on top (\u2318S)"
++                                        : u"Show or hide the sidebar (\u2318S)");
++  toggle->GetViewAccessibility().SetName(
++      changes_layout ? u"Tabs on top" : u"Show or hide the sidebar");
+   return toggle;
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
+@@ -54,6 +54,9 @@ class TabCollectionAnimatingLayoutManage
+     double GetCurrentProgress() const;
+     bool IsAnimating() const { return animation_.is_animating(); }
+ 
++    // brow: everything in its place at once.
++    void FinishNow() { animation_.End(); }
++
+     void SetTweenType(gfx::Tween::Type tween_type);
+     // Restarts the full animation from the current layout whenever a new
+     // target layout arrives mid-animation.
+--- a/chrome/browser/ui/views/tabs/tab/tab_icon.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_icon.cc
+@@ -466,7 +466,10 @@ void TabIcon::SetDiscarded(bool discarde
+     was_discard_indicator_shown_ = show_discard_indicator;
+     tab_discard_animation_.SetSlideDuration(
+         gfx::Animation::RichAnimationDuration(base::Milliseconds(250)));
+-    if (show_discard_indicator) {
++    if (!has_tab_data_) {
++      // brow: a new row for a tab that sleeps already: grey from the start.
++      tab_discard_animation_.Reset(show_discard_indicator ? 1.0 : 0.0);
++    } else if (show_discard_indicator) {
+       tab_discard_animation_.Show();
+     } else {
+       tab_discard_animation_.Hide();

@@ -1,0 +1,100 @@
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -362,6 +362,21 @@ void DraggedTabsContainer::BuildDragLayo
+   dragging_views_bounds_.Offset(
+       GetSourceViewOffsetFromMouse(*source_dragged_view, session_data));
+   extremal_view_bounds_.reset();
++#if BUILDFLAG(IS_MAC)
++  // brow: in the top row a tab gets wider the moment it is pressed. It stays
++  // where it was taken, rather than jumping to have the same share of its new
++  // width on either side of the pointer.
++  if (const std::optional<int> press_x = GetDragHandler().brow_press_x();
++      press_x && drag_axes_ == DragAxes::kHorizontalOnly &&
++      session_data.attached_views().size() == 1 &&
++      !GetDragHandler().IsDraggingBrowBox()) {
++    if (const auto* const row = views::AsViewClass<UnpinnedTabContainerView>(
++            base::to_address(host_view_));
++        row && row->IsBrowRow()) {
++      dragging_views_bounds_.set_x(-*press_x);
++    }
++  }
++#endif
+ 
+   const auto& target_layout = GetLayoutForDrag();
+   const std::vector<views::View*> attached_views =
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -226,6 +226,9 @@ void TabDragHandler::InitializeDrag(
+   const gfx::Point offset_from_source = located_event->location();
+ #if BUILDFLAG(IS_MAC)
+   brow_drag_offset_ = offset_from_source;
++  if (node.type() == TabCollectionNode::Type::TAB) {
++    brow_press_x_ = offset_from_source.x();
++  }
+ #endif
+ 
+   if (drag_controller_->Init(this, drag_init_data.source_dragged_view,
+@@ -297,6 +300,7 @@ void TabDragHandler::BrowTearOut(split_t
+     return;
+   }
+   drag_controller_ = std::make_unique<TabDragController>();
++  brow_press_x_ = brow_drag_offset_.x();
+   if (drag_controller_->Init(
+           this, node->view(), {node->view()}, brow_drag_offset_,
+           root_node_->GetController()->GetSelectionModel(),
+@@ -1398,6 +1402,9 @@ const TabCollectionNode* TabDragHandler:
+ 
+ void TabDragHandler::ResetDragState() {
+   drag_controller_.reset();
++#if BUILDFLAG(IS_MAC)
++  brow_press_x_.reset();
++#endif
+   scroll_synchronizers_.clear();
+   detached_drag_range_ = gfx::Range();
+ }
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -70,6 +70,11 @@ class TabDragHandler : public TabDragCon
+       const ui::LocatedEvent& event);
+   // Whether exactly the tabs of one split are being dragged, together.
+   bool IsDraggingBrowBox() const;
++#if BUILDFLAG(IS_MAC)
++  // brow: where on it the tab was pressed (as wide as it was then), if this
++  // is the strip it was pressed in.
++  std::optional<int> brow_press_x() const { return brow_press_x_; }
++#endif
+ 
+   // Triggers updates to tab dragging state based on the latest mouse event.
+   // Returns a bool indicating whether the drag was successfully handled.
+@@ -235,6 +240,7 @@ class TabDragHandler : public TabDragCon
+   // The tab pressed in that split, and where on it.
+   tabs::TabHandle brow_drag_tab_;
+   gfx::Point brow_drag_offset_;
++  std::optional<int> brow_press_x_;
+   // The split is about to come apart; the drag goes on with the tab alone.
+   bool brow_tearing_ = false;
+   void BrowTearOut(split_tabs::SplitTabId split_id);
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -539,6 +539,11 @@ void TopRowView::OnViewBoundsChanged(vie
+   PlaceAddress();
+ }
+ 
++void TopRowView::OnViewLayerTransformed(views::View* observed_view) {
++  // (A tab being dragged moves by its layer alone.)
++  PlaceAddress();
++}
++
+ void TopRowView::OnViewIsDeleting(views::View* observed_view) {
+   if (observed_view == followed_) {
+     followed_ = nullptr;  // Only half of it is still there.
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -88,6 +88,7 @@ class TopRowView : public BaseTabStripRe
+ 
+   // views::ViewObserver:
+   void OnViewBoundsChanged(views::View* observed_view) override;
++  void OnViewLayerTransformed(views::View* observed_view) override;
+   void OnViewIsDeleting(views::View* observed_view) override;
+   void OnViewHierarchyChanged(
+       views::View* observed_view,

@@ -1,0 +1,534 @@
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2068,9 +2068,6 @@ void BrowserView::UpdateBrowSplitBars()
+   if (toolbar && !split && region) {
+     region->ReturnBrowToolbar(std::move(toolbar));
+   }
+-  if (toolbar_) {
+-    toolbar_->SetBrowNavLocked(panes);
+-  }
+   if (!panes) {
+     for (ContentsContainerView* container :
+          multi_contents_view_->contents_container_views()) {
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -338,6 +338,11 @@ bool TabCollectionAnimatingLayoutManager
+   // before the next layout pass.
+   start_view_layout_map_.erase(view);
+   target_view_layout_map_.erase(view);
++  brow_drawer_lines_.erase(view);
++  brow_clipped_.erase(view);
++  base::EraseIf(brow_row_drawers_, [view](const auto& drawer) {
++    return drawer.first == view || drawer.second.before == view;
++  });
+   RemoveViewFromChildLayouts(view, starting_layout_.child_layouts);
+   RemoveViewFromChildLayouts(view, target_layout_.child_layouts);
+   RemoveViewFromChildLayouts(view, current_layout_.child_layouts);
+@@ -490,13 +495,21 @@ void TabCollectionAnimatingLayoutManager
+     UpdateCurrentLayout();
+     ApplyLayout(current_layout_);
+     ApplyBrowDrawerClips();
++    if (animation_axis_ == AnimationAxis::kHorizontal) {
++      // What is drawn behind the tabs goes along: open folders, the line.
++      host_view()->SchedulePaint();
++    }
+   } else {
+     brow_drawer_lines_.clear();
++    brow_row_drawers_.clear();
+     // Ensure we are snapped to target.
+     current_layout_ = target_layout_;
+     SetStartingLayout(target_layout_);
+     ApplyLayout(target_layout_);
+     ApplyBrowDrawerClips();
++    if (animation_axis_ == AnimationAxis::kHorizontal) {
++      host_view()->SchedulePaint();
++    }
+     RemoveNonAnimatingPendingDeleteViews();
+     ClearViewAnimationMetadata();
+   }
+@@ -507,11 +520,14 @@ void TabCollectionAnimatingLayoutManager
+     return;
+   }
+   base::flat_map<raw_ptr<views::View>, int> clipped;
++  const bool sideways = animation_axis_ == AnimationAxis::kHorizontal;
+   for (views::View* child : host_view()->children()) {
+     int top = 0;
+     if (const auto line = brow_drawer_lines_.find(child);
+         line != brow_drawer_lines_.end() && child->GetVisible()) {
+-      top = std::clamp(line->second - child->y(), 0, child->height());
++      top = sideways
++                ? std::clamp(line->second - child->x(), 0, child->width())
++                : std::clamp(line->second - child->y(), 0, child->height());
+     }
+     const bool was_clipped = brow_clipped_.contains(child);
+     if (top > 0) {
+@@ -856,6 +872,84 @@ TabCollectionAnimatingLayoutManager::Get
+   };
+ }
+ 
++TabCollectionAnimatingLayoutManager::BrowSlides
++TabCollectionAnimatingLayoutManager::SlideBrowRow(double value) const {
++  BrowSlides slides;
++  if (animation_axis_ != AnimationAxis::kHorizontal || value >= 1.0) {
++    return slides;
++  }
++  // The tabs that come out of the same place, as one block: `line` is where
++  // they come out when they are all in view, `end` how far they reach then.
++  struct Block {
++    int line = 0;
++    int end = 0;
++  };
++  struct Tab {
++    raw_ptr<const views::View> view;
++    gfx::Rect full;
++    bool opens = false;
++    std::pair<bool, int> block;
++  };
++  std::map<std::pair<bool, int>, Block> blocks;
++  std::vector<Tab> tabs;
++  const views::View* before = nullptr;
++  for (const views::ChildLayout& layout : target_layout_.child_layouts) {
++    const views::View* const child = layout.child_view;
++    const auto start = start_view_layout_map_.find(child);
++    if (start == start_view_layout_map_.end() ||
++        delegate_->IsViewDragging(*child)) {
++      continue;
++    }
++    const gfx::Rect& from = start->second.bounds;
++    const gfx::Rect& to = layout.bounds;
++    const bool opens = from.width() == 0 && to.width() > 0;
++    const bool closes = from.width() > 0 && to.width() == 0;
++    if (!delegate_->ShouldFoldAway(*child) || (!opens && !closes) ||
++        delegate_->ShouldJumpToTarget(*child)) {
++      if (layout.visible && from.width() > 0 && to.width() > 0) {
++        before = child;
++      }
++      continue;
++    }
++    if (!before) {
++      continue;
++    }
++    const gfx::Rect& before_from = start_view_layout_map_.at(before).bounds;
++    const gfx::Rect& before_to = target_view_layout_map_.at(before).bounds;
++    const int extra = opens ? from.x() - before_from.right()
++                            : to.x() - before_to.right();
++    brow_row_drawers_.insert_or_assign(child, BrowDrawer{before, extra});
++    const std::pair<bool, int> key(opens, opens ? from.x() : to.x());
++    const gfx::Rect& full = opens ? to : from;
++    Block& block = blocks[key];
++    block.line = (opens ? before_to : before_from).right() + extra;
++    block.end = std::max(block.end, full.right());
++    tabs.push_back({child, full, opens, key});
++  }
++  // Where each of them gets cut off now. (Also those that turned round halfway:
++  // they glide back like any other tab, but still from behind the folder.)
++  for (const auto& [child, drawer] : brow_row_drawers_) {
++    const auto from = start_view_layout_map_.find(drawer.before);
++    const auto to = target_view_layout_map_.find(drawer.before);
++    if (from != start_view_layout_map_.end() &&
++        to != target_view_layout_map_.end()) {
++      brow_drawer_lines_.insert_or_assign(
++          child, gfx::Tween::RectValueBetween(value, from->second.bounds,
++                                              to->second.bounds)
++                         .right() +
++                     drawer.extra);
++    }
++  }
++  for (const Tab& tab : tabs) {
++    const Block& block = blocks[tab.block];
++    const double hidden = tab.opens ? 1 - value : value;
++    slides[tab.view] =
++        brow_drawer_lines_[tab.view] + tab.full.x() - block.line -
++        base::ClampRound((block.end - block.line) * hidden);
++  }
++  return slides;
++}
++
+ views::ProposedLayout TabCollectionAnimatingLayoutManager::InterpolateLayout(
+     double value) const {
+   views::ProposedLayout result;
+@@ -929,6 +1023,8 @@ views::ProposedLayout TabCollectionAnima
+     }
+   }
+ 
++  const BrowSlides slides = SlideBrowRow(value);
++
+   for (views::View* child_view : host_view()->children()) {
+     auto target_it = target_view_layout_map_.find(child_view);
+     if (target_it != target_view_layout_map_.end()) {
+@@ -970,6 +1066,13 @@ views::ProposedLayout TabCollectionAnima
+           interpolated_child.bounds.set_height(full.height());
+           brow_drawer_lines_.insert_or_assign(child_view, line);
+         }
++        if (const auto slide = slides.find(child_view); slide != slides.end()) {
++          const gfx::Rect& full = target_it->second.bounds.width() > 0
++                                      ? target_it->second.bounds
++                                      : start_it->second.bounds;
++          interpolated_child.bounds = full;
++          interpolated_child.bounds.set_x(slide->second);
++        }
+         // Snap visibility to target.
+         interpolated_child.visible =
+             target_it->second.visible ||
+@@ -978,7 +1081,7 @@ views::ProposedLayout TabCollectionAnima
+              delegate_->ShouldFoldAway(*child_view));
+         if (const auto line = brow_drawer_lines_.find(child_view);
+             line != brow_drawer_lines_.end() && value < 1.0 &&
+-            interpolated_child.bounds.bottom() <= line->second) {
++            get_animation_axis_end(interpolated_child.bounds) <= line->second) {
+           interpolated_child.visible = false;  // All of it behind the folder.
+         }
+         // In the case layouts are updated mid-animation, ensure any previously
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_COLLECTION_ANIMATING_LAYOUT_MANAGER_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_TAB_COLLECTION_ANIMATING_LAYOUT_MANAGER_H_
+ 
++#include <map>
+ #include <memory>
+ #include <vector>
+ 
+@@ -183,6 +184,14 @@ class TabCollectionAnimatingLayoutManage
+   static void HoldLayerWhileParentAnimates(views::View* view);
+ 
+   bool is_animating() const { return is_animating_; }
++  // brow: where `child` is cut off right now, if it is on its way in or out of
++  // a folder.
++  std::optional<int> GetBrowDrawerLine(const views::View* child) const {
++    const auto line = brow_drawer_lines_.find(child);
++    return is_animating_ && line != brow_drawer_lines_.end()
++               ? std::make_optional(line->second)
++               : std::nullopt;
++  }
+   AnimationCoordinator& animation_coordinator() {
+     return *animation_coordinator_;
+   }
+@@ -335,6 +344,18 @@ class TabCollectionAnimatingLayoutManage
+   mutable base::flat_map<raw_ptr<const views::View>, int> brow_drawer_lines_;
+   base::flat_map<raw_ptr<views::View>, int> brow_clipped_;
+   void ApplyBrowDrawerClips();
++  // The same in the row on top, sideways: the folder (or the tab you're on, if
++  // it stays beside the folder) moves too, so what hides them is remembered
++  // instead: `before`, and how far to the right of it they come out.
++  struct BrowDrawer {
++    raw_ptr<const views::View> before;
++    int extra = 0;
++  };
++  mutable base::flat_map<raw_ptr<const views::View>, BrowDrawer>
++      brow_row_drawers_;
++  using BrowSlides = std::map<const views::View*, int>;
++  // Where the children on their way in or out are, `value` of the way.
++  BrowSlides SlideBrowRow(double value) const;
+ 
+   using ChildViewXMap = base::flat_map<raw_ptr<const views::View>, int>;
+   // Precomputed starting x values for adding tabs. When this is std::nullopt,
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -1511,14 +1511,15 @@ void TabView::OnViewBlurred(views::View*
+ }
+ 
+ SkPath TabView::GetBrowClipPath() const {
+-  return brow_clip_top_ > 0
+-             ? SkPath::Rect(
+-                   SkRect::MakeLTRB(0, brow_clip_top_, width(), height()))
++  return brow_clip_top_ > 0 || brow_clip_left_ > 0
++             ? SkPath::Rect(SkRect::MakeLTRB(brow_clip_left_, brow_clip_top_,
++                                             width(), height()))
+              : GetPath();
+ }
+ 
+-void TabView::SetBrowClipTop(int top) {
+-  if (top != brow_clip_top_) {
++void TabView::SetBrowClip(int left, int top) {
++  if (left != brow_clip_left_ || top != brow_clip_top_) {
++    brow_clip_left_ = left;
+     brow_clip_top_ = top;
+     SetClipPath(GetBrowClipPath());
+     SchedulePaint();
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -73,7 +73,8 @@ class TabView : public views::View,
+  public:
+   // brow: hides the top `top` points, behind the folder this row slides
+   // out of.
+-  void SetBrowClipTop(int top);
++  // ... or of its left end, in the row on top.
++  void SetBrowClip(int left, int top);
+ 
+   static constexpr base::TimeDelta kGlowHoverAnimationDuration =
+       base::Milliseconds(50);
+@@ -336,6 +337,7 @@ class TabView : public views::View,
+   std::unique_ptr<views::BrowSpringAnimation> brow_press_;
+   void SetBrowPressed(bool pressed);
+   int brow_clip_top_ = 0;
++  int brow_clip_left_ = 0;
+   bool brow_here_ = false;
+   // You were already on this tab when the mouse button went down.
+   bool brow_pressed_here_ = false;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -67,6 +67,7 @@
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/gfx/vector_icon_types.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -854,6 +855,15 @@ void UnpinnedTabContainerView::BrowSyncP
+     changed = true;
+   }
+   for (const BrowBox& box : brow_boxes_) {
++    if (IsBrowRow() && !brow_pins_.contains(box.key) &&
++        std::ranges::any_of(
++            collection_node_->GetDirectChildren(),
++            [&](const views::View* child) {
++              return BrowBoxKeyOf(child) == box.key &&
++                     layout_manager_->GetBrowDrawerLine(child).has_value();
++            })) {
++      continue;  // Still on its way out of a folder: see OnAnimationEnded().
++    }
+     raw_ptr<BrowSplitPin>& pin = brow_pins_[box.key];
+     if (!pin) {
+       pin = AddChildView(std::make_unique<BrowSplitPin>(this, box.key));
+@@ -1978,30 +1988,35 @@ void UnpinnedTabContainerView::BrowPaint
+   for (size_t i = 0; i < rows.size(); ++i) {
+     const auto it = brow_folder_rows_.find(rows[i].folder);
+     if (!rows[i].is_folder() || it == brow_folder_rows_.end() ||
+-        !it->second->GetVisible() || it->second->is_dragging()) {
++        it->second->is_dragging()) {
+       continue;
+     }
+-    // Where its tabs are right now, also on their way in or out.
++    // Where its tabs are right now, also on their way in or out. (Only as much
++    // of it as has come out from under the folder around it.)
+     const double open = it->second->openness();
+-    int right = it->second->bounds().right();
+-    const int icon_end = right;
++    const auto in_view = [&](const views::View* view) {
++      return view && view->GetVisible() && view->width() > 0 &&
++             !IsViewDragging(*view);
++    };
++    const std::optional<int> line =
++        layout_manager_->GetBrowDrawerLine(it->second.get());
++    const int left = std::max(it->second->x(), line.value_or(it->second->x()));
++    int right = 0;
+     for (size_t j = i + 1; j < rows.size() && rows[j].depth > rows[i].depth;
+          ++j) {
+       const views::View* const view = view_of(rows[j]);
+-      if (view && view->GetVisible() && view->width() > 0 &&
+-          !IsViewDragging(*view)) {
++      if (in_view(view)) {
+         right = std::max(right, view->bounds().right());
+       }
+     }
+-    if (open <= 0 || right == icon_end) {
++    if (open <= 0 || right <= left || (!in_view(it->second.get()) && !line)) {
+       continue;
+     }
+     cc::PaintFlags fill;
+     fill.setAntiAlias(true);
+     fill.setColor(SkColorSetA(fg, static_cast<U8CPU>(0x16 * open)));
+     canvas->DrawRoundRect(
+-        gfx::RectF(it->second->x(), 0, right - it->second->x(), height()), 10,
+-        fill);
++        gfx::RectF(left, 0, right - left, height()), 10, fill);
+   }
+ }
+ 
+@@ -2020,6 +2035,32 @@ void UnpinnedTabContainerView::OnPaint(g
+         box.bounds = card.target;
+         card.box.bounds = BrowLiveBox(box);
+       }
++      // A split on its way in or out of a folder: its box comes along, as far
++      // as it is out from under the folder.
++      std::optional<int> line;
++      int left = width();
++      int right = 0;
++      for (const views::View* child : collection_node_->GetDirectChildren()) {
++        if (BrowBoxKeyOf(child) == card.box.key) {
++          if (const auto cut = layout_manager_->GetBrowDrawerLine(child)) {
++            line = cut;
++            left = std::min(left, child->x());
++            right = std::max(right, child->bounds().right());
++          }
++        }
++      }
++      if (line) {
++        const gfx::Rect box(left - brow::kTopRowFoldedStart, 0,
++                            right - left + brow::kTopRowFoldedStart +
++                                brow::kTopRowFoldedEnd,
++                            height());
++        card.box.bounds = box;
++        gfx::ScopedCanvas scoped(canvas);
++        canvas->ClipRect(gfx::Rect(*line, 0, std::max(0, width() - *line),
++                                   height()));
++        BrowPaintBox(canvas, card.box, 1, false);
++        continue;
++      }
+       BrowPaintBox(canvas, card.box, card.alpha, false);
+     }
+     if (brow_card_motion_->ring_alpha() > 0 && IsHandlingDrag()) {
+@@ -2048,8 +2089,21 @@ void UnpinnedTabContainerView::OnPaint(g
+     flags.setAntiAlias(true);
+     flags.setColor(saves ? colors->GetColor(ui::kColorSysPrimary)
+                          : SkColorSetA(fg, 0x70));
++    // It goes along with the last thing before it.
++    int divider = brow_divider_x_;
++    int nearest = -1;
++    for (const views::ChildLayout& layout :
++         layout_manager_->target_layout().child_layouts) {
++      if (layout.visible && layout.bounds.right() <= brow_divider_x_ &&
++          layout.bounds.right() > nearest && !layout.bounds.IsEmpty() &&
++          !IsViewDragging(*layout.child_view)) {
++        nearest = layout.bounds.right();
++        divider = brow_divider_x_ + layout.child_view->bounds().right() -
++                  nearest;
++      }
++    }
+     canvas->DrawRoundRect(
+-        gfx::RectF(GetMirroredXWithWidthInView(brow_divider_x_, thick),
++        gfx::RectF(GetMirroredXWithWidthInView(divider, thick),
+                    (height() - kLineHeight) / 2.0f, thick, kLineHeight),
+         thick / 2.0f, flags);
+     return;
+@@ -2339,15 +2393,18 @@ bool UnpinnedTabContainerView::ShouldFol
+          !brow::GetFolderOf(GetTabOfChild(&child_view)).empty();
+ }
+ 
+-void UnpinnedTabContainerView::SetFoldedClip(views::View& child_view, int top) {
++void UnpinnedTabContainerView::SetFoldedClip(views::View& child_view,
++                                             int hidden) {
++  const int left = IsBrowRow() ? hidden : 0;
++  const int top = IsBrowRow() ? 0 : hidden;
+   if (auto* const tab_view = views::AsViewClass<TabView>(&child_view)) {
+-    tab_view->SetBrowClipTop(top);  // It has a clip of its own.
++    tab_view->SetBrowClip(left, top);  // It has a clip of its own.
+     return;
+   }
+   child_view.SetClipPath(
+-      top > 0 ? SkPath::Rect(SkRect::MakeLTRB(0, top, child_view.width(),
+-                                              child_view.height()))
+-              : SkPath());
++      hidden > 0 ? SkPath::Rect(SkRect::MakeLTRB(left, top, child_view.width(),
++                                                 child_view.height()))
++                 : SkPath());
+   child_view.SchedulePaint();
+ }
+ 
+@@ -2406,6 +2463,16 @@ void UnpinnedTabContainerView::BrowJumpP
+   }
+ }
+ 
++void UnpinnedTabContainerView::OnAnimationEnded() {
++  if (IsBrowRow() && !brow_pins_posted_ && GetWidget() &&
++      brow_pins_.size() < brow_boxes_.size()) {
++    brow_pins_posted_ = true;
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&UnpinnedTabContainerView::BrowSyncPins,
++                                  brow_weak_factory_.GetWeakPtr()));
++  }
++}
++
+ bool UnpinnedTabContainerView::ShouldAnimateLayout() {
+   if (!collection_node_) {
+     return false;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -92,9 +92,10 @@ class UnpinnedTabContainerView
+   bool ShouldSnapToTarget(const views::View& child_view) const override;
+   bool ShouldJumpToTarget(const views::View& child_view) const override;
+   bool ShouldFoldAway(const views::View& child_view) const override;
+-  void SetFoldedClip(views::View& child_view, int top) override;
++  void SetFoldedClip(views::View& child_view, int hidden) override;
+   bool ShouldAnimateOpacityForAddAndRemove(
+       const views::View& child_view) const override;
++  void OnAnimationEnded() override;
+   bool ShouldAnimateLayout() override;
+ 
+   // DraggedTabsContainer:
+--- a/chrome/browser/ui/views/toolbar/reload_button.cc
++++ b/chrome/browser/ui/views/toolbar/reload_button.cc
+@@ -126,7 +126,7 @@ void ReloadButton::ChangeMode(Mode mode,
+     double_click_timer_.Stop();
+     mode_switch_timer_.Stop();
+     SetVisibleMode(mode);
+-    SetEnabled(!brow_locked_);
++    SetEnabled(true);
+ 
+     // We want to disable the button if we're preventing a change from stop to
+     // reload due to hovering, but not if we're preventing a change from
+--- a/chrome/browser/ui/views/toolbar/reload_button.h
++++ b/chrome/browser/ui/views/toolbar/reload_button.h
+@@ -72,12 +72,6 @@ class ReloadButton : public ToolbarButto
+   // ReloadControl overrides:
+   void ChangeMode(Mode mode, bool force) override;
+ 
+-  // brow: greyed out while split panes have their own reload buttons.
+-  void SetBrowLocked(bool locked) {
+-    brow_locked_ = locked;
+-    SetEnabled(!locked);
+-  }
+-  bool brow_locked() const { return brow_locked_; }
+   bool GetDevToolsStatusForTesting() const override;
+   void SetDevToolsStatus(bool is_dev_tools_connected) override;
+ 
+@@ -158,7 +152,6 @@ class ReloadButton : public ToolbarButto
+   // Not owned and might be null.
+   const raw_ptr<InitialWebUIMetricsDispatcher> metrics_dispatcher_;
+ 
+-  bool brow_locked_ = false;
+ 
+   // Must be the last member.
+   base::WeakPtrFactory<ReloadButton> weak_ptr_factory_{this};
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1718,26 +1718,7 @@ void ToolbarView::EnabledStateChangedFor
+   auto it = std::ranges::find_if(
+       kButtons, [id](views::Button* b) { return b && b->tag() == id; });
+   if (it != kButtons.end()) {
+-    const bool brow_locked =
+-        brow_nav_locked_ && (*it == back_ || *it == forward_ || *it == reload_);
+-    (*it)->SetEnabled(enabled && !brow_locked);
+-  }
+-}
+-
+-void ToolbarView::SetBrowNavLocked(bool locked) {
+-  if (locked == brow_nav_locked_) {
+-    return;
+-  }
+-  brow_nav_locked_ = locked;
+-  if (reload_) {
+-    reload_->SetBrowLocked(locked);
+-  }
+-  for (views::Button* button :
+-       std::array<views::Button*, 3>{back_, forward_, reload_}) {
+-    if (button) {
+-      button->SetEnabled(!locked &&
+-                         chrome::IsCommandEnabled(browser_, button->tag()));
+-    }
++    (*it)->SetEnabled(enabled);
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -188,9 +188,6 @@ class ToolbarView : public views::Access
+   // brow: back, forward and reload move up next to the traffic lights while
+   // the toolbar lives in the sidebar. These hand them out and take them back.
+   std::vector<std::unique_ptr<views::View>> TakeBrowNavButtons();
+-  // brow: in split view and the film strip each pane has its own back,
+-  // forward and reload; the main ones are greyed out and can't be clicked.
+-  void SetBrowNavLocked(bool locked);
+   // brow: pinned extensions keep their room when the toolbar is in the
+   // sidebar.
+   void UpdateBrowExtensionsFlex();
+@@ -510,7 +507,6 @@ class ToolbarView : public views::Access
+   raw_ptr<BatterySaverButton> battery_saver_button_ = nullptr;
+   // brow: where the energy saver button sat before it moved to the sidebar.
+   size_t brow_battery_saver_index_ = 0;
+-  bool brow_nav_locked_ = false;
+   raw_ptr<views::View> brow_corner_button_ = nullptr;
+   raw_ptr<views::View> brow_spaces_button_ = nullptr;
+   raw_ptr<PerformanceInterventionButton> performance_intervention_button_ =

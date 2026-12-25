@@ -1,0 +1,1345 @@
+--- a/chrome/browser/ui/views/brow/space_creation.h
++++ b/chrome/browser/ui/views/brow/space_creation.h
+@@ -56,6 +56,12 @@ class SpaceCreation : public views::View
+   SpaceCreation& operator=(const SpaceCreation&) = delete;
+   ~SpaceCreation() override;
+ 
++  // On a card of its own, in the middle of the window: with tabs on top there
++  // is no sidebar for it. Before Open(). The card is a little smaller than this
++  // view, which has its shadow around it.
++  void SetOnCard();
++  static gfx::Size GetCardSize();
++
+   void Open();
+   void Close(bool animate);
+   bool open() const { return open_; }
+@@ -85,6 +91,14 @@ class SpaceCreation : public views::View
+ 
+  private:
+   void OnShown(double value);
++  void LayoutCard();
++  void PaintCard(gfx::Canvas* canvas);
++  void PaintIconDisc(gfx::Canvas* canvas, views::View* button, bool hot);
++  // No look: the paintbrush, for a colour of your own.
++  void PaintSwatch(gfx::Canvas* canvas,
++                   views::View* swatch,
++                   const std::optional<SpaceLook>& look,
++                   bool hot);
+   void OnVisibility();
+   void Gone();
+   // How much higher everything sits where the window is low.
+@@ -107,6 +121,9 @@ class SpaceCreation : public views::View
+   std::vector<base::FilePath> profiles_;
+   std::vector<SpaceEngine> engines_;
+   std::vector<Space> others_;
++  bool on_card_ = false;
++  // On the card: a few colours to pick at once, after the paintbrush.
++  std::vector<raw_ptr<views::Button>> swatches_;
+   bool open_ = false;
+   bool creating_ = false;
+   IconMelt melt_;
+@@ -123,10 +140,10 @@ class SpaceCreation : public views::View
+   base::WeakPtrFactory<SpaceCreation> weak_factory_{this};
+ };
+ 
+-// The empty page beside it.
+-std::unique_ptr<views::View> MakeEmptyPage();
++// The empty page beside it, or behind it with tabs on top.
++std::unique_ptr<views::View> MakeEmptyPage(bool tabs_on_top);
+ 
+-// Asks for all that where the sidebar is on show; else makes a space with a
++// Asks for all that in the sidebar, or on a card with tabs on top; else makes a space with a
+ // name and an icon of its own at once.
+ void StartNewSpace(BrowserWindowInterface* browser);
+ 
+--- a/chrome/browser/ui/views/brow/space_creation.mm
++++ b/chrome/browser/ui/views/brow/space_creation.mm
+@@ -19,6 +19,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+@@ -38,6 +39,7 @@
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/events/event.h"
+@@ -45,6 +47,7 @@
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/mac/coordinate_conversion.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -84,6 +87,22 @@ constexpr int kSpacesMiddle = 24;
+ // What needs that much room.
+ constexpr int kFullHeight = 540;
+ 
++// The card, and the room around it for its shadow.
++constexpr int kCardWidth = 420;
++constexpr int kCardHeight = 432;
++constexpr int kCardRoom = 48;
++constexpr float kCardRadius = 24;
++constexpr int kCardSide = 24;
++// From the card's top: middles, and the name's plate.
++constexpr int kCardTitle = 36;
++constexpr int kCardIcon = 96;
++constexpr float kCardDisc = 33;
++constexpr int kCardName = 150;
++constexpr int kCardPlate = 40;
++constexpr int kCardFirstRow = 200;
++constexpr int kCardRow = 48;
++constexpr int kCardButtons = 358;
++
+ // For icons that melt: this one belongs to no space yet.
+ constexpr char kDraftId[] = "brow-new-space";
+ 
+@@ -182,19 +201,23 @@ class EmptyPage : public views::View {
+   METADATA_HEADER(EmptyPage, views::View)
+ 
+  public:
+-  EmptyPage() {
++  explicit EmptyPage(bool tabs_on_top) : tabs_on_top_(tabs_on_top) {
+     SetPaintToLayer();
+     layer()->SetFillsBoundsOpaquely(false);
+     SetProperty(views::kViewIgnoredByLayoutKey, true);
+   }
+   void OnPaint(gfx::Canvas* canvas) override {
+     gfx::RectF box(GetLocalBounds());
+-    box.Inset(gfx::InsetsF::TLBR(8, 0, 8, 8));
++    box.Inset(tabs_on_top_ ? gfx::InsetsF::TLBR(0, 8, 8, 8)
++                           : gfx::InsetsF::TLBR(8, 0, 8, 8));
+     FillRound(canvas, box, 10,
+               SkColorSetA(SK_ColorWHITE, IsDark(this) ? 18 : 82));
+   }
+   // Nothing of the page below it can be clicked.
+   bool OnMousePressed(const ui::MouseEvent& event) override { return true; }
++
++ private:
++  const bool tabs_on_top_;
+ };
+ 
+ BEGIN_METADATA(EmptyPage)
+@@ -228,6 +251,8 @@ class CreationRow : public views::Button
+     GetViewAccessibility().SetName(name_ + u": " + value);
+     SchedulePaint();
+   }
++  // On the card: just a line of text, no plate of its own.
++  void SetPlain() { plain_ = true; }
+   void SetColours(std::vector<SkColor> colours) {
+     value_.clear();
+     colours_ = std::move(colours);
+@@ -242,6 +267,10 @@ class CreationRow : public views::Button
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+     const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+     const float middle = height() / 2.0f;
++    if (plain_) {
++      PaintPlain(canvas, hot);
++      return;
++    }
+     FillRound(canvas, gfx::RectF(GetLocalBounds()), kRowRadius,
+               PlateColour(this, hot));
+     if (!picture_.isNull()) {
+@@ -288,8 +317,27 @@ class CreationRow : public views::Button
+   }
+ 
+  private:
++  void PaintPlain(gfx::Canvas* canvas, bool hot) {
++    const float middle = height() / 2.0f;
++    DrawTextIn(canvas, name_, MakeFont(13, gfx::Font::Weight::MEDIUM),
++               Ink(this, 0.7), gfx::Rect(6, 0, 90, height()));
++    DrawSymbol(canvas, "chevron.up.chevron.down",
++               gfx::PointF(width() - 9, middle), 11, Ink(this, hot ? 0.8 : 0.4));
++    const gfx::FontList font = MakeFont(13, gfx::Font::Weight::SEMIBOLD);
++    const int right = width() - 22;
++    const int text =
++        std::min(gfx::GetStringWidth(value_, font), right - 96 - 28);
++    DrawTextIn(canvas, value_, font, Ink(this, hot ? 1 : 0.9),
++               gfx::Rect(right - text, 0, text, height()));
++    if (!picture_.isNull()) {
++      canvas->DrawImageInt(picture_, right - text - 8 - picture_.width(),
++                           (height() - picture_.height()) / 2);
++    }
++  }
++
+   const std::u16string name_;
+   const char* const symbol_;
++  bool plain_ = false;
+   std::u16string value_;
+   bool menu_ = false;
+   std::vector<SkColor> colours_;
+@@ -328,6 +376,10 @@ SpaceCreation::SpaceCreation(BrowserWind
+           [](SpaceCreation* page, PaintedButton* button, gfx::Canvas* canvas) {
+             const gfx::PointF middle(button->width() / 2.0f,
+                                      button->height() / 2.0f);
++            if (page->on_card_) {
++              page->PaintIconDisc(canvas, button, button->IsHot());
++              return;
++            }
+             if (!page->draft_.icon.empty()) {
+               PaintSpaceIcon(canvas, button, kDraftId, page->draft_.icon,
+                              middle, kSpaceIconSize,
+@@ -379,8 +431,22 @@ SpaceCreation::SpaceCreation(BrowserWind
+   create_ = AddChildView(std::make_unique<PaintedButton>(
+       base::BindRepeating(&SpaceCreation::Create, base::Unretained(this)),
+       u"Create Space",
+-      base::BindRepeating([](PaintedButton* button, gfx::Canvas* canvas) {
++      base::BindRepeating([](SpaceCreation* page, PaintedButton* button,
++                             gfx::Canvas* canvas) {
+         const bool on = button->GetEnabled();
++        if (page->on_card_) {
++          const SkColor accent =
++              button->GetColorProvider()->GetColor(ui::kColorAccent);
++          FillRound(canvas, gfx::RectF(button->GetLocalBounds()),
++                    button->height() / 2.0f,
++                    SkColorSetA(accent, !on               ? 90
++                                        : button->IsHot() ? 255
++                                                          : 235));
++          DrawTextIn(canvas, u"Create",
++                     MakeFont(13, gfx::Font::Weight::SEMIBOLD), SK_ColorWHITE,
++                     button->GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER);
++          return;
++        }
+         const SkColor ink = Ink(button, 1);
+         FillRound(canvas, gfx::RectF(button->GetLocalBounds()),
+                   button->height() / 2.0f,
+@@ -391,15 +457,26 @@ SpaceCreation::SpaceCreation(BrowserWind
+                    MakeFont(13, gfx::Font::Weight::SEMIBOLD),
+                    color_utils::GetColorWithMaxContrast(ink),
+                    button->GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER);
+-      })));
++      }, base::Unretained(this))));
+   cancel_ = AddChildView(std::make_unique<PaintedButton>(
+       base::BindRepeating(&SpaceCreation::Close, base::Unretained(this), true),
+       u"Cancel",
+-      base::BindRepeating([](PaintedButton* button, gfx::Canvas* canvas) {
++      base::BindRepeating([](SpaceCreation* page, PaintedButton* button,
++                             gfx::Canvas* canvas) {
++        if (page->on_card_) {
++          FillRound(canvas, gfx::RectF(button->GetLocalBounds()),
++                    button->height() / 2.0f,
++                    PlateColour(button, button->IsHot()));
++          DrawTextIn(canvas, u"Cancel",
++                     MakeFont(13, gfx::Font::Weight::SEMIBOLD),
++                     Ink(button, 0.85), button->GetLocalBounds(),
++                     gfx::Canvas::TEXT_ALIGN_CENTER);
++          return;
++        }
+         DrawTextIn(canvas, u"Cancel", MakeFont(12, gfx::Font::Weight::MEDIUM),
+                    Ink(button, button->IsHot() ? 1 : 0.65),
+                    button->GetLocalBounds(), gfx::Canvas::TEXT_ALIGN_CENTER);
+-      })));
++      }, base::Unretained(this))));
+   // With every space transparent there is nothing to choose.
+   colours_->SetVisible(browser_->GetProfile()->GetPrefs()->GetBoolean(
+       "brow.window.page_colour"));
+@@ -410,6 +487,50 @@ SpaceCreation::~SpaceCreation() {
+   melt_.SetShow({});
+ }
+ 
++// static
++gfx::Size SpaceCreation::GetCardSize() {
++  return gfx::Size(kCardWidth + 2 * kCardRoom, kCardHeight + 2 * kCardRoom);
++}
++
++void SpaceCreation::SetOnCard() {
++  on_card_ = true;
++  profile_->SetPlain();
++  search_->SetPlain();
++  create_->GetViewAccessibility().SetName(u"Create");
++  const bool colours = colours_->GetVisible();
++  colours_->SetVisible(false);
++  if (colours) {
++    // Your own colour, then green, blue, coral, yellow and violet.
++    const std::vector<SpaceLook>& looks = GetSuggestedLooks();
++    std::vector<std::pair<std::u16string, std::optional<SpaceLook>>> choices = {
++        {u"Your own colour", std::nullopt}};
++    constexpr std::pair<const char16_t*, size_t> kChoices[] = {
++        {u"Mint", 7}, {u"Sky", 0}, {u"Coral", 4}, {u"Lemon", 6}, {u"Violet", 1}};
++    for (const auto& [name, index] : kChoices) {
++      if (index < looks.size()) {
++        choices.emplace_back(name, looks[index]);
++      }
++    }
++    for (const auto& [name, look] : choices) {
++      auto* const swatch = AddChildView(std::make_unique<PaintedButton>(
++          look ? base::BindRepeating(&SpaceCreation::SetLook,
++                                     base::Unretained(this), *look)
++               : base::BindRepeating(&SpaceCreation::ChooseColours,
++                                     base::Unretained(this)),
++          name,
++          base::BindRepeating(
++              [](SpaceCreation* page, std::optional<SpaceLook> look,
++                 PaintedButton* button, gfx::Canvas* canvas) {
++                page->PaintSwatch(canvas, button, look, button->IsHot());
++              },
++              base::Unretained(this), look)));
++      swatch->SetTooltipText(name);
++      swatches_.push_back(swatch);
++    }
++  }
++  InvalidateLayout();
++}
++
+ void SpaceCreation::Open() {
+   open_ = true;
+   shown_.AnimateTo(1);
+@@ -435,7 +556,15 @@ void SpaceCreation::OnShown(double value
+   // Comes in from the side the fingers pulled it from.
+   layer()->SetOpacity(static_cast<float>(std::clamp(2 * shown - 1, 0.0, 1.0)));
+   gfx::Transform transform;
+-  transform.Translate(static_cast<float>((1 - shown) * 60), 0);
++  if (on_card_) {
++    // Grows out of the middle, a little.
++    const double scale = 0.94 + 0.06 * shown;
++    transform.Translate(width() / 2.0, height() / 2.0);
++    transform.Scale(scale, scale);
++    transform.Translate(-width() / 2.0, -height() / 2.0);
++  } else {
++    transform.Translate(static_cast<float>((1 - shown) * 60), 0);
++  }
+   layer()->SetTransform(transform);
+   moved_.Run();
+   if (!open_ && shown <= 0 && closed_) {
+@@ -456,7 +585,183 @@ int SpaceCreation::Lift() const {
+   return std::clamp(kFullHeight - height(), 0, kFirstRow - 52);
+ }
+ 
++void SpaceCreation::LayoutCard() {
++  const int left = (width() - kCardWidth) / 2;
++  const int top = (height() - kCardHeight) / 2;
++  const int side = left + kCardSide;
++  const int wide = kCardWidth - 2 * kCardSide;
++  const int disc = static_cast<int>(kCardDisc);
++  icon_->SetBounds(width() / 2 - disc - 4, top + kCardIcon - disc - 4,
++                   2 * disc + 8, 2 * disc + 8);
++  const int text = name_->GetPreferredSize().height();
++  name_->SetBounds(side + 14, top + kCardName + (kCardPlate - text) / 2,
++                   wide - 28, text);
++  int y = top + kCardFirstRow;
++  if (!swatches_.empty()) {
++    constexpr int kSwatch = 32;
++    constexpr int kStep = 37;
++    int x = side + wide - kSwatch + 4 -
++            kStep * (static_cast<int>(swatches_.size()) - 1);
++    for (views::Button* swatch : swatches_) {
++      swatch->SetBounds(x, y + (kCardRow - kSwatch) / 2, kSwatch, kSwatch);
++      x += kStep;
++    }
++    y += kCardRow;
++  }
++  profile_->SetBounds(side, y, wide, kCardRow);
++  search_->SetBounds(side, y + kCardRow, wide, kCardRow);
++  constexpr int kBetween = 12;
++  const int button = (wide - kBetween) / 2;
++  cancel_->SetBounds(side, top + kCardButtons, button, kCardPlate);
++  create_->SetBounds(side + button + kBetween, top + kCardButtons, button,
++                     kCardPlate);
++}
++
++void SpaceCreation::PaintIconDisc(gfx::Canvas* canvas,
++                                  views::View* button,
++                                  bool hot) {
++  const gfx::PointF middle(button->width() / 2.0f, button->height() / 2.0f);
++  const bool dark = IsDark(this);
++  SkColor colour = Ink(this, 0.6);
++  if (draft_.look.kind == SpaceLook::Kind::kColour && !swatches_.empty()) {
++    const Rgb rgb = ColoursOf(draft_.look).front();
++    colour = SkColorSetRGB(std::lround(rgb.r * 255), std::lround(rgb.g * 255),
++                           std::lround(rgb.b * 255));
++    // Strong enough for a white icon.
++    colour = color_utils::AlphaBlend(SK_ColorBLACK, colour, 0.34f);
++  } else if (dark) {
++    colour = SkColorSetA(SK_ColorWHITE, 70);
++  }
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(colour);
++  canvas->DrawCircle(middle, kCardDisc, flags);
++  PaintSpaceIcon(canvas, button, kDraftId,
++                 draft_.icon.empty() ? "home" : draft_.icon, middle, 30,
++                 SK_ColorWHITE);
++  // The pencil.
++  const gfx::PointF badge(middle.x() + 25, middle.y() + 25);
++  flags.setColor(SK_ColorWHITE);
++  canvas->DrawCircle(badge, hot ? 12 : 11, flags);
++  DrawSymbol(canvas, "pencil", badge, 11, SkColorSetRGB(0x33, 0x33, 0x37));
++}
++
++void SpaceCreation::PaintSwatch(gfx::Canvas* canvas,
++                                views::View* swatch,
++                                const std::optional<SpaceLook>& look,
++                                bool hot) {
++  const gfx::PointF middle(swatch->width() / 2.0f, swatch->height() / 2.0f);
++  const float radius = hot ? 13 : 12;
++  const std::vector<SpaceLook>& suggested = GetSuggestedLooks();
++  const bool chosen =
++      look ? draft_.look == *look
++           : draft_.look.kind == SpaceLook::Kind::kColour &&
++                 std::ranges::find(suggested, draft_.look) == suggested.end();
++  const auto colour = [](const Rgb& rgb) {
++    return SkColor4f{static_cast<float>(rgb.r), static_cast<float>(rgb.g),
++                     static_cast<float>(rgb.b), 1};
++  };
++  std::vector<SkColor4f> colours;
++  if (look) {
++    for (const Rgb& rgb : ColoursOf(*look)) {
++      colours.push_back(colour(rgb));
++    }
++  } else {
++    colours = {SkColor4f::FromColor(SkColorSetRGB(0xF2, 0x8C, 0xA8)),
++               SkColor4f::FromColor(SkColorSetRGB(0xB3, 0x9D, 0xF0)),
++               SkColor4f::FromColor(SkColorSetRGB(0x7F, 0xC4, 0xEE))};
++  }
++  if (colours.size() == 1) {
++    colours.push_back(colours.front());
++  }
++  const SkPoint ends[2] = {{middle.x() - radius, middle.y() - radius},
++                           {middle.x() + radius, middle.y() + radius}};
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setShader(cc::PaintShader::MakeLinearGradient(
++      ends, colours.data(), nullptr, static_cast<int>(colours.size()),
++      SkTileMode::kClamp));
++  canvas->DrawCircle(middle, radius, flags);
++  if (!look) {
++    DrawSymbol(canvas, "paintbrush.pointed.fill", middle, 12, SK_ColorWHITE);
++  }
++  if (chosen) {
++    cc::PaintFlags ring;
++    ring.setAntiAlias(true);
++    ring.setStyle(cc::PaintFlags::kStroke_Style);
++    ring.setStrokeWidth(2);
++    ring.setColor(Ink(swatch, 0.6));
++    canvas->DrawCircle(middle, 15, ring);
++  }
++}
++
++void SpaceCreation::PaintCard(gfx::Canvas* canvas) {
++  const bool dark = IsDark(this);
++  const gfx::RectF card((width() - kCardWidth) / 2, (height() - kCardHeight) / 2,
++                        kCardWidth, kCardHeight);
++  // Its shadow only around it: the card lets the space's colours through.
++  {
++    gfx::ScopedCanvas scoped(canvas);
++    SkPath inside = SkPath::RRect(
++        SkRRect::MakeRectXY(gfx::RectFToSkRect(card), kCardRadius, kCardRadius));
++    canvas->sk_canvas()->clipPath(inside, SkClipOp::kDifference,
++                                  /*antialias=*/true);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SK_ColorBLACK);
++    flags.setLooper(gfx::CreateShadowDrawLooper(
++        {gfx::ShadowValue(gfx::Vector2d(0, 12), 40,
++                          SkColorSetA(SK_ColorBLACK, dark ? 110 : 56)),
++         gfx::ShadowValue(gfx::Vector2d(0, 1), 4,
++                          SkColorSetA(SK_ColorBLACK, 30))}));
++    canvas->DrawRoundRect(card, kCardRadius, flags);
++  }
++  FillRound(canvas, card, kCardRadius,
++            SkColorSetA(SK_ColorWHITE, dark ? 34 : 168));
++  {
++    gfx::RectF edge = card;
++    edge.Inset(0.5f);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1);
++    flags.setColor(SkColorSetA(SK_ColorWHITE, dark ? 40 : 190));
++    canvas->DrawRoundRect(edge, kCardRadius - 0.5f, flags);
++  }
++
++  const int left = static_cast<int>(card.x()) + kCardSide;
++  const int top = static_cast<int>(card.y());
++  const int wide = kCardWidth - 2 * kCardSide;
++  DrawTextIn(canvas, u"Create a Space", MakeFont(17, gfx::Font::Weight::BOLD),
++             Ink(this, 0.96), gfx::Rect(left, top + kCardTitle - 13, wide, 26),
++             gfx::Canvas::TEXT_ALIGN_CENTER);
++
++  const gfx::RectF plate(left, top + kCardName, wide, kCardPlate);
++  FillRound(canvas, plate, kRowRadius, PlateColour(this, false));
++  if (name_->HasFocus()) {
++    gfx::RectF edge = plate;
++    edge.Inset(1);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(2);
++    flags.setColor(GetColorProvider()->GetColor(ui::kColorAccent));
++    canvas->DrawRoundRect(edge, kRowRadius - 1, flags);
++  }
++  // Lines between the rows.
++  const int rows = swatches_.empty() ? 2 : 3;
++  for (int i = 1; i < rows; ++i) {
++    canvas->FillRect(gfx::Rect(left + 6, top + kCardFirstRow + i * kCardRow,
++                               wide - 12, 1),
++                     Ink(this, 0.12));
++  }
++}
++
+ void SpaceCreation::Layout(PassKey) {
++  if (on_card_) {
++    LayoutCard();
++    return;
++  }
+   const int width = std::max(0, this->width() - 2 * kSide);
+   int y = kFirstRow - Lift();
+   icon_->SetBounds(kSide + 4, y + 4, 30, 30);
+@@ -477,6 +782,10 @@ void SpaceCreation::Layout(PassKey) {
+ }
+ 
+ void SpaceCreation::OnPaint(gfx::Canvas* canvas) {
++  if (on_card_) {
++    PaintCard(canvas);
++    return;
++  }
+   const float middle = width() / 2.0f;
+   const int lift = Lift();
+   const bool dark = IsDark(this);
+@@ -652,6 +961,10 @@ void SpaceCreation::UpdateRows() {
+ void SpaceCreation::SetLook(const SpaceLook& look) {
+   draft_.look = look;
+   UpdateRows();
++  for (views::Button* swatch : swatches_) {
++    swatch->SchedulePaint();
++  }
++  icon_->SchedulePaint();
+   moved_.Run();
+ }
+ 
+@@ -683,7 +996,10 @@ void SpaceCreation::ChooseColours() {
+   const std::u16string name = GetName();
+   BrowShowSpacePalette(
+       GetWidget()->GetNativeWindow().GetNativeNSWindow(),
+-      gfx::ScreenRectToNSRect(colours_->GetBoundsInScreen()),
++      gfx::ScreenRectToNSRect(
++          (swatches_.empty() ? static_cast<views::View*>(colours_)
++                             : static_cast<views::View*>(swatches_.front()))
++              ->GetBoundsInScreen()),
+       base::SysUTF16ToNSString(name.empty() ? u"New Space" : name), draft_.look,
+       ^(SpaceLook look) {
+         if (self) {
+@@ -819,8 +1135,8 @@ void SpaceCreation::Create() {
+ BEGIN_METADATA(SpaceCreation)
+ END_METADATA
+ 
+-std::unique_ptr<views::View> MakeEmptyPage() {
+-  return std::make_unique<EmptyPage>();
++std::unique_ptr<views::View> MakeEmptyPage(bool tabs_on_top) {
++  return std::make_unique<EmptyPage>(tabs_on_top);
+ }
+ 
+ void StartNewSpace(BrowserWindowInterface* browser) {
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.h
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.h
+@@ -15,10 +15,11 @@ class View;
+ 
+ namespace brow {
+ 
+-// A two-finger sideways swipe over `area` (the sidebar) goes to the next or
+-// previous space, like Arc: the tab list follows the fingers, and the space
+-// only changes when they let go far enough (else it springs back). Watches the trackpad at the AppKit level, so it
+-// works whichever view inside the sidebar is under the fingers.
++// A two-finger sideways swipe over `area` (the sidebar, or the row of tabs on
++// top) goes to the next or previous space, like Arc: the tabs follow the
++// fingers, and the space only changes when they let go far enough (else it
++// springs back). Watches the trackpad at the AppKit level, so it works whichever
++// view inside `area` is under the fingers.
+ class SpaceSwipeMonitor {
+  public:
+   virtual ~SpaceSwipeMonitor() = default;
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/views/brow/library_panel.h"
+ #include "chrome/browser/ui/views/brow/library_view.h"
+ #include "chrome/browser/ui/views/brow/new_space_pull.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+@@ -35,6 +36,7 @@
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
++#include "chrome/browser/ui/views/brow/top_row_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+@@ -48,6 +50,7 @@
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/linear_gradient.h"
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/geometry/vector2d_conversions.h"
+ #include "ui/gfx/image/image_skia.h"
+@@ -69,12 +72,18 @@ namespace {
+ constexpr double kCommitShare = 0.28;
+ constexpr double kFlickShare = 0.10;
+ constexpr double kFlickSpeed = 350;  // Points per second.
++// The row of tabs on top is much wider than a sidebar: the fingers don't go
++// further there than in a sidebar of this width.
++constexpr double kRowMeasure = 390;
++// How far the row fades out at both ends while it slides.
++constexpr double kRowFade = 34;
+ 
+ // Draws `view` and everything in it. Views on their own layer (the scrolling
+ // list, animating rows) are left out when their parent is painted, so each of
+ // those is painted by itself and put in its place. Works for a hidden window,
+ // which doesn't draw anything on its own.
+ void DrawViewTree(views::View* view, gfx::Canvas* canvas, float scale);
++void DrawLayer(views::View* child, gfx::Canvas* canvas, float scale);
+ 
+ void DrawLayeredChildren(views::View* view, gfx::Canvas* canvas, float scale) {
+   for (views::View* child : view->GetChildrenInZOrder()) {
+@@ -83,25 +92,8 @@ void DrawLayeredChildren(views::View* vi
+     }
+     canvas->Save();
+     canvas->Translate(child->GetMirroredPosition().OffsetFromOrigin());
+-    if (ui::Layer* const layer = child->layer()) {
+-      const float opacity = std::clamp(layer->opacity(), 0.0f, 1.0f);
+-      if (opacity > 0) {
+-        canvas->Transform(child->GetTransform());
+-        if (layer->GetMasksToBounds()) {
+-          canvas->ClipRect(child->GetLocalBounds());
+-        }
+-        if (opacity < 1) {
+-          canvas->SaveLayerAlpha(static_cast<uint8_t>(opacity * 255));
+-        }
+-        // Scrolled lists keep how far they are scrolled in their layer.
+-        canvas->Translate(
+-            -gfx::ToRoundedVector2d(layer->CurrentScrollOffset()
+-                                        .OffsetFromOrigin()));
+-        DrawViewTree(child, canvas, scale);
+-        if (opacity < 1) {
+-          canvas->Restore();
+-        }
+-      }
++    if (child->layer()) {
++      DrawLayer(child, canvas, scale);
+     } else {
+       DrawLayeredChildren(child, canvas, scale);
+     }
+@@ -109,6 +101,29 @@ void DrawLayeredChildren(views::View* vi
+   }
+ }
+ 
++// One of them, where `canvas` is at.
++void DrawLayer(views::View* child, gfx::Canvas* canvas, float scale) {
++  ui::Layer* const layer = child->layer();
++  const float opacity = std::clamp(layer->opacity(), 0.0f, 1.0f);
++  if (opacity <= 0) {
++    return;
++  }
++  canvas->Transform(child->GetTransform());
++  if (layer->GetMasksToBounds()) {
++    canvas->ClipRect(child->GetLocalBounds());
++  }
++  if (opacity < 1) {
++    canvas->SaveLayerAlpha(static_cast<uint8_t>(opacity * 255));
++  }
++  // Scrolled lists keep how far they are scrolled in their layer.
++  canvas->Translate(-gfx::ToRoundedVector2d(
++      layer->CurrentScrollOffset().OffsetFromOrigin()));
++  DrawViewTree(child, canvas, scale);
++  if (opacity < 1) {
++    canvas->Restore();
++  }
++}
++
+ void DrawViewTree(views::View* view, gfx::Canvas* canvas, float scale) {
+   SkBitmap bitmap;
+   // The painter fills the bitmap when it goes out of scope.
+@@ -144,14 +159,36 @@ class SpacePicture : public views::View
+ BEGIN_METADATA(SpacePicture)
+ END_METADATA
+ 
++// What belongs to the space in a row of tabs on top.
++gfx::ImageSkia DrawRow(TopRowView* row, float scale) {
++  const gfx::Rect bounds = row->space_bounds();
++  gfx::Canvas canvas(bounds.size(), scale, /*is_opaque=*/false);
++  for (views::View* view : row->GetSpaceViews()) {
++    if (view->size().IsEmpty()) {
++      continue;
++    }
++    canvas.Save();
++    canvas.Translate(view->GetMirroredPosition() - bounds.origin());
++    if (view->layer()) {
++      DrawLayer(view, &canvas, scale);
++    } else {
++      DrawViewTree(view, &canvas, scale);
++    }
++    canvas.Restore();
++  }
++  return gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), scale);
++}
++
+ class SpaceSwipeMonitorImpl : public SpaceSwipeMonitor {
+  public:
+   SpaceSwipeMonitorImpl(views::View* area, BrowserWindowInterface* browser)
+       : area_(area),
++        row_(views::AsViewClass<TopRowView>(area)),
+         browser_(browser),
++        response_(row_ ? kRowSettleResponse : kSettleResponse),
+         // Arc's: carries on at the speed of the fingers, no bounce.
+         settle_(area,
+-                kSettleResponse,
++                response_,
+                 /*damping=*/1.0,
+                 base::BindRepeating(&SpaceSwipeMonitorImpl::OnSettleMoved,
+                                     base::Unretained(this)),
+@@ -174,6 +211,8 @@ class SpaceSwipeMonitorImpl : public Spa
+ 
+  private:
+   static constexpr double kSettleResponse = 0.205;
++  // It has further to go there.
++  static constexpr double kRowSettleResponse = 0.3;
+ 
+   void OnSettleMoved(double value) {
+     if (!settling_) {
+@@ -262,6 +301,11 @@ class SpaceSwipeMonitorImpl : public Spa
+                     sidebar->IsBrowSpaceCreationShowing())) {
+       return false;
+     }
++    if (BrowserView* const window =
++            row_ ? BrowserView::GetBrowserViewForBrowser(browser_) : nullptr;
++        window && window->IsBrowSpaceCreationShowing()) {
++      return false;
++    }
+     if (!widget || !area_->IsDrawn() ||
+         event.window != widget->GetNativeWindow().GetNativeNSWindow()) {
+       return false;
+@@ -282,8 +326,56 @@ class SpaceSwipeMonitorImpl : public Spa
+     return ListOf(BrowserView::GetBrowserViewForBrowser(browser_));
+   }
+ 
++  static TopRowView* RowOf(BrowserWindowInterface* browser) {
++    BrowserView* const window =
++        browser ? BrowserView::GetBrowserViewForBrowser(browser) : nullptr;
++    return window && window->IsBrowTopRow() ? window->GetBrowTopRow() : nullptr;
++  }
++
++  // What follows the fingers: the list itself, or a picture of the row.
++  views::View* Moving() const { return row_ ? mine_.get() : List(); }
++
++  // The row's own views go out of sight; pictures of them and of the
++  // neighbours' slide by in their place.
++  bool StartRowSwipe() {
++    if (row_->space_bounds().IsEmpty() || !RowOf(browser_) ||
++        SpacesController::Get()->GetSpaceOf(browser_).empty() ||
++        row_->CanScrollTabs(/*to_the_end=*/dx_ < 0)) {
++      return false;
++    }
++    for (Side& side : sides_) {
++      side.id = GetNeighbourSpace(browser_, side.step);
++    }
++    const gfx::Rect bounds = row_->space_bounds();
++    width_ = bounds.width();
++    measure_ = std::min(width_, kRowMeasure);
++    row_->SetSpaceOpacity(1);
++    gfx::ImageSkia picture = DrawRow(row_, Scale());
++    strip_ = row_->AddChildView(std::make_unique<views::View>());
++    strip_->SetPaintToLayer();
++    strip_->layer()->SetFillsBoundsOpaquely(false);
++    strip_->layer()->SetMasksToBounds(true);
++    strip_->SetCanProcessEventsWithinSubtree(false);
++    strip_->SetProperty(views::kViewIgnoredByLayoutKey, true);
++    strip_->SetBoundsRect(bounds);
++    mine_ = strip_->AddChildView(
++        std::make_unique<SpacePicture>(std::move(picture)));
++    mine_->SetBoundsRect(strip_->GetLocalBounds());
++    row_->SetSpaceOpacity(0);
++    if (!pull_) {
++      pull_ = row_->AddChildView(std::make_unique<NewSpacePull>());
++    }
++    pull_->Reset();
++    pull_->SetBounds(bounds.right() - NewSpacePull::kWidth, 0,
++                     NewSpacePull::kWidth, row_->height());
++    return true;
++  }
++
+   bool StartSwipe() {
+     CleanUp();
++    if (row_) {
++      return StartRowSwipe();
++    }
+     views::View* const list = List();
+     if (!list || !list->parent() || list->width() <= 0 ||
+         SpacesController::Get()->GetSpaceOf(browser_).empty()) {
+@@ -299,7 +391,7 @@ class SpaceSwipeMonitorImpl : public Spa
+     for (Side& side : sides_) {
+       side.id = GetNeighbourSpace(browser_, side.step);
+     }
+-    width_ = list->width();
++    width_ = measure_ = list->width();
+     SpacesBar* const bar = SpacesBar::FindIn(area_);
+     bar_ = bar ? bar->AsWeakPtr() : nullptr;
+     if (bar_) {
+@@ -333,24 +425,36 @@ class SpaceSwipeMonitorImpl : public Spa
+     const Side& side = SideOf(moved);
+     if (side.id.empty() && side.step > 0) {
+       // Past the last space: slowly, while the new space's ring fills.
+-      return -NewSpacePull::Overscroll(-moved, width_);
++      return -NewSpacePull::Overscroll(-moved, measure_);
+     }
+     if (side.id.empty()) {
+       // Nothing there: it gives a little, like the end of any list.
+-      const double give = width_ * 0.16;
++      const double give = measure_ * 0.16;
+       return std::copysign(
+-          give * (1 - std::exp(-std::abs(moved) / (width_ * 0.5))), moved);
++          give * (1 - std::exp(-std::abs(moved) / (measure_ * 0.5))), moved);
+     }
+     return std::clamp(moved, -width_, width_);
+   }
+ 
+   void SetOffset(double offset) {
+-    views::View* const list = List();
++    views::View* const list = Moving();
+     if (!list || !list->layer() || !list->parent()) {
+       return;
+     }
+     offset_ = offset;
+     Place(list, offset);
++    if (strip_) {
++      // Soft ends, as soon as something passes them.
++      const auto alpha = static_cast<uint8_t>(
++          255 * (1 - std::min(1.0, std::abs(offset) / kRowFade)));
++      const float share = static_cast<float>(kRowFade / width_);
++      gfx::LinearGradient mask(0);
++      mask.AddStep(0.0f, alpha);
++      mask.AddStep(share, 255);
++      mask.AddStep(1.0f - share, 255);
++      mask.AddStep(1.0f, alpha);
++      strip_->layer()->SetGradientMask(mask);
++    }
+     if (bar_) {
+       // In step with the list. With no space there, it only gives a little.
+       const bool space_there = !SideOf(offset).id.empty();
+@@ -433,10 +537,50 @@ class SpaceSwipeMonitorImpl : public Spa
+     return lowest;
+   }
+ 
++  gfx::ImageSkia TakeRowPicture(const std::string& id, gfx::Rect* bounds_out) {
++    const float scale = Scale();
++    *bounds_out = strip_->GetLocalBounds();
++    BrowserWindowInterface* const other =
++        SpacesController::Get()->GetWindowOf(id);
++    TopRowView* const row = RowOf(other);
++    if (row && row->GetWidget()) {
++      // The hidden window as it will be shown: same size, laid out.
++      const gfx::Rect bounds = browser_->GetWindow()->GetBounds();
++      if (other->GetWindow()->GetBounds() != bounds) {
++        other->GetWindow()->SetBounds(bounds);
++      }
++      row->GetWidget()->LayoutRootViewIfNecessary();
++      // (It may still be out of sight from its own last swipe.)
++      row->SetSpaceOpacity(1);
++      if (!row->space_bounds().IsEmpty()) {
++        bounds_out->set_x(row->space_bounds().x() - row_->space_bounds().x());
++        bounds_out->set_width(row->space_bounds().width());
++        return DrawRow(row, scale);
++      }
++    }
++    // Not open yet: its icon, where it will be.
++    gfx::Canvas canvas(bounds_out->size(), scale, /*is_opaque=*/false);
++    const std::optional<Space> space = SpacesController::Get()->FindSpace(id);
++    const ui::ColorProvider* const colors = row_->GetColorProvider();
++    const std::vector<views::View*> views = row_->GetSpaceViews();
++    if (space && colors && !views.empty()) {
++      const gfx::Rect button = views.front()->bounds();
++      PaintSpaceIcon(
++          &canvas, row_, space->id, space->icon,
++          gfx::PointF(button.CenterPoint().x() - row_->space_bounds().x(),
++                      button.CenterPoint().y()),
++          /*size=*/20, colors->GetColor(kColorToolbarButtonIcon));
++    }
++    return gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), scale);
++  }
++
+   // `bounds` gets the picture's place next to `list`.
+   gfx::ImageSkia TakePicture(const std::string& id,
+                              views::View* list,
+                              gfx::Rect* bounds_out) {
++    if (row_) {
++      return TakeRowPicture(id, bounds_out);
++    }
+     const float scale = Scale();
+     const int lowest = LowestPoint(list);
+     *bounds_out = list->bounds();
+@@ -491,7 +635,7 @@ class SpaceSwipeMonitorImpl : public Spa
+       speed_ = 0;  // The fingers rested before lifting.
+     }
+     const Side& side = SideOf(offset_);
+-    const double share = std::abs(offset_) / width_;
++    const double share = std::abs(offset_) / measure_;
+     // Along the way it's going, or back against it.
+     const double speed = offset_ < 0 ? -speed_ : speed_;
+     const bool commit = !cancelled && offset_ != 0 && !side.id.empty() &&
+@@ -506,8 +650,8 @@ class SpaceSwipeMonitorImpl : public Spa
+     settling_ = true;
+     // Pulled on before the first space: that's where the closed tabs are.
+     if (!cancelled && offset_ > 0 && side.id.empty() && speed_ > -kFlickSpeed &&
+-        (dx_ >= width_ * kCommitShare ||
+-         (dx_ >= width_ * kFlickShare && speed_ > kFlickSpeed))) {
++        (dx_ >= measure_ * kCommitShare ||
++         (dx_ >= measure_ * kFlickShare && speed_ > kFlickSpeed))) {
+       base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+           FROM_HERE, base::BindOnce(&SpaceSwipeMonitorImpl::OpenArchive,
+                                     weak_factory_.GetWeakPtr()));
+@@ -518,13 +662,20 @@ class SpaceSwipeMonitorImpl : public Spa
+     }
+     // Never so fast that it would shoot past its place.
+     const double way = settle_to_ - offset_;
+-    const double most = 2 * std::numbers::pi / kSettleResponse * std::abs(way);
++    const double most = 2 * std::numbers::pi / response_ * std::abs(way);
+     settle_.Reset(offset_);
+     settle_.AnimateTo(settle_to_, std::clamp(speed_, way > 0 ? 0.0 : -most,
+                                              way > 0 ? most : 0.0));
+   }
+ 
+   void OpenArchive() {
++    if (row_) {
++      if (row_->corner_button()) {
++        ToggleLibraryPanel(browser_, row_->corner_button(),
++                           LibraryPage::kArchive);
++      }
++      return;
++    }
+     if (auto* const sidebar =
+             views::AsViewClass<VerticalTabStripRegionView>(area_.get());
+         sidebar && !sidebar->IsBrowLibraryShowing()) {
+@@ -589,7 +740,13 @@ class SpaceSwipeMonitorImpl : public Spa
+       }
+       side.id.clear();
+     }
+-    if (views::View* const list = List(); list && list->layer()) {
++    if (row_) {
++      mine_ = nullptr;
++      if (views::View* const strip = std::exchange(strip_, nullptr)) {
++        row_->RemoveChildViewT(strip);
++        row_->SetSpaceOpacity(1);
++      }
++    } else if (views::View* const list = List(); list && list->layer()) {
+       list->layer()->SetTransform(gfx::Transform());
+       list->layer()->SetClipRect(gfx::Rect());
+     }
+@@ -603,7 +760,13 @@ class SpaceSwipeMonitorImpl : public Spa
+   }
+ 
+   raw_ptr<views::View> area_;
++  // The same, with tabs on top; null for the sidebar.
++  raw_ptr<TopRowView> row_;
+   raw_ptr<BrowserWindowInterface> browser_;
++  const double response_;
++  // What slides there, and in it the picture of the space you're in.
++  raw_ptr<views::View> strip_ = nullptr;
++  raw_ptr<views::View> mine_ = nullptr;
+   id __strong monitor_ = nil;
+   std::array<Side, 2> sides_ = {Side{-1}, Side{1}};
+   // Belongs to the sidebar, like the pictures.
+@@ -613,6 +776,8 @@ class SpaceSwipeMonitorImpl : public Spa
+   bool new_space_ = false;
+   views::BrowSpringAnimation settle_;
+   double width_ = 1;
++  // What the way the fingers go is measured by.
++  double measure_ = 1;
+   // Where the list is now, and how fast the fingers go (points, points/s).
+   double offset_ = 0;
+   double speed_ = 0;
+--- a/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
++++ b/chrome/browser/ui/views/brow/spaces_toolbar_button.mm
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/brow/native_profile_menu.h"
++#include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+@@ -99,7 +100,7 @@ void SpacesToolbarButton::OnPressed() {
+     menu_ids_.push_back(space.id);
+   }
+   menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+-  menu_model_->AddItem(kNewSpace, u"New Space");
++  menu_model_->AddItem(kNewSpace, u"New Space\u2026");
+   menu_runner_ = std::make_unique<views::MenuRunner>(
+       menu_model_.get(), views::MenuRunner::HAS_MNEMONICS |
+                              views::MenuRunner::BROW_NATIVE_DROPDOWN);
+@@ -146,7 +147,7 @@ void SpacesToolbarButton::ExecuteCommand
+               return;
+             }
+             if (id.empty()) {
+-              SpacesController::Get()->AddSpace(self->browser_);
++              StartNewSpace(self->browser_);
+             } else {
+               SpacesController::Get()->SwitchTo(self->browser_, id);
+             }
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
++#include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+ #include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/themed_background.h"
+@@ -39,6 +40,7 @@
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
++#include "ui/display/screen.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/cascading_property.h"
+ #include "ui/views/controls/button/button.h"
+@@ -226,6 +228,7 @@ TopRowView::TopRowView(BrowserView* brow
+ }
+ 
+ TopRowView::~TopRowView() {
++  swipe_.reset();  // Its pictures are in here.
+   Follow(nullptr);
+   scroll_subscriptions_.clear();
+ }
+@@ -300,6 +303,56 @@ views::View* TopRowView::key_button() {
+              : nullptr;
+ }
+ 
++void TopRowView::SetSpaceSwipe(std::unique_ptr<SpaceSwipeMonitor> swipe) {
++  swipe_ = std::move(swipe);
++}
++
++std::vector<views::View*> TopRowView::GetSpaceViews() {
++  std::vector<views::View*> views;
++  for (views::View* view :
++       {space_button_.get(), static_cast<views::View*>(tab_strip_view()),
++        static_cast<views::View*>(new_tab_button_.get()),
++        static_cast<views::View*>(clear_button_.get()),
++        static_cast<views::View*>(cover_.get())}) {
++    if (view && view->GetVisible()) {
++      views.push_back(view);
++    }
++  }
++  return views;
++}
++
++void TopRowView::SetSpaceOpacity(double opacity) {
++  opacity = std::clamp(opacity, 0.0, 1.0);
++  if (space_opacity_ == opacity) {
++    return;
++  }
++  space_opacity_ = opacity;
++  for (views::View* view : GetSpaceViews()) {
++    view->SetCanProcessEventsWithinSubtree(opacity > 0.5);
++    if (view == cover_) {
++      continue;  // Has an opacity of its own.
++    }
++    view->SetPaintToLayer();
++    view->layer()->SetFillsBoundsOpaquely(false);
++    view->layer()->SetOpacity(static_cast<float>(opacity));
++  }
++  PlaceAddress();
++}
++
++bool TopRowView::CanScrollTabs(bool to_the_end) {
++  views::ScrollView* const scroll =
++      tab_strip_view() ? tab_strip_view()->unpinned_tabs_scroll_view()
++                       : nullptr;
++  if (!scroll || !scroll->contents() ||
++      !scroll->GetBoundsInScreen().Contains(
++          display::Screen::Get()->GetCursorScreenPoint())) {
++    return false;
++  }
++  const gfx::Rect seen = scroll->GetVisibleRect();
++  return to_the_end ? seen.right() < scroll->contents()->width() - 1
++                    : seen.x() > 1;
++}
++
+ void TopRowView::UpdateAddressHover() {
+   auto* const toolbar = views::AsViewClass<ToolbarView>(toolbar_.get());
+   if (!toolbar) {
+@@ -316,7 +369,8 @@ bool TopRowView::IsPositionInWindowCapti
+     if (child == tab_strip_view() || child == GetDragContext()) {
+       continue;
+     }
+-    if (IsUnder(child, this, point)) {
++    if (child->GetCanProcessEventsWithinSubtree() &&
++        IsUnder(child, this, point)) {
+       return false;
+     }
+   }
+@@ -357,6 +411,7 @@ void TopRowView::Layout(PassKey) {
+     }
+   }
+   int x = middle - kNavStep + 22;
++  const int space_start = x;
+   if (space_button_->GetVisible()) {
+     const gfx::Size space = space_button_->GetPreferredSize();
+     space_button_->SetBounds(x + (kSpaceButtonWidth - space.width()) / 2,
+@@ -391,6 +446,7 @@ void TopRowView::Layout(PassKey) {
+     right -= playing.width() + kBeforeRight;
+   }
+   const int end = std::max(right, x + kLeastTabs + kTabsEndRoom);
++  space_bounds_ = gfx::Rect(space_start, 0, end - space_start, kTopRowHeight);
+ 
+   if (tab_strip_view()) {
+     const int room = std::max(kLeastTabs, end - x - kTabsEndRoom);
+@@ -602,7 +658,7 @@ void TopRowView::PlaceAddress() {
+   const double full = std::max(1, GetTabStripViewTargetBounds(tab).width());
+   const double amount =
+       std::clamp((tab->width() / full - 0.55) / 0.4, 0.0, 1.0);
+-  cover_->layer()->SetOpacity(static_cast<float>(amount));
++  cover_->layer()->SetOpacity(static_cast<float>(amount * space_opacity_));
+   tab->SetBrowCover(amount);
+ }
+ 
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -22,6 +22,8 @@ class ToolbarButton;
+ 
+ namespace brow {
+ 
++class SpaceSwipeMonitor;
++
+ class SidebarNowPlayingView;
+ 
+ // Tabs on top: everything in one row. The window's lights, back and forward,
+@@ -57,6 +59,19 @@ class TopRowView : public BaseTabStripRe
+   // The pointer came over the tab you're on, or left it.
+   void UpdateAddressHover();
+ 
++  // What belongs to the space: its button, the tabs, the plus and Clear. It
++  // slides along when you swipe to another space; the rest stays.
++  void SetSpaceSwipe(std::unique_ptr<SpaceSwipeMonitor> swipe);
++  const gfx::Rect& space_bounds() const { return space_bounds_; }
++  // From the back to the front.
++  std::vector<views::View*> GetSpaceViews();
++  // 0 = out of sight, while a picture of it or Create a Space is on show.
++  void SetSpaceOpacity(double opacity);
++  // More tabs than fit, and more of them that way under the pointer: two
++  // fingers scroll those first.
++  bool CanScrollTabs(bool to_the_end);
++  views::View* corner_button() { return corner_button_; }
++
+   // TabStripRegionView:
+   bool IsPositionInWindowCaption(const gfx::Point& point) override;
+   views::View::Views GetChildrenInZOrder() override;
+@@ -107,6 +122,10 @@ class TopRowView : public BaseTabStripRe
+   raw_ptr<SidebarNowPlayingView> now_playing_ = nullptr;
+   BooleanPrefMember passwords_enabled_;
+ 
++  std::unique_ptr<SpaceSwipeMonitor> swipe_;
++  gfx::Rect space_bounds_;
++  double space_opacity_ = 1;
++
+   raw_ptr<TabView> followed_ = nullptr;
+   bool placing_ = false;
+   std::vector<base::CallbackListSubscription> scroll_subscriptions_;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -56,6 +56,7 @@
+ #include "chrome/browser/ui/views/brow/site_previews.h"
+ #include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_search.h"
++#include "chrome/browser/ui/views/brow/space_swipe_mac.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -1413,6 +1414,7 @@ BrowserView::~BrowserView() {
+   multi_contents_view_ = nullptr;
+ #if BUILDFLAG(IS_MAC)
+   brow_empty_page_ = nullptr;
++  brow_creation_ = nullptr;
+ #endif
+   main_shadow_overlay_ = nullptr;
+   window_scrim_view_ = nullptr;
+@@ -2396,12 +2398,92 @@ bool BrowserView::RenameBrowSpaceInSideb
+ }
+ 
+ bool BrowserView::CloseBrowLibrary() {
++  if (CloseBrowSpaceCard(/*animate=*/true)) {
++    return true;
++  }
+   return vertical_tab_strip_region_view_ &&
+          (vertical_tab_strip_region_view_->CloseBrowLibrary() ||
+           vertical_tab_strip_region_view_->CloseBrowSpaceCreation());
+ }
+ 
++bool BrowserView::CloseBrowSpaceCard(bool animate) {
++  if (!brow_creation_ || (animate && !brow_creation_->open())) {
++    return false;
++  }
++  brow_creation_->Close(animate);
++  return true;
++}
++
++void BrowserView::OnBrowSpaceCardMoved() {
++  if (!brow_creation_) {
++    return;
++  }
++  // The tabs make way: it will have its own.
++  if (brow::TopRowView* const row = GetBrowTopRow()) {
++    row->SetSpaceOpacity(1 - 2 * brow_creation_->progress());
++  }
++  ShowBrowNewSpace(brow_creation_->open()
++                       ? std::make_optional(brow_creation_->look())
++                       : std::nullopt,
++                   brow_creation_->progress());
++}
++
++void BrowserView::OnBrowSpaceCardClosed() {
++  if (!brow_creation_) {
++    return;
++  }
++  const bool had_focus =
++      GetFocusManager() &&
++      brow_creation_->Contains(GetFocusManager()->GetFocusedView());
++  RemoveChildViewT(std::exchange(brow_creation_, nullptr));
++  if (brow::TopRowView* const row = GetBrowTopRow()) {
++    row->SetSpaceOpacity(1);
++  }
++  ShowBrowNewSpace(std::nullopt, 0);
++  if (content::WebContents* const contents =
++          had_focus ? GetActiveWebContents() : nullptr) {
++    contents->Focus();
++  }
++}
++
++void BrowserView::PlaceBrowSpaceCard() {
++  if (!brow_creation_ || !multi_contents_view_) {
++    return;
++  }
++  // In the middle of the page; in a low window its title stays in sight.
++  gfx::Rect bounds = multi_contents_view_->bounds();
++  const int top = bounds.y();
++  bounds.ClampToCenteredSize(brow::SpaceCreation::GetCardSize());
++  const gfx::Size size = brow::SpaceCreation::GetCardSize();
++  brow_creation_->SetBounds(
++      bounds.CenterPoint().x() - size.width() / 2,
++      std::max(top - 40, bounds.CenterPoint().y() - size.height() / 2),
++      size.width(), size.height());
++}
++
+ bool BrowserView::ShowBrowSpaceCreation() {
++#if BUILDFLAG(IS_MAC)
++  if (IsBrowTopRow() && multi_contents_view_ &&
++      browser_->GetProfile()->IsRegularProfile()) {
++    if (!brow_creation_) {
++      auto creation = std::make_unique<brow::SpaceCreation>(
++          browser_.get(),
++          base::BindRepeating(&BrowserView::OnBrowSpaceCardMoved,
++                              base::Unretained(this)),
++          base::BindOnce(&BrowserView::OnBrowSpaceCardClosed,
++                         base::Unretained(this)));
++      creation->SetOnCard();
++      creation->SetProperty(views::kViewIgnoredByLayoutKey, true);
++      brow_creation_ = AddChildView(std::move(creation));
++      PlaceBrowSpaceCard();
++    }
++    if (!brow_creation_->open()) {
++      brow_creation_->Open();
++    }
++    OnBrowSpaceCardMoved();
++    return true;
++  }
++#endif
+   if (!vertical_tab_strip_region_view_ || !IsBrowToolbarInSidebar()) {
+     return false;
+   }
+@@ -2425,7 +2507,7 @@ void BrowserView::ShowBrowNewSpace(const
+       multi_contents_view_->layer()->SetFillsBoundsOpaquely(false);
+     }
+     // Over the page, under a floating sidebar.
+-    brow_empty_page_ = AddChildViewAt(brow::MakeEmptyPage(),
++    brow_empty_page_ = AddChildViewAt(brow::MakeEmptyPage(IsBrowTopRow()),
+                                       *GetIndexOf(multi_contents_view_) + 1);
+     InvalidateLayout();
+   }
+@@ -2898,6 +2980,8 @@ void BrowserView::UpdateBrowToolbarPlace
+   const bool want_in_row =
+       !want_in_sidebar && top_row && top_row->GetTabStripView() != nullptr;
+   if (top_row && top_row->HasAttachedToolbar() && !want_in_row) {
++    CloseBrowSpaceCard(/*animate=*/false);
++    top_row->SetSpaceSwipe(nullptr);
+     std::vector<std::unique_ptr<views::View>> nav_buttons;
+     std::unique_ptr<views::View> owned = top_row->DetachToolbar(&nav_buttons);
+     top_container_->AddChildViewAt(std::move(owned), 0);
+@@ -2949,6 +3033,8 @@ void BrowserView::LayInBrowTopRow() {
+   GetBrowTopRow()->AttachToolbar(
+       top_container_->RemoveChildViewT(toolbar_.get()),
+       std::move(nav_buttons));
++  GetBrowTopRow()->SetSpaceSwipe(
++      brow::CreateSpaceSwipeMonitor(GetBrowTopRow(), browser_.get()));
+   toolbar_->UpdateToolbarLayout();
+   UpdateBrowTrafficLights();
+   InvalidateLayout();
+@@ -3384,6 +3470,9 @@ void BrowserView::OnActiveTabChanged(con
+                                      int reason) {
+   CHECK(new_contents, base::NotFatalUntil::M162);
+   TRACE_EVENT0("ui", "BrowserView::OnActiveTabChanged");
++#if BUILDFLAG(IS_MAC)
++  CloseBrowSpaceCard(/*animate=*/true);
++#endif
+   views::WebView* active_contents_view = GetActiveContentsWebView();
+   bool tab_change_in_split_view =
+       IsTabChangeInSplitView(old_contents, new_contents);
+@@ -3833,6 +3922,7 @@ void BrowserView::SetFocusToLocationBar(
+   }
+ #endif
+ #if BUILDFLAG(IS_MAC)
++  CloseBrowSpaceCard(/*animate=*/true);
+   // brow: a New Tab page has its own field, in the middle.
+   if (FocusBrowNewTab()) {
+     return;
+@@ -6552,6 +6642,7 @@ void BrowserView::Layout(PassKey) {
+   if (brow_empty_page_) {
+     brow_empty_page_->SetBoundsRect(multi_contents_view_->bounds());
+   }
++  PlaceBrowSpaceCard();
+ #endif
+ 
+   // TODO(jamescook): Why was this in the middle of layout code?
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -146,6 +146,7 @@ namespace brow {
+ class SavedTabsController;
+ class FilmController;
+ class Peeks;
++class SpaceCreation;
+ class TopRowView;
+ }
+ 
+@@ -1019,9 +1020,11 @@ class BrowserView : public BrowserWindow
+   // brow: types right in the space's name above the tabs. False if it isn't in
+   // sight.
+   bool RenameBrowSpaceInSidebar();
+-  // brow: "Create a Space" in the sidebar (space_creation.h). False with tabs
+-  // on top.
++  // brow: "Create a Space" (space_creation.h) in the sidebar, or on a card with
++  // tabs on top. False where there is neither.
+   bool ShowBrowSpaceCreation();
++  // On that card.
++  bool IsBrowSpaceCreationShowing() const { return brow_creation_ != nullptr; }
+   // brow: meanwhile the window has the colours of the new space and no page;
+   // `progress` 1 = the page is gone. Back to normal with no look and 0.
+   void ShowBrowNewSpace(const std::optional<brow::SpaceLook>& look,
+@@ -1603,6 +1606,11 @@ class BrowserView : public BrowserWindow
+   bool brow_preview_hold_ = false;
+   std::optional<brow::SpaceLook> brow_new_space_look_;
+   raw_ptr<views::View> brow_empty_page_ = nullptr;
++  bool CloseBrowSpaceCard(bool animate);
++  void OnBrowSpaceCardMoved();
++  void OnBrowSpaceCardClosed();
++  void PlaceBrowSpaceCard();
++  raw_ptr<brow::SpaceCreation> brow_creation_ = nullptr;
+   bool brow_page_had_layer_ = false;
+   std::unique_ptr<views::BrowSpringAnimation> brow_sidebar_slide_;
+   // Keeps the floating sidebar out while one space's window takes over from

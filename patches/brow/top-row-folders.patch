@@ -1,0 +1,1304 @@
+--- a/chrome/browser/ui/views/brow/folder_list.cc
++++ /dev/null
+@@ -1,655 +0,0 @@
+-// Copyright 2026 The brow Authors
+-// You can use, redistribute, and/or modify this source code under
+-// the terms of the GPL-3.0 license that can be found in the LICENSE file.
+-
+-#include "chrome/browser/ui/views/brow/folder_list.h"
+-
+-#include <algorithm>
+-#include <cmath>
+-#include <map>
+-#include <memory>
+-#include <optional>
+-#include <set>
+-#include <utility>
+-#include <vector>
+-
+-#include "base/callback_list.h"
+-#include "base/functional/bind.h"
+-#include "base/memory/raw_ptr.h"
+-#include "base/memory/weak_ptr.h"
+-#include "base/no_destructor.h"
+-#include "base/strings/utf_string_conversions.h"
+-#include "base/task/sequenced_task_runner.h"
+-#include "base/time/time.h"
+-#include "cc/paint/paint_flags.h"
+-#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+-#include "chrome/browser/ui/color/chrome_color_id.h"
+-#include "chrome/browser/ui/tab_ui_helper.h"
+-#include "chrome/browser/ui/tabs/brow_folders.h"
+-#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+-#include "chrome/browser/ui/tabs/tab_strip_model.h"
+-#include "chrome/browser/ui/tabs/tab_strip_user_gesture_details.h"
+-#include "chrome/browser/ui/views/brow/rename_field.h"
+-#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
+-#include "components/tabs/public/tab_interface.h"
+-#include "content/public/browser/web_contents.h"
+-#include "ui/base/metadata/metadata_header_macros.h"
+-#include "ui/base/metadata/metadata_impl_macros.h"
+-#include "ui/base/mojom/dialog_button.mojom.h"
+-#include "ui/base/mojom/menu_source_type.mojom.h"
+-#include "ui/color/color_id.h"
+-#include "ui/color/color_provider.h"
+-#include "ui/compositor/layer.h"
+-#include "ui/gfx/animation/animation.h"
+-#include "ui/gfx/canvas.h"
+-#include "ui/gfx/font_list.h"
+-#include "ui/gfx/geometry/rect_f.h"
+-#include "ui/gfx/geometry/transform.h"
+-#include "ui/gfx/image/image_skia_operations.h"
+-#include "ui/menus/simple_menu_model.h"
+-#include "ui/views/accessibility/view_accessibility.h"
+-#include "ui/views/animation/brow_motion.h"
+-#include "ui/views/border.h"
+-#include "ui/views/bubble/bubble_dialog_delegate_view.h"
+-#include "ui/views/context_menu_controller.h"
+-#include "ui/views/controls/button/button.h"
+-#include "ui/views/controls/label.h"
+-#include "ui/views/controls/menu/menu_runner.h"
+-#include "ui/views/controls/scroll_view.h"
+-#include "ui/views/layout/box_layout.h"
+-#include "ui/views/layout/box_layout_view.h"
+-#include "ui/views/view_class_properties.h"
+-#include "ui/views/widget/widget.h"
+-
+-namespace brow {
+-
+-namespace {
+-
+-constexpr int kWidth = 268;
+-constexpr int kMargin = 6;
+-constexpr int kCornerRadius = 16;
+-constexpr int kRowHeight = 34;
+-constexpr int kRowRadius = 10;
+-constexpr int kNameHeight = 30;
+-constexpr int kIconX = 10;
+-constexpr int kIconSize = 16;
+-constexpr int kTextX = 36;
+-constexpr int kIndent = 16;
+-constexpr int kCloseRoom = 30;
+-constexpr int kMostHeight = 12 * kRowHeight;
+-
+-constexpr int kTakeOut = 1;
+-constexpr int kRemove = 2;
+-constexpr int kRename = 3;
+-constexpr int kNewInside = 4;
+-constexpr int kDelete = 5;
+-
+-SkColor Ink(const views::View* view, int alpha) {
+-  return SkColorSetA(view->GetColorProvider()->GetColor(ui::kColorSysOnSurface),
+-                     alpha);
+-}
+-
+-gfx::FontList Font(gfx::Font::Weight weight) {
+-  return views::Label::GetDefaultFontList().Derive(0, gfx::Font::NORMAL,
+-                                                   weight);
+-}
+-
+-base::WeakPtr<views::Widget>& OpenList() {
+-  static base::NoDestructor<base::WeakPtr<views::Widget>> list;
+-  return *list;
+-}
+-
+-// Which folder's list went away last, and when: the click on its icon that
+-// closes the list must not open it again.
+-struct Closed {
+-  std::string folder;
+-  base::TimeTicks at;
+-};
+-Closed& LastClosed() {
+-  static base::NoDestructor<Closed> closed;
+-  return *closed;
+-}
+-
+-// A tab, or a folder inside the folder.
+-class Row : public views::Button,
+-            public views::ContextMenuController,
+-            public ui::SimpleMenuModel::Delegate {
+-  METADATA_HEADER(Row, views::Button)
+-
+- public:
+-  Row(PressedCallback callback,
+-      BrowserWindowInterface* browser,
+-      tabs::TabHandle tab,
+-      const std::string& folder,
+-      const std::u16string& name,
+-      int depth,
+-      bool open)
+-      : views::Button(std::move(callback)),
+-        browser_(browser),
+-        tab_(tab),
+-        folder_(folder),
+-        name_(name),
+-        depth_(depth),
+-        open_(open) {
+-    if (const tabs::TabInterface* const t = tab_.Get()) {
+-      if (const TabUIHelper* const helper =
+-              TabUIHelper::From(const_cast<tabs::TabInterface*>(t))) {
+-        name_ = helper->GetTitle();
+-      }
+-    }
+-    set_context_menu_controller(this);
+-    GetViewAccessibility().SetName(name_.empty() ? u"Tab" : name_);
+-    SetPreferredSize(gfx::Size(0, kRowHeight));
+-  }
+-
+-  // Types the new name right where the old one stands.
+-  void StartRename() {
+-    if (field_ || folder_.empty()) {
+-      return;
+-    }
+-    field_ = AddChildView(std::make_unique<RenameField>(
+-        name_, Font(gfx::Font::Weight::MEDIUM),
+-        base::BindOnce(&Row::OnRenamed, base::Unretained(this))));
+-    field_->SetTextColorId(ui::kColorSysOnSurface);
+-    const int x = kTextX + depth_ * kIndent;
+-    const int high = field_->GetPreferredSize().height();
+-    field_->SetBounds(x, (kRowHeight - high) / 2,
+-                      std::max(0, width() - x - 8), high);
+-    field_->Start();
+-    SchedulePaint();
+-  }
+-
+-  // views::Button:
+-  void StateChanged(ButtonState old_state) override {
+-    views::Button::StateChanged(old_state);
+-    SchedulePaint();
+-  }
+-  void OnMouseMoved(const ui::MouseEvent& event) override {
+-    views::Button::OnMouseMoved(event);
+-    SetOnClose(IsOnClose(event.location()));
+-  }
+-  void OnMouseExited(const ui::MouseEvent& event) override {
+-    views::Button::OnMouseExited(event);
+-    SetOnClose(false);
+-  }
+-  void NotifyClick(const ui::Event& event) override {
+-    if (event.IsMouseEvent() && IsOnClose(event.AsMouseEvent()->location())) {
+-      PutAway();
+-      return;
+-    }
+-    views::Button::NotifyClick(event);
+-  }
+-  std::u16string GetRenderedTooltipText(const gfx::Point& p) const override {
+-    return IsOnClose(p) ? (IsLoaded() ? u"Offload Tab" : u"Remove Tab")
+-                        : std::u16string();
+-  }
+-
+-  void PaintButtonContents(gfx::Canvas* canvas) override {
+-    const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+-    tabs::TabInterface* const tab = tab_.Get();
+-    const bool front = tab && tab->IsActivated();
+-    if (const int alpha = (front ? 0x14 : 0) +
+-                          (GetState() == STATE_PRESSED ? 0x1A
+-                           : hot                       ? 0x10
+-                                                       : 0)) {
+-      cc::PaintFlags flags;
+-      flags.setAntiAlias(true);
+-      flags.setColor(Ink(this, alpha));
+-      canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), kRowRadius, flags);
+-    }
+-    const int x = kIconX + depth_ * kIndent;
+-    std::u16string text = name_;
+-    if (tab) {
+-      PaintLogo(canvas, tab, gfx::Point(x, (height() - kIconSize) / 2));
+-      if (IsAwayFromSavedPage(tab->GetContents())) {
+-        text = u"/  " + text;
+-      }
+-    } else {
+-      PaintFolderIcon(canvas, gfx::PointF(x - 1.5f, height() / 2.0f - 8),
+-                      Ink(this, 0xE0), open_);
+-    }
+-    if (field_) {
+-      return;
+-    }
+-    const int text_x = kTextX + depth_ * kIndent;
+-    canvas->DrawStringRectWithFlags(
+-        text,
+-        Font(tab ? gfx::Font::Weight::NORMAL : gfx::Font::Weight::MEDIUM),
+-        Ink(this, tab && !IsLoaded() ? 0xC0 : 0xF0),
+-        gfx::Rect(text_x, 0,
+-                  std::max(0, width() - text_x - (hot && tab ? kCloseRoom : 8)),
+-                  height()),
+-        gfx::Canvas::TEXT_ALIGN_LEFT);
+-    if (hot && tab) {
+-      PaintClose(canvas);
+-    }
+-  }
+-
+-  // views::ContextMenuController:
+-  void ShowContextMenuForViewImpl(
+-      views::View* source,
+-      const gfx::Point& point,
+-      ui::mojom::MenuSourceType source_type) override {
+-    menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+-    if (tab_.Get()) {
+-      menu_model_->AddItem(kTakeOut, u"Take Out of Folder");
+-      menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+-      menu_model_->AddItem(kRemove,
+-                           IsLoaded() ? u"Offload Tab" : u"Remove Tab");
+-    } else {
+-      menu_model_->AddItem(kNewInside, u"New Folder Inside");
+-      menu_model_->AddItem(kRename, u"Rename");
+-      menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+-      menu_model_->AddItem(kDelete, u"Delete Folder and Keep Tabs");
+-    }
+-    menu_runner_ = std::make_unique<views::MenuRunner>(
+-        menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
+-    menu_runner_->RunMenuAt(GetWidget(), nullptr,
+-                            gfx::Rect(point, gfx::Size()),
+-                            views::MenuAnchorPosition::kTopLeft, source_type);
+-  }
+-
+-  // ui::SimpleMenuModel::Delegate:
+-  void ExecuteCommand(int command_id, int event_flags) override {
+-    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-        FROM_HERE, base::BindOnce(
+-                       [](base::WeakPtr<Row> self, int command) {
+-                         if (!self) {
+-                           return;
+-                         }
+-                         switch (command) {
+-                           case kTakeOut:
+-                             if (self->tab_.Get()) {
+-                               MoveTabToFolder(self->tab_.Get(), std::string());
+-                             }
+-                             break;
+-                           case kRemove:
+-                             self->PutAway();
+-                             break;
+-                           case kRename:
+-                             self->StartRename();
+-                             break;
+-                           case kNewInside:
+-                             AddFolder(self->browser_, self->folder_, {});
+-                             break;
+-                           case kDelete:
+-                             DeleteFolder(self->browser_, self->folder_);
+-                             break;
+-                         }
+-                       },
+-                       weak_factory_.GetWeakPtr(), command_id));
+-  }
+-
+- private:
+-  void OnRenamed(const std::u16string& name) {
+-    std::exchange(field_, nullptr)->RemoveSoon();
+-    SchedulePaint();
+-    if (!name.empty()) {
+-      RenameFolder(browser_, folder_, name);
+-    }
+-  }
+-  bool IsLoaded() const {
+-    tabs::TabInterface* const tab = tab_.Get();
+-    return tab && !IsOffloadedTab(tab->GetContents());
+-  }
+-  bool IsOnClose(const gfx::Point& point) const {
+-    return tab_.Get() && point.x() >= width() - kCloseRoom;
+-  }
+-  void SetOnClose(bool on) {
+-    if (on_close_ != on) {
+-      on_close_ = on;
+-      SchedulePaint();
+-    }
+-  }
+-  // As in the sidebar: "-" lets the page go and keeps the tab, "x" removes it.
+-  void PutAway() {
+-    tabs::TabInterface* const tab = tab_.Get();
+-    TabStripModel* const model = browser_->GetTabStripModel();
+-    if (!tab || model->GetIndexOfTab(tab) == TabStripModel::kNoTab) {
+-      return;
+-    }
+-    if (IsLoaded()) {
+-      OffloadTab(tab);
+-      SchedulePaint();
+-    } else {
+-      SetVisible(false);
+-      model->CloseWebContentsAt(model->GetIndexOfTab(tab),
+-                                TabCloseTypes::CLOSE_USER_GESTURE);
+-    }
+-  }
+-  void PaintClose(gfx::Canvas* canvas) {
+-    const gfx::PointF middle(width() - kCloseRoom / 2.0f - 1, height() / 2.0f);
+-    cc::PaintFlags flags;
+-    flags.setAntiAlias(true);
+-    if (on_close_) {
+-      flags.setColor(Ink(this, 0x18));
+-      canvas->DrawCircle(middle, 10, flags);
+-    }
+-    flags.setColor(Ink(this, 0xC0));
+-    flags.setStyle(cc::PaintFlags::kStroke_Style);
+-    flags.setStrokeWidth(1.5f);
+-    flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
+-    constexpr float kArm = 4;
+-    if (IsLoaded()) {
+-      canvas->DrawLine(middle - gfx::Vector2dF(kArm, 0),
+-                       middle + gfx::Vector2dF(kArm, 0), flags);
+-    } else {
+-      constexpr float kDiagonal = 3.6f;
+-      canvas->DrawLine(middle - gfx::Vector2dF(kDiagonal, kDiagonal),
+-                       middle + gfx::Vector2dF(kDiagonal, kDiagonal), flags);
+-      canvas->DrawLine(middle - gfx::Vector2dF(kDiagonal, -kDiagonal),
+-                       middle + gfx::Vector2dF(kDiagonal, -kDiagonal), flags);
+-    }
+-  }
+-  void PaintLogo(gfx::Canvas* canvas,
+-                 tabs::TabInterface* tab,
+-                 const gfx::Point& at) {
+-    gfx::ImageSkia logo;
+-    if (IsAwayFromSavedPage(tab->GetContents())) {
+-      logo = GetSavedPageLogo(tab->GetContents()).AsImageSkia();
+-    }
+-    TabUIHelper* const helper = TabUIHelper::From(tab);
+-    if (logo.isNull() && helper) {
+-      logo = helper->GetFavicon().Rasterize(GetColorProvider());
+-      if (!logo.isNull() && helper->ShouldThemifyFavicon()) {
+-        logo = gfx::ImageSkiaOperations::CreateColorMask(logo, Ink(this, 0xD0));
+-      }
+-    }
+-    if (!logo.isNull()) {
+-      canvas->DrawImageInt(logo, 0, 0, logo.width(), logo.height(), at.x(),
+-                           at.y(), kIconSize, kIconSize, true);
+-    }
+-  }
+-
+-  const raw_ptr<BrowserWindowInterface> browser_;
+-  const tabs::TabHandle tab_;
+-  const std::string folder_;
+-  raw_ptr<RenameField> field_ = nullptr;
+-  std::u16string name_;
+-  const int depth_;
+-  const bool open_;
+-  bool on_close_ = false;
+-  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+-  std::unique_ptr<views::MenuRunner> menu_runner_;
+-  base::WeakPtrFactory<Row> weak_factory_{this};
+-};
+-
+-BEGIN_METADATA(Row)
+-END_METADATA
+-
+-}  // namespace
+-
+-class FolderList : public views::BubbleDialogDelegateView {
+-  METADATA_HEADER(FolderList, views::BubbleDialogDelegateView)
+-
+- public:
+-  FolderList(BrowserWindowInterface* browser,
+-             views::View* anchor,
+-             const std::string& folder,
+-             const std::string& rename,
+-             base::OnceClosure closed)
+-      : views::BubbleDialogDelegateView(anchor, views::BubbleBorder::TOP_LEFT),
+-        browser_(browser),
+-        folder_(folder),
+-        rename_(rename),
+-        closed_(std::move(closed)) {
+-    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+-    SetShowCloseButton(false);
+-    SetShowTitle(false);
+-    SetAccessibleTitle(u"Folder");
+-    set_margins(gfx::Insets());
+-    set_corner_radius(kCornerRadius);
+-    set_fixed_width(kWidth);
+-    SetLayoutManager(std::make_unique<views::BoxLayout>(
+-        views::BoxLayout::Orientation::kVertical, gfx::Insets(kMargin)));
+-    name_ = AddChildView(std::make_unique<views::Label>());
+-    name_->SetFontList(Font(gfx::Font::Weight::SEMIBOLD));
+-    name_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-    name_->SetElideBehavior(gfx::ELIDE_TAIL);
+-    name_->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, kIconX)));
+-    name_->SetPreferredSize(gfx::Size(kWidth - 2 * kMargin, kNameHeight));
+-    scroll_ = AddChildView(std::make_unique<views::ScrollView>());
+-    scroll_->SetBackgroundColor(std::nullopt);
+-    scroll_->SetDrawOverflowIndicator(false);
+-    scroll_->SetHorizontalScrollBarMode(
+-        views::ScrollView::ScrollBarMode::kDisabled);
+-    scroll_->ClipHeightTo(0, kMostHeight);
+-    rows_ = scroll_->SetContents(std::make_unique<views::BoxLayoutView>());
+-    rows_->SetOrientation(views::BoxLayout::Orientation::kVertical);
+-    rows_->SetCrossAxisAlignment(
+-        views::BoxLayout::CrossAxisAlignment::kStretch);
+-    Fill();
+-    changed_ = AddFoldersChangedCallback(base::BindRepeating(
+-        &FolderList::FillSoon, base::Unretained(this)));
+-  }
+-
+-  ~FolderList() override {
+-    LastClosed() = {folder_, base::TimeTicks::Now()};
+-    std::move(closed_).Run();
+-  }
+-
+-  // Once it is on the screen.
+-  void StartRename() {
+-    const std::string id = std::exchange(rename_, std::string());
+-    if (id.empty()) {
+-      return;
+-    }
+-    if (GetWidget()) {
+-      GetWidget()->LayoutRootViewIfNecessary();
+-    }
+-    if (id != folder_) {
+-      if (const auto it = inner_.find(id); it != inner_.end()) {
+-        it->second->ScrollViewToVisible();
+-        it->second->StartRename();
+-      }
+-      return;
+-    }
+-    if (title_field_) {
+-      return;
+-    }
+-    title_field_ = AddChildView(std::make_unique<RenameField>(
+-        std::u16string(name_->GetText()), name_->font_list(),
+-        base::BindOnce(&FolderList::OnRenamed, base::Unretained(this))));
+-    title_field_->SetTextColorId(ui::kColorSysOnSurface);
+-    title_field_->SetProperty(views::kViewIgnoredByLayoutKey, true);
+-    gfx::Rect bounds = name_->bounds();
+-    bounds.Inset(gfx::Insets::VH(0, kIconX));
+-    bounds.ClampToCenteredSize(gfx::Size(
+-        bounds.width(), title_field_->GetPreferredSize().height()));
+-    title_field_->SetBoundsRect(bounds);
+-    name_->SetVisible(true);
+-    name_->SetEnabledColor(SK_ColorTRANSPARENT);
+-    title_field_->Start();
+-  }
+-
+-  // Its rows come out from under the row, as from a drawer, like the ones of a
+-  // folder in the sidebar.
+-  void Unfold() {
+-    if (gfx::Animation::PrefersReducedMotion()) {
+-      return;
+-    }
+-    scroll_->SetPaintToLayer();
+-    scroll_->layer()->SetFillsBoundsOpaquely(false);
+-    drawer_ = std::make_unique<views::BrowSpringAnimation>(
+-        this, /*response=*/0.3, /*damping=*/1.0,
+-        base::BindRepeating(&FolderList::OnUnfolded, base::Unretained(this)),
+-        /*epsilon=*/0.004);
+-    OnUnfolded(0);
+-    drawer_->AnimateTo(1);
+-  }
+-
+-  // views::BubbleDialogDelegateView: just under the row, its icons in line with
+-  // the folder's.
+-  gfx::Rect GetBubbleBounds() override {
+-    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
+-    const views::View* const anchor = GetAnchorView();
+-    if (anchor && anchor->GetWidget()) {
+-      constexpr int kGap = 8;
+-      const gfx::Rect icon = anchor->GetBoundsInScreen();
+-      const gfx::Rect window = anchor->GetWidget()->GetWindowBoundsInScreen();
+-      const int x = icon.CenterPoint().x() - kMargin - kIconX - kIconSize / 2;
+-      bounds.set_origin(gfx::Point(
+-          std::clamp(x, window.x() + kGap,
+-                     std::max(window.x() + kGap,
+-                              window.right() - kGap - bounds.width())),
+-          icon.bottom() + kGap));
+-    }
+-    return bounds;
+-  }
+-
+- private:
+-  void OnUnfolded(double value) {
+-    const double up = (1 - value) * std::min(scroll_->height(), 3 * kRowHeight);
+-    gfx::Transform transform;
+-    transform.Translate(0, -static_cast<float>(up));
+-    scroll_->layer()->SetTransform(transform);
+-    // Nothing over the folder's name.
+-    const int hidden = std::max(0, static_cast<int>(std::ceil(up)));
+-    scroll_->layer()->SetClipRect(
+-        value >= 1 ? gfx::Rect()
+-                   : gfx::Rect(0, hidden, scroll_->width(),
+-                               std::max(1, scroll_->height() - hidden)));
+-  }
+-
+-  void OnRenamed(const std::u16string& name) {
+-    std::exchange(title_field_, nullptr)->RemoveSoon();
+-    name_->SetEnabledColor(ui::kColorSysOnSurface);
+-    if (!name.empty()) {
+-      RenameFolder(browser_, folder_, name);
+-    }
+-  }
+-
+-  void FillSoon() {
+-    if (!fill_posted_) {
+-      fill_posted_ = true;
+-      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-          FROM_HERE,
+-          base::BindOnce(&FolderList::Fill, weak_factory_.GetWeakPtr()));
+-    }
+-  }
+-
+-  void Fill() {
+-    fill_posted_ = false;
+-    const std::optional<Folder> folder = FindFolder(browser_, folder_);
+-    if (!folder) {
+-      if (GetWidget()) {
+-        GetWidget()->Close();
+-      }
+-      return;
+-    }
+-    name_->SetText(folder->name.empty() ? u"Folder" : folder->name);
+-    inner_.clear();
+-    rows_->RemoveAllChildViews();
+-
+-    // What is in it, as deep as its folders are open.
+-    std::set<std::string> shown = {folder_};
+-    int base_depth = 0;
+-    bool any = false;
+-    for (const FolderRow& row :
+-         GetFolderRows(*browser_->GetTabStripModel(), browser_)) {
+-      if (row.is_folder() && row.folder == folder_) {
+-        base_depth = row.depth + 1;
+-      }
+-      if (!shown.contains(row.parent)) {
+-        continue;
+-      }
+-      any = true;
+-      const int depth = std::max(0, row.depth - base_depth);
+-      if (row.is_folder()) {
+-        const std::optional<Folder> inner = FindFolder(browser_, row.folder);
+-        const bool open = inner && inner->open;
+-        if (open) {
+-          shown.insert(row.folder);
+-        }
+-        inner_[row.folder] = rows_->AddChildView(std::make_unique<Row>(
+-            base::BindRepeating(
+-                [](BrowserWindowInterface* browser, std::string id, bool open) {
+-                  SetFolderOpen(browser, id, open);
+-                },
+-                browser_, row.folder, !open),
+-            browser_, tabs::TabHandle::Null(), row.folder,
+-            inner && !inner->name.empty() ? inner->name : u"Folder", depth,
+-            open));
+-        continue;
+-      }
+-      rows_->AddChildView(std::make_unique<Row>(
+-          base::BindRepeating(&FolderList::GoTo, base::Unretained(this),
+-                              row.tab->GetHandle()),
+-          browser_, row.tab->GetHandle(), std::string(), std::u16string(),
+-          depth, false));
+-    }
+-    if (!any) {
+-      auto* const nothing = rows_->AddChildView(std::make_unique<views::Label>(
+-          u"Drag tabs onto the folder to keep them here."));
+-      nothing->SetMultiLine(true);
+-      nothing->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-      nothing->SetEnabledColor(ui::kColorSysOnSurfaceSubtle);
+-      nothing->SetBorder(
+-          views::CreateEmptyBorder(gfx::Insets::TLBR(2, kIconX, 10, kIconX)));
+-      nothing->SizeToFit(kWidth - 2 * kMargin);
+-    }
+-    if (GetWidget()) {
+-      SizeToContents();
+-    }
+-  }
+-
+-  void GoTo(tabs::TabHandle handle) {
+-    tabs::TabInterface* const tab = handle.Get();
+-    TabStripModel* const model = browser_->GetTabStripModel();
+-    const int index =
+-        tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
+-    if (index != TabStripModel::kNoTab) {
+-      model->ActivateTabAt(
+-          index, TabStripUserGestureDetails(
+-                     TabStripUserGestureDetails::GestureType::kMouse));
+-    }
+-    GetWidget()->Close();
+-  }
+-
+-  const raw_ptr<BrowserWindowInterface> browser_;
+-  const std::string folder_;
+-  std::string rename_;
+-  base::OnceClosure closed_;
+-  // The rows of folders inside this one.
+-  std::map<std::string, raw_ptr<Row>> inner_;
+-  raw_ptr<RenameField> title_field_ = nullptr;
+-  raw_ptr<views::Label> name_ = nullptr;
+-  raw_ptr<views::ScrollView> scroll_ = nullptr;
+-  raw_ptr<views::BoxLayoutView> rows_ = nullptr;
+-  std::unique_ptr<views::BrowSpringAnimation> drawer_;
+-  bool fill_posted_ = false;
+-  base::CallbackListSubscription changed_;
+-  base::WeakPtrFactory<FolderList> weak_factory_{this};
+-};
+-
+-BEGIN_METADATA(FolderList)
+-END_METADATA
+-
+-bool ToggleFolderList(BrowserWindowInterface* browser,
+-                      views::View* anchor,
+-                      const std::string& folder,
+-                      const std::string& rename,
+-                      base::OnceClosure closed) {
+-  if (OpenList()) {
+-    OpenList()->Close();
+-  }
+-  if (rename.empty() && LastClosed().folder == folder &&
+-      base::TimeTicks::Now() - LastClosed().at < base::Milliseconds(250)) {
+-    return false;
+-  }
+-  if (!FindFolder(browser, folder)) {
+-    return false;
+-  }
+-  auto view = std::make_unique<FolderList>(browser, anchor, folder, rename,
+-                                           std::move(closed));
+-  FolderList* const list = view.get();
+-  views::Widget* const widget =
+-      views::BubbleDialogDelegateView::CreateBubble(std::move(view));
+-  OpenList() = widget->GetWeakPtr();
+-  list->Unfold();
+-  widget->Show();
+-  list->StartRename();
+-  return true;
+-}
+-
+-}  // namespace brow
+--- a/chrome/browser/ui/views/brow/folder_list.h
++++ /dev/null
+@@ -1,33 +0,0 @@
+-// Copyright 2026 The brow Authors
+-// You can use, redistribute, and/or modify this source code under
+-// the terms of the GPL-3.0 license that can be found in the LICENSE file.
+-
+-#ifndef CHROME_BROWSER_UI_VIEWS_BROW_FOLDER_LIST_H_
+-#define CHROME_BROWSER_UI_VIEWS_BROW_FOLDER_LIST_H_
+-
+-#include <string>
+-
+-#include "base/functional/callback_forward.h"
+-
+-class BrowserWindowInterface;
+-
+-namespace views {
+-class View;
+-}
+-
+-namespace brow {
+-
+-// Tabs on top: what is in a folder, as a list on glass under its icon. Folders
+-// inside it fold open in the list. A click on the icon of the folder whose
+-// list is open closes it. `rename`: this folder's name (the folder itself or
+-// one inside it) is ready to be typed. `closed` runs once the list is gone;
+-// false if it doesn't open.
+-bool ToggleFolderList(BrowserWindowInterface* browser,
+-                      views::View* anchor,
+-                      const std::string& folder,
+-                      const std::string& rename,
+-                      base::OnceClosure closed);
+-
+-}  // namespace brow
+-
+-#endif  // CHROME_BROWSER_UI_VIEWS_BROW_FOLDER_LIST_H_
+--- a/chrome/browser/ui/views/brow/welcome_kit.mm
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -622,7 +622,7 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   CALayer* _topRow;
+   CALayer* _topOther;
+   NSMutableArray<CALayer*>* _topOtherTabs;
+-  // A folder, and its list below it.
++  // A folder, and what unfolds beside it.
+   CALayer* _topFolder;
+   CALayer* _topList;
+   NSMutableArray<CALayer*>* _topListRows;
+@@ -896,19 +896,15 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+     [_topOtherTabs addObject:tab];
+   }
+ 
+-  _topList = Box(9);
+-  _topList.shadowColor = NSColor.blackColor.CGColor;
+-  _topList.shadowOpacity = 0.22;
+-  _topList.shadowRadius = 9;
+-  _topList.shadowOffset = CGSizeMake(0, 4);
+-  _topList.zPosition = 6;
+-  [_clip addSublayer:_topList];
++  _topList = Box(6);
++  [_topRow insertSublayer:_topList atIndex:0];
+   _topListRows = [NSMutableArray array];
+   constexpr auto news = std::to_array<int>({0xef4444, 0x3b82f6, 0x22c55e});
+   constexpr auto news_long = std::to_array<int>({50, 36, 44});
+   for (int i = 0; i < 3; ++i) {
+     CALayer* const row = [self rowWithColour:news[i] title:news_long[i]];
+-    [_topList addSublayer:row];
++    row.sublayers[1].opacity = 0;  // Just the logo.
++    [_topRow addSublayer:row];
+     [_topListRows addObject:row];
+   }
+ 
+@@ -1470,7 +1466,7 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   _box.backgroundColor = shade(0.55);
+   _topBox.backgroundColor = shade(0.55);
+   _topFolder.backgroundColor = shade(0.6);
+-  _topList.backgroundColor = Rgb(self.dark ? 0x35363d : 0xfbfbfd).CGColor;
++  _topList.backgroundColor = shade(0.09);
+   const NSInteger chosen = [self railItem];
+   _railChosen.backgroundColor = shade(self.dark ? 0.13 : 0.08);
+   for (NSUInteger i = 0; i < _railIcons.count; ++i) {
+@@ -1655,6 +1651,19 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   const CGFloat folder = x + 5;
+   _topFolder.frame = CGRectMake(folder - 9, level - 9, 18, 18);
+   x += 19;
++  // What has arrived in it unfolds beside it, the newest first.
++  const bool lists = live && on_top;
++  for (NSInteger i = 2; i >= 0; --i) {
++    CALayer* const row = _topListRows[static_cast<NSUInteger>(i)];
++    const bool there = lists && i < arrived;
++    row.frame = CGRectMake(there ? x - 7 : folder - 7, level - kRow / 2, 24,
++                           kRow);
++    row.opacity = there ? 1 : 0;
++    x += there ? 18 : 0;
++  }
++  _topList.opacity = lists && arrived > 0 ? 1 : 0;
++  _topList.frame =
++      CGRectMake(folder - 11, level - kRow / 2, x - folder + 7, kRow);
+   // Dragged to the left of the line, a tab is saved, and only its logo shows.
+   CALayer* const saves = _topTabs[1];
+   if (save) {
+@@ -1675,20 +1684,6 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   _topAddress.frame = _topTabs[0].frame;
+   _topBox.frame = CGRectMake(kMiniWidth - 25, level - 9, 18, 18);
+ 
+-  // The folder's list: what has arrived, the newest on top.
+-  const bool lists = live && on_top;
+-  _topList.opacity = lists ? 1 : 0;
+-  _topList.frame = CGRectMake(folder - 18, kMiniTop + (lists ? 4 : -4), 124,
+-                              6 * 2 + 3 * kRow + 4);
+-  CGFloat row_y = 6;
+-  for (NSInteger i = 2; i >= 0; --i) {
+-    CALayer* const row = _topListRows[static_cast<NSUInteger>(i)];
+-    const bool there = i < arrived;
+-    row.frame = CGRectMake(5, there ? row_y : 0, 114, kRow);
+-    row.opacity = there ? 1 : 0;
+-    row_y += there ? kRow + 2 : 0;
+-  }
+-
+   // The pages.
+   const bool library_beside = library && !on_top;
+   const CGFloat left =
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -477,8 +477,6 @@ source_set("horizontal_tab_strip_region_
+   sources = [ "horizontal_tab_strip_region_view.cc" ]
+   if (is_mac) {
+     sources += [
+-      "../brow/folder_list.cc",
+-      "../brow/folder_list.h",
+       "../brow/top_row_view.cc",
+       "../brow/top_row_view.h",
+     ]
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -15,6 +15,7 @@
+ #include "base/strings/string_util.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "cc/paint/paint_flags.h"
++#include "chrome/browser/ui/views/tabs/common/brow_top_row.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -170,16 +171,9 @@ void FolderRowView::SetIconOnly() {
+   label_->SetVisible(false);
+ }
+ 
+-void FolderRowView::ShowList(bool rename) {
+-  if (host_->ShowFolderList(this, rename,
+-                            base::BindOnce(&FolderRowView::OnListClosed,
+-                                           weak_factory_.GetWeakPtr()))) {
+-    flap_.Show();
+-  }
+-}
+-
+-void FolderRowView::OnListClosed() {
+-  flap_.Hide();
++int FolderRowView::GetRowWidth() const {
++  constexpr int kNameWidth = 132;
++  return kTopRowIconWidth + (field_ ? kNameWidth : 0);
+ }
+ 
+ void FolderRowView::Update(const Folder& folder) {
+@@ -187,9 +181,7 @@ void FolderRowView::Update(const Folder&
+   GetViewAccessibility().SetName(folder.name.empty() ? u"Folder"
+                                                      : folder.name);
+   if (icon_only_) {
+-    // Whether it is open in the sidebar doesn't matter here.
+     SetTooltipText(folder.name);
+-    return;
+   }
+   if (!known_) {
+     known_ = true;
+@@ -211,10 +203,6 @@ bool FolderRowView::IsLive() const {
+ }
+ 
+ void FolderRowView::Toggle() {
+-  if (icon_only_) {
+-    ShowList(/*rename=*/false);
+-    return;
+-  }
+   if (!field_) {
+     SetFolderOpen(browser_, id_, !open_);
+   }
+@@ -224,10 +212,6 @@ void FolderRowView::StartRename() {
+   if (field_) {
+     return;
+   }
+-  if (icon_only_) {
+-    ShowList(/*rename=*/true);
+-    return;
+-  }
+   auto field = std::make_unique<views::Textfield>();
+   field->SetText(std::u16string(label_->GetText()));
+   field->SetFontList(label_->font_list());
+@@ -238,6 +222,9 @@ void FolderRowView::StartRename() {
+   field->AddObserver(this);
+   field_ = AddChildView(std::move(field));
+   label_->SetVisible(false);
++  if (icon_only_) {
++    host_->OnFolderResized();
++  }
+   DeprecatedLayoutImmediately();
+   ScrollViewToVisible();
+   field_->SelectAll(false);
+@@ -254,7 +241,11 @@ void FolderRowView::FinishRename(bool ke
+   field->RemoveObserver(this);
+   field->SetController(nullptr);
+   field->SetVisible(false);
+-  label_->SetVisible(true);
++  if (icon_only_) {
++    host_->OnFolderResized();
++  } else {
++    label_->SetVisible(true);
++  }
+   // It may be in the middle of handling the key.
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+       FROM_HERE,
+@@ -292,7 +283,8 @@ void FolderRowView::OnViewBlurred(views:
+ 
+ void FolderRowView::Layout(PassKey) {
+   LayoutSuperclass<views::Button>(this);
+-  const int x = IconX() + kIconSize + kIconGap;
++  const int x =
++      icon_only_ ? kTopRowIconWidth : IconX() + kIconSize + kIconGap;
+   const int height_of_text = label_->GetPreferredSize().height();
+   const gfx::Rect text(x, (height() - height_of_text) / 2,
+                        std::max(0, width() - x - kTrailingInset -
+@@ -386,7 +378,8 @@ void FolderRowView::PaintButtonContents(
+         GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius), flags);
+   }
+   if (icon_only_) {
+-    PaintFolder(canvas, gfx::PointF(width() / 2.0f - 10, height() / 2.0f - 8),
++    PaintFolder(canvas,
++                gfx::PointF(kTopRowIconWidth / 2.0f - 10, height() / 2.0f - 8),
+                 fg, static_cast<float>(flap_.GetCurrentValue()));
+     return;
+   }
+@@ -417,6 +410,9 @@ void FolderRowView::PaintButtonContents(
+ void FolderRowView::AnimationProgressed(const gfx::Animation* animation) {
+   if (animation == &flap_) {
+     SchedulePaint();
++    if (icon_only_ && parent()) {
++      parent()->SchedulePaint();  // What lies behind an open folder.
++    }
+     return;
+   }
+   views::Button::AnimationProgressed(animation);
+@@ -425,6 +421,9 @@ void FolderRowView::AnimationProgressed(
+ void FolderRowView::AnimationEnded(const gfx::Animation* animation) {
+   if (animation == &flap_) {
+     SchedulePaint();
++    if (icon_only_ && parent()) {
++      parent()->SchedulePaint();  // What lies behind an open folder.
++    }
+     return;
+   }
+   views::Button::AnimationEnded(animation);
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -58,12 +58,8 @@ class FolderRowView : public views::Butt
+     virtual void OnFolderDragged(const std::string& id,
+                                  const gfx::Point& point_in_screen) = 0;
+     virtual void OnFolderDropped(const std::string& id, bool cancelled) = 0;
+-    // Only the icon shows: its list opens under it instead. False: it doesn't
+-    // (it was just closed). `closed` runs once it's gone.
+-    // `rename`: with its name ready to be typed.
+-    virtual bool ShowFolderList(FolderRowView* row,
+-                                bool rename,
+-                                base::OnceClosure closed) = 0;
++    // It takes more room now, or less (GetRowWidth).
++    virtual void OnFolderResized() = 0;
+   };
+ 
+   FolderRowView(BrowserWindowInterface* browser, Host* host, std::string id);
+@@ -73,8 +69,11 @@ class FolderRowView : public views::Butt
+   bool is_dragging() const { return dragging_; }
+ 
+   void Update(const Folder& folder);
+-  // Tabs on top: no name beside it, and it stays in the row when it opens.
++  // Tabs on top: no name beside it, except while you type a new one.
+   void SetIconOnly();
++  int GetRowWidth() const;
++  // From 0 (shut) to 1, in step with the flap.
++  double openness() const { return flap_.GetCurrentValue(); }
+   // The name turns into a text field: Return keeps it, Escape doesn't.
+   void StartRename();
+ 
+@@ -108,8 +107,6 @@ class FolderRowView : public views::Butt
+ 
+  private:
+   void Toggle();
+-  void ShowList(bool rename);
+-  void OnListClosed();
+   // One that fills itself (brow_live_folder_hook.h).
+   bool IsLive() const;
+   void FinishRename(bool keep);
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -2,7 +2,6 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
+-#include "chrome/browser/ui/views/brow/folder_list.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ 
+ #include <algorithm>
+@@ -1117,27 +1116,22 @@ void UnpinnedTabContainerView::BrowSyncF
+     RemoveChildViewT(row);
+   }
+   for (const auto& [id, folder] : folders) {
+-    raw_ptr<brow::FolderRowView>& row = brow_folder_rows_[id];
+-    if (!row) {
+-      row = AddChildView(
+-          std::make_unique<brow::FolderRowView>(browser, this, id));
+-      if (IsBrowRow()) {
+-        row->SetIconOnly();
+-      }
++    if (const auto it = brow_folder_rows_.find(id);
++        it != brow_folder_rows_.end()) {
++      it->second->Update(folder);
++      continue;
++    }
++    auto row = std::make_unique<brow::FolderRowView>(browser, this, id);
++    if (IsBrowRow()) {
++      row->SetIconOnly();
+     }
+     row->Update(folder);
++    // Adding it runs a layout at once, which looks for it here.
++    brow_folder_rows_[id] = row.get();
++    AddChildView(std::move(row));
+   }
+   InvalidateLayout();
+-  std::string rename = brow::TakeFolderToRename(browser);
+-  if (IsBrowRow() && !rename.empty()) {
+-    // A folder inside another one is only in the list of the outermost.
+-    brow_folder_to_name_ = rename;
+-    std::optional<brow::Folder> folder = brow::FindFolder(browser, rename);
+-    for (int i = 0; i < 20 && folder && !folder->parent.empty(); ++i) {
+-      rename = folder->parent;
+-      folder = brow::FindFolder(browser, rename);
+-    }
+-  }
++  const std::string rename = brow::TakeFolderToRename(browser);
+   if (const auto it = brow_folder_rows_.find(rename);
+       it != brow_folder_rows_.end()) {
+     GetWidget()->LayoutRootViewIfNecessary();
+@@ -1318,20 +1312,9 @@ bool UnpinnedTabContainerView::IsBrowRow
+          collection_node_->GetController();
+ }
+ 
+-bool UnpinnedTabContainerView::ShowFolderList(brow::FolderRowView* row,
+-                                              bool rename,
+-                                              base::OnceClosure closed) {
+-#if BUILDFLAG(IS_MAC)
+-  BrowserWindowInterface* const browser = BrowWindow();
+-  std::string to_name = std::exchange(brow_folder_to_name_, std::string());
+-  if (rename && to_name.empty()) {
+-    to_name = row->id();
+-  }
+-  return browser && brow::ToggleFolderList(browser, row, row->id(), to_name,
+-                                           std::move(closed));
+-#else
+-  return false;
+-#endif
++void UnpinnedTabContainerView::OnFolderResized() {
++  auto animate = collection_node_->GetController()->ScopedAnimateLayout();
++  InvalidateLayout();
+ }
+ 
+ bool UnpinnedTabContainerView::BrowPlaceInRow(const gfx::Rect& dragged,
+@@ -1557,32 +1540,73 @@ bool UnpinnedTabContainerView::BrowPlace
+            std::ranges::contains(dragged_tabs, row.tab.get());
+   });
+   size_t at = rows.size();
++  const auto layout_of = [&](const brow::FolderRow& row) {
++    const auto it = std::ranges::find_if(
++        target.child_layouts, [&](const views::ChildLayout& layout) {
++          const auto* const folder =
++              views::AsViewClass<brow::FolderRowView>(layout.child_view.get());
++          return row.is_folder()
++                     ? folder && folder->id() == row.folder
++                     : GetTabOfChild(layout.child_view) == row.tab;
++        });
++    return it != target.child_layouts.end() && it->visible ? &*it : nullptr;
++  };
+   if (next) {
+-    const auto* const folder =
+-        views::AsViewClass<brow::FolderRowView>(next->child_view.get());
+-    const tabs::TabInterface* const tab = GetTabOfChild(next->child_view);
+     for (size_t i = 0; i < rows.size(); ++i) {
+-      if (rows[i].is_folder() ? folder && rows[i].folder == folder->id()
+-                              : tab && rows[i].tab == tab) {
++      if (layout_of(rows[i]) == next) {
+         at = i;
+         break;
+       }
+     }
+-    // (The tab you're on may stand beside the folder it is in.)
+-    while (at > 0 && at < rows.size() && rows[at].depth > 0) {
+-      --at;
++  }
++  // Between the last tab of an open folder and what comes after it, the tabs
++  // stay in the folder they are in already, or out of it: they only get into
++  // one between its tabs or on its icon. Pulled on a little, they leave.
++  const views::ChildLayout* above = nullptr;
++  std::string inner;
++  for (size_t i = at; i > 0 && !above; --i) {
++    const brow::FolderRow& row = rows[i - 1];
++    above = layout_of(row);
++    if (above) {
++      const std::optional<brow::Folder> folder =
++          row.is_folder() ? brow::FindFolder(browser, row.folder)
++                          : std::nullopt;
++      inner = folder && folder->open ? folder->id : row.parent;
+     }
+   }
++  const std::string outer = at < rows.size() ? rows[at].parent : std::string();
++  std::vector<std::string> choices = {inner};
++  while (choices.back() != outer && !choices.back().empty()) {
++    const auto folder =
++        std::ranges::find_if(rows, [&](const brow::FolderRow& row) {
++          return row.is_folder() && row.folder == choices.back();
++        });
++    choices.push_back(folder == rows.end() ? std::string() : folder->parent);
++  }
++  const auto current =
++      std::ranges::find(choices, brow::GetFolderOf(dragged_tabs.front()));
++  size_t choice = current == choices.end()
++                      ? choices.size() - 1
++                      : static_cast<size_t>(current - choices.begin());
++  if (choice + 1 < choices.size() && above) {
++    constexpr int kPull = 9;
++    const int pulled =
++        dragged.x() - (above->bounds.right() + brow::kTopRowTabGap);
++    choice = std::clamp(static_cast<size_t>(std::max(0, pulled / kPull)),
++                        choice, choices.size() - 1);
++  }
++  const std::string parent = choices[choice];
+   brow_folder_gap_ = at;
+   std::vector<brow::FolderRow> order = rows;
+   std::vector<brow::FolderRow> block;
+   for (tabs::TabInterface* tab : dragged_tabs) {
+     brow::FolderRow row;
+     row.tab = tab;
++    row.parent = parent;
+     block.push_back(std::move(row));
+   }
+   order.insert(order.begin() + at, block.begin(), block.end());
+-  brow::SetFolderDuringDrag(browser, dragged_tabs, std::string(), &order);
++  brow::SetFolderDuringDrag(browser, dragged_tabs, parent, &order);
+   InvalidateLayout();
+ 
+   const auto children = collection_node_->GetDirectChildren();
+@@ -1684,9 +1708,14 @@ void UnpinnedTabContainerView::BrowDragF
+     const gfx::Point& point_in_screen) {
+   const int x =
+       views::View::ConvertPointFromScreen(this, point_in_screen).x();
++  // Not into itself or a folder in it.
++  std::set<std::string> own = {id};
+   const views::ChildLayout* last = nullptr;
+   for (const brow::FolderRow& row : BrowFolderRows()) {
+-    if (row.depth > 0 || (row.is_folder() && row.folder == id)) {
++    if (row.is_folder() && own.contains(row.parent)) {
++      own.insert(row.folder);
++    }
++    if (row.hidden || own.contains(row.parent) || own.contains(row.folder)) {
+       continue;
+     }
+     const views::ChildLayout* layout = nullptr;
+@@ -1715,7 +1744,7 @@ void UnpinnedTabContainerView::BrowDragF
+     }
+     if (x < b.CenterPoint().x()) {
+       brow_folder_move_ = true;
+-      brow_folder_move_parent_.clear();
++      brow_folder_move_parent_ = row.parent;
+       brow_folder_move_before_ = row;
+       brow_folder_line_ =
+           gfx::Rect(std::max(0, b.x() - 3), 6, 2, std::max(0, height() - 12));
+@@ -1837,7 +1866,8 @@ void UnpinnedTabContainerView::BrowSetDi
+ 
+ void UnpinnedTabContainerView::Layout(PassKey) {
+   LayoutSuperclass<TabCollectionZOrderManager>(this);
+-  if (!brow_boxes_.empty() || brow_floating_box_) {
++  if (!brow_boxes_.empty() || brow_floating_box_ ||
++      (IsBrowRow() && !brow_folder_rows_.empty())) {
+     SchedulePaint();  // The boxes follow their tabs.
+   }
+ }
+@@ -1924,9 +1954,63 @@ void UnpinnedTabContainerView::BrowPaint
+   }
+ }
+ 
++void UnpinnedTabContainerView::BrowPaintOpenFolders(gfx::Canvas* canvas) {
++  if (brow_folder_rows_.empty()) {
++    return;
++  }
++  const SkColor fg =
++      GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive);
++  std::map<const tabs::TabInterface*, const views::View*> tabs;
++  for (const views::View* child : collection_node_->GetDirectChildren()) {
++    if (const tabs::TabInterface* const tab = GetTabOfChild(child)) {
++      tabs[tab] = child;
++    }
++  }
++  const auto view_of = [&](const brow::FolderRow& row) -> const views::View* {
++    if (row.is_folder()) {
++      const auto it = brow_folder_rows_.find(row.folder);
++      return it == brow_folder_rows_.end() ? nullptr : it->second.get();
++    }
++    const auto it = tabs.find(row.tab.get());
++    return it == tabs.end() ? nullptr : it->second;
++  };
++  const std::vector<brow::FolderRow> rows = BrowFolderRows();
++  for (size_t i = 0; i < rows.size(); ++i) {
++    const auto it = brow_folder_rows_.find(rows[i].folder);
++    if (!rows[i].is_folder() || it == brow_folder_rows_.end() ||
++        !it->second->GetVisible() || it->second->is_dragging()) {
++      continue;
++    }
++    // Where its tabs are right now, also on their way in or out.
++    const double open = it->second->openness();
++    int right = it->second->bounds().right();
++    const int icon_end = right;
++    for (size_t j = i + 1; j < rows.size() && rows[j].depth > rows[i].depth;
++         ++j) {
++      const views::View* const view = view_of(rows[j]);
++      if (view && view->GetVisible() && view->width() > 0 &&
++          !IsViewDragging(*view)) {
++        right = std::max(right, view->bounds().right());
++      }
++    }
++    if (open <= 0 || right == icon_end) {
++      continue;
++    }
++    cc::PaintFlags fill;
++    fill.setAntiAlias(true);
++    fill.setColor(SkColorSetA(fg, static_cast<U8CPU>(0x16 * open)));
++    canvas->DrawRoundRect(
++        gfx::RectF(it->second->x(), 0, right - it->second->x(), height()), 10,
++        fill);
++  }
++}
++
+ void UnpinnedTabContainerView::OnPaint(gfx::Canvas* canvas) {
+   TabCollectionZOrderManager::OnPaint(canvas);
+   const ui::ColorProvider* colors = GetColorProvider();
++  if (colors && IsBrowRow()) {
++    BrowPaintOpenFolders(canvas);
++  }
+   if (colors && brow::IsTopRow(orientation_) && brow_card_motion_) {
+     // brow: the splits' boxes, and the ring around what a tab would be dropped
+     // onto.
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -168,9 +168,7 @@ class UnpinnedTabContainerView
+   void OnFolderDragged(const std::string& id,
+                        const gfx::Point& point_in_screen) override;
+   void OnFolderDropped(const std::string& id, bool cancelled) override;
+-  bool ShowFolderList(brow::FolderRowView* row,
+-                      bool rename,
+-                      base::OnceClosure closed) override;
++  void OnFolderResized() override;
+   // brow: the same three things in the top row, where everything goes from
+   // left to right. Returns whether dragged tabs would go into a folder (or
+   // onto a tab); otherwise `before` is what they'd be in front of.
+@@ -274,8 +272,6 @@ class UnpinnedTabContainerView
+   // Folder id -> its row.
+   std::map<std::string, raw_ptr<brow::FolderRowView>> brow_folder_rows_;
+   bool brow_folders_posted_ = false;
+-  // A folder inside another one whose name is to be typed in.
+-  std::string brow_folder_to_name_;
+   base::CallbackListSubscription brow_folders_subscription_;
+   std::string brow_folder_into_;
+   // Before which row of BrowFolderRows() dragged tabs would land that aren't
+@@ -344,6 +340,8 @@ class UnpinnedTabContainerView
+   views::View* BrowPinFor(const std::string& key) const;
+   // How far the tabs in a box still are from their places.
+   int BrowLiveOffset(const std::string& key) const;
++  // In the top row: one soft ground for a folder and what has unfolded from it.
++  void BrowPaintOpenFolders(gfx::Canvas* canvas);
+   void BrowPaintBox(gfx::Canvas* canvas,
+                     const BrowBox& box,
+                     double alpha,
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_top_row_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_top_row_layout.cc
+@@ -52,11 +52,12 @@ UnpinnedTabContainerViewTopRowLayout::Me
+       focused_group_id.has_value() ? std::vector<brow::FolderRow>()
+                                    : host.BrowFolderRows();
+   size_t next_folder_row = 0;
+-  // Folders inside others are in those folders' lists, not in the row.
++  // What is in a shut folder keeps its place in line, without any room, so
++  // that it unfolds from there.
+   const auto place_folders = [&](size_t end) {
+     for (; next_folder_row < end; ++next_folder_row) {
+       const brow::FolderRow& folder = folder_rows[next_folder_row];
+-      if (!folder.is_folder() || folder.depth > 0) {
++      if (!folder.is_folder()) {
+         continue;
+       }
+       const auto it = host.brow_folder_rows_.find(folder.folder);
+@@ -66,9 +67,10 @@ UnpinnedTabContainerViewTopRowLayout::Me
+       }
+       row.items.push_back({.view = it->second.get(),
+                            .folder = folder.folder,
+-                           .width = brow::kTopRowIconWidth,
+-                           .minimum = brow::kTopRowIconWidth,
+-                           .saved = true});
++                           .width = it->second->GetRowWidth(),
++                           .minimum = it->second->GetRowWidth(),
++                           .saved = true,
++                           .visible = !folder.hidden});
+     }
+   };
+ 
+@@ -98,9 +100,8 @@ UnpinnedTabContainerViewTopRowLayout::Me
+           [&](const brow::FolderRow& r) { return tab && r.tab == tab; });
+       if (place != folder_rows.end()) {
+         place_folders(static_cast<size_t>(place - folder_rows.begin()));
+-        // What is in a folder shows in its list; only the tab you're on also
+-        // stands beside the folder.
+-        if (place->depth > 0 && !item.here && !dragged) {
++        // Of a shut folder, only the tab you're on stays beside it.
++        if (place->hidden && !item.here && !dragged) {
+           item.visible = false;
+         }
+       } else if (!item.saved) {
+@@ -271,6 +272,9 @@ UnpinnedTabContainerViewTopRowLayout::Ca
+     const auto drag = item.folder.empty()
+                           ? host.GetVisualDataForDraggedView(*item.view)
+                           : std::nullopt;
++    if (!item.folder.empty()) {
++      placed.insert(item.folder);
++    }
+     if (!item.visible) {
+       layouts.child_layouts.emplace_back(
+           item.view.get(), false,
+@@ -302,9 +306,6 @@ UnpinnedTabContainerViewTopRowLayout::Ca
+       }
+       x += item.trail;
+     }
+-    if (!item.folder.empty()) {
+-      placed.insert(item.folder);
+-    }
+     x += item.width;
+   }
+   if (row.line_before == row.items.size()) {

@@ -1,0 +1,97 @@
+--- a/chrome/browser/ui/views/brow/screenshot_tool.mm
++++ b/chrome/browser/ui/views/brow/screenshot_tool.mm
+@@ -213,9 +213,12 @@ ScopedCFTypeRef<CGImageRef> DecodePng(st
+              : nullptr);
+ }
+ 
+-std::string ReadText(ScopedCFTypeRef<CGImageRef> image) {
++// `quick` is a little less exact and knows fewer scripts, but always there at
++// once.
++std::string ReadText(ScopedCFTypeRef<CGImageRef> image, bool quick) {
+   VNRecognizeTextRequest* const request = [[VNRecognizeTextRequest alloc] init];
+-  request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
++  request.recognitionLevel = quick ? VNRequestTextRecognitionLevelFast
++                                   : VNRequestTextRecognitionLevelAccurate;
+   request.usesLanguageCorrection = YES;
+   request.automaticallyDetectsLanguage = YES;
+   VNImageRequestHandler* const handler =
+@@ -448,12 +451,15 @@ class ScreenshotTool : public content::W
+         return;
+       case BrowShotAction::kCopyText:
+         busy_ = true;
+-        base::ThreadPool::PostTaskAndReplyWithResult(
+-            FROM_HERE,
+-            {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+-            base::BindOnce(&ReadText, image),
+-            base::BindOnce(&ScreenshotTool::OnText,
+-                           weak_factory_.GetWeakPtr()));
++        reading_ = true;
++        quick_text_.clear();
++        // The first time an app asks for the exact reading, macOS takes half a
++        // minute to get it ready, and a quick one waits behind it. So that
++        // goes first, and is used if the exact one isn't there soon.
++        Read(image, /*quick=*/true);
++        late_.Start(FROM_HERE, base::Seconds(1.2),
++                    base::BindOnce(&ScreenshotTool::OnReadingLate,
++                                   base::Unretained(this)));
+         return;
+       case BrowShotAction::kMessages:
+         SendWith(NSSharingServiceNameComposeMessage, image);
+@@ -826,7 +832,47 @@ class ScreenshotTool : public content::W
+     Say(@"Saved");
+   }
+ 
++  void Read(ScopedCFTypeRef<CGImageRef> image, bool quick) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE,
++        {base::MayBlock(), base::TaskPriority::USER_BLOCKING,
++         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++        base::BindOnce(&ReadText, image, quick),
++        quick ? base::BindOnce(&ScreenshotTool::OnQuickText,
++                               weak_factory_.GetWeakPtr(), image)
++              : base::BindOnce(&ScreenshotTool::OnText,
++                               weak_factory_.GetWeakPtr()));
++  }
++
++  void OnQuickText(ScopedCFTypeRef<CGImageRef> image, std::string text) {
++    // Also when it isn't waited for: it's ready the next time.
++    Read(image, /*quick=*/false);
++    quick_text_ = std::move(text);
++    if (!late_.IsRunning()) {
++      OnReadingLate();
++    }
++  }
++
++  void OnReadingLate() {
++    if (!reading_) {
++      return;
++    }
++    if (quick_text_.empty()) {
++      [view_ complain:@"Reading the text\u2026"];
++      return;
++    }
++    OnText(quick_text_);
++  }
++
+   void OnText(std::string text) {
++    if (!reading_) {
++      return;
++    }
++    reading_ = false;
++    late_.Stop();
++    if (text.empty()) {
++      text = quick_text_;
++    }
+     if (text.empty()) {
+       busy_ = false;
+       [view_ complain:@"There\u2019s no text in it."];
+@@ -880,6 +926,9 @@ class ScreenshotTool : public content::W
+   bool whole_taken_ = false;
+   double whole_scale_ = 1;
+   // Something is being done with the picture: other windows may come in front.
++  // Its text is wanted, and what the quick reading found.
++  bool reading_ = false;
++  std::string quick_text_;
+   bool busy_ = false;
+   bool ending_ = false;
+   BrowScreenshotPanel* __strong panel_;

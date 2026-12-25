@@ -158,7 +158,7 @@ itself. Only the websites are made up.
   <img src="resources/brow-assets/clips/boost.webp" width="720" alt="A boost gives a website new colours and another font">
 </p>
 
-- **About This Page**, the button in the address bar, has everything for the page
+- **About This Page**, behind the website's logo in the address bar, has everything for the page
   you're on: share, screenshot, find, extensions and the website's settings. Pin
   an extension to keep it in the address bar.
 - **Boosts**: change a website's colours, font and size, hide the parts you don't

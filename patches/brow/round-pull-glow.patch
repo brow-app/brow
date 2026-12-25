@@ -1,0 +1,121 @@
+--- a/chrome/browser/ui/views/brow/new_space_pull.h
++++ b/chrome/browser/ui/views/brow/new_space_pull.h
+@@ -30,7 +30,10 @@ class NewSpacePull : public views::View
+   // past the last space, in a sidebar of that width.
+   static double Overscroll(double travel, double width);
+ 
+-  NewSpacePull();
++  // `at_edge`: it stands at the window's edge, where a sidebar ends, and its
++  // glow comes from there. Otherwise (in the row of tabs on top, with buttons
++  // after it) the glow is round, around the disc, and fades out on every side.
++  explicit NewSpacePull(bool at_edge = true);
+   NewSpacePull(const NewSpacePull&) = delete;
+   NewSpacePull& operator=(const NewSpacePull&) = delete;
+   ~NewSpacePull() override;
+@@ -54,6 +57,7 @@ class NewSpacePull : public views::View
+   bool released_ = false;
+   bool full_ = false;
+   base::TimeTicks full_since_;
++  const bool at_edge_;
+   views::BrowSpringAnimation leave_;
+   // The disc turning over as the ring fills up.
+   MotionClock turn_;
+--- a/chrome/browser/ui/views/brow/new_space_pull.mm
++++ b/chrome/browser/ui/views/brow/new_space_pull.mm
+@@ -59,8 +59,9 @@ double NewSpacePull::Overscroll(double t
+   return width * (1 - 1 / (0.15 * (travel / 2) / width + 1));
+ }
+ 
+-NewSpacePull::NewSpacePull()
+-    : leave_(
++NewSpacePull::NewSpacePull(bool at_edge)
++    : at_edge_(at_edge),
++      leave_(
+           this,
+           /*response=*/0.4,
+           /*damping=*/0.8,
+@@ -139,8 +140,27 @@ void NewSpacePull::OnPaint(gfx::Canvas*
+   const float w = width();
+   const float h = height();
+ 
+-  // A soft bulge of it at the edge, widest at the disc.
+-  {
++  if (!at_edge_) {
++    // Around the disc, and gone before it reaches the end of this view, so
++    // that no edge of it can be seen.
++    const float middle = w - kRestGap - kDisc / 2;
++    const float radius = std::min(h / 2, kRestGap + kDisc / 2);
++    const float strength = 1.3f * kBulge * static_cast<float>(Unit(2 * shown));
++    // Softly out at the end, too (a straight fade shows where it stops).
++    const SkColor4f colours[4] = {
++        tone(ink, strength), tone(ink, strength),
++        tone(ink, strength * 0.28f), tone(ink, 0)};
++    const SkScalar stops[4] = {0, 0.5f, 0.76f, 1};
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setShader(cc::PaintShader::MakeRadialGradient(
++        SkPoint::Make(middle, h / 2), radius, colours, stops, 4,
++        SkTileMode::kDecal, SkGradient::Interpolation(), 0, nullptr));
++    sk->drawOval(SkRect::MakeLTRB(middle - radius, h / 2 - radius,
++                                  middle + radius, h / 2 + radius),
++                 flags);
++  } else {
++    // A soft bulge of it at the edge, widest at the disc.
+     const float x = w + (w - 10) * (1 - shown);
+     const SkColor4f colours[2] = {
+         tone(ink, kBulge * static_cast<float>(Unit(2 * shown))), tone(ink, 0)};
+@@ -153,9 +173,12 @@ void NewSpacePull::OnPaint(gfx::Canvas*
+     sk->drawRect(SkRect::MakeWH(w, h), flags);
+   }
+ 
+-  const float start = w + kStartPast + kDisc / 2;
++  // From past the edge; with no edge there, it grows in its place.
+   const float rest = w - kRestGap - kDisc / 2;
+-  const float strength = static_cast<float>(Unit(shown / 0.2));
++  const float start = at_edge_ ? w + kStartPast + kDisc / 2 : rest;
++  const float strength =
++      static_cast<float>(Unit(at_edge_ ? shown / 0.2 : shown));
++  const float size = at_edge_ ? 1 : 0.7f + 0.3f * shown;
+   const double turned = !full_            ? 0
+                         : turn_.running() ? turn_.seconds() / kTurn.InSecondsF()
+                                           : 1;
+@@ -163,7 +186,7 @@ void NewSpacePull::OnPaint(gfx::Canvas*
+       static_cast<float>(1 + (kPop - 1) * std::sin(std::numbers::pi * turned));
+   sk->save();
+   sk->translate(start + (rest - start) * shown, h / 2);
+-  sk->scale(pop, pop);
++  sk->scale(pop * size, pop * size);
+   const SkRect disc = SkRect::MakeXYWH(-kDisc / 2, -kDisc / 2, kDisc, kDisc);
+   cc::PaintFlags flags;
+   flags.setAntiAlias(true);
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -363,7 +363,8 @@ class SpaceSwipeMonitorImpl : public Spa
+     mine_->SetBoundsRect(strip_->GetLocalBounds());
+     row_->SetSpaceOpacity(0);
+     if (!pull_) {
+-      pull_ = row_->AddChildView(std::make_unique<NewSpacePull>());
++      pull_ = row_->AddChildView(
++          std::make_unique<NewSpacePull>(/*at_edge=*/false));
+     }
+     pull_->Reset();
+     pull_->SetBounds(bounds.right() - NewSpacePull::kWidth, 0,
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -327,7 +327,15 @@ void TopRowView::SetSpaceOpacity(double
+     return;
+   }
+   space_opacity_ = opacity;
+-  for (views::View* view : GetSpaceViews()) {
++  // (Also those that don't show right now: Clear may come back meanwhile.)
++  for (views::View* view :
++       {space_button_.get(), static_cast<views::View*>(tab_strip_view()),
++        static_cast<views::View*>(new_tab_button_.get()),
++        static_cast<views::View*>(clear_button_.get()),
++        static_cast<views::View*>(cover_.get())}) {
++    if (!view) {
++      continue;
++    }
+     view->SetCanProcessEventsWithinSubtree(opacity > 0.5);
+     if (view == cover_) {
+       continue;  // Has an opacity of its own.

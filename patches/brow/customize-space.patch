@@ -1,0 +1,161 @@
+--- a/chrome/browser/ui/brow_page_panel_hook.h
++++ b/chrome/browser/ui/brow_page_panel_hook.h
+@@ -35,6 +35,11 @@ extern DeveloperModeHook g_developer_mod
+ using BoostColoursHook = std::string (*)(content::WebContents* contents);
+ extern BoostColoursHook g_boost_colours_hook;
+ 
++// brow: opens the palette with the colours of the space a window shows, at that
++// space's icon. Stands in for Chromium's "Customize" panel.
++using SpaceColoursHook = void (*)(BrowserWindowInterface* browser);
++extern SpaceColoursHook g_space_colours_hook;
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_BROW_PAGE_PANEL_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -39,6 +39,7 @@ brow::TogglePagePanelHook brow::g_toggle
+ brow::ScreenshotHook brow::g_screenshot_hook = nullptr;
+ brow::DeveloperModeHook brow::g_developer_mode_hook = nullptr;
+ brow::BoostColoursHook brow::g_boost_colours_hook = nullptr;
++brow::SpaceColoursHook brow::g_space_colours_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
+ brow::NewProfileHook brow::g_manage_profiles_hook = nullptr;
+ brow::LinkCopiedHook brow::g_link_copied_hook = nullptr;
+@@ -712,6 +713,14 @@ void BrowserCommandController::WebConten
+ void BrowserCommandController::ShowCustomizeChromeSidePanel(
+     SidePanelOpenTrigger trigger,
+     std::optional<CustomizeChromeSection> section) {
++#if BUILDFLAG(IS_MAC)
++  // brow: Chromium's panel is about its own themes. Here it's the space that
++  // has colours.
++  if (brow::g_space_colours_hook) {
++    brow::g_space_colours_hook(browser_);
++  }
++  return;
++#else
+   tabs::TabInterface* tab = browser_->tab_strip_model()->GetActiveTab();
+   if (!tab) {
+     return;
+@@ -726,6 +735,7 @@ void BrowserCommandController::ShowCusto
+   }
+ 
+   side_panel_controller->OpenSidePanel(trigger, section);
++#endif
+ }
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+--- a/chrome/browser/ui/views/brow/spaces_bar.h
++++ b/chrome/browser/ui/views/brow/spaces_bar.h
+@@ -48,6 +48,9 @@ void PromptSpaceColours(const std::strin
+                         gfx::NativeWindow window,
+                         const gfx::Rect& anchor,
+                         base::OnceClosure closed);
++// The same for the space `browser` shows, wherever its icon is: in the sidebar
++// or in the row of tabs on top.
++void ShowSpaceColours(BrowserWindowInterface* browser);
+ void PromptDeleteSpace(BrowserWindowInterface* browser,
+                        const std::string& space_id);
+ // Asks, then moves the space and its tabs to another profile. It can close
+@@ -85,6 +88,8 @@ class SpacesBar : public views::BoxLayou
+   // no space on that side.
+   void ShowSwipe(double way, double give);
+   void EndSwipe();
++  // The palette with the colours of the space you're in, at its icon.
++  void ShowColours();
+   // Just arrived here with a swipe: the dots stay a moment, then fade.
+   void ShowArrival();
+ 
+--- a/chrome/browser/ui/views/brow/spaces_bar.mm
++++ b/chrome/browser/ui/views/brow/spaces_bar.mm
+@@ -40,6 +40,7 @@
+ #include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/brow/top_row_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -710,6 +711,10 @@ void SpacesBar::ExecuteCommand(int comma
+   }
+ }
+ 
++void SpacesBar::ShowColours() {
++  Change(kColours, SpacesController::Get()->GetSpaceOf(browser_));
++}
++
+ void SpacesBar::Change(int command_id, const std::string& space) {
+   if (!GetWidget()) {
+     return;
+@@ -836,6 +841,22 @@ void PromptSpaceColours(const std::strin
+       RunOnce(std::move(closed)));
+ }
+ 
++void ShowSpaceColours(BrowserWindowInterface* browser) {
++  BrowserView* const window = BrowserView::GetBrowserViewForBrowser(browser);
++  const std::string space = SpacesController::Get()->GetSpaceOf(browser);
++  if (!window || !window->GetWidget() || space.empty()) {
++    return;
++  }
++  if (window->IsBrowTopRow()) {
++    PromptSpaceColours(
++        space, window->GetWidget()->GetNativeWindow(),
++        window->GetBrowTopRow()->space_button()->GetBoundsInScreen(), {});
++  } else if (SpacesBar* const bar =
++                 SpacesBar::FindIn(window->tab_strip_view())) {
++    bar->ShowColours();
++  }
++}
++
+ namespace {
+ 
+ // brow Settings if you're there, else the space's own window.
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -71,6 +71,7 @@ class TopRowView : public BaseTabStripRe
+   // fingers scroll those first.
+   bool CanScrollTabs(bool to_the_end);
+   views::View* corner_button() { return corner_button_; }
++  views::View* space_button() { return space_button_; }
+ 
+   // TabStripRegionView:
+   bool IsPositionInWindowCaption(const gfx::Point& point) override;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1119,6 +1119,8 @@ BrowserView::BrowserView(BrowserWindowIn
+   // brow: the last button in the address bar opens the panel about the page.
+   brow::g_toggle_page_panel_hook = &brow::TogglePagePanel;
+   brow::g_screenshot_hook = &brow::ToggleScreenshotTool;
++  // brow: "Change Colours" in the right-click menu.
++  brow::g_space_colours_hook = &brow::ShowSpaceColours;
+   // brow: resting on a pinned or saved tab shows what's new there.
+   brow::g_site_preview_hook = &brow::OfferSitePreview;
+   brow::InstallPeekHost();
+--- a/chrome/browser/ui/views/frame/system_menu_model_builder.cc
++++ b/chrome/browser/ui/views/frame/system_menu_model_builder.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/glic/public/glic_enabling.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_service.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -207,8 +208,17 @@ void SystemMenuModelBuilder::BuildSystem
+                                   IDS_BROWSER_LAYOUT_MENU,
+                                   browser_layout_menu_contents_.get());
+ 
++#if BUILDFLAG(IS_MAC)
++    // brow: the space's colours, as in its own menu (gone while Settings has
++    // everything clear).
++    if (browser()->GetProfile()->GetPrefs()->GetBoolean(
++            "brow.window.page_colour")) {
++      model->AddItem(IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL, u"Change Colours");
++    }
++#else
+     model->AddItemWithStringId(IDC_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL,
+                                IDS_SHOW_CUSTOMIZE_CHROME_SIDE_PANEL);
++#endif
+   }
+ 
+ #if BUILDFLAG(IS_WIN)

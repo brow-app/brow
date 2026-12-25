@@ -1,0 +1,906 @@
+--- a/chrome/browser/ui/views/brow/downloads_corner_button.mm
++++ b/chrome/browser/ui/views/brow/downloads_corner_button.mm
+@@ -24,6 +24,8 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/views/brow/library_panel.h"
++#include "chrome/browser/ui/views/brow/top_row_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/views/brow/download_throw.h"
+@@ -785,7 +787,11 @@ void DownloadsCornerButton::PaintBox(gfx
+ }
+ 
+ bool DownloadsCornerButton::ToggleLibrary(std::optional<LibraryPage> page) {
+-  // In the sidebar only: with tabs on top there's nothing to slide over.
++  // With tabs on top there's no sidebar to slide over: a panel of its own.
++  if (parent() && views::IsViewClass<TopRowView>(parent())) {
++    ToggleLibraryPanel(browser_, this, page);
++    return true;
++  }
+   if (!list_ || !list_->parent() || !list_->parent()->Contains(this)) {
+     return false;
+   }
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_panel.cc
+@@ -0,0 +1,145 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/library_panel.h"
++
++#include <algorithm>
++#include <memory>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/brow/library_view.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kCornerRadius = 22;
++// From the row and from the window's edges.
++constexpr int kGap = 8;
++
++// The click on the box that closes the panel must not open it again.
++base::TimeTicks g_closed_at;
++
++}  // namespace
++
++class LibraryPanel : public views::BubbleDialogDelegateView {
++  METADATA_HEADER(LibraryPanel, views::BubbleDialogDelegateView)
++
++ public:
++  LibraryPanel(BrowserWindowInterface* browser, views::View* anchor)
++      : views::BubbleDialogDelegateView(anchor,
++                                        views::BubbleBorder::TOP_RIGHT) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowCloseButton(false);
++    SetShowTitle(false);
++    SetAccessibleTitle(u"Library");
++    set_margins(gfx::Insets());
++    set_corner_radius(kCornerRadius);
++    library_ = AddChildView(std::make_unique<LibraryView>(
++        browser,
++        base::BindRepeating(&LibraryPanel::OnMoved, base::Unretained(this)),
++        base::BindRepeating([] {})));
++  }
++
++  ~LibraryPanel() override { g_closed_at = base::TimeTicks::Now(); }
++
++  LibraryView* library() { return library_; }
++
++  // views::BubbleDialogDelegateView:
++  void Layout(PassKey) override {
++    library_->SetBoundsRect(GetLocalBounds());
++  }
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    int width = library_->GetPanelWidth(0);
++    int height = 600;
++    const views::View* const anchor = GetAnchorView();
++    if (anchor && anchor->GetWidget()) {
++      const gfx::Rect window = anchor->GetWidget()->GetWindowBoundsInScreen();
++      width = std::min(width, window.width() - 2 * kGap);
++      height = std::max(
++          300, window.bottom() - kGap - anchor->GetBoundsInScreen().bottom() -
++                   kGap);
++    }
++    return gfx::Size(width, height);
++  }
++  gfx::Rect GetBubbleBounds() override {
++    gfx::Rect bounds = views::BubbleDialogDelegateView::GetBubbleBounds();
++    const views::View* const anchor = GetAnchorView();
++    if (anchor && anchor->GetWidget()) {
++      const gfx::Rect window = anchor->GetWidget()->GetWindowBoundsInScreen();
++      bounds.set_origin(
++          gfx::Point(window.right() - kGap - bounds.width(),
++                     anchor->GetBoundsInScreen().bottom() + kGap));
++    }
++    return bounds;
++  }
++
++ private:
++  // Every step of the way in or out, and when a page needs another width.
++  void OnMoved() {
++    if (!GetWidget() || !library_) {
++      return;
++    }
++    if (!library_->open()) {
++      // Its back arrow, Esc or a tab you picked: the glass goes with it.
++      // (Later: it may be in the middle of handling the click.)
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(
++                         [](base::WeakPtr<LibraryPanel> self) {
++                           if (self && self->GetWidget()) {
++                             self->GetWidget()->Close();
++                           }
++                         },
++                         weak_factory_.GetWeakPtr()));
++      return;
++    }
++    if (GetPreferredSize().width() != width()) {
++      SizeToContents();
++    }
++  }
++
++  raw_ptr<LibraryView> library_ = nullptr;
++  base::WeakPtrFactory<LibraryPanel> weak_factory_{this};
++};
++
++BEGIN_METADATA(LibraryPanel)
++END_METADATA
++
++void ToggleLibraryPanel(BrowserWindowInterface* browser,
++                        views::View* anchor,
++                        std::optional<LibraryPage> page) {
++  static base::NoDestructor<base::WeakPtr<views::Widget>> open;
++  if (*open && !(*open)->IsClosed()) {
++    const bool same = !page || *page == LibraryView::LastPage();
++    (*open)->Close();
++    if (same) {
++      return;
++    }
++  } else if (!page &&
++             base::TimeTicks::Now() - g_closed_at < base::Milliseconds(400)) {
++    return;
++  }
++  auto panel = std::make_unique<LibraryPanel>(browser, anchor);
++  LibraryView* const library = panel->library();
++  views::Widget* const widget =
++      views::BubbleDialogDelegateView::CreateBubble(std::move(panel));
++  *open = widget->GetWeakPtr();
++  library->Open(page.value_or(LibraryView::LastPage()));
++  widget->Show();
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_panel.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_PANEL_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_PANEL_H_
++
++#include <optional>
++
++#include "chrome/browser/ui/views/brow/library_icons.h"
++
++class BrowserWindowInterface;
++
++namespace views {
++class View;
++}
++
++namespace brow {
++
++// Tabs on top: the Library on glass, under the box at the right end of the row
++// (`anchor`) and down to the bottom of the window. Without a `page`, or for the
++// one it shows, it closes if it's open.
++void ToggleLibraryPanel(BrowserWindowInterface* browser,
++                        views::View* anchor,
++                        std::optional<LibraryPage> page);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_PANEL_H_
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -27,6 +27,7 @@
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/brow_dark_sites.h"
++#include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+@@ -1048,7 +1049,8 @@ class PagePanel : public views::BubbleDi
+           actions::ActionManager::Get().FindAction(
+               view->GetActionId(),
+               BrowserActions::From(browser_)->root_action_item());
+-      if (action && !action->GetText().empty()) {
++      if (action && !action->GetText().empty() &&
++          view->GetActionId() != kActionShowPasswordsBubbleOrPage) {
+         menu_->AddItem(kFirstAction + static_cast<int>(put_away_.size()),
+                        std::u16string(action->GetText()));
+         put_away_.push_back(view->GetActionId());
+--- a/chrome/browser/ui/views/brow/passwords_panel.cc
++++ b/chrome/browser/ui/views/brow/passwords_panel.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
++#include "chrome/browser/ui/views/brow/top_row_view.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
+@@ -1632,17 +1633,24 @@ void ShowPasswordsPanel(BrowserWindowInt
+   if (!browser_view) {
+     return;
+   }
++  views::View* const row_key = browser_view->GetBrowTopRow()
++                                   ? browser_view->GetBrowTopRow()->key_button()
++                                   : nullptr;
+   // Under the address bar: from its left end in the sidebar, from its right
+   // end (where the key is) with tabs on top.
+   auto panel = std::make_unique<PasswordsPanel>(
+       browser,
+       browser_view->toolbar_button_provider()->GetBubbleAnchor(
+           kActionShowPasswordsBubbleOrPage),
+-      IsFilmAllowed(browser) ? views::BubbleBorder::TOP_LEFT
+-                             : views::BubbleBorder::TOP_RIGHT);
+-  // The key stays lit while its pop-up is open.
+-  panel->SetHighlightedElement(kPasswordsOmniboxKeyIconElementId);
++      browser_view->IsBrowToolbarInSidebar() ? views::BubbleBorder::TOP_LEFT
++                                             : views::BubbleBorder::TOP_RIGHT);
++  // The key stays lit while its pop-up is open. (In the top row it is a button
++  // of its own, and the pop-up hangs from it.)
++  if (!row_key) {
++    panel->SetHighlightedElement(kPasswordsOmniboxKeyIconElementId);
++  }
+   views::View* const key =
++      row_key ? row_key :
+       views::ElementTrackerViews::GetInstance()->GetFirstMatchingView(
+           kPasswordsOmniboxKeyIconElementId,
+           views::ElementTrackerViews::GetContextForView(browser_view));
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.h
+@@ -51,6 +51,15 @@ class SidebarNowPlayingView : public vie
+   SidebarNowPlayingView& operator=(const SidebarNowPlayingView&) = delete;
+   ~SidebarNowPlayingView() override;
+ 
++  // Tabs on top: the cards stand side by side in the row, the newest at the
++  // right. At rest it is its picture and pause, the others only a picture;
++  // under the pointer a card widens to the left with everything on it.
++  void SetInRow();
++  // It is in use from now on (the window has one here and one in the sidebar).
++  void TakeOver();
++  // How wide it is while nobody points at it.
++  int GetRestingWidth() const;
++
+   // views::View:
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+@@ -83,6 +92,7 @@ class SidebarNowPlayingView : public vie
+   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
+ 
+  private:
++  bool IsInUse() const;
+   void UpdateNotes();
+   // Takes the media feed for this window (only one window has it).
+   void Claim();
+@@ -90,6 +100,7 @@ class SidebarNowPlayingView : public vie
+   void UpdateCards();
+   int CardHeight() const;
+ 
++  bool in_row_ = false;
+   raw_ptr<BrowserWindowInterface> browser_;
+   raw_ptr<global_media_controls::MediaItemManager> manager_ = nullptr;
+   // brow Settings: whether the card shows at all.
+--- a/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_now_playing_view.mm
+@@ -12,6 +12,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/no_destructor.h"
++#include "base/timer/timer.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -19,6 +20,7 @@
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_muted_utils.h"
+ #include "chrome/browser/ui/views/brow/music_notes.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "content/public/browser/media_session.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -74,6 +76,15 @@ constexpr int kBottomGap = 6;
+ // (https://github.com/crabrowser/cra), PlayerCardMotion.swift. Copyright (c)
+ // 2026 Victor Kildahl, MIT License: see third_party/cra/LICENSE.
+ constexpr double kOpenResponse = 0.19;
++// In the top row.
++constexpr int kInRowHeight = 34;
++constexpr int kInRowPicture = 34;  // With the room around it.
++constexpr int kInRowStep = 26;
++constexpr int kInRowRest = kInRowPicture + kInRowStep + 4;
++constexpr int kInRowTitle = 124;
++constexpr int kInRowOpen = kInRowPicture + kInRowTitle + 6 * kInRowStep + 6;
++constexpr int kInRowGap = 4;
++constexpr base::TimeDelta kInRowDelay = base::Milliseconds(120);
+ constexpr double kOpenDamping = 1;
+ 
+ // The front window's view for each profile's media feed.
+@@ -165,6 +176,52 @@ class NowPlayingCard : public media_mess
+ 
+   const std::string& id() const { return id_; }
+ 
++  // See SidebarNowPlayingView::SetInRow(). `moved` runs while it widens.
++  void SetInRow(base::RepeatingClosure moved) {
++    moved_ = std::move(moved);
++    wide_ = std::make_unique<views::BrowSpringAnimation>(
++        this, 0.3, 1.0,
++        base::BindRepeating(
++            [](NowPlayingCard* self, double) {
++              self->InvalidateLayout();
++              self->moved_.Run();
++            },
++            base::Unretained(this)));
++    SetNotifyEnterExitOnChild(true);
++    // All that is only there when it is wide comes and goes together.
++    for (views::View* button : {previous_.get(), next_.get(), mute_.get()}) {
++      header_->AddChildView(RemoveChildViewT(button));
++    }
++  }
++  void SetFirst(bool first) {
++    first_ = first;
++    InvalidateLayout();
++  }
++  double wide() const {
++    return wide_ ? std::clamp(wide_->value(), 0.0, 1.0) : 0;
++  }
++  int GetRowWidth(bool resting) const {
++    const int rest = first_ ? kInRowRest : kInRowPicture;
++    return resting ? rest
++                   : gfx::Tween::IntValueBetween(wide(), rest, kInRowOpen);
++  }
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    if (wide_) {
++      hover_timer_.Start(FROM_HERE, kInRowDelay,
++                         base::BindOnce(
++                             [](NowPlayingCard* self) {
++                               self->wide_->AnimateTo(1);
++                             },
++                             base::Unretained(this)));
++    }
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    if (wide_) {
++      hover_timer_.Stop();
++      wide_->AnimateTo(0);
++    }
++  }
++
+   void SetNotes(MusicNotes::Amount amount) { notes_->SetAmount(amount); }
+ 
+   void SetItem(base::WeakPtr<media_message_center::MediaNotificationItem> item) {
+@@ -179,6 +236,10 @@ class NowPlayingCard : public media_mess
+ 
+   // views::View:
+   void Layout(PassKey) override {
++    if (wide_) {
++      LayoutInRow();
++      return;
++    }
+     // The controls stay at the bottom, where they are at rest; the title's row
+     // rides on the top edge.
+     const gfx::Rect picture = PictureBounds();
+@@ -217,7 +278,7 @@ class NowPlayingCard : public media_mess
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     flags.setColor(CardColor(GetColorProvider()));
+-    canvas->DrawRoundRect(GetLocalBounds(), kCardRadius, flags);
++    canvas->DrawRoundRect(GetLocalBounds(), wide_ ? 10 : kCardRadius, flags);
+   }
+ 
+   void OnThemeChanged() override {
+@@ -235,7 +296,8 @@ class NowPlayingCard : public media_mess
+     return event.IsOnlyLeftMouseButton() &&
+            (picture.Contains(event.location()) ||
+             (header_->GetVisible() &&
+-             event.y() < kTitleTop + kTitleHeight + 2));
++             (wide_ ? event.x() < kInRowPicture + kInRowTitle
++                    : event.y() < kTitleTop + kTitleHeight + 2)));
+   }
+   void OnMouseReleased(const ui::MouseEvent& event) override {
+     if (HitTestPoint(event.location())) {
+@@ -303,6 +365,39 @@ class NowPlayingCard : public media_mess
+   void UpdateDeviceSelectorAvailability(bool has_devices) override {}
+ 
+  private:
++  void LayoutInRow() {
++    const double amount = wide();
++    const int middle = height() / 2;
++    icon_->SetBoundsRect(PictureBounds());
++    notes_->SetBoundsRect(MusicNotes::Over(PictureBounds()));
++    // From the right: close, picture in picture, sound, next, pause, back.
++    const auto place = [&](views::View* button, int from_right) {
++      button->SetBounds(width() - 3 - from_right * kInRowStep -
++                            (kInRowStep + kButtonSize) / 2,
++                        middle - kButtonSize / 2, kButtonSize, kButtonSize);
++    };
++    header_->SetBoundsRect(GetLocalBounds());
++    place(close_, 0);
++    place(pip_, 1);
++    place(mute_, 2);
++    place(next_, 3);
++    place(previous_, 5);
++    // Pause is there all the time and slides to its place among the others.
++    place(play_pause_, 4);
++    const int open_x = play_pause_->x();
++    place(play_pause_, 0);
++    play_pause_->SetX(
++        gfx::Tween::IntValueBetween(amount, play_pause_->x(), open_x));
++    play_pause_->SetVisible(first_ || amount > 0.7);
++    title_->SetBounds(
++        kInRowPicture + 2, middle - kTitleHeight / 2,
++        std::max(0, previous_->x() - 4 - kInRowPicture - 2), kTitleHeight);
++    // The buttons only once there is room for them.
++    const double shown = std::clamp((amount - 0.55) / 0.45, 0.0, 1.0);
++    header_->SetVisible(shown > 0);
++    header_->layer()->SetOpacity(static_cast<float>(shown));
++  }
++
+   views::ImageButton* AddButton(views::View* parent,
+                                 const std::u16string& name,
+                                 views::Button::PressedCallback callback) {
+@@ -401,6 +496,11 @@ class NowPlayingCard : public media_mess
+   }
+ 
+   gfx::Rect PictureBounds() const {
++    if (wide_) {
++      return gfx::Rect((kInRowPicture - kPictureSize) / 2,
++                       (height() - kPictureSize) / 2, kPictureSize,
++                       kPictureSize);
++    }
+     return gfx::Rect(kPadding - 4,
+                      height() - kRowHeight + (kRowHeight - kPictureSize) / 2,
+                      kPictureSize, kPictureSize);
+@@ -463,6 +563,11 @@ class NowPlayingCard : public media_mess
+   bool playing_ = false;
+   bool session_muted_ = false;
+   bool in_picture_in_picture_ = false;
++  // In the top row only.
++  std::unique_ptr<views::BrowSpringAnimation> wide_;
++  base::RepeatingClosure moved_;
++  base::OneShotTimer hover_timer_;
++  bool first_ = true;
+ };
+ 
+ BEGIN_METADATA(NowPlayingCard)
+@@ -505,6 +610,31 @@ SidebarNowPlayingView::SidebarNowPlaying
+                                   base::Unretained(this)));
+ }
+ 
++void SidebarNowPlayingView::SetInRow() {
++  CHECK(cards_.empty());
++  in_row_ = true;
++}
++
++bool SidebarNowPlayingView::IsInUse() const {
++  const BrowserView* const window =
++      BrowserView::GetBrowserViewForBrowser(browser_);
++  return window && window->IsBrowTopRow() == in_row_;
++}
++
++void SidebarNowPlayingView::TakeOver() {
++  if (GetWidget() && GetWidget()->IsVisible()) {
++    Claim();
++  }
++}
++
++int SidebarNowPlayingView::GetRestingWidth() const {
++  int width = 0;
++  for (const auto& [id, card] : cards_) {
++    width += card->GetRowWidth(/*resting=*/true) + (width ? kInRowGap : 0);
++  }
++  return width;
++}
++
+ void SidebarNowPlayingView::UpdateNotes() {
+   const auto amount = static_cast<MusicNotes::Amount>(std::clamp(
+       notes_.GetValue(), static_cast<int>(MusicNotes::Amount::kNone),
+@@ -522,7 +652,7 @@ SidebarNowPlayingView::~SidebarNowPlayin
+ }
+ 
+ void SidebarNowPlayingView::Claim() {
+-  if (!manager_ || !enabled_.GetValue()) {
++  if (!manager_ || !enabled_.GetValue() || !IsInUse()) {
+     return;
+   }
+   auto& owners = Owners();
+@@ -589,7 +719,13 @@ global_media_controls::MediaItemUI* Side
+   if (it != cards_.end()) {
+     it->second->SetItem(item);
+   } else {
+-    cards_[id] = AddChildView(std::make_unique<NowPlayingCard>(id, item));
++    auto card = std::make_unique<NowPlayingCard>(id, item);
++    if (in_row_) {
++      card->SetInRow(
++          base::BindRepeating(&SidebarNowPlayingView::PreferredSizeChanged,
++                              base::Unretained(this)));
++    }
++    cards_[id] = AddChildView(std::move(card));
+     UpdateNotes();
+   }
+   std::erase(order_, id);
+@@ -624,7 +760,7 @@ void SidebarNowPlayingView::HideMediaDia
+ void SidebarNowPlayingView::Focus() {}
+ 
+ void SidebarNowPlayingView::OnMouseEntered(const ui::MouseEvent& event) {
+-  if (!order_.empty()) {
++  if (!order_.empty() && !in_row_) {
+     open_.AnimateTo(1);
+   }
+ }
+@@ -643,7 +779,11 @@ void SidebarNowPlayingView::UpdateCards(
+     open_.Reset(0);
+   }
+   for (auto& [id, card] : cards_) {
+-    card->SetOpen(open_.value(), open_.target() > 0.5);
++    if (in_row_) {
++      card->SetFirst(id == order_.front());
++    } else {
++      card->SetOpen(open_.value(), open_.target() > 0.5);
++    }
+   }
+   PreferredSizeChanged();
+   InvalidateLayout();
+@@ -655,6 +795,13 @@ gfx::Size SidebarNowPlayingView::Calcula
+   if (order_.empty()) {
+     return gfx::Size();
+   }
++  if (in_row_) {
++    int width = 0;
++    for (const auto& [id, card] : cards_) {
++      width += card->GetRowWidth(/*resting=*/false) + (width ? kInRowGap : 0);
++    }
++    return gfx::Size(width, kInRowHeight);
++  }
+   // One above the other.
+   const int count = static_cast<int>(order_.size());
+   return gfx::Size(0, count * CardHeight() + (count - 1) * kCardGap +
+@@ -662,6 +809,16 @@ gfx::Size SidebarNowPlayingView::Calcula
+ }
+ 
+ void SidebarNowPlayingView::Layout(PassKey) {
++  if (in_row_) {
++    int right = width();
++    for (const std::string& id : order_) {
++      NowPlayingCard* const card = cards_[id];
++      const int wide = card->GetRowWidth(/*resting=*/false);
++      card->SetBounds(right - wide, 0, wide, height());
++      right -= wide + kInRowGap;
++    }
++    return;
++  }
+   // The newest card sits lowest, nearest the bottom row; older ones above.
+   const int card_height = CardHeight();
+   int y = 0;
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "base/auto_reset.h"
+ #include "base/functional/bind.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+@@ -17,6 +19,7 @@
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
++#include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+ #include "chrome/browser/ui/views/brow/spaces_toolbar_button.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/frame/themed_background.h"
+@@ -30,6 +33,7 @@
+ #include "chrome/browser/ui/views/toolbar/toolbar_button.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "ui/actions/actions.h"
+ #include "ui/base/hit_test.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_id.h"
+@@ -63,6 +67,8 @@ constexpr int kAfterTabs = 4;
+ constexpr int kTabsEndRoom = kAfterTabs + 2 * kSmallButton + 8;
+ // Never less room than this for the tabs.
+ constexpr int kLeastTabs = 120;
++constexpr int kKeyWidth = 30;
++constexpr int kBeforeRight = 8;
+ 
+ class FrameColour final : public views::CascadingProperty<SkColor> {
+  public:
+@@ -189,7 +195,34 @@ TopRowView::TopRowView(BrowserView* brow
+       base::BindRepeating(&ClearSessionTabs, browser),
+       GetSymbolIcon("arrow.down"), u"Close the tabs after the line");
+ 
++  Profile* const profile = browser->GetProfile();
++  if (!profile->IsOffTheRecord()) {
++    key_button_ = add_button(
++        base::BindRepeating(
++            [](BrowserWindowInterface* browser) {
++              // What the key in the address bar does.
++              actions::ActionItem* const action =
++                  actions::ActionManager::Get().FindAction(
++                      kActionShowPasswordsBubbleOrPage,
++                      BrowserActions::From(browser)->root_action_item());
++              if (action) {
++                action->InvokeAction();
++              }
++            },
++            browser),
++        GetSymbolIcon("key"), u"Passwords");
++    passwords_enabled_.Init(
++        "brow.passwords.enabled", profile->GetPrefs(),
++        base::BindRepeating(&TopRowView::InvalidateLayout,
++                            base::Unretained(this), false));
++  } else {
++    space_button_->SetVisible(false);
++  }
++
+   cover_ = AddChildView(std::make_unique<Cover>(this));
++  now_playing_ =
++      AddChildView(std::make_unique<SidebarNowPlayingView>(browser));
++  now_playing_->SetInRow();
+ }
+ 
+ TopRowView::~TopRowView() {
+@@ -210,6 +243,7 @@ void TopRowView::AttachToolbar(
+       nav_buttons_.push_back(AddChildView(std::move(button)));
+     }
+   }
++  now_playing_->TakeOver();
+   InvalidateLayout();
+ }
+ 
+@@ -260,6 +294,12 @@ std::unique_ptr<views::View> TopRowView:
+   return RemoveChildViewT(std::exchange(corner_button_, nullptr).get());
+ }
+ 
++views::View* TopRowView::key_button() {
++  return toolbar_ && key_button_ && key_button_->GetVisible()
++             ? key_button_.get()
++             : nullptr;
++}
++
+ void TopRowView::UpdateAddressHover() {
+   auto* const toolbar = views::AsViewClass<ToolbarView>(toolbar_.get());
+   if (!toolbar) {
+@@ -317,15 +357,40 @@ void TopRowView::Layout(PassKey) {
+     }
+   }
+   int x = middle - kNavStep + 22;
+-  const gfx::Size space = space_button_->GetPreferredSize();
+-  space_button_->SetVisible(space.width() > 0);
+-  space_button_->SetBounds(x + (kSpaceButtonWidth - space.width()) / 2,
+-                           (kTopRowHeight - space.height()) / 2, space.width(),
+-                           space.height());
+-  x += kSpaceButtonWidth + kAfterSpace;
+-
+-  PlaceAt(corner_button_, width() - kCornerX);
+-  const int end = width() - (corner_button_ ? kRightEnd : 12);
++  if (space_button_->GetVisible()) {
++    const gfx::Size space = space_button_->GetPreferredSize();
++    space_button_->SetBounds(x + (kSpaceButtonWidth - space.width()) / 2,
++                             (kTopRowHeight - space.height()) / 2,
++                             space.width(), space.height());
++    x += kSpaceButtonWidth + kAfterSpace;
++  }
++
++  // From the right: the Library's box, the key, what is playing.
++  int right = width() - 12;
++  if (corner_button_) {
++    PlaceAt(corner_button_, width() - kCornerX);
++    right = width() - kRightEnd;
++  }
++  if (key_button_) {
++    key_button_->SetVisible(passwords_enabled_.GetValue());
++    if (key_button_->GetVisible()) {
++      key_button_->SetBounds(right - kKeyWidth, (kTopRowHeight - kKeyWidth) / 2,
++                             kKeyWidth, kKeyWidth);
++      right -= kKeyWidth;
++    }
++  }
++  right -= kBeforeRight;
++  const gfx::Size playing = now_playing_->GetPreferredSize();
++  now_playing_->SetVisible(playing.width() > 0);
++  if (playing.width() > 0) {
++    // It widens over the empty part of the row; only where there is none do
++    // the tabs make room.
++    now_playing_->SetBounds(right - playing.width(),
++                            (kTopRowHeight - playing.height()) / 2,
++                            playing.width(), playing.height());
++    right -= playing.width() + kBeforeRight;
++  }
++  const int end = std::max(right, x + kLeastTabs + kTabsEndRoom);
+ 
+   if (tab_strip_view()) {
+     const int room = std::max(kLeastTabs, end - x - kTabsEndRoom);
+@@ -356,7 +421,8 @@ void TopRowView::ChildPreferredSizeChang
+ 
+ gfx::Size TopRowView::GetMinimumSize() const {
+   return gfx::Size(kBackX + 2 * kNavStep + kSpaceButtonWidth + kAfterSpace +
+-                       kTopRowActiveMinWidth + kTabsEndRoom + kRightEnd,
++                       kTopRowActiveMinWidth + kTabsEndRoom + kRightEnd + kKeyWidth +
++                       2 * kBeforeRight,
+                    kTopRowHeight);
+ }
+ 
+@@ -372,7 +438,11 @@ gfx::Rect TopRowView::GetTabStripDraggab
+   }
+   // The strip and the room it could still grow into.
+   gfx::Rect bounds = tab_strip_view()->GetBoundsInScreen();
+-  const int right = GetBoundsInScreen().right() - kRightEnd - kTabsEndRoom;
++  const int right = GetBoundsInScreen().right() - kRightEnd - kKeyWidth -
++                    (now_playing_->GetVisible()
++                         ? now_playing_->GetRestingWidth() + kBeforeRight
++                         : 0) -
++                    kTabsEndRoom;
+   bounds.SetHorizontalBounds(bounds.x(), std::max(bounds.right(), right));
+   return bounds;
+ }
+@@ -406,6 +476,10 @@ void TopRowView::OnViewBoundsChanged(vie
+ }
+ 
+ void TopRowView::OnViewIsDeleting(views::View* observed_view) {
++  if (observed_view == followed_) {
++    followed_ = nullptr;  // Only half of it is still there.
++    observations_.RemoveAllObservations();
++  }
+   Follow(nullptr);
+ }
+ 
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -12,6 +12,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_multi_source_observation.h"
+ #include "chrome/browser/ui/views/frame/base_tab_strip_region_view.h"
++#include "components/prefs/pref_member.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/views/view_observer.h"
+ 
+@@ -21,6 +22,8 @@ class ToolbarButton;
+ 
+ namespace brow {
+ 
++class SidebarNowPlayingView;
++
+ // Tabs on top: everything in one row. The window's lights, back and forward,
+ // the space, pinned tiles, saved tabs, a line, the open tabs, and at the right
+ // end the downloads box. The tab you're on is the address bar: the real
+@@ -47,6 +50,10 @@ class TopRowView : public BaseTabStripRe
+   std::unique_ptr<views::View> TakeCornerButton();
+   bool HasCornerButton() const { return corner_button_ != nullptr; }
+ 
++  // The key: your passwords. Null while brow doesn't keep any, or while the row
++  // isn't in use.
++  views::View* key_button();
++
+   // The pointer came over the tab you're on, or left it.
+   void UpdateAddressHover();
+ 
+@@ -96,6 +103,9 @@ class TopRowView : public BaseTabStripRe
+   raw_ptr<ToolbarButton> new_tab_button_ = nullptr;
+   raw_ptr<ToolbarButton> clear_button_ = nullptr;
+   raw_ptr<views::View> corner_button_ = nullptr;
++  raw_ptr<ToolbarButton> key_button_ = nullptr;
++  raw_ptr<SidebarNowPlayingView> now_playing_ = nullptr;
++  BooleanPrefMember passwords_enabled_;
+ 
+   raw_ptr<TabView> followed_ = nullptr;
+   bool placing_ = false;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -653,6 +653,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/library_icons.h",
+       "../brow/library_spaces.h",
+       "../brow/library_spaces.mm",
++      "../brow/library_panel.cc",
++      "../brow/library_panel.h",
+       "../brow/library_view.h",
+       "../brow/library_view.mm",
+       "../brow/mac_files.h",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -483,6 +483,13 @@ void VerticalTabStripRegionView::AttachT
+     std::vector<std::unique_ptr<views::View>> nav_buttons) {
+   CHECK(!attached_toolbar_);
+   CHECK(content_area_view_);
++  // Back from tabs on top: what is playing shows here again.
++  for (views::View* child : content_area_view_->children()) {
++    if (auto* const playing =
++            views::AsViewClass<brow::SidebarNowPlayingView>(child)) {
++      playing->TakeOver();
++    }
++  }
+   // Like Arc: the top row holds the traffic lights, then a sidebar toggle,
+   // then back / forward / reload at the far end. The address bar sits below.
+   // Sizes are in points and line the buttons up with the traffic lights.
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -2594,6 +2594,16 @@ void LocationBarView::UpdateBrowLook() {
+   }
+   InvalidateLayout();
+   const bool look = IsBrowLook();
++  if (page_action_container_) {
++    // Only the key; in the top row not even that, it has its own place there.
++    auto* const view = BrowserView::GetBrowserViewForBrowser(browser_);
++    const bool in_row = look && view && view->IsBrowTopRow();
++    page_action_container_->SetBrowOnly(
++        !look    ? std::nullopt
++        : in_row ? std::optional<actions::ActionId>(kActionNewTab)
++                 : std::optional<actions::ActionId>(
++                       kActionShowPasswordsBubbleOrPage));
++  }
+   if (look == brow_look_) {
+     return;
+   }
+@@ -2615,11 +2625,6 @@ void LocationBarView::UpdateBrowLook() {
+     page_action_container_->SetPaintToLayer();
+     page_action_container_->layer()->SetFillsBoundsOpaquely(false);
+   }
+-  if (page_action_container_) {
+-    page_action_container_->SetBrowOnly(
+-        look ? std::optional<actions::ActionId>(kActionShowPasswordsBubbleOrPage)
+-             : std::nullopt);
+-  }
+   SetBrowHover(brow_hovered_, brow_hover_amount_);
+   if (GetWebContents()) {
+     Update(nullptr);
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -81,6 +81,9 @@
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_coordinator.h"
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/brow/top_row_view.h"
++#endif
+ #include "chrome/browser/ui/views/frame/custom_corners_background.h"
+ #include "chrome/browser/ui/views/frame/horizontal_tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/frame/top_container_view.h"
+@@ -2792,6 +2795,14 @@ views::AccessiblePaneView* ToolbarView::
+ 
+ views::BubbleAnchor ToolbarView::GetBubbleAnchor(
+     std::optional<actions::ActionId> action_id) {
++#if BUILDFLAG(IS_MAC)
++  // brow: in the top row the key is a button of its own.
++  if (action_id == kActionShowPasswordsBubbleOrPage && browser_view_ &&
++      browser_view_->GetBrowTopRow() &&
++      browser_view_->GetBrowTopRow()->key_button()) {
++    return views::BubbleAnchor(browser_view_->GetBrowTopRow()->key_button());
++  }
++#endif
+   // If a pinned toolbar actions button exists for the action_id, return that.
+   if (pinned_toolbar_actions_ && action_id.has_value() &&
+       pinned_toolbar_actions_->IsActionPinnedOrPoppedOut(action_id.value())) {
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -51,6 +51,7 @@ namespace brow {
+ class AddressMenu;  // brow: what opens over the address bar.
+ class CommandBar;  // brow: the search pop-up that replaces New Tab.
+ class FolderList;
++class LibraryPanel;
+ class PagePanel;  // brow: everything about the page in front.
+ class PasswordsPanel;  // brow: the passwords pop-up behind the key.
+ }
+@@ -921,6 +922,7 @@ class VIEWS_EXPORT BubbleDialogDelegateV
+   friend class ::brow::AddressMenu;
+   friend class ::brow::CommandBar;
+   friend class ::brow::FolderList;
++  friend class ::brow::LibraryPanel;
+   friend class ::brow::PagePanel;
+   friend class ::brow::PasswordsPanel;
+   friend class ::AnnouncementView;

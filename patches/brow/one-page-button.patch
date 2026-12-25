@@ -1,0 +1,207 @@
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -564,8 +564,8 @@ base::WeakPtr<views::Widget>& OpenPanel(
+ // not open it again.
+ base::TimeTicks g_closed_at;
+ 
+-// Puts out the light behind the website's logo and the page button, unless the
+-// pointer really is there.
++// Puts out the light behind the website's logo, unless the pointer really is
++// there.
+ void SettleLights(views::ViewTracker* tracker, bool at_once) {
+   auto* const toolbar = views::AsViewClass<ToolbarView>(tracker->view());
+   if (!toolbar || !toolbar->location_bar_view()) {
+@@ -573,22 +573,26 @@ void SettleLights(views::ViewTracker* tr
+   }
+   toolbar->UpdateBrowHover();
+   LocationBarView* const bar = toolbar->location_bar_view();
+-  for (views::Button* const button : std::initializer_list<views::Button*>{
+-           bar->location_icon_view(), bar->brow_page_button()}) {
+-    if (!button || button->GetState() == views::Button::STATE_PRESSED) {
+-      continue;
+-    }
+-    const bool hovered = button->IsDrawn() && button->IsMouseHovered();
+-    if (button->GetState() != views::Button::STATE_DISABLED) {
+-      button->SetState(hovered ? views::Button::STATE_HOVERED
+-                               : views::Button::STATE_NORMAL);
+-    }
+-    views::InkDrop* const light = views::InkDrop::Get(button)->GetInkDrop();
+-    if (at_once && !OpenPanel()) {
+-      light->SnapToHidden();
+-    }
+-    light->SetHovered(hovered);
++  views::Button* const button = bar->location_icon_view();
++  if (!button || button->GetState() == views::Button::STATE_PRESSED) {
++    return;
++  }
++  const bool hovered = button->IsDrawn() && button->IsMouseHovered();
++  if (button->GetState() != views::Button::STATE_DISABLED) {
++    button->SetState(hovered ? views::Button::STATE_HOVERED
++                             : views::Button::STATE_NORMAL);
++  }
++  views::InkDrop* const light = views::InkDrop::Get(button)->GetInkDrop();
++  if (at_once && !OpenPanel()) {
++    light->SnapToHidden();
+   }
++  light->SetHovered(hovered);
++}
++
++// What the panel, and what opens after it, hangs from: the website's logo.
++views::View* GetPanelAnchor(LocationBarView* bar) {
++  views::View* const logo = bar->location_icon_view();
++  return logo && logo->GetVisible() ? logo : bar;
+ }
+ 
+ // macOS's own share menu, under `rect` (in the window's coordinates).
+@@ -777,10 +781,7 @@ class PagePanel : public views::BubbleDi
+             [](PagePanel* panel) {
+               panel->Leave(base::BindOnce(
+                   [](LocationBarView* bar, const GURL& url) {
+-                    views::View* const from =
+-                        bar->brow_page_button()->GetVisible()
+-                            ? static_cast<views::View*>(bar->brow_page_button())
+-                            : bar;
++                    views::View* const from = GetPanelAnchor(bar);
+                     NSWindow* const window = bar->GetWidget()
+                                                  ->GetNativeWindow()
+                                                  .GetNativeNSWindow();
+@@ -822,11 +823,7 @@ class PagePanel : public views::BubbleDi
+             [](PagePanel* panel) {
+               panel->Leave(base::BindOnce(
+                   [](BrowserWindowInterface* browser, LocationBarView* bar) {
+-                    ShowBoostPanel(
+-                        browser,
+-                        bar->brow_page_button()->GetVisible()
+-                            ? static_cast<views::View*>(bar->brow_page_button())
+-                            : bar);
++                    ShowBoostPanel(browser, GetPanelAnchor(bar));
+                   },
+                   panel->browser_, panel->bar()));
+             },
+@@ -1118,12 +1115,9 @@ void TogglePagePanel(BrowserWindowInterf
+   view->toolbar()->HoldBrowHover(true);
+   view->toolbar()->GetWidget()->LayoutRootViewIfNecessary();
+   LocationBarView* const bar = view->toolbar()->location_bar_view();
+-  views::View* const button = bar->brow_page_button();
+   views::Widget* const widget =
+       views::BubbleDialogDelegateView::CreateBubble(std::make_unique<PagePanel>(
+-          browser, view,
+-          button && button->GetVisible() ? button
+-                                         : static_cast<views::View*>(bar)));
++          browser, view, GetPanelAnchor(bar)));
+   OpenPanel() = widget->GetWeakPtr();
+   widget->Show();
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -51,6 +51,7 @@
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/page_panel.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
++#include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/passwords_panel.h"
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/site_previews.h"
+@@ -1116,7 +1117,7 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_show_profile_settings_hook = &brow::ShowProfileSettings;
+   // brow: the key in the address bar opens the passwords pop-up.
+   brow::g_show_passwords_hook = &brow::ShowPasswordsPanel;
+-  // brow: the last button in the address bar opens the panel about the page.
++  // brow: the logo in the address bar opens the panel about the page.
+   brow::g_toggle_page_panel_hook = &brow::TogglePagePanel;
+   brow::g_screenshot_hook = &brow::ToggleScreenshotTool;
+   // brow: "Change Colours" in the right-click menu.
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -624,25 +624,6 @@ void LocationBarView::Init() {
+   brow_copy_button_->SetLayoutManager(std::make_unique<views::FillLayout>());
+   brow_copied_tick_ =
+       brow_copy_button_->AddChildView(std::make_unique<brow::CopiedTick>());
+-
+-  // brow: and after it, everything else about the page.
+-  auto page_button = views::CreateVectorImageButton(base::BindRepeating(
+-      [](LocationBarView* view) {
+-        if (brow::g_toggle_page_panel_hook && view->browser_) {
+-          brow::g_toggle_page_panel_hook(view->browser_);
+-        }
+-      },
+-      base::Unretained(this)));
+-  page_button->SetTooltipText(u"About This Page");
+-  page_button->GetViewAccessibility().SetName(u"About This Page");
+-  page_button->SetVisible(false);
+-  page_button->SetPaintToLayer();
+-  page_button->layer()->SetFillsBoundsOpaquely(false);
+-  views::InstallCircleHighlightPathGenerator(page_button.get());
+-  views::SetImageFromVectorIconWithColor(
+-      page_button.get(), vector_icons::kTuneIcon, 16,
+-      {kColorToolbarButtonIcon, kColorToolbarButtonIconInactive});
+-  brow_page_button_ = AddChildView(std::move(page_button));
+ #endif
+ 
+   loading_progress_view_ = AddChildView(
+@@ -1071,12 +1052,6 @@ void LocationBarView::Layout(PassKey) {
+     }
+   };
+ 
+-  if (brow_page_button_ && brow_page_button_->GetVisible()) {
+-    brow_page_button_->SetPreferredSize(
+-        gfx::Size(location_height, location_height));
+-    add_trailing_decoration(brow_page_button_, /*intra_item_padding=*/0,
+-                            trailing_decorations_edge_padding);
+-  }
+   if (brow_copy_button_ && brow_copy_button_->GetVisible()) {
+     brow_copy_button_->SetPreferredSize(
+         gfx::Size(location_height, location_height));
+@@ -2683,10 +2658,6 @@ void LocationBarView::SetBrowHover(bool
+       SetBrowCopyIcon(false);
+     }
+   }
+-  if (brow_page_button_) {
+-    brow_page_button_->SetVisible(look && !resting && !IsEditingOrEmpty());
+-    brow_page_button_->layer()->SetOpacity(amount);
+-  }
+   if (was_resting != resting) {
+     InvalidateLayout();
+   }
+@@ -2706,7 +2677,6 @@ int LocationBarView::GetBrowIconsWidth()
+       left = std::min(left, view->x());
+     }
+   };
+-  count(brow_page_button_);
+   count(brow_copy_button_);
+   count(page_action_container_);
+   count(clear_all_button_);
+@@ -2989,11 +2959,12 @@ bool LocationBarView::ShowPageInfoDialog
+   DCHECK(GetWidget());
+ 
+   // brow: a click on the site's logo opens the panel with everything about the
+-  // page, unless something is wrong with the site.
++  // page (it also says whether the connection is secure), unless something is
++  // badly wrong with the site.
+   if (const security_state::SecurityLevel level =
+           GetLocationBarModel()->GetSecurityLevel();
+       IsBrowLook() && !brow_site_info_ && brow::g_toggle_page_panel_hook &&
+-      (level == security_state::SECURE || level == security_state::NONE)) {
++      level != security_state::DANGEROUS) {
+     brow::g_toggle_page_panel_hook(browser_);
+     return true;
+   }
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -313,8 +313,6 @@ class LocationBarView
+   // brow: the pointer is over the field (`hovered`), and how far the icons
+   // have faded in (0 to 1).
+   void SetBrowHover(bool hovered, double amount);
+-  // brow: the button that opens the panel about the page.
+-  views::ImageButton* brow_page_button() { return brow_page_button_; }
+   // brow: room for the pinned extensions, which ToolbarView puts in front of
+   // the icons; and how much the icons take.
+   void SetBrowExtensionsRoom(int width);
+@@ -683,7 +681,6 @@ class LocationBarView
+   // The checkmark is showing by itself, without the pointer over the field.
+   bool brow_copy_flash_ = false;
+   raw_ptr<views::ImageButton> brow_copy_button_ = nullptr;
+-  raw_ptr<views::ImageButton> brow_page_button_ = nullptr;
+   int brow_extensions_room_ = 0;
+   bool brow_site_info_ = false;
+   raw_ptr<brow::CopiedTick> brow_copied_tick_ = nullptr;
