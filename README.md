@@ -10,6 +10,10 @@
 </p>
 
 <p align="center">
+  Follow brow on X: <a href="https://x.com/brow_app">@brow_app</a>
+</p>
+
+<p align="center">
   <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow: the sidebar takes each website's colours, a Space gets its own colour, pages glide side by side, a link opens as a Peek, a website is restyled with a boost, the look turns dark from the search, the Library slides in, and profile icons melt into each other">
 </p>
 
