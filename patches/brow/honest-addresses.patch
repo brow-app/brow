@@ -1,0 +1,230 @@
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
++#include "ui/gfx/text_utils.h"
+ 
+ #include <algorithm>
+ #include <utility>
+@@ -23,11 +24,16 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/favicon/content/content_favicon_driver.h"
++#include "components/url_formatter/elide_url.h"
+ #include "components/url_formatter/url_formatter.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/reload_type.h"
++#include "content/public/browser/ssl_status.h"
+ #include "content/public/browser/web_contents.h"
++#include "net/cert/cert_status_flags.h"
++#include "services/network/public/cpp/is_potentially_trustworthy.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
+@@ -51,6 +57,26 @@ constexpr int kFieldHeight = 28;
+ constexpr int kSidePadding = 8;
+ constexpr int kFieldRadius = 8;
+ constexpr int kButtonSize = 26;
++
++// What the real address bar warns about too: a page that came unencrypted, with
++// a certificate that isn't right, or with unencrypted parts in it.
++bool IsNotSecure(content::WebContents* contents, const GURL& url) {
++  if (url.SchemeIs(url::kHttpScheme)) {
++    return !network::IsUrlPotentiallyTrustworthy(url);
++  }
++  content::NavigationEntry* entry =
++      contents->GetController().GetVisibleEntry();
++  if (!entry || !url.SchemeIsCryptographic()) {
++    return false;
++  }
++  const content::SSLStatus& ssl = entry->GetSSL();
++  return net::IsCertStatusError(ssl.cert_status) ||
++         (ssl.content_status &
++          (content::SSLStatus::DISPLAYED_INSECURE_CONTENT |
++           content::SSLStatus::RAN_INSECURE_CONTENT |
++           content::SSLStatus::DISPLAYED_CONTENT_WITH_CERT_ERRORS |
++           content::SSLStatus::RAN_CONTENT_WITH_CERT_ERRORS));
++}
+ }  // namespace
+ 
+ // A field-shaped button: favicon + the page's address, in the same soft fill
+@@ -69,6 +95,11 @@ class SplitPaneBar::AddressField : publi
+     icon_ = AddChildView(std::make_unique<views::ImageView>());
+     icon_->SetImageSize(gfx::Size(16, 16));
+     icon_->SetCanProcessEventsWithinSubtree(false);
++    not_secure_ = AddChildView(std::make_unique<views::Label>(u"Not Secure"));
++    not_secure_->SetAutoColorReadabilityEnabled(false);
++    not_secure_->SetEnabledColor(kColorToolbarButtonIcon);
++    not_secure_->SetCanProcessEventsWithinSubtree(false);
++    not_secure_->SetVisible(false);
+     text_ = AddChildView(std::make_unique<views::Label>());
+     text_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     text_->SetElideBehavior(gfx::ELIDE_TAIL);
+@@ -99,11 +130,43 @@ class SplitPaneBar::AddressField : publi
+     UpdateTextColour();
+   }
+ 
+-  void Set(const std::u16string& address, const ui::ImageModel& icon) {
+-    text_->SetText(address);
+-    icon_->SetImage(icon);
+-    GetViewAccessibility().SetName(address.empty() ? u"Address" : address);
++  void Set(const std::u16string& address,
++           const GURL& url,
++           bool not_secure,
++           const ui::ImageModel& icon) {
++    address_ = address;
++    url_ = url;
++    icon_->SetImage(not_secure
++                        ? ui::ImageModel::FromVectorIcon(
++                              vector_icons::kNotSecureWarningChromeRefreshOldIcon,
++                              kColorToolbarButtonIcon, 16)
++                        : icon);
++    not_secure_->SetVisible(not_secure);
++    ShowAddress();
++    const std::u16string name = address.empty() ? u"Address" : address;
++    GetViewAccessibility().SetName(not_secure ? u"Not Secure, " + name : name);
+     SetTooltipText(address);
++    InvalidateLayout();
++  }
++
++  void Layout(PassKey) override {
++    LayoutSuperclass<views::Button>(this);
++    ShowAddress();
++  }
++
++  // An address too long for the field loses its end, unless that would hide
++  // whose website it is: then the name loses its start ("...example.com").
++  void ShowAddress() {
++    std::u16string shown = address_;
++    const int room = text_->width();
++    if (room > 0 && url_.SchemeIsHTTPOrHTTPS() &&
++        gfx::GetStringWidth(url_formatter::IDNToUnicode(url_.host()),
++                            text_->font_list()) > room) {
++      shown = url_formatter::ElideHost(url_, text_->font_list(), room);
++    }
++    if (text_->GetText() != shown) {
++      text_->SetText(shown);
++    }
+   }
+ 
+   void StateChanged(ButtonState old_state) override {
+@@ -139,6 +202,9 @@ class SplitPaneBar::AddressField : publi
+ 
+   bool brow_look_ = false;
+   raw_ptr<views::ImageView> icon_;
++  raw_ptr<views::Label> not_secure_ = nullptr;
++  std::u16string address_;
++  GURL url_;
+   raw_ptr<views::Label> text_;
+ };
+ 
+@@ -400,6 +466,10 @@ void SplitPaneBar::ReloadOrStop() {
+   UpdateNavButtons();
+ }
+ 
++void SplitPaneBar::DidChangeVisibleSecurityState() {
++  Refresh();
++}
++
+ void SplitPaneBar::Refresh() {
+   UpdateNavButtons();
+   content::WebContents* contents = web_contents();
+@@ -411,15 +481,12 @@ void SplitPaneBar::Refresh() {
+     developer_->ShowAddress(url);
+     return;
+   }
+-  std::u16string address = url_formatter::FormatUrl(
++  const std::u16string address = url_formatter::FormatUrl(
+       url,
+       url_formatter::kFormatUrlOmitDefaults |
+           url_formatter::kFormatUrlOmitHTTPS |
+           url_formatter::kFormatUrlOmitTrivialSubdomains,
+       base::UnescapeRule::NORMAL, nullptr, nullptr, nullptr);
+-  if (address.empty()) {
+-    address = contents->GetTitle();
+-  }
+   ui::ImageModel icon = ui::ImageModel::FromVectorIcon(
+       vector_icons::kGlobeIcon, kColorToolbarButtonIcon, 16);
+   if (auto* driver =
+@@ -429,7 +496,7 @@ void SplitPaneBar::Refresh() {
+       icon = ui::ImageModel::FromImage(favicon);
+     }
+   }
+-  field_->Set(address, icon);
++  field_->Set(address, url, IsNotSecure(contents, url), icon);
+ }
+ 
+ void SplitPaneBar::Activate() {
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -67,6 +67,7 @@ class SplitPaneBar : public views::View,
+   void DidStartLoading() override;
+   void NavigationEntriesDeleted() override;
+   void DidStopLoading() override;
++  void DidChangeVisibleSecurityState() override;
+   void DidToggleFullscreenModeForTab(bool entered_fullscreen,
+                                      bool will_cause_resize) override;
+   void TitleWasSet(content::NavigationEntry* entry) override;
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -130,6 +130,7 @@
+ #include "ui/display/screen.h"
+ #include "ui/events/event.h"
+ #include "ui/gfx/canvas.h"
++#include "components/url_formatter/elide_url.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/image/image.h"
+@@ -712,6 +713,27 @@ gfx::Size OmniboxViewViews::GetMinimumSi
+       GetPreferredSize().height());
+ }
+ 
++bool OmniboxViewViews::PaintBrowLongHost(gfx::Canvas* canvas) {
++  // brow's field is narrow. At rest, a website's name that doesn't fit loses
++  // its start, never its end: the end says whose website it is.
++  if (HasFocus() || controller()->edit_model()->user_input_in_progress() ||
++      !controller()->edit_model()->CurrentTextIsURL()) {
++    return false;
++  }
++  const GURL url = controller()->client()->GetNavigationEntryURL();
++  const gfx::Rect room = GetRenderText()->display_rect();
++  if (room.IsEmpty() || !url.SchemeIsHTTPOrHTTPS() ||
++      gfx::GetStringWidth(url_formatter::IDNToUnicode(url.host()),
++                          GetFontList()) <= room.width()) {
++    return false;
++  }
++  OnPaintBackground(canvas);
++  canvas->DrawStringRect(
++      url_formatter::ElideHost(url, GetFontList(), room.width()),
++      GetFontList(), GetColorProvider()->GetColor(kColorOmniboxText), room);
++  return true;
++}
++
+ void OmniboxViewViews::OnPaint(gfx::Canvas* canvas) {
+   // The metric below is a critical user journey to avoid impact we exclude
+   // free-d memory from additional safety checks.
+@@ -752,7 +774,9 @@ void OmniboxViewViews::OnPaint(gfx::Canv
+     if (IsFullWebUIOmnibox()) {
+       GetRenderText()->set_focused(HasFocus() || is_mouse_pressed_);
+     }
+-    Textfield::OnPaint(canvas);
++    if (!PaintBrowLongHost(canvas)) {
++      Textfield::OnPaint(canvas);
++    }
+     if (!brow_guess_.rest.empty() && ShouldShowBrowGuess()) {
+       brow::PaintGuess(canvas, *this, GetRenderText()->GetUpdatedCursorBounds(),
+                        brow_guess_.rest);
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.h
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.h
+@@ -199,6 +199,7 @@ class OmniboxViewViews
+   void OnMouseReleased(const ui::MouseEvent& event) override;
+   void OnMouseCaptureLost() override;
+   void OnPaint(gfx::Canvas* canvas) override;
++  bool PaintBrowLongHost(gfx::Canvas* canvas);
+   void ExecuteCommand(int command_id, int event_flags) override;
+   void OnInputMethodChanged() override;
+   void ShowContextMenuForViewImpl(

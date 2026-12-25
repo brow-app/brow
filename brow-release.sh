@@ -87,6 +87,14 @@ brow_package() {
     -format ULMO "$dmg"
   rm -rf "$stage"
   echo "brow: $dmg"
+  # Goes into the release notes, so people can check their download.
+  local sum notes
+  sum="$(shasum -a 256 "$dmg" | cut -d' ' -f1)"
+  echo "brow: SHA-256 $sum"
+  notes="$_root_dir/build/release-notes-${version}.md"
+  if [ -f "$notes" ]; then
+    sed -i '' "s/^\`SHA-256: .*\`\$/\`SHA-256: $sum\`/" "$notes"
+  fi
 }
 
 case "${1:-all}" in

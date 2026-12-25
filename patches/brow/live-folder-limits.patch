@@ -1,0 +1,77 @@
+--- a/chrome/browser/ui/views/brow/live_folders.mm
++++ b/chrome/browser/ui/views/brow/live_folders.mm
+@@ -53,7 +53,10 @@
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "net/base/isolation_info.h"
++#include "net/base/ip_address.h"
+ #include "net/base/load_flags.h"
++#include "net/base/url_util.h"
++#include "net/url_request/redirect_info.h"
+ #include "net/cookies/site_for_cookies.h"
+ #include "net/http/http_response_headers.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+@@ -315,6 +318,28 @@ std::optional<Feed> ParseGitHub(const st
+ }
+ 
+ // The feed a web page points to.
++// Where a feed may send brow on to: never from encrypted to unencrypted, and
++// not into your own network, unless that is the very address you typed in.
++bool MayGoOnTo(const GURL& from, const GURL& to) {
++  if (!to.SchemeIsHTTPOrHTTPS() ||
++      (from.SchemeIs(url::kHttpsScheme) && !to.SchemeIs(url::kHttpsScheme))) {
++    return false;
++  }
++  if (to.host() == from.host()) {
++    return true;
++  }
++  net::IPAddress address;
++  if (to.HostIsIPAddress()) {
++    return address.AssignFromIPLiteral(to.HostNoBracketsPiece()) &&
++           address.IsPubliclyRoutable();
++  }
++  const std::string host = base::ToLowerASCII(to.host());
++  return !net::IsLocalhost(to) && host.find('.') != std::string::npos &&
++         !base::EndsWith(host, ".local") && !base::EndsWith(host, ".lan") &&
++         !base::EndsWith(host, ".internal") &&
++         !base::EndsWith(host, ".home.arpa");
++}
++
+ GURL FindFeedIn(std::string_view html, const GURL& url) {
+   const std::string lower = base::ToLowerASCII(html);
+   for (size_t at = FindTag(lower, "link", 0); at != std::string::npos;
+@@ -622,12 +647,24 @@ class Fetch : public AnyFetch {
+     loader_ =
+         network::SimpleURLLoader::Create(std::move(request), kFeedAnnotation);
+     loader_->SetTimeoutDuration(base::Seconds(20));
++    loader_->SetOnRedirectCallback(
++        base::BindRepeating(&Fetch::OnRedirect, base::Unretained(this)));
+     loader_->DownloadToString(
+         factory_.get(),
+         base::BindOnce(&Fetch::OnAnswer, base::Unretained(this), url),
+         kMaxAnswer);
+   }
+ 
++  void OnRedirect(const GURL& from,
++                  const net::RedirectInfo& redirect,
++                  const network::mojom::URLResponseHead& head,
++                  std::vector<std::string>* removed_headers) {
++    if (!MayGoOnTo(from, redirect.new_url)) {
++      loader_.reset();
++      std::move(done_).Run(std::nullopt);
++    }
++  }
++
+   void OnAnswer(const GURL& asked, std::optional<std::string> body) {
+     const GURL from = loader_->GetFinalURL();
+     loader_.reset();
+@@ -640,7 +677,8 @@ class Fetch : public AnyFetch {
+                                    : ParseFeed(*body, from);
+     if (!feed && may_follow_) {
+       may_follow_ = false;
+-      if (const GURL found = FindFeedIn(*body, from); found.is_valid()) {
++      if (const GURL found = FindFeedIn(*body, from);
++          found.is_valid() && MayGoOnTo(from, found)) {
+         Load(found);
+         return;
+       }

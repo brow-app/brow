@@ -22,7 +22,7 @@
 ---
 
 > [!WARNING]
-> **Early release.** brow is at version 0.3.1 and is a personal project.
+> **Early release.** brow is at version 0.3.3 and is a personal project.
 > Many features are new and not fully tested yet, so expect bugs, odd
 > glitches and the occasional crash. There are no automatic updates: check
 > [Releases](../../releases) for new versions. Found a problem? Please
@@ -37,8 +37,8 @@ never phones home.
 
 ## Features
 
-Everything you see brow do here, and in the film above, was recorded in brow 0.3.1
-itself. Only the websites are made up.
+Everything you see brow do here, and in the film above, was recorded in brow itself,
+in the sidebar layout. Only the websites are made up.
 
 ### The sidebar
 
@@ -56,7 +56,20 @@ itself. Only the websites are made up.
   buttons in one tidy row at the top.
 - **Bangs**: type `!w cats` to search Wikipedia straight away, in the address
   bar or the search pop-up. Add your own in Settings.
-- **Tabs on top** if you prefer the classic look (Settings › Appearance).
+
+### Tabs on top
+
+Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearance.
+
+- **One row for everything**: your Space, pins, saved tabs, folders and tabs. The
+  tab you're on is the address bar.
+- **Folders** open right in the row, folders inside folders too.
+- **Split view** is one tab that holds all its pages, two or more. The one you're
+  in shows its address, and the arrows work for it.
+- **Swipe the row** with two fingers to change Spaces.
+- Now Playing, your passwords and the Library sit at the right end.
+- **One click** can switch between the sidebar and tabs on top: turn on "Change it
+  with one click" in Settings › Appearance. Nothing gets lost on the way.
 
 ### Tabs
 
@@ -111,7 +124,7 @@ itself. Only the websites are made up.
   clear. Drag the colours around until they look right.
 - Switch with a two-finger swipe, or at the bottom of the sidebar: the other
   Spaces show up as dots when you move the pointer there. Swipe on past the last
-  one to make a new Space right in the sidebar.
+  one to make a new Space, or back past the first to open your archived tabs.
 - Hold a dragged tab at the edge of the sidebar to take it to the next Space.
 - The **+** next to them makes a new tab, folder, split view, Space or profile.
 - **Profiles** keep sign-ins apart. Each has a little face or animal you choose,
@@ -146,7 +159,7 @@ itself. Only the websites are made up.
 - **Scrolling Split View**: add a third tab (or more) and the pages sit in a
   strip you glide through with two fingers. Drag the edges to resize, and put
   panes you're not using to sleep to save battery. Each pane has its own
-  back / forward / reload. (Vertical tabs only.)
+  back / forward / reload.
 
 ### Little windows
 - A link you click in another app opens in a small window of its own. Keep it by
@@ -229,6 +242,8 @@ Needs a Mac with Apple silicon and macOS 26 or later.
 
 **Good to know**
 - brow does not update itself. Download new versions from Releases.
+- Each release lists the checksum of its .dmg, so you can check that your copy is
+  the real one. Found a security problem? See [SECURITY.md](SECURITY.md).
 - Some streaming sites (Netflix and other DRM video) may not play.
 - brow has no passkeys of its own and can't use the ones in iCloud Keychain:
   Apple only allows that for browsers it has approved. Use your password there.
