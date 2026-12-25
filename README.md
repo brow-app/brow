@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow: the sidebar takes each website's colours, tabs are cleared, Spaces change, pages glide side by side, the Library slides in, and profile icons melt into each other">
+  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow: the sidebar takes each website's colours, a Space gets its own colour, pages glide side by side, a link opens as a Peek, a website is restyled with a boost, the look turns dark from the search, the Library slides in, and profile icons melt into each other">
 </p>
 
 ---
@@ -31,10 +31,15 @@ never phones home.
 
 ## Features
 
-The film above and the moving pictures below are drawings of how brow works,
-not recordings.
+Everything you see brow do here, and in the film above, was recorded in brow 0.3.1
+itself. Only the websites are made up.
 
 ### The sidebar
+
+<p align="center">
+  <img src="resources/brow-assets/clips/colours.webp" width="720" alt="The sidebar takes on the colours of each website as tabs are clicked">
+</p>
+
 - **Liquid Glass**: the sidebar is real macOS glass. Pinned open it shows
   your desktop through it; tucked away it floats over the page when you
   move the pointer to the left edge.
@@ -50,10 +55,7 @@ not recordings.
 ### Tabs
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/saved-dark.webp">
-    <img src="resources/brow-assets/clips/saved-light.webp" width="560" alt="A tab is dragged above the line in the sidebar and stays there">
-  </picture>
+  <img src="resources/brow-assets/clips/clear.webp" width="560" alt="A click on Clear closes the tabs below the line; the saved tabs and folders above it stay">
 </p>
 
 - **Saved tabs** sit above the line and stay with you; **session tabs** below
@@ -81,7 +83,7 @@ not recordings.
 ### Peek
 
 <p align="center">
-  <img src="resources/brow-assets/clips/peek.webp" width="560" alt="A link in a saved tab opens as a card over the page, closes again, becomes a tab, or sits side by side with it">
+  <img src="resources/brow-assets/clips/peek.webp" width="720" alt="A link in a saved tab opens as a card over the page, and closes again">
 </p>
 
 - A link to another website in a pinned or saved tab opens as a card over the
@@ -92,10 +94,7 @@ not recordings.
 ### Spaces
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/spaces-dark.webp">
-    <img src="resources/brow-assets/clips/spaces-light.webp" width="560" alt="The sidebar slides from one Space to the next, and the window takes its colours">
-  </picture>
+  <img src="resources/brow-assets/clips/spaces.webp" width="560" alt="The sidebar slides from one Space to the next, and the window takes its colours">
 </p>
 
 - Each Space has its own tabs, icon and profile. Pick one of brow's own icons or
@@ -110,7 +109,16 @@ not recordings.
 - **Profiles** keep sign-ins apart. Each has a little face or animal you choose,
   and they melt into each other when you change your mind.
 
+<p align="center">
+  <img src="resources/brow-assets/clips/space-colours.webp" width="560" alt="Colours are dragged around in the palette and the Space follows">
+</p>
+
 ### Search pop-up
+
+<p align="center">
+  <img src="resources/brow-assets/clips/search.webp" width="720" alt="Typing dark in the search pop-up and picking Switch to Dark Mode turns brow dark">
+</p>
+
 - ⌘T opens a glass search pop-up instead of an empty tab: type to search,
   open a site or jump to an open tab of the Space you're in. The first row is
   always what Enter does.
@@ -123,10 +131,7 @@ not recordings.
 ### Split view
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/split-dark.webp">
-    <img src="resources/brow-assets/clips/split-light.webp" width="560" alt="A second and a third page slide in next to the first one">
-  </picture>
+  <img src="resources/brow-assets/clips/split.webp" width="720" alt="A tab is dropped onto another and both pages sit side by side; a third joins them and the strip glides along">
 </p>
 
 - **Drop a tab onto another tab** to view them side by side.
@@ -142,6 +147,11 @@ not recordings.
   website or by the app they come from.
 
 ### Websites, your way
+
+<p align="center">
+  <img src="resources/brow-assets/clips/boost.webp" width="720" alt="A boost gives a website new colours and another font">
+</p>
+
 - **About This Page**, the button in the address bar, has everything for the page
   you're on: share, screenshot, find, extensions and the website's settings. Pin
   an extension to keep it in the address bar.
@@ -158,7 +168,7 @@ not recordings.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/library-dark.webp">
-    <img src="resources/brow-assets/clips/library-light.webp" width="560" alt="The Library slides in with downloads, pictures and all Spaces">
+    <img src="resources/brow-assets/clips/library-light.webp" width="720" alt="Recent downloads rise out of their box, then the Library slides in with downloads, pictures and all Spaces">
   </picture>
 </p>
 
