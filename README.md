@@ -150,7 +150,7 @@ itself. Only the websites are made up.
 - A link you click in another app opens in a small window of its own. Keep it by
   sending it to a Space with ⌘O, or just close it. You can turn this off.
 - **Link rules** send links from other apps straight to the Space you choose, by
-  website or by the app they come from.
+  website or by the app they come from (Settings › Link Rules).
 
 ### Websites, your way
 
@@ -198,8 +198,9 @@ itself. Only the websites are made up.
 ### Settling in
 - The welcome fills the whole screen. You name your profile and first Space, pick
   the sites you want pinned, and choose the look, search and privacy. It brings
-  history, extensions and bookmarks (as saved tabs) from your other browsers.
-  From Arc it can also bring your spaces, folders and pinned tabs.
+  history, extensions and bookmarks (as saved tabs) from your other browsers,
+  or bookmarks from an HTML file. From Arc it can also bring your spaces,
+  folders and pinned tabs.
 - brow's own Settings window (⌘,) has everything that is special to brow, with
   keyboard shortcuts you can change.
 - Want to begin again? **Start Fresh** in Settings › About moves brow's data to

@@ -1,0 +1,296 @@
+--- a/chrome/browser/ui/views/brow/settings_kit.h
++++ b/chrome/browser/ui/views/brow/settings_kit.h
+@@ -135,6 +135,8 @@ NSView* BrowMakeEditablePicture(NSImage*
+                                 NSString* description,
+                                 void (^clicked)(NSRect place));
+ void BrowSetEditablePicture(NSView* picture, NSImage* image);
++// While something else is open to change it: no pencil, so you see it change.
++void BrowSetEditablePictureBusy(NSView* picture, BOOL busy);
+ NSMenuItem* BrowMakeMenuItem(NSString* title, void (^action)(void));
+ 
+ // The window itself.
+--- a/chrome/browser/ui/views/brow/settings_kit.mm
++++ b/chrome/browser/ui/views/brow/settings_kit.mm
+@@ -428,13 +428,35 @@ BOOL IsPaleLogo(NSImage* logo) {
+ @interface BrowEditablePicture : NSView
+ @property(nonatomic, strong) NSImage* image;
+ @property(nonatomic, copy) void (^clicked)(NSRect place);
++@property(nonatomic) BOOL busy;
+ @end
+ 
+ @implementation BrowEditablePicture {
+   NSView* _pencil;
++  // The click that closed what was open doesn't open it again.
++  NSTimeInterval _doneAt;
++  BOOL _pressed;
+ }
+ @synthesize image = _image;
+ @synthesize clicked = _clicked;
++@synthesize busy = _busy;
++
++- (void)setBusy:(BOOL)busy {
++  if (_busy == busy) {
++    return;
++  }
++  _busy = busy;
++  _doneAt = busy ? 0 : NSProcessInfo.processInfo.systemUptime;
++  [self showPencil:[self pointerInside]];
++}
++
++- (BOOL)pointerInside {
++  return self.window &&
++         NSPointInRect([self convertPoint:self.window
++                                              .mouseLocationOutsideOfEventStream
++                                 fromView:nil],
++                       self.bounds);
++}
+ 
+ - (instancetype)initWithImage:(NSImage*)image {
+   if ((self = [super initWithFrame:NSZeroRect])) {
+@@ -472,12 +494,7 @@ BOOL IsPaleLogo(NSImage* logo) {
+     [self removeTrackingArea:area];
+   }
+   // Also right after the page was filled anew under the pointer.
+-  const BOOL inside =
+-      self.window &&
+-      NSPointInRect([self convertPoint:self.window
+-                                           .mouseLocationOutsideOfEventStream
+-                              fromView:nil],
+-                    self.bounds);
++  const BOOL inside = [self pointerInside];
+   [self addTrackingArea:[[NSTrackingArea alloc]
+                             initWithRect:NSZeroRect
+                                  options:NSTrackingMouseEnteredAndExited |
+@@ -486,10 +503,11 @@ BOOL IsPaleLogo(NSImage* logo) {
+                                          (inside ? NSTrackingAssumeInside : 0)
+                                    owner:self
+                                 userInfo:nil]];
+-  _pencil.alphaValue = inside ? 1 : 0;
++  _pencil.alphaValue = inside && !_busy ? 1 : 0;
+ }
+ 
+-- (void)showPencil:(BOOL)show {
++- (void)showPencil:(BOOL)inside {
++  const BOOL show = inside && !_busy;
+   [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
+     context.duration = 0.12;
+     _pencil.animator.alphaValue = show ? 1 : 0;
+@@ -509,9 +527,11 @@ BOOL IsPaleLogo(NSImage* logo) {
+   return YES;
+ }
+ - (void)mouseDown:(NSEvent*)event {
++  _pressed = !_busy && event.timestamp - _doneAt > 0.3;
+ }
+ - (void)mouseUp:(NSEvent*)event {
+-  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++  if (_pressed &&
++      NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
+                     self.bounds)) {
+     [self accessibilityPerformPress];
+   }
+@@ -540,6 +560,12 @@ NSView* BrowMakeEditablePicture(NSImage*
+   return view;
+ }
+ 
++void BrowSetEditablePictureBusy(NSView* picture, BOOL busy) {
++  if ([picture isKindOfClass:[BrowEditablePicture class]]) {
++    static_cast<BrowEditablePicture*>(picture).busy = busy;
++  }
++}
++
+ void BrowSetEditablePicture(NSView* picture, NSImage* image) {
+   if ([picture isKindOfClass:[BrowEditablePicture class]]) {
+     static_cast<BrowEditablePicture*>(picture).image = image;
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1162,6 +1162,8 @@ class SettingsWindow : public ProfileObs
+     if (!card_melt_) {
+       card_melt_ = [[BrowIconMelt alloc] init];
+     }
++    BrowSetEditablePictureBusy(picture, choosing_icon_);
++    card_picture_ = picture;
+     __weak NSView* const weak_picture = picture;
+     card_melt_.show = ^(NSImage* image) {
+       BrowSetEditablePicture(weak_picture, image);
+@@ -1256,6 +1258,7 @@ class SettingsWindow : public ProfileObs
+       [pictures addObject:profiles::GetBrowProfileIcon(i, 42).AsNSImage()];
+     }
+     const base::FilePath profile = path;
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
+     BrowShowPictureDropDown(
+         shell_.window, place, @"Icon", pictures, BrowIconNames(),
+         entry->GetBrowIcon(),
+@@ -1267,7 +1270,14 @@ class SettingsWindow : public ProfileObs
+             SpacesController::Get()->OnProfileLookChanged();
+           }
+         },
+-        nil);
++        ^{
++          if (weak) {
++            weak->choosing_icon_ = false;
++            BrowSetEditablePictureBusy(weak->card_picture_, NO);
++          }
++        });
++    choosing_icon_ = true;
++    BrowSetEditablePictureBusy(card_picture_, YES);
+   }
+ 
+   void RenameProfile(const base::FilePath& path, NSTextField* label) {
+@@ -2278,6 +2288,9 @@ class SettingsWindow : public ProfileObs
+   // The icon on the profile card.
+   BrowIconMelt* __strong corner_melt_ = nil;
+   BrowIconMelt* __strong card_melt_ = nil;
++  // The icon on the card, and whether the pictures to choose from are open.
++  NSView* __weak card_picture_ = nil;
++  bool choosing_icon_ = false;
+   std::unique_ptr<PasswordsPage> passwords_page_;
+   base::OneShotTimer reload_timer_;
+   std::u16string search_;
+--- a/chrome/browser/ui/views/brow/space_drop_down.h
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -33,8 +33,9 @@
+ @end
+ 
+ // brow's icons for spaces, or emoji, with a search field. `current` and what
+-// `done` gets are a key from space_icons.h or an emoji; `closed` runs in any
+-// case. `anchor` is in screen coordinates.
++// `done` gets are a key from space_icons.h or an emoji. It stays open until you
++// click elsewhere or press Esc: `done` runs for every one you try, `closed`
++// once at the end. `anchor` is in screen coordinates.
+ void BrowShowSpaceIconDropDown(NSWindow* parent,
+                                NSRect anchor,
+                                NSString* current,
+@@ -42,7 +43,7 @@ void BrowShowSpaceIconDropDown(NSWindow*
+                                void (^closed)(void));
+ 
+ // Pictures to choose from, `names` for VoiceOver and on hover. `done` gets the
+-// index of the one you picked.
++// index of the one you picked; stays open like the one above.
+ void BrowShowPictureDropDown(NSWindow* parent,
+                              NSRect anchor,
+                              NSString* title,
+--- a/chrome/browser/ui/views/brow/space_drop_down.mm
++++ b/chrome/browser/ui/views/brow/space_drop_down.mm
+@@ -875,8 +875,22 @@ BrowDropDown* __strong g_open = nil;
+   [_list scrollPoint:NSZeroPoint];
+ }
+ 
++// Marks the one in use.
++- (void)choose:(NSString*)icon {
++  for (BrowEmojiCell* cell in _cells) {
++    const BOOL chosen = [cell.emoji isEqualToString:icon];
++    if (cell.chosen != chosen) {
++      cell.chosen = chosen;
++      cell.needsDisplay = YES;
++    }
++  }
++}
++
+ - (void)controlTextDidChange:(NSNotification*)notification {
+   if (NSString* const emoji = LastEmoji(Trimmed(_search.stringValue))) {
++    // Ready for the next one.
++    _search.stringValue = @"";
++    [self arrange:@""];
+     if (self.picked) {
+       self.picked(emoji);
+     }
+@@ -932,11 +946,11 @@ void BrowShowSpaceIconDropDown(NSWindow*
+                                  kPadding + kSwitchHeight + 8 + kFieldHeight +
+                                      6 + kGridHeight + kPadding)];
+   __weak BrowDropDown* weakPanel = panel;
++  // Stays open, so you can try one after the other.
++  __weak BrowEmojiPicker* weakPicker = picker;
+   picker.picked = ^(NSString* emoji) {
+-    // Closing drops the picker and this block with it.
+-    void (^run)(NSString*) = done;
+-    [weakPanel dismiss:YES];
+-    run(emoji);
++    [weakPicker choose:emoji];
++    done(emoji);
+   };
+   picker.cancelled = ^{
+     [weakPanel dismiss:YES];
+@@ -1005,8 +1019,17 @@ void BrowShowSpaceIconDropDown(NSWindow*
+   return YES;
+ }
+ - (void)setChosen:(BOOL)chosen {
++  if (_chosen == chosen) {
++    return;
++  }
+   _chosen = chosen;
++  [CATransaction begin];
++  CATransaction.disableActions = YES;
+   _ring.hidden = !chosen;
++  [CATransaction commit];
++  if (_hot) {
++    [self grow];
++  }
+ }
+ 
+ - (void)setHot:(BOOL)hot {
+@@ -1014,7 +1037,16 @@ void BrowShowSpaceIconDropDown(NSWindow*
+     return;
+   }
+   _hot = hot;
+-  const CATransform3D to = hot && !_chosen
++  [self grow];
++  if (_hovered) {
++    _hovered(hot);
++  }
++}
++
++// Under the pointer it is larger, unless it's the one in use: the ring is
++// around that one.
++- (void)grow {
++  const CATransform3D to = _hot && !_chosen
+                                ? CATransform3DMakeScale(1.14, 1.14, 1)
+                                : CATransform3DIdentity;
+   if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
+@@ -1035,9 +1067,6 @@ void BrowShowSpaceIconDropDown(NSWindow*
+   CATransaction.disableActions = YES;
+   _picture.transform = to;
+   [CATransaction commit];
+-  if (_hovered) {
+-    _hovered(hot);
+-  }
+ }
+ 
+ - (void)updateTrackingAreas {
+@@ -1134,12 +1163,12 @@ void BrowShowPictureDropDown(NSWindow* p
+   name.alignment = NSTextAlignmentRight;
+   name.frame = NSMakeRect(size.width - kInset - 150 + 2, 14.5, 150, 16);
+   [grid addSubview:name];
+-  NSString* const in_use = name.stringValue;
++  __block NSString* in_use = name.stringValue;
+ 
+   BrowDropDown* const panel = [[BrowDropDown alloc] initWithContent:grid
+                                                                size:size];
+-  __weak BrowDropDown* weakPanel = panel;
+   __weak NSTextField* weakName = name;
++  __weak BrowFrost* weakGrid = grid;
+   for (NSInteger i = 0; i < count; ++i) {
+     BrowPictureCell* const cell = [[BrowPictureCell alloc]
+         initWithFrame:NSMakeRect(kSide + (i % kInRow) * kPlace,
+@@ -1155,12 +1184,17 @@ void BrowShowPictureDropDown(NSWindow* p
+         weakName.stringValue = in_use;
+       }
+     };
++    __weak BrowPictureCell* weakCell = cell;
++    // Stays open, so you can try one after the other.
+     cell.picked = ^{
+-      // Closing drops the cell and this block with it.
+-      void (^run)(NSInteger) = done;
+-      const NSInteger index = i;
+-      [weakPanel dismiss:YES];
+-      run(index);
++      for (NSView* view in weakGrid.subviews) {
++        if ([view isKindOfClass:[BrowPictureCell class]]) {
++          static_cast<BrowPictureCell*>(view).chosen = view == weakCell;
++        }
++      }
++      in_use = own;
++      weakName.stringValue = own;
++      done(i);
+     };
+     [grid addSubview:cell];
+   }

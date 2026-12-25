@@ -1,0 +1,194 @@
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -477,9 +477,12 @@ ExtensionFunction::ResponseAction TabsGe
+   content::WebContents* contents = nullptr;
+   int tab_index = -1;
+   std::string error;
++  // brow: the page of a Peek comes without a window, like a prerendered one.
+   if (!tabs_util::GetTabById(tab_id, browser_context(),
+                              include_incognito_information(), &window,
+-                             &contents, &tab_index, &error)) {
++                             &contents, &tab_index, &error) &&
++      !(contents = ExtensionTabUtil::GetBrowPeekById(
++            tab_id, browser_context(), include_incognito_information()))) {
+     return RespondNow(Error(std::move(error)));
+   }
+ 
+@@ -2012,7 +2015,9 @@ ExtensionFunction::ResponseAction TabsRe
+     std::string error;
+     if (!tabs_util::GetTabById(tab_id, browser_context(),
+                                include_incognito_information(), nullptr,
+-                               &web_contents, nullptr, &error)) {
++                               &web_contents, nullptr, &error) &&
++        !(web_contents = ExtensionTabUtil::GetBrowPeekById(
++              tab_id, browser_context(), include_incognito_information()))) {
+       return RespondNow(Error(std::move(error)));
+     }
+   }
+@@ -2874,7 +2879,12 @@ bool ExecuteCodeInTabFunction::CanExecut
+   if (!tabs_util::GetTabById(execute_tab_id_, browser_context(),
+                              include_incognito_information(), nullptr,
+                              &contents, nullptr, error)) {
+-    return false;
++    contents = ExtensionTabUtil::GetBrowPeekById(
++        execute_tab_id_, browser_context(), include_incognito_information());
++    if (!contents) {
++      return false;
++    }
++    error->clear();
+   }
+ 
+   CHECK(contents);
+@@ -2936,7 +2946,12 @@ ScriptExecutor* ExecuteCodeInTabFunction
+                  contents && window;
+ 
+   if (!success) {
+-    return nullptr;
++    contents = ExtensionTabUtil::GetBrowPeekById(
++        execute_tab_id_, browser_context(), include_incognito_information());
++    if (!contents || !TabHelper::FromWebContents(contents)) {
++      return nullptr;
++    }
++    error->clear();
+   }
+ 
+   return TabHelper::FromWebContents(contents)->script_executor();
+--- a/chrome/browser/extensions/extension_tab_util.cc
++++ b/chrome/browser/extensions/extension_tab_util.cc
+@@ -91,6 +91,10 @@
+ #include "ash/webui/os_feedback_ui/url_constants.h"
+ #endif
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/brow_peek_hook.h"  // nogncheck
++#endif
++
+ static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
+ 
+ using content::NavigationEntry;
+@@ -725,8 +729,44 @@ bool ExtensionTabUtil::GetTabById(int ta
+                                   content::BrowserContext* browser_context,
+                                   bool include_incognito,
+                                   WebContents** contents) {
+-  return GetTabById(tab_id, browser_context, include_incognito, nullptr,
+-                    contents, nullptr);
++  if (GetTabById(tab_id, browser_context, include_incognito, nullptr, contents,
++                 nullptr)) {
++    return true;
++  }
++  // brow: extensions talk to the page of a Peek like to that of a tab. Dark
++  // Reader paints everything dark until it gets its answer.
++  content::WebContents* const peek =
++      GetBrowPeekById(tab_id, browser_context, include_incognito);
++  if (peek && contents) {
++    *contents = peek;
++  }
++  return peek;
++}
++
++// static
++content::WebContents* ExtensionTabUtil::GetBrowPeekById(
++    int tab_id,
++    content::BrowserContext* browser_context,
++    bool include_incognito) {
++#if BUILDFLAG(IS_MAC)
++  if (tab_id == api::tabs::TAB_ID_NONE || !browser_context ||
++      !brow::g_peek_host) {
++    return nullptr;
++  }
++  Profile* const profile = Profile::FromBrowserContext(browser_context);
++  for (content::WebContents* page : brow::g_peek_host->GetPages()) {
++    if (sessions::SessionTabHelper::IdForTab(page).id() != tab_id) {
++      continue;
++    }
++    Profile* const its_profile =
++        Profile::FromBrowserContext(page->GetBrowserContext());
++    return its_profile == profile ||
++                   (include_incognito && profile->IsSameOrParent(its_profile))
++               ? page
++               : nullptr;
++  }
++#endif
++  return nullptr;
+ }
+ 
+ // static
+--- a/chrome/browser/extensions/extension_tab_util.h
++++ b/chrome/browser/extensions/extension_tab_util.h
+@@ -186,6 +186,15 @@ class ExtensionTabUtil {
+                          bool include_incognito,
+                          content::WebContents** contents);
+ 
++  // brow: the page of a Peek (brow_peek_hook.h) with that tab id, or null. Its
++  // page has an id, but is no tab of any window. GetTabById() above, which only
++  // gives the page, knows it too. The one that also gives the window and the
++  // index doesn't: most of what asks for those needs a real tab.
++  static content::WebContents* GetBrowPeekById(
++      int tab_id,
++      content::BrowserContext* browser_context,
++      bool include_incognito);
++
+   // Gets the extensions-specific Group ID.
+   static int GetGroupId(const tab_groups::TabGroupId& id);
+ 
+--- a/chrome/browser/ui/brow_peek_hook.h
++++ b/chrome/browser/ui/brow_peek_hook.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <vector>
+ 
+ #include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+@@ -55,6 +56,9 @@ class PeekHost {
+   virtual void MaybeAddThrottle(
+       content::NavigationThrottleRegistry& registry) = 0;
+ 
++  // The pages of all Peeks, in every window.
++  virtual std::vector<content::WebContents*> GetPages() = 0;
++
+   // The page of a Peek...
+   virtual bool IsPeek(content::WebContents* page) = 0;
+   // ...that is on the screen, in the window in front.
+--- a/chrome/browser/ui/views/brow/peek.h
++++ b/chrome/browser/ui/views/brow/peek.h
+@@ -54,6 +54,7 @@ class Peeks : public TabStripModelObserv
+   void Reveal(Peek* peek);
+ 
+   Peek* Find(const content::WebContents* page) const;
++  void AddPages(std::vector<content::WebContents*>& pages) const;
+   Peek* FindFor(const tabs::TabInterface* opener) const;
+   // The one on the screen, if any.
+   Peek* GetShown() const;
+--- a/chrome/browser/ui/views/brow/peek.mm
++++ b/chrome/browser/ui/views/brow/peek.mm
+@@ -966,6 +966,13 @@ class PeekHostImpl : public PeekHost {
+     }
+   }
+ 
++  std::vector<content::WebContents*> GetPages() override {
++    std::vector<content::WebContents*> pages;
++    for (Peeks* peeks : AllPeeks()) {
++      peeks->AddPages(pages);
++    }
++    return pages;
++  }
+   bool IsPeek(content::WebContents* page) override { return FindPeek(page); }
+   bool IsInFront(content::WebContents* page) override {
+     Peek* const peek = FindPeek(page);
+@@ -1164,6 +1171,14 @@ Peek* Peeks::Find(const content::WebCont
+   return nullptr;
+ }
+ 
++void Peeks::AddPages(std::vector<content::WebContents*>& pages) const {
++  for (const auto& peek : peeks_) {
++    if (peek->page()) {
++      pages.push_back(peek->page());
++    }
++  }
++}
++
+ Peek* Peeks::FindFor(const tabs::TabInterface* opener) const {
+   for (const auto& peek : peeks_) {
+     if (opener && peek->opener() == opener) {

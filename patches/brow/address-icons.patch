@@ -1,0 +1,101 @@
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -41,6 +41,7 @@
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/ui/views/location_bar/location_bar_view.h"
++#include "chrome/browser/ui/views/location_bar/location_icon_view.h"
+ #include "chrome/browser/ui/views/page_action/page_action_container_view.h"
+ #include "chrome/browser/ui/views/page_action/page_action_view.h"
+ #include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+@@ -75,6 +76,7 @@
+ #include "ui/gfx/paint_vector_icon.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/ink_drop.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/button/image_button.h"
+@@ -561,6 +563,33 @@ base::WeakPtr<views::Widget>& OpenPanel(
+ // not open it again.
+ base::TimeTicks g_closed_at;
+ 
++// Puts out the light behind the website's logo and the page button, unless the
++// pointer really is there.
++void SettleLights(views::ViewTracker* tracker, bool at_once) {
++  auto* const toolbar = views::AsViewClass<ToolbarView>(tracker->view());
++  if (!toolbar || !toolbar->location_bar_view()) {
++    return;
++  }
++  toolbar->UpdateBrowHover();
++  LocationBarView* const bar = toolbar->location_bar_view();
++  for (views::Button* const button : std::initializer_list<views::Button*>{
++           bar->location_icon_view(), bar->brow_page_button()}) {
++    if (!button || button->GetState() == views::Button::STATE_PRESSED) {
++      continue;
++    }
++    const bool hovered = button->IsDrawn() && button->IsMouseHovered();
++    if (button->GetState() != views::Button::STATE_DISABLED) {
++      button->SetState(hovered ? views::Button::STATE_HOVERED
++                               : views::Button::STATE_NORMAL);
++    }
++    views::InkDrop* const light = views::InkDrop::Get(button)->GetInkDrop();
++    if (at_once && !OpenPanel()) {
++      light->SnapToHidden();
++    }
++    light->SetHovered(hovered);
++  }
++}
++
+ // macOS's own share menu, under `rect` (in the window's coordinates).
+ void Share(NSView* view, NSRect rect, NSURL* url) {
+   // It has to stay alive while its menu is open.
+@@ -619,6 +648,16 @@ class PagePanel : public views::BubbleDi
+             views::AsViewClass<ToolbarView>(toolbar_.view())) {
+       toolbar->HoldBrowHover(false);
+     }
++    // The pointer went into the panel, so the website's logo and the button
++    // may never have heard that it left them. Now, and once more when their
++    // light has had time to fade.
++    const auto settle = base::BindRepeating(
++        &SettleLights,
++        base::Owned(std::make_unique<views::ViewTracker>(toolbar_.view())));
++    const auto runner = base::SequencedTaskRunner::GetCurrentDefault();
++    runner->PostTask(FROM_HERE, base::BindOnce(settle, false));
++    runner->PostDelayedTask(FROM_HERE, base::BindOnce(settle, true),
++                            base::Milliseconds(350));
+   }
+ 
+   // views::BubbleDialogDelegateView: its left part under the button, over the
+--- a/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extensions_toolbar_desktop.cc
+@@ -746,6 +746,16 @@ views::LabelButton* ExtensionsToolbarDes
+ }
+ 
+ gfx::Size ExtensionsToolbarDesktop::GetToolbarActionSize() {
++  if (brow_pinned_only_) {
++    // brow: inside the address field, as wide as the key, the link and the
++    // page button next to them (LocationBarView::Layout), so that all of them
++    // are the same distance apart.
++    const int size =
++        GetLayoutConstant(LayoutConstant::kLocationBarHeight) -
++        2 * GetLayoutConstant(
++                LayoutConstant::kLocationBarPageInfoIconVerticalPadding);
++    return gfx::Size(size, size);
++  }
+   constexpr gfx::Size kDefaultSize(28, 28);
+   BrowserView* const browser_view =
+       BrowserView::GetBrowserViewForBrowser(browser_);
+@@ -1043,6 +1053,12 @@ void ExtensionsToolbarDesktop::SetBrowPi
+   if (pinned_only) {
+     extensions_button_->SetBoundsRect(gfx::Rect());
+   }
++  GetTargetLayoutManager()->SetDefault(
++      views::kMarginsKey, gfx::Insets::VH(0, pinned_only ? 0 : 2));
++  for (const auto& [id, view] : icons_) {
++    view->UpdateState();
++    view->InvalidateLayout();
++  }
+   InvalidateLayout();
+ }
+ 

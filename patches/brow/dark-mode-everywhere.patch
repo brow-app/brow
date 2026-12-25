@@ -1,0 +1,137 @@
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -4181,6 +4181,19 @@ GetPreferredColorScheme(const WebPrefere
+           effective_page_colors.preferred_color_scheme);
+     }
+   }
++  // brow: websites hear about the look you chose. The window's own goes along
++  // with the page's colour, so a light website would never learn that you want
++  // things dark.
++  if (!security_principal.IsWebUI() && !profile.IsIncognitoProfile() &&
++      !profile.IsEnterpriseIsolatedModeProfile() &&
++      PageColorsController::GetEffectivePageColors(*profile.GetPrefs())
++              .forced_colors == ui::ColorProviderKey::ForcedColors::kNone) {
++    preferred_color_scheme =
++        brow::WantsDarkLook(*profile.GetPrefs(),
++                            ui::NativeTheme::GetInstanceForWeb())
++            ? blink::mojom::PreferredColorScheme::kDark
++            : blink::mojom::PreferredColorScheme::kLight;
++  }
+   // brow: a website you made dark gets to show its own dark look.
+   if (brow::IsDarkSite(*profile.GetPrefs(),
+                        web_contents->GetLastCommittedURL())) {
+--- a/chrome/browser/ui/brow_dark_sites.h
++++ b/chrome/browser/ui/brow_dark_sites.h
+@@ -8,12 +8,28 @@
+ #include <string>
+ 
+ #include "base/values.h"
++#include "chrome/browser/themes/theme_service.h"
++#include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
++#include "ui/native_theme/native_theme.h"
+ #include "url/gurl.h"
+ 
+ namespace brow {
+ 
++// Whether you want things dark: Settings > Appearance, or the Mac's own look
++// (`system`). Not the look of the window, which goes along with the colours in
++// it.
++inline bool WantsDarkLook(const PrefService& prefs,
++                          const ui::NativeTheme* system) {
++  using Scheme = ThemeService::BrowserColorScheme;
++  const int scheme = prefs.GetInteger(prefs::kBrowserColorScheme);
++  return scheme == static_cast<int>(Scheme::kDark) ||
++         (scheme != static_cast<int>(Scheme::kLight) &&
++          system->preferred_color_scheme() ==
++              ui::NativeTheme::PreferredColorScheme::kDark);
++}
++
+ // Profile pref: the websites (their hosts) that you made dark in the panel
+ // about the page. Their own dark look if they have one, else Chromium turns
+ // their colours around.
+--- a/chrome/browser/ui/prefs/pref_watcher.cc
++++ b/chrome/browser/ui/prefs/pref_watcher.cc
+@@ -78,6 +78,8 @@ const char* const kWebPrefsToObserve[] =
+     prefs::kWebKitPasswordEchoEnabledTouch,
+ #endif
+     prefs::kWebKitForceDarkModeEnabled,
++    // brow: websites follow it.
++    prefs::kBrowserColorScheme,
+     prefs::kWebKitJavascriptEnabled,
+     prefs::kWebKitLoadsImagesAutomatically,
+     prefs::kWebKitMinimumFontSize,
+--- a/chrome/browser/ui/views/brow/space_colour_math.h
++++ b/chrome/browser/ui/views/brow/space_colour_math.h
+@@ -227,9 +227,12 @@ inline bool WantsDarkText(const SpaceLoo
+       colours.size() > 1 ? Blend(colours[0], colours[1], 0.4) : colours[0];
+   const Rgb base = dark ? Rgb{0.13, 0.13, 0.15} : Rgb{0.93, 0.93, 0.95};
+   const double cover = Cover(look.strength);
++  // In the dark, light text is worth keeping only while its contrast is about 4
++  // to 1; on a light colour, dark text has twice that (the glass under it turns
++  // light as well).
+   return Brightness({std::lerp(base.r, top.r, cover),
+                      std::lerp(base.g, top.g, cover),
+-                     std::lerp(base.b, top.b, cover)}) > 0.30;
++                     std::lerp(base.b, top.b, cover)}) > (dark ? 0.17 : 0.30);
+ }
+ 
+ // Fine grain, always the same: black and white specks that let most through.
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -41,6 +41,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/brow_dark_sites.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+@@ -2585,13 +2586,8 @@ void BrowserView::UpdateBrowPageTint() {
+   if (own) {
+     tint = brow::MakeSpaceTint(look);
+     // Judged by the look you chose, not by the one the colours led to.
+-    const int scheme = prefs->GetInteger(prefs::kBrowserColorScheme);
+-    const bool dark =
+-        scheme == static_cast<int>(ThemeService::BrowserColorScheme::kDark) ||
+-        (scheme !=
+-             static_cast<int>(ThemeService::BrowserColorScheme::kLight) &&
+-         ui::NativeTheme::GetInstanceForNativeUi()->preferred_color_scheme() ==
+-             ui::NativeTheme::PreferredColorScheme::kDark);
++    const bool dark = brow::WantsDarkLook(
++        *prefs, ui::NativeTheme::GetInstanceForNativeUi());
+     mode = brow::WantsDarkText(look, dark)
+                ? ui::ColorProviderKey::ColorMode::kLight
+                : ui::ColorProviderKey::ColorMode::kDark;
+@@ -2645,8 +2641,17 @@ void BrowserView::UpdateBrowPageTint() {
+       tint = brow::MakeWebsiteTint(neutral, neutral);
+     }
+   }
++  // While you drag a colour, the window shows it at once: a fade that starts
++  // again with every step would only catch up when you pause.
++  bool dragging = false;
++  if (own && brow_shown_look_ && *brow_shown_look_ != look) {
++    const base::TimeTicks now = base::TimeTicks::Now();
++    dragging = now - brow_look_changed_at_ < base::Milliseconds(150);
++    brow_look_changed_at_ = now;
++  }
++  brow_shown_look_ = own ? std::make_optional(look) : std::nullopt;
+   browser_widget()->browser_native_widget()->SetBrowPageTint(
+-      tint, /*animate=*/true);
++      tint, /*animate=*/!dragging);
+   brow_tint_ = tint;
+   // Whoever takes it paints it at 80%.
+   brow_bar_colour_ =
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -1601,6 +1601,9 @@ class BrowserView : public BrowserWindow
+   std::optional<SkColor> brow_bar_colour_;
+   std::optional<brow::WindowTint> brow_tint_;
+   bool brow_shows_website_colours_ = true;
++  // brow: the space's own colours shown last, and since when.
++  std::optional<brow::SpaceLook> brow_shown_look_;
++  base::TimeTicks brow_look_changed_at_;
+   // brow: saved tabs (above the line) of this window's space.
+   std::unique_ptr<brow::SavedTabsController> brow_saved_tabs_;
+   std::unique_ptr<brow::FilmController> brow_film_controller_;

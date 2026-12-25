@@ -1,0 +1,226 @@
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -718,7 +718,8 @@ class SettingsWindow : public ProfileObs
+     [form beginGroup:@"Set up"];
+     const base::WeakPtr<SettingsWindow> importer = weak_factory_.GetWeakPtr();
+     [form addLink:@"Import from another browser"
+-           detail:@"Bookmarks become saved tabs in a space."
++           detail:@"Or from a bookmarks file. Bookmarks become saved tabs in "
++                  @"a space."
+            action:^{
+              if (importer && importer->main_) {
+                ShowImportWindow(importer->main_);
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/brow/welcome_window.h"
+ 
+ #import <AppKit/AppKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+ 
+ #include <algorithm>
+ #include <array>
+@@ -1373,6 +1374,10 @@ class WelcomeWindow : public ProfileObse
+                               @"%@ is open, so its extensions stayed there. "
+                               @"Quit it, then bring them over once more.",
+                               extensions_left_]];
++      } else if (!busy_ && file_empty_) {
++        [form addNote:@"brow found no bookmarks in this file. It should be the "
++                      @".html file your other browser made when you exported "
++                      @"your bookmarks, unchanged."];
+       } else if (!busy_ && Failed()) {
+         [form addNote:@"Something didn't come along. The other browser may "
+                       @"have to be quit first."];
+@@ -1389,7 +1394,8 @@ class WelcomeWindow : public ProfileObse
+         [form addLink:@"Bring More"
+                action:^{
+                  if (weak) {
+-                   weak->things_ = Things::kPick;
++                   weak->things_ =
++                       weak->looked_ ? Things::kPick : Things::kAsk;
+                    weak->Reload();
+                  }
+                }];
+@@ -1413,6 +1419,7 @@ class WelcomeWindow : public ProfileObse
+                    weak->Look();
+                  }
+                }];
++      AddFileLink(form);
+       [form addNote:@"brow only looks on this Mac, and nothing leaves it."];
+       return;
+     }
+@@ -1422,7 +1429,9 @@ class WelcomeWindow : public ProfileObse
+     }
+     if (sources_.empty() && arc_spaces_.empty() && old_bookmarks_.empty()) {
+       [form addNote:@"There is nothing to bring over from another browser on "
+-                    @"this Mac."];
++                    @"this Mac, but your bookmarks can come in a file."];
++      AddSpaceMenu(form);
++      AddFileLink(form);
+       return;
+     }
+     [form beginBox];
+@@ -1513,6 +1522,52 @@ class WelcomeWindow : public ProfileObse
+                  }
+                }];
+     }
++    AddFileLink(form);
++  }
++
++  // ---- Bookmarks from a file, as every browser can export them.
++
++  void AddFileLink(BrowWelcomePage* form) {
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [form addLink:@"Choose a Bookmarks File (HTML)…"
++           action:^{
++             if (weak) {
++               weak->ChooseFile();
++             }
++           }];
++  }
++
++  void ChooseFile() {
++    NSOpenPanel* const panel = [NSOpenPanel openPanel];
++    panel.allowedContentTypes = @[ UTTypeHTML ];
++    panel.message = @"Choose the file with your bookmarks (.html).";
++    panel.prompt = @"Import";
++    const base::WeakPtr<WelcomeWindow> weak = weak_factory_.GetWeakPtr();
++    [panel beginSheetModalForWindow:shell_.window
++                  completionHandler:^(NSModalResponse response) {
++                    if (weak && response == NSModalResponseOK && panel.URL) {
++                      weak->BringFile(base::FilePath(
++                          base::SysNSStringToUTF8(panel.URL.path)));
++                    }
++                  }];
++  }
++
++  void BringFile(const base::FilePath& path) {
++    if (busy_ || !profile_ || window_closed_) {
++      return;
++    }
++    ForgetLastTime();
++    // Until some turn up.
++    file_empty_ = true;
++    Job job;
++    job.source.importer_type = user_data_importer::TYPE_BOOKMARKS_FILE;
++    job.source.importer_name = u"Bookmarks";
++    job.source.source_path = path;
++    job.source.services_supported = user_data_importer::FAVORITES;
++    job.items = user_data_importer::FAVORITES;
++    job.name = base::SysUTF8ToNSString(path.BaseName().value());
++    jobs_.push_back(std::move(job));
++    StartJobs();
+   }
+ 
+   // Which space the bookmarks go to, as saved tabs.
+@@ -1575,8 +1630,17 @@ class WelcomeWindow : public ProfileObse
+       return;
+     }
+     Job& job = jobs_[next_job_];
++    const bool from_file =
++        job.source.importer_type == user_data_importer::TYPE_BOOKMARKS_FILE;
++    if (from_file) {
++      file_empty_ = std::ranges::none_of(bookmarks, [](const auto& bookmark) {
++        return !bookmark.is_folder && bookmark.url.SchemeIsHTTPOrHTTPS();
++      });
++    }
+     if (!PlaceBookmarks(bookmarks, job.source.importer_name,
+-                        job.source.importer_name + u" Bookmarks")) {
++                        from_file
++                            ? job.source.importer_name
++                            : job.source.importer_name + u" Bookmarks")) {
+       job.lost = true;
+     }
+   }
+@@ -1787,6 +1851,7 @@ class WelcomeWindow : public ProfileObse
+       sources_.push_back({std::move(source), false});
+     }
+     more_.clear();
++    looked_ = true;
+     things_ = Things::kPick;
+     Reload();
+   }
+@@ -1833,14 +1898,22 @@ class WelcomeWindow : public ProfileObse
+            old_state_ == BrowWelcomeProgressFailed;
+   }
+ 
+-  void Bring() {
+-    if (busy_ || !profile_) {
+-      return;
+-    }
++  // What the page says about the last things that came over.
++  void ForgetLastTime() {
+     jobs_.clear();
+     safari_closed_ = false;
+     extensions_left_ = nil;
+     left_out_ = 0;
++    file_empty_ = false;
++    spaces_state_ = BrowWelcomeProgressWaiting;
++    old_state_ = BrowWelcomeProgressWaiting;
++  }
++
++  void Bring() {
++    if (busy_ || !profile_) {
++      return;
++    }
++    ForgetLastTime();
+     for (Source& source : sources_) {
+       const uint16_t items = source.chosen ? ItemsOf(source.profile) : 0;
+       source.chosen = false;
+@@ -1867,7 +1940,6 @@ class WelcomeWindow : public ProfileObse
+                                      [what componentsJoinedByString:@", "]];
+       jobs_.push_back(std::move(job));
+     }
+-    spaces_state_ = BrowWelcomeProgressWaiting;
+     if (arc_chosen_) {
+       BrowserWindowInterface* const window = FindWindow(profile_);
+       for (const ImportedSpace& space : arc_spaces_) {
+@@ -1879,7 +1951,6 @@ class WelcomeWindow : public ProfileObse
+           window ? BrowWelcomeProgressDone : BrowWelcomeProgressFailed;
+       arc_chosen_ = false;
+     }
+-    old_state_ = BrowWelcomeProgressWaiting;
+     if (old_chosen_) {
+       old_state_ =
+           PlaceBookmarks(old_bookmarks_, u"Bookmarks", u"Old Bookmarks")
+@@ -1887,6 +1958,10 @@ class WelcomeWindow : public ProfileObse
+               : BrowWelcomeProgressFailed;
+       old_chosen_ = false;
+     }
++    StartJobs();
++  }
++
++  void StartJobs() {
+     busy_ = !jobs_.empty();
+     things_ = Things::kRunning;
+     shell_.stage.arriving = NO;
+@@ -1966,7 +2041,10 @@ class WelcomeWindow : public ProfileObse
+     if (next_job_ >= jobs_.size()) {
+       return;
+     }
+-    jobs_[next_job_].state = worked && !jobs_[next_job_].lost
++    const bool nothing =
++        file_empty_ && jobs_[next_job_].source.importer_type ==
++                           user_data_importer::TYPE_BOOKMARKS_FILE;
++    jobs_[next_job_].state = worked && !nothing && !jobs_[next_job_].lost
+                                  ? BrowWelcomeProgressDone
+                                  : BrowWelcomeProgressFailed;
+     ++next_job_;
+@@ -2246,6 +2324,8 @@ class WelcomeWindow : public ProfileObse
+   base::CallbackListSubscription engines_loaded_;
+ 
+   Things things_ = Things::kAsk;
++  // It has looked for other browsers.
++  bool looked_ = false;
+   std::unique_ptr<ImporterList> list_;
+   std::vector<Source> sources_;
+   // Browsers Helium's importer doesn't know.
+@@ -2259,6 +2339,8 @@ class WelcomeWindow : public ProfileObse
+   // Where bookmarks go: the id of a space, or "" for a new one.
+   std::string bookmarks_space_;
+   size_t left_out_ = 0;
++  // There were none in the file.
++  bool file_empty_ = false;
+   uint16_t kinds_ = user_data_importer::FAVORITES |
+                     user_data_importer::HISTORY |
+                     user_data_importer::EXTENSIONS;

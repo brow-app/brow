@@ -1,0 +1,138 @@
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -25,7 +25,9 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/views/brow/library_view.h"
+ #include "chrome/browser/ui/views/brow/new_space_pull.h"
++#include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+ #include "chrome/browser/ui/views/brow/space_creation.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -44,6 +46,7 @@
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/geometry/vector2d_conversions.h"
+ #include "ui/gfx/image/image_skia.h"
+ #include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/label.h"
+@@ -86,6 +89,10 @@ void DrawLayeredChildren(views::View* vi
+         if (opacity < 1) {
+           canvas->SaveLayerAlpha(static_cast<uint8_t>(opacity * 255));
+         }
++        // Scrolled lists keep how far they are scrolled in their layer.
++        canvas->Translate(
++            -gfx::ToRoundedVector2d(layer->CurrentScrollOffset()
++                                        .OffsetFromOrigin()));
+         DrawViewTree(child, canvas, scale);
+         if (opacity < 1) {
+           canvas->Restore();
+@@ -308,6 +315,9 @@ class SpaceSwipeMonitorImpl : public Spa
+     int step;
+     std::string id;
+     raw_ptr<views::View> picture = nullptr;
++    // Where its list stands in its own window, in the coordinates of ours:
++    // longer or shorter than the one that is leaving.
++    gfx::Rect bounds;
+   };
+ 
+   const Side& SideOf(double offset) const {
+@@ -349,12 +359,14 @@ class SpaceSwipeMonitorImpl : public Spa
+     for (Side& side : sides_) {
+       const bool shown = side.step > 0 ? offset < 0 : offset > 0;
+       if (shown && !side.picture && !side.id.empty()) {
++        // Before it's drawn: that lays the other window out.
++        gfx::ImageSkia picture = TakePicture(side.id, list, &side.bounds);
+         side.picture = list->parent()->AddChildView(
+-            std::make_unique<SpacePicture>(TakePicture(side.id, list)));
++            std::make_unique<SpacePicture>(std::move(picture)));
+       }
+       if (side.picture) {
+         side.picture->SetVisible(shown);
+-        side.picture->SetBoundsRect(list->bounds());
++        side.picture->SetBoundsRect(side.bounds);
+         Place(side.picture, offset + side.step * width_);
+       }
+       if (shown && !side.id.empty()) {
+@@ -399,9 +411,30 @@ class SpaceSwipeMonitorImpl : public Spa
+     return layer ? std::max(1.0f, layer->device_scale_factor()) : 2.0f;
+   }
+ 
+-  gfx::ImageSkia TakePicture(const std::string& id, views::View* list) {
++  // How far down the sidebar a list may reach: to the music, or to the row at
++  // the very bottom.
++  int LowestPoint(views::View* list) const {
++    views::View* const parent = list->parent();
++    int lowest = parent->height();
++    for (views::View* const child : parent->children()) {
++      if (child->GetVisible() && !child->size().IsEmpty() &&
++          (views::IsViewClass<SidebarNowPlayingView>(child) ||
++           (bar_ && child->Contains(bar_.get())))) {
++        lowest = std::min(lowest, child->y());
++      }
++    }
++    return lowest;
++  }
++
++  // `bounds` gets the picture's place next to `list`.
++  gfx::ImageSkia TakePicture(const std::string& id,
++                             views::View* list,
++                             gfx::Rect* bounds_out) {
+     const float scale = Scale();
+-    gfx::Canvas canvas(list->size(), scale, /*is_opaque=*/false);
++    const int lowest = LowestPoint(list);
++    *bounds_out = list->bounds();
++    bounds_out->set_height(
++        std::max(1, lowest - bounds_out->y()));
+     BrowserWindowInterface* const other =
+         SpacesController::Get()->GetWindowOf(id);
+     BrowserView* const window =
+@@ -415,11 +448,16 @@ class SpaceSwipeMonitorImpl : public Spa
+       }
+       window->GetWidget()->LayoutRootViewIfNecessary();
+       if (!other_list->size().IsEmpty()) {
++        bounds_out->set_y(other_list->y());
++        bounds_out->set_height(
++            std::clamp(lowest - other_list->y(), 1, other_list->height()));
++        gfx::Canvas canvas(bounds_out->size(), scale, /*is_opaque=*/false);
+         DrawViewTree(other_list, &canvas, scale);
+         return gfx::ImageSkia::CreateFromBitmap(canvas.GetBitmap(), scale);
+       }
+     }
+     // Not open yet (it opens with a new tab): just its name.
++    gfx::Canvas canvas(bounds_out->size(), scale, /*is_opaque=*/false);
+     const std::optional<Space> space = SpacesController::Get()->FindSpace(id);
+     const ui::ColorProvider* const colors = list->GetColorProvider();
+     if (space && colors) {
+@@ -459,6 +497,14 @@ class SpaceSwipeMonitorImpl : public Spa
+     settle_to_ = commit ? (offset_ < 0 ? -width_ : width_) : 0;
+     const double distance = std::abs(settle_to_ - offset_) / width_;
+     settling_ = true;
++    // Pulled on before the first space: that's where the closed tabs are.
++    if (!cancelled && offset_ > 0 && side.id.empty() && speed_ > -kFlickSpeed &&
++        (dx_ >= width_ * kCommitShare ||
++         (dx_ >= width_ * kFlickShare && speed_ > kFlickSpeed))) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&SpaceSwipeMonitorImpl::OpenArchive,
++                                    weak_factory_.GetWeakPtr()));
++    }
+     if (distance < 0.005) {
+       FinishSettling();
+       return;
+@@ -471,6 +517,14 @@ class SpaceSwipeMonitorImpl : public Spa
+                                              way > 0 ? most : 0.0));
+   }
+ 
++  void OpenArchive() {
++    if (auto* const sidebar =
++            views::AsViewClass<VerticalTabStripRegionView>(area_.get());
++        sidebar && !sidebar->IsBrowLibraryShowing()) {
++      sidebar->ToggleBrowLibrary(LibraryPage::kArchive);
++    }
++  }
++
+   void FinishSettling() {
+     settling_ = false;
+     settle_.Reset(settle_to_);

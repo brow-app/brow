@@ -1,0 +1,526 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/page_beneath.cc
+@@ -0,0 +1,97 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/page_beneath.h"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/time/time.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace brow {
++
++namespace {
++
++// The picture that is read, and the patches it is averaged into: about as big
++// as what the glass blurs together.
++constexpr int kPatch = 4;
++constexpr gfx::Size kPicture(4 * kPatch, 12 * kPatch);
++
++std::optional<PageBeneath> Read(const SkBitmap& bitmap) {
++  std::vector<Rgb> patches;
++  for (int top = 0; top + kPatch <= bitmap.height(); top += kPatch) {
++    for (int left = 0; left + kPatch <= bitmap.width(); left += kPatch) {
++      Rgb sum;
++      for (int y = top; y < top + kPatch; ++y) {
++        for (int x = left; x < left + kPatch; ++x) {
++          const Rgb pixel = ToRgb(bitmap.getColor(x, y));
++          sum.r += pixel.r;
++          sum.g += pixel.g;
++          sum.b += pixel.b;
++        }
++      }
++      constexpr double kPixels = kPatch * kPatch;
++      patches.push_back({sum.r / kPixels, sum.g / kPixels, sum.b / kPixels});
++    }
++  }
++  if (patches.empty()) {
++    return std::nullopt;
++  }
++  std::ranges::sort(patches, {}, &Brightness);
++  // A single small picture shouldn't decide.
++  const size_t few = patches.size() / 10;
++  return PageBeneath{.lightest = patches[patches.size() - 1 - few],
++                     .darkest = patches[few]};
++}
++
++}  // namespace
++
++void LookAtPage(
++    content::WebContents* contents,
++    const gfx::Rect& area,
++    base::OnceCallback<void(std::optional<PageBeneath>)> callback) {
++  content::RenderWidgetHostView* const view =
++      contents ? contents->GetRenderWidgetHostView() : nullptr;
++  gfx::Rect seen = area;
++  if (view) {
++    seen.Intersect(gfx::Rect(view->GetViewBounds().size()));
++  }
++  if (!view || seen.IsEmpty() || !view->IsSurfaceAvailableForCopy()) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  view->CopyFromSurface(
++      seen, kPicture, base::Seconds(1),
++      base::BindOnce(
++          [](base::OnceCallback<void(std::optional<PageBeneath>)> callback,
++             const content::CopyFromSurfaceResult& result) {
++            std::move(callback).Run(result.has_value() ? Read(result->bitmap)
++                                                       : std::nullopt);
++          },
++          std::move(callback)));
++}
++
++Rgb ToRgb(SkColor colour) {
++  return {SkColorGetR(colour) / 255.0, SkColorGetG(colour) / 255.0,
++          SkColorGetB(colour) / 255.0};
++}
++
++bool LooksDifferent(const PageBeneath& a, const PageBeneath& b) {
++  const auto far = [](const Rgb& one, const Rgb& two) {
++    return std::max({std::abs(one.r - two.r), std::abs(one.g - two.g),
++                     std::abs(one.b - two.b)}) > 0.05;
++  };
++  return far(a.lightest, b.lightest) || far(a.darkest, b.darkest);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/page_beneath.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PAGE_BENEATH_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PAGE_BENEATH_H_
++
++#include <optional>
++
++#include "base/functional/callback_forward.h"
++#include "chrome/browser/ui/views/brow/sidebar_ink.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++namespace content {
++class WebContents;
++}
++
++namespace gfx {
++class Rect;
++}
++
++namespace brow {
++
++// Looks at `area` of the page as it is drawn right now (in points, from the
++// page's top left corner). nullopt if there is nothing to look at.
++void LookAtPage(
++    content::WebContents* contents,
++    const gfx::Rect& area,
++    base::OnceCallback<void(std::optional<PageBeneath>)> callback);
++
++Rgb ToRgb(SkColor colour);
++
++// Whether the eye would notice.
++bool LooksDifferent(const PageBeneath& a, const PageBeneath& b);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PAGE_BENEATH_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_ink.h
+@@ -0,0 +1,99 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_INK_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_INK_H_
++
++#include <algorithm>
++#include <cmath>
++#include <optional>
++#include <vector>
++
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
++
++namespace brow {
++
++// The page under a sidebar that floats: how light and how dark it gets there.
++struct PageBeneath {
++  Rgb lightest;
++  Rgb darkest;
++};
++
++// The grey over a page that shows through, without and with a space's colours in
++// between. Light, so much of the page can be seen.
++inline constexpr float kGreyOverPage = 0.40f;
++inline constexpr float kGreyOverColours = 0.12f;
++
++// What keeps the text of a floating sidebar readable.
++struct SidebarInk {
++  bool dark_text = false;
++  // How much neutral grey lies under the space's own colours, and over all.
++  float under = 0;
++  float over = 0;
++  bool operator==(const SidebarInk&) const = default;
++};
++
++// `colours` and `cover`: those of the space, none if it has none. `over`: the
++// grey there is at least. `dark_text`: what it would be anyway. Changing that is
++// better than hiding the page behind a lot of grey.
++inline SidebarInk ChooseSidebarInk(const PageBeneath& page,
++                                   const std::vector<Rgb>& colours,
++                                   double cover,
++                                   double over,
++                                   bool dark_text) {
++  // The tabs you aren't on have the faintest text: grey 0x47 or 0xC7.
++  constexpr double kDarkInk = 0.063;
++  constexpr double kLightInk = 0.571;
++  constexpr double kEnough = 4.0;
++  constexpr double kWorthChanging = 0.25;
++  constexpr int kSteps = 24;
++
++  const auto mix = [](const Rgb& a, const Rgb& b, double amount) {
++    return Rgb{std::lerp(a.r, b.r, amount), std::lerp(a.g, b.g, amount),
++               std::lerp(a.b, b.b, amount)};
++  };
++  struct Choice {
++    SidebarInk ink;
++    double cost = 0;
++  };
++  const auto best = [&](bool dark) {
++    const Rgb grey = dark ? Rgb{1, 1, 1} : Rgb{0.235, 0.235, 0.235};
++    const Rgb& worst = dark ? page.darkest : page.lightest;
++    const auto readable = [&](double under, double top) {
++      const auto enough = [&](const Rgb& colour) {
++        const double light = Brightness(mix(colour, grey, top));
++        return dark ? (light + 0.05) / (kDarkInk + 0.05) >= kEnough
++                    : (kLightInk + 0.05) / (light + 0.05) >= kEnough;
++      };
++      const Rgb base = mix(worst, grey, under);
++      return colours.empty()
++                 ? enough(base)
++                 : std::ranges::all_of(colours, [&](const Rgb& colour) {
++                     return enough(mix(base, colour, cover));
++                   });
++    };
++    // All of the grey always does.
++    Choice choice{{dark, 0, 1}, 1 - over};
++    for (int i = 0; i <= kSteps; ++i) {
++      const double top = std::lerp(over, 1.0, static_cast<double>(i) / kSteps);
++      for (int j = 0; j <= (colours.empty() ? 0 : kSteps); ++j) {
++        const double under = 0.9 * j / kSteps;
++        // Under the colours it takes less away from them.
++        const double cost = top - over + under / 2;
++        if (cost < choice.cost && readable(under, top)) {
++          choice = {{dark, static_cast<float>(under), static_cast<float>(top)},
++                    cost};
++        }
++      }
++    }
++    return choice;
++  };
++  const Choice usual = best(dark_text);
++  const Choice other = best(!dark_text);
++  return usual.cost > other.cost + kWorthChanging ? other.ink : usual.ink;
++}
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_INK_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -986,6 +986,9 @@ source_set("browser_view") {
+       "../brow/developer_mode.h",
+       "../brow/split_pane_bar.cc",
+       "../brow/split_pane_bar.h",
++      "../brow/page_beneath.cc",
++      "../brow/page_beneath.h",
++      "../brow/sidebar_ink.h",
+       "../brow/website_colour.cc",
+       "../brow/website_colour.h",
+     ]
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -13,6 +13,7 @@
+ #include <stdint.h>
+ 
+ #include <algorithm>
++#include <iterator>
+ #include <memory>
+ #include <optional>
+ #include <set>
+@@ -214,6 +215,8 @@
+ #include "chrome/browser/ui/views/brow/live_folders.h"
+ #include "chrome/browser/ui/views/brow/developer_mode.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
++#include "chrome/browser/ui/views/brow/page_beneath.h"
++#include "chrome/browser/ui/views/brow/sidebar_ink.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/brow/welcome_window.h"
+ #include "ui/gfx/animation/animation.h"
+@@ -2641,6 +2644,42 @@ void BrowserView::UpdateBrowPageTint() {
+       tint = brow::MakeWebsiteTint(neutral, neutral);
+     }
+   }
++  // A sidebar that floats has the page behind it, not the glass.
++  std::optional<brow::SidebarInk> ink;
++  if (brow_sidebar_floats_ && !brow_new_space_look_ &&
++      !brow::IsGlassNewTab(GetActiveWebContents())) {
++    std::optional<brow::PageBeneath> beneath;
++    if (brow_beneath_page_ && brow_beneath_page_.get() == GetActiveWebContents()) {
++      beneath = brow_beneath_;
++    } else {
++      LookBeneathBrowSidebar();
++    }
++    if (!beneath) {
++      // Until it has been read.
++      if (const std::optional<SkColor> page =
++              brow::GetWebsiteColour(GetActiveWebContents())) {
++        beneath = {brow::ToRgb(*page), brow::ToRgb(*page)};
++      }
++    }
++    if (beneath) {
++      const bool dark_text =
++          mode ? *mode == ui::ColorProviderKey::ColorMode::kLight
++               : !brow::WantsDarkLook(
++                     *prefs, ui::NativeTheme::GetInstanceForNativeUi());
++      std::vector<brow::Rgb> colours;
++      if (own) {
++        std::ranges::transform(tint->line, std::back_inserter(colours),
++                               &brow::ToRgb);
++      }
++      ink = brow::ChooseSidebarInk(
++          *beneath, colours, own ? tint->cover : 0,
++          own ? brow::kGreyOverColours : brow::kGreyOverPage, dark_text);
++      if (ink->dark_text != dark_text) {
++        mode = ink->dark_text ? ui::ColorProviderKey::ColorMode::kLight
++                              : ui::ColorProviderKey::ColorMode::kDark;
++      }
++    }
++  }
+   // While you drag a colour, the window shows it at once: a fade that starts
+   // again with every step would only catch up when you pause.
+   bool dragging = false;
+@@ -2663,6 +2702,7 @@ void BrowserView::UpdateBrowPageTint() {
+   if (vertical_tab_strip_region_view_) {
+     vertical_tab_strip_region_view_->SetBrowSpaceTint(own ? tint
+                                                           : std::nullopt);
++    vertical_tab_strip_region_view_->SetBrowInk(ink);
+   }
+   if (multi_contents_view_) {
+     for (ContentsContainerView* container :
+@@ -2679,6 +2719,86 @@ void BrowserView::UpdateBrowPageTint() {
+ #endif
+ }
+ 
++void BrowserView::LookBeneathBrowSidebar() {
++#if BUILDFLAG(IS_MAC)
++  content::WebContents* const active = GetActiveWebContents();
++  if (!active || !multi_contents_view_ || !vertical_tab_strip_region_view_) {
++    return;
++  }
++  if (brow_beneath_page_.get() != active) {
++    brow_beneath_page_ = active->GetWeakPtr();
++    brow_beneath_.reset();
++  }
++  // Where it is once it's all the way out.
++  constexpr int kUsualWidth = 260;
++  const int sidebar_width =
++      std::max(vertical_tab_strip_region_view_->width(), kUsualWidth);
++  const gfx::Rect sidebar(
++      zen_mode_.IsSidebarFloatingOnSide(true) ? width() - sidebar_width : 0, 0,
++      sidebar_width, height());
++  // In a split: the page that most of it covers.
++  content::WebContents* page = nullptr;
++  gfx::Rect area;
++  for (ContentsContainerView* container :
++       multi_contents_view_->contents_container_views()) {
++    views::View* const view = container->contents_view();
++    content::WebContents* const contents =
++        container->contents_view()->web_contents();
++    if (!contents || !view->IsDrawn()) {
++      continue;
++    }
++    gfx::Rect covered =
++        views::View::ConvertRectToTarget(this, view, sidebar);
++    covered.Intersect(view->GetLocalBounds());
++    if (covered.size().GetArea() > area.size().GetArea()) {
++      page = contents;
++      area = covered;
++    }
++  }
++  if (!page) {
++    return;
++  }
++  brow::LookAtPage(
++      page, area,
++      base::BindOnce(
++          [](base::WeakPtr<BrowserView> view,
++             base::WeakPtr<content::WebContents> page,
++             std::optional<brow::PageBeneath> beneath) {
++            if (!view || !page || !beneath ||
++                view->brow_beneath_page_.get() != page.get() ||
++                (view->brow_beneath_ &&
++                 !brow::LooksDifferent(*view->brow_beneath_, *beneath))) {
++              return;
++            }
++            view->brow_beneath_ = beneath;
++            view->UpdateBrowPageTint();
++          },
++          weak_ptr_factory_.GetWeakPtr(), active->GetWeakPtr()));
++#endif
++}
++
++void BrowserView::UpdateBrowBeneath() {
++#if BUILDFLAG(IS_MAC)
++  const ZenModeState state = zen_mode_.GetState();
++  const bool floats =
++      state.enabled && !state.side_pinned && IsBrowToolbarInSidebar();
++  if (floats != brow_sidebar_floats_) {
++    brow_sidebar_floats_ = floats;
++    // (Not during a layout.)
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&BrowserView::UpdateBrowPageTint,
++                                  weak_ptr_factory_.GetWeakPtr()));
++  }
++  if (!floats || state.side_chrome_ratio <= 0) {
++    brow_beneath_timer_.Stop();
++  } else if (!brow_beneath_timer_.IsRunning()) {
++    LookBeneathBrowSidebar();
++    brow_beneath_timer_.Start(FROM_HERE, base::Seconds(1), this,
++                              &BrowserView::LookBeneathBrowSidebar);
++  }
++#endif
++}
++
+ void BrowserView::BlendBrowTint(const std::optional<brow::WindowTint>& other,
+                                 double amount) {
+ #if BUILDFLAG(IS_MAC)
+@@ -6342,6 +6462,7 @@ void BrowserView::Layout(PassKey) {
+   if (IsBrowToolbarInSidebar()) {
+     UpdateBrowTrafficLights();
+   }
++  UpdateBrowBeneath();
+   PlaceBrowInfoBars();
+   if (brow_peeks_) {
+     brow_peeks_->Place(multi_contents_view_->bounds());
+--- a/chrome/browser/ui/views/frame/browser_view.h
++++ b/chrome/browser/ui/views/frame/browser_view.h
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/translate/partial_translate_bubble_model.h"
+ #include "chrome/browser/ui/user_education/browser_user_education_interface.h"
++#include "chrome/browser/ui/views/brow/page_beneath.h"
+ #include "chrome/browser/ui/views/frame/browser_native_widget.h"
+ #include "chrome/browser/ui/views/frame/browser_widget.h"
+ #include "chrome/browser/ui/views/frame/contents_container_view.h"
+@@ -1021,6 +1022,10 @@ class BrowserView : public BrowserWindow
+ #endif
+   // brow: gives the window's glass the current page's colour.
+   void UpdateBrowPageTint();
++  // brow: reads the page under a sidebar that floats, for the colour of the
++  // sidebar's text: as it comes out, and once a second while it is there.
++  void LookBeneathBrowSidebar();
++  void UpdateBrowBeneath();
+   // brow: while a swipe goes to another space, the window's colour goes along
+   // (`amount` 0 = this window's own, 1 = `other`; nullopt = clear glass).
+   void BlendBrowTint(const std::optional<brow::WindowTint>& other,
+@@ -1601,6 +1606,11 @@ class BrowserView : public BrowserWindow
+   std::optional<SkColor> brow_bar_colour_;
+   std::optional<brow::WindowTint> brow_tint_;
+   bool brow_shows_website_colours_ = true;
++  // brow: what lies under the floating sidebar, and on which page.
++  std::optional<brow::PageBeneath> brow_beneath_;
++  base::WeakPtr<content::WebContents> brow_beneath_page_;
++  bool brow_sidebar_floats_ = false;
++  base::RepeatingTimer brow_beneath_timer_;
+   // brow: the space's own colours shown last, and since when.
+   std::optional<brow::SpaceLook> brow_shown_look_;
+   base::TimeTicks brow_look_changed_at_;
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -716,6 +716,18 @@ void VerticalTabStripRegionView::SetBrow
+   }
+ }
+ 
++void VerticalTabStripRegionView::SetBrowInk(
++    const std::optional<brow::SidebarInk>& ink) {
++  if (brow_ink_ == ink) {
++    return;
++  }
++  brow_ink_ = ink;
++  UpdateBrowFloatingFill();
++  if (floating_style_ != FloatingStyle::kNone) {
++    SchedulePaint();
++  }
++}
++
+ void VerticalTabStripRegionView::UpdateBrowFloatingFill() {
+   auto* const background =
+       static_cast<CustomCornersBackground*>(this->background());
+@@ -725,7 +737,9 @@ void VerticalTabStripRegionView::UpdateB
+   const bool floating = floating_style_ != FloatingStyle::kNone;
+   // brow (user 2026-12-20): light, so much of the page shows through. A space's
+   // own colours cover some of it already.
+-  const float glass_opacity = brow_space_tint_ ? 0.12f : 0.40f;
++  const float glass_opacity = brow_ink_          ? brow_ink_->over
++                              : brow_space_tint_ ? brow::kGreyOverColours
++                                                 : brow::kGreyOverPage;
+   // A neutral light/dark fill, not the frame (profile) colour: the page
+   // underneath gives it its colour.
+   background->SetPrimaryColor(
+@@ -759,6 +773,12 @@ void VerticalTabStripRegionView::OnPaint
+     shape.setRectRadii(gfx::RectToSkRect(GetLocalBounds()), radii.data());
+     gfx::ScopedCanvas scoped(canvas);
+     canvas->sk_canvas()->clipRRect(shape, /*antialias=*/true);
++    if (brow_ink_ && brow_ink_->under > 0) {
++      canvas->FillRect(
++          GetLocalBounds(),
++          SkColorSetA(GetColorProvider()->GetColor(ui::kColorSysBase),
++                      base::ClampRound<U8CPU>(brow_ink_->under * 255)));
++    }
+     // The part of the window's colours that is here.
+     gfx::RectF window(GetWidget()->GetClientAreaBoundsInScreen().size());
+     window.Offset(-gfx::Vector2dF(
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
++#include "chrome/browser/ui/views/brow/sidebar_ink.h"
+ #include "chrome/browser/ui/views/brow/window_tint.h"
+ #include "chrome/browser/ui/views/frame/base_tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+@@ -157,6 +158,9 @@ class VerticalTabStripRegionView final
+   // brow: the colours of a space that has its own. The window paints them
+   // under the sidebar; one that floats over the page paints them itself.
+   void SetBrowSpaceTint(const std::optional<brow::WindowTint>& tint);
++  // brow: how much grey keeps its text readable while it floats over the page;
++  // nullopt = the usual.
++  void SetBrowInk(const std::optional<brow::SidebarInk>& ink);
+   void OnPaintBackground(gfx::Canvas* canvas) override;
+ 
+   void SetFloatingStyleForLayout(FloatingStyle style,
+@@ -314,6 +318,7 @@ class VerticalTabStripRegionView final
+   raw_ptr<views::View> brow_nav_row_ = nullptr;
+   bool brow_toolbar_lent_ = false;
+   std::optional<brow::WindowTint> brow_space_tint_;
++  std::optional<brow::SidebarInk> brow_ink_;
+   void UpdateBrowFloatingFill();
+   gfx::Insets brow_nav_row_saved_margins_;
+   static constexpr int kBrowSplitGap = 11;

@@ -1,0 +1,206 @@
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -597,6 +597,11 @@ class LibrarySpaceColumn : public views:
+     }
+   }
+ 
++  bool IsDarkAround() const {
++    return color_utils::IsDark(
++        GetColorProvider()->GetColor(ui::kColorSysBase));
++  }
++
+   // Reads the colours of the space's websites again.
+   void UpdateColours() {
+     colours_.clear();
+@@ -607,10 +612,8 @@ class LibrarySpaceColumn : public views:
+     }
+     std::optional<SkColor> ink;
+     if (look_.kind == SpaceLook::Kind::kColour && GetColorProvider()) {
+-      ink = WantsDarkText(look_, color_utils::IsDark(GetColorProvider()->GetColor(
+-                                     ui::kColorSysBase)))
+-                ? SK_ColorBLACK
+-                : SK_ColorWHITE;
++      ink = WantsDarkText(look_, IsDarkAround()) ? SK_ColorBLACK
++                                                 : SK_ColorWHITE;
+     }
+     if (std::exchange(ink_, ink) != ink) {
+       RepaintAll(this);
+@@ -684,7 +687,7 @@ class LibrarySpaceColumn : public views:
+       canvas->ClipPath(
+           SkPath::RRect(gfx::RectFToSkRect(box), kColumnRadius, kColumnRadius),
+           /*do_anti_alias=*/true);
+-      PaintTint(canvas, box, box, MakeSpaceTint(look_));
++      PaintTint(canvas, box, box, MakeSpaceTint(look_, IsDarkAround()));
+       flags.setColor(SK_ColorTRANSPARENT);
+     } else if (look_.kind == SpaceLook::Kind::kClear) {
+       flags.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x08 : 0x28));
+--- a/chrome/browser/ui/views/brow/space_colour_math.h
++++ b/chrome/browser/ui/views/brow/space_colour_math.h
+@@ -235,6 +235,43 @@ inline bool WantsDarkText(const SpaceLoo
+                      std::lerp(base.b, top.b, cover)}) > (dark ? 0.17 : 0.30);
+ }
+ 
++// How far its colours go towards black (or white, under dark text), so the
++// faintest text on them can be read: that of the tabs you aren't on. Not
++// further than kMost, or they'd no longer be the colours you chose.
++inline double TextShade(const SpaceLook& look, bool dark) {
++  if (look.kind != SpaceLook::Kind::kColour) {
++    return 0;
++  }
++  constexpr double kDarkInk = 0.063;
++  constexpr double kLightInk = 0.571;
++  constexpr double kEnough = 3.5;
++  constexpr double kMost = 0.40;
++  constexpr int kSteps = 20;
++  const bool dark_text = WantsDarkText(look, dark);
++  // Measured under the colours of a real window.
++  const double glass = dark ? 0.20 : 0.93;
++  const double end = dark_text ? 1 : 0;
++  const double cover = Cover(look.strength);
++  std::vector<Rgb> colours = ColoursOf(look);
++  for (const Rgb& stop : LineOf(look)) {
++    colours.push_back(stop);
++  }
++  for (int i = 0; i < kSteps; ++i) {
++    const double shade = kMost * i / kSteps;
++    const auto part = [&](double value) {
++      return std::lerp(glass, std::lerp(value, end, shade), cover);
++    };
++    if (std::ranges::all_of(colours, [&](const Rgb& c) {
++          const double light = Brightness({part(c.r), part(c.g), part(c.b)});
++          return (dark_text ? (light + 0.05) / (kDarkInk + 0.05)
++                            : (kLightInk + 0.05) / (light + 0.05)) >= kEnough;
++        })) {
++      return shade;
++    }
++  }
++  return kMost;
++}
++
+ // Fine grain, always the same: black and white specks that let most through.
+ // Premultiplied, four bytes per pixel.
+ inline constexpr int kGrainSize = 256;
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -21,6 +21,9 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_dark_sites.h"
++#include "chrome/browser/ui/browser.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+@@ -48,6 +51,7 @@
+ #include "ui/gfx/geometry/transform.h"
+ #include "ui/gfx/geometry/vector2d_conversions.h"
+ #include "ui/gfx/image/image_skia.h"
++#include "ui/native_theme/native_theme.h"
+ #include "ui/views/animation/brow_motion.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/paint_info.h"
+@@ -383,7 +387,10 @@ class SpaceSwipeMonitorImpl : public Spa
+                          SpacesController::Get()->FindSpace(side.id);
+                      space && mine->brow_tint() &&
+                      space->look.kind == SpaceLook::Kind::kColour) {
+-            tint = MakeSpaceTint(space->look);
++            tint = MakeSpaceTint(
++                space->look,
++                WantsDarkLook(*mine->browser()->GetProfile()->GetPrefs(),
++                              ui::NativeTheme::GetInstanceForNativeUi()));
+           } else {
+             // Not known yet.
+             tint = mine->brow_tint();
+--- a/chrome/browser/ui/views/brow/window_tint.cc
++++ b/chrome/browser/ui/views/brow/window_tint.cc
+@@ -69,12 +69,19 @@ WindowTint MakeWebsiteTint(SkColor top,
+   return tint;
+ }
+ 
+-WindowTint MakeSpaceTint(const SpaceLook& look) {
++WindowTint MakeSpaceTint(const SpaceLook& look, bool dark) {
+   WindowTint tint;
+-  std::ranges::transform(LineOf(look), tint.line.begin(), ToSkColor);
++  // So its text can be read.
++  const float shade = static_cast<float>(TextShade(look, dark));
++  const SkColor end =
++      WantsDarkText(look, dark) ? SK_ColorWHITE : SK_ColorBLACK;
++  const auto shaded = [&](const Rgb& colour) {
++    return color_utils::AlphaBlend(end, ToSkColor(colour), shade);
++  };
++  std::ranges::transform(LineOf(look), tint.line.begin(), shaded);
+   tint.reach = kLineReach;
+   if (const std::vector<Rgb> colours = ColoursOf(look); colours.size() > 2) {
+-    tint.low = ToSkColor(colours[2]);
++    tint.low = shaded(colours[2]);
+   }
+   tint.cover = Cover(look.strength);
+   tint.grain = look.grain;
+--- a/chrome/browser/ui/views/brow/window_tint.h
++++ b/chrome/browser/ui/views/brow/window_tint.h
+@@ -36,8 +36,8 @@ struct WindowTint {
+ 
+ // The softened colours of a website.
+ WindowTint MakeWebsiteTint(SkColor top, SkColor bottom);
+-// Those of a space that has its own.
+-WindowTint MakeSpaceTint(const SpaceLook& look);
++// Those of a space that has its own; `dark` is the look around it.
++WindowTint MakeSpaceTint(const SpaceLook& look, bool dark);
+ // On the way from `from` to `to`, `amount` 0 to 1.
+ WindowTint BlendTints(const WindowTint& from, const WindowTint& to,
+                       float amount);
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -2587,10 +2587,10 @@ void BrowserView::UpdateBrowPageTint() {
+   }
+   brow_shows_website_colours_ = page_colour;
+   if (own) {
+-    tint = brow::MakeSpaceTint(look);
+     // Judged by the look you chose, not by the one the colours led to.
+     const bool dark = brow::WantsDarkLook(
+         *prefs, ui::NativeTheme::GetInstanceForNativeUi());
++    tint = brow::MakeSpaceTint(look, dark);
+     mode = brow::WantsDarkText(look, dark)
+                ? ui::ColorProviderKey::ColorMode::kLight
+                : ui::ColorProviderKey::ColorMode::kDark;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -104,7 +104,7 @@ class BrowClearButtonView : public views
+     views::LabelButton::OnThemeChanged();
+     const SkColor fg =
+         GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive);
+-    SetTextColor(STATE_NORMAL, SkColorSetA(fg, 0x90));
++    SetTextColor(STATE_NORMAL, SkColorSetA(fg, 0xC8));
+     SetTextColor(STATE_HOVERED, fg);
+     SetTextColor(STATE_PRESSED, fg);
+   }
+@@ -649,6 +649,10 @@ views::View* UnpinnedTabContainerView::B
+               const auto insets = gfx::Insets::TLBR(4, side + 4, 4, side);
+               new_tab->SetLabelInsets(insets, insets);
+               new_tab->SetImageLabelSpacing(10);
++              // As easy to read as the rows around it: it had the grey of a
++              // button that is switched off.
++              new_tab->SetForegroundColorId(
++                  kColorTabForegroundInactiveFrameActive);
+               weak->brow_new_tab_ = weak->AddChildView(std::move(new_tab));
+               auto clear =
+                   std::make_unique<BrowClearButtonView>(base::BindRepeating(
+@@ -1563,7 +1567,7 @@ void UnpinnedTabContainerView::OnPaint(g
+   // Lined up with the tab titles' favicons.
+   const auto draw = [&](const std::u16string& text, int x) {
+     canvas->DrawStringRectWithFlags(
+-        text, font, SkColorSetA(fg, 0xC0),
++        text, font, SkColorSetA(fg, 0xE6),
+         gfx::Rect(x, 4, std::max(0, width() - pad - 4 - x), 26),
+         gfx::Canvas::NO_SUBPIXEL_RENDERING);
+   };
+@@ -1579,7 +1583,7 @@ void UnpinnedTabContainerView::OnPaint(g
+     if (browser && brow::g_space_icon_hook) {
+       brow::g_space_icon_hook(browser, this, canvas,
+                               gfx::PointF(pad + 20.5f, 17),
+-                              SkColorSetA(fg, 0xC0));
++                              SkColorSetA(fg, 0xE6));
+     }
+     if (!brow_name_hidden_) {
+       draw(brow_title_.substr(gap + 2), pad + 37);

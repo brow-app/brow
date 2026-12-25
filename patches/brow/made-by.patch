@@ -1,0 +1,612 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/made_by.h
+@@ -0,0 +1,19 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MADE_BY_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MADE_BY_H_
++
++#import <AppKit/AppKit.h>
++
++// "Made by", and below it `name` in two capsules, with Instagram's logo and with
++// GitHub's. They look and move like the one on brow's website: two corners of the border are coloured and glow outwards.
++// Under the pointer the glow blooms and the two lights glide around the border;
++// then they run on to their corners. Plain AppKit. The view is larger than the
++// capsules, for the glow; only the capsules can be clicked.
++NSView* BrowMakeMadeBy(NSString* name,
++                       void (^instagram)(void),
++                       void (^github)(void));
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MADE_BY_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/made_by.mm
+@@ -0,0 +1,532 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/made_by.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <numbers>
++#include <vector>
++
++#include "chrome/browser/ui/views/brow/site_logos.h"
++
++namespace {
++
++constexpr CGFloat kHeight = 40;
++// Everything else has the website's measures, where it is 52 high.
++constexpr CGFloat kScale = kHeight / 52;
++// Room for the glow, all around.
++constexpr CGFloat kRoom = 34;
++constexpr CGFloat kBorder = 1.25;
++constexpr CGFloat kLogoLeft = 15;
++constexpr CGFloat kLogo = 16;
++constexpr CGFloat kTextLeft = kLogoLeft + kLogo + 8;
++constexpr CGFloat kTextRight = 18;
++// Rounds per second.
++constexpr double kSpeed = 0.2;
++constexpr CGFloat kBetween = 20;
++constexpr CGFloat kAboveCapsules = 13;
++
++struct Colour {
++  double r, g, b, a;  // Premultiplied.
++};
++
++constexpr Colour Make(int rgb, double a) {
++  return {((rgb >> 16) & 255) / 255.0 * a, ((rgb >> 8) & 255) / 255.0 * a,
++          (rgb & 255) / 255.0 * a, a};
++}
++
++Colour Mix(const Colour& from, const Colour& to, double t) {
++  return {from.r + (to.r - from.r) * t, from.g + (to.g - from.g) * t,
++          from.b + (to.b - from.b) * t, from.a + (to.a - from.a) * t};
++}
++
++Colour Over(const Colour& top, const Colour& below) {
++  const double rest = 1 - top.a;
++  return {top.r + below.r * rest, top.g + below.g * rest,
++          top.b + below.b * rest, top.a + below.a * rest};
++}
++
++// A light, from its middle outwards.
++struct Light {
++  Colour middle, body, edge;
++};
++
++// The first one starts at the bottom left, the second at the top right.
++constexpr std::array<Light, 2> kInstagram = {{
++    {Make(0xfd9a3e, 1), Make(0xf2425f, 1), Make(0xd62976, 0.55)},
++    {Make(0x7a5cf0, 1), Make(0xb040c8, 1), Make(0xd62976, 0.55)}}};
++constexpr std::array<Light, 2> kGitHub = {{
++    {Make(0x56d364, 1), Make(0x2ea043, 1), Make(0x1f8a5b, 0.55)},
++    {Make(0x79b8ff, 1), Make(0x2f7df0, 1), Make(0x1f6fb8, 0.55)}}};
++
++Colour LightAt(const Light& light, double distance) {
++  static constexpr Colour kNothing = {0, 0, 0, 0};
++  if (distance < 0.42) {
++    return Mix(light.middle, light.body, distance / 0.42);
++  }
++  if (distance < 0.66) {
++    return Mix(light.body, light.edge, (distance - 0.42) / 0.24);
++  }
++  return Mix(light.edge, kNothing, std::min(1.0, (distance - 0.66) / 0.34));
++}
++
++double Normal(double x) {
++  return 0.5 * std::erfc(-x / std::numbers::sqrt2);
++}
++
++// A place on the edge of a capsule `w` wide: 0 to 1, from the bottom left, up
++// and around.
++NSPoint PlaceOnEdge(double q, double w) {
++  constexpr double kPi = std::numbers::pi;
++  const double c = kHeight / 2;
++  const double s = w - kHeight;
++  const double a = kPi * c;
++  const double all = 2 * (s + a);
++  double d =
++      std::fmod((q - std::floor(q)) * all + std::asin(10 / 26.0) * c, all);
++  if (d < a) {
++    return NSMakePoint(c - c * std::sin(d / c), c + c * std::cos(d / c));
++  }
++  d -= a;
++  if (d < s) {
++    return NSMakePoint(c + d, 0);
++  }
++  d -= s;
++  if (d < a) {
++    return NSMakePoint(c + s + c * std::sin(d / c), c - c * std::cos(d / c));
++  }
++  return NSMakePoint(c + s - (d - a), kHeight);
++}
++
++NSBezierPath* Capsule(NSRect rect) {
++  const CGFloat radius = NSHeight(rect) / 2;
++  return [NSBezierPath bezierPathWithRoundedRect:rect
++                                         xRadius:radius
++                                         yRadius:radius];
++}
++
++}  // namespace
++
++@interface BrowMadeBy : NSView
++- (instancetype)initWithName:(NSString*)name
++                      github:(BOOL)github
++                     clicked:(void (^)(void))clicked;
++@property(nonatomic, readonly) CGFloat capsuleWidth;
++@end
++
++@implementation BrowMadeBy {
++  void (^_clicked)(void);
++  NSString* _name;
++  BOOL _github;
++  CGFloat _width;  // The capsule's.
++  id _link;  // A CADisplayLink, from macOS 14 on.
++  CFTimeInterval _last;
++  BOOL _on;
++  BOOL _pressed;
++  // How far the glow has bloomed, how far the lights have gone round, and the
++  // capsule's size; with their speeds.
++  double _bloom, _bloomSpeed;
++  double _round, _roundSpeed;
++  double _home;
++  double _size;
++}
++
++- (instancetype)initWithName:(NSString*)name
++                      github:(BOOL)github
++                     clicked:(void (^)(void))clicked {
++  if ((self = [super initWithFrame:NSZeroRect])) {
++    // Dark on every page, as on the website.
++    self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
++    _name = [name copy];
++    _github = github;
++    _clicked = [clicked copy];
++    _size = 1;
++    _width = std::ceil(kTextLeft + [self text].size.width + kTextRight);
++    self.frameSize = NSMakeSize(_width + 2 * kRoom, kHeight + 2 * kRoom);
++  }
++  return self;
++}
++
++- (CGFloat)capsuleWidth {
++  return _width;
++}
++
++- (BOOL)isFlipped {
++  return YES;
++}
++
++- (NSAttributedString*)text {
++  return [[NSAttributedString alloc]
++      initWithString:_name
++          attributes:@{
++            NSFontAttributeName :
++                [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
++            NSForegroundColorAttributeName : NSColor.whiteColor,
++          }];
++}
++
++- (NSRect)capsule {
++  return NSMakeRect(kRoom, kRoom, _width, kHeight);
++}
++
++// ---- Motion.
++
++- (BOOL)still {
++  return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
++}
++
++- (void)setOn:(BOOL)on {
++  if (_on == on) {
++    return;
++  }
++  _on = on;
++  if (!on) {
++    // On to the corners they came from, not back.
++    const double rest = _round - std::floor(_round);
++    _home = std::floor(_round) + (rest > 0.18 ? 1 : 0);
++  }
++  [self wake];
++}
++
++- (void)wake {
++  if (self.still || !self.window) {
++    [self rest];
++    return;
++  }
++  if (_link) {
++    return;
++  }
++  if (@available(macOS 14, *)) {
++    _last = 0;
++    CADisplayLink* const link =
++        [self displayLinkWithTarget:self selector:@selector(step:)];
++    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
++    _link = link;
++  } else {
++    [self rest];
++  }
++}
++
++- (void)rest {
++  if (@available(macOS 14, *)) {
++    [static_cast<CADisplayLink*>(_link) invalidate];
++  }
++  _link = nil;
++  _bloom = _on ? 1 : 0;
++  _bloomSpeed = _round = _roundSpeed = _home = 0;
++  _size = 1;
++  self.needsDisplay = YES;
++}
++
++- (void)step:(CADisplayLink*)link API_AVAILABLE(macos(14)) {
++  const CFTimeInterval now = link.timestamp;
++  const double dt = _last ? std::min(0.034, now - _last) : 1 / 60.0;
++  _last = now;
++  const double size = _pressed ? 0.97 : _on ? 1.03 : 1;
++  for (int i = 0; i < 4; ++i) {
++    const double u = dt / 4;
++    const double w = _on ? 9 : 6;
++    _bloomSpeed +=
++        (((_on ? 1 : 0) - _bloom) * w * w - 2 * w * _bloomSpeed) * u;
++    _bloom += _bloomSpeed * u;
++    if (_on) {
++      _roundSpeed += (kSpeed - _roundSpeed) * (1 - std::exp(-3.5 * u));
++    } else {
++      _roundSpeed += ((_home - _round) * 16 - 8 * _roundSpeed) * u;
++    }
++    _round += _roundSpeed * u;
++    _size += (size - _size) * (1 - std::exp(-16 * u));
++  }
++  if (!_on && !_pressed && _bloom < 0.002 &&
++      std::abs(_home - _round) < 0.0008 && std::abs(_roundSpeed) < 0.002) {
++    [self rest];
++    return;
++  }
++  self.needsDisplay = YES;
++}
++
++- (void)viewDidMoveToWindow {
++  [super viewDidMoveToWindow];
++  if (!self.window) {
++    _on = NO;
++    _pressed = NO;
++    [self rest];
++  }
++}
++
++// ---- The pointer.
++
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in [self.trackingAreas copy]) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:[self capsule]
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveInActiveApp
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  [self setOn:YES];
++}
++- (void)mouseExited:(NSEvent*)event {
++  [self setOn:NO];
++}
++- (BOOL)isOver:(NSPoint)point {
++  return [Capsule([self capsule]) containsPoint:point];
++}
++- (NSView*)hitTest:(NSPoint)point {
++  return [self isOver:[self convertPoint:point fromView:self.superview]] ? self
++                                                                         : nil;
++}
++- (void)mouseDown:(NSEvent*)event {
++  _pressed = YES;
++  [self wake];
++}
++- (void)mouseUp:(NSEvent*)event {
++  _pressed = NO;
++  [self wake];
++  if ([self isOver:[self convertPoint:event.locationInWindow fromView:nil]]) {
++    [self accessibilityPerformPress];
++  }
++}
++- (BOOL)accessibilityPerformPress {
++  if (_clicked) {
++    _clicked();
++  }
++  return YES;
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityLinkRole;
++}
++- (NSString*)accessibilityLabel {
++  return [NSString stringWithFormat:_github ? @"%@ on GitHub"
++                                            : @"Made by %@, on Instagram",
++                                    _name];
++}
++
++// ---- Drawing.
++
++// What the two lights give at `point` of the capsule.
++- (Colour)lightAt:(NSPoint)point first:(NSPoint)first second:(NSPoint)second {
++  const double rx = (105 + 45 * _bloom) * kScale;
++  const double ry = (58 + 14 * _bloom) * kScale;
++  const std::array<Light, 2>& lights = _github ? kGitHub : kInstagram;
++  return Over(LightAt(lights[0], std::hypot((point.x - first.x) / rx,
++                                            (point.y - first.y) / ry)),
++              LightAt(lights[1], std::hypot((point.x - second.x) / rx,
++                                            (point.y - second.y) / ry)));
++}
++
++// The lights as a picture of the whole view: `glow` = blurred around the
++// capsule, else everywhere, for the border.
++- (void)drawLights:(BOOL)glow {
++  // The glow is too soft for more points to show.
++  const CGFloat scale = glow          ? 1
++                        : self.window ? self.window.backingScaleFactor
++                                      : 2;
++  const int w = static_cast<int>(NSWidth(self.bounds) * scale);
++  const int h = static_cast<int>(NSHeight(self.bounds) * scale);
++  if (w <= 0 || h <= 0) {
++    return;
++  }
++  const NSPoint first = PlaceOnEdge(_round, _width);
++  const NSPoint second = PlaceOnEdge(_round + 0.5, _width);
++  // The glow is a little larger than the capsule, and softer in bloom.
++  const double radius = kHeight / 2 + (2 + 3 * _bloom) * kScale;
++  const double blur = (9 + 6 * _bloom) * kScale;
++  const double strength = glow ? 0.55 + 0.45 * _bloom : 1;
++  std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 4);
++  for (int y = 0; y < h; ++y) {
++    for (int x = 0; x < w; ++x) {
++      const NSPoint point = NSMakePoint((x + 0.5) / scale - kRoom,
++                                        (y + 0.5) / scale - kRoom);
++      const double along =
++          std::clamp<double>(point.x, kHeight / 2, _width - kHeight / 2);
++      const double from_edge =
++          std::hypot(point.x - along, point.y - kHeight / 2) - radius;
++      double part = strength;
++      if (glow) {
++        part *= Normal(-from_edge / blur) -
++                Normal(-(from_edge + 2 * radius) / blur);
++        // Gone before the view ends.
++        const double room = kRoom + point.y < kRoom + kHeight / 2
++                                ? kRoom + point.y
++                                : kRoom + kHeight - point.y;
++        part *= std::clamp(room / 8, 0.0, 1.0);
++      } else if (std::abs(from_edge + radius - kHeight / 2) > 3) {
++        continue;
++      }
++      if (part < 0.002) {
++        continue;
++      }
++      const Colour colour = [self lightAt:point first:first second:second];
++      const size_t at = (static_cast<size_t>(y) * w + x) * 4;
++      pixels.at(at) = static_cast<uint8_t>(colour.r * part * 255 + 0.5);
++      pixels.at(at + 1) = static_cast<uint8_t>(colour.g * part * 255 + 0.5);
++      pixels.at(at + 2) = static_cast<uint8_t>(colour.b * part * 255 + 0.5);
++      pixels.at(at + 3) = static_cast<uint8_t>(colour.a * part * 255 + 0.5);
++    }
++  }
++  const CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++  const CGContextRef bitmap = CGBitmapContextCreate(
++      pixels.data(), w, h, 8, static_cast<size_t>(w) * 4, space,
++      static_cast<uint32_t>(kCGImageAlphaPremultipliedLast));
++  const CGImageRef image = CGBitmapContextCreateImage(bitmap);
++  const CGContextRef context = NSGraphicsContext.currentContext.CGContext;
++  CGContextSaveGState(context);
++  // Pictures are drawn from the bottom up.
++  CGContextTranslateCTM(context, 0, NSHeight(self.bounds));
++  CGContextScaleCTM(context, 1, -1);
++  CGContextDrawImage(context, NSRectToCGRect(self.bounds), image);
++  CGContextRestoreGState(context);
++  CGImageRelease(image);
++  CGContextRelease(bitmap);
++  CGColorSpaceRelease(space);
++}
++
++- (void)drawLogo:(NSRect)rect {
++  if (_github) {
++    for (size_t i = 0; i < BrowSuggestedSiteCount(); ++i) {
++      if ([BrowGetSuggestedSite(i).name isEqualToString:@"GitHub"]) {
++        [BrowSuggestedSiteLogo(i, NSWidth(rect))
++                drawInRect:rect
++                  fromRect:NSZeroRect
++                 operation:NSCompositingOperationSourceOver
++                  fraction:1
++            respectFlipped:YES
++                     hints:nil];
++      }
++    }
++    return;
++  }
++  const CGFloat s = NSWidth(rect) / 24;
++  const auto at = [&](CGFloat x, CGFloat y, CGFloat side) {
++    return NSMakeRect(NSMinX(rect) + x * s, NSMinY(rect) + y * s, side * s,
++                      side * s);
++  };
++  // The outline and the ring, as one shape for the colours to show through.
++  NSBezierPath* const shape = [NSBezierPath bezierPath];
++  shape.windingRule = NSWindingRuleEvenOdd;
++  [shape appendBezierPathWithRoundedRect:at(0, 0, 24)
++                                 xRadius:6.98 * s
++                                 yRadius:6.98 * s];
++  [shape appendBezierPathWithRoundedRect:at(2.16, 2.16, 19.68)
++                                 xRadius:4.82 * s
++                                 yRadius:4.82 * s];
++  [shape appendBezierPathWithOvalInRect:at(5.84, 5.84, 12.32)];
++  [shape appendBezierPathWithOvalInRect:at(8, 8, 8)];
++  NSGradient* const colours = [[NSGradient alloc]
++      initWithColorsAndLocations:[NSColor colorWithSRGBRed:0xfe / 255.0
++                                                     green:0xda / 255.0
++                                                      blue:0x75 / 255.0
++                                                     alpha:1],
++                                 0.0,
++                                 [NSColor colorWithSRGBRed:0xfa / 255.0
++                                                     green:0x7e / 255.0
++                                                      blue:0x1e / 255.0
++                                                     alpha:1],
++                                 0.28,
++                                 [NSColor colorWithSRGBRed:0xe8 / 255.0
++                                                     green:0x35 / 255.0
++                                                      blue:0x7f / 255.0
++                                                     alpha:1],
++                                 0.6,
++                                 [NSColor colorWithSRGBRed:0xb6 / 255.0
++                                                     green:0x5b / 255.0
++                                                      blue:0xe0 / 255.0
++                                                     alpha:1],
++                                 1.0, nil];
++  [NSGraphicsContext saveGraphicsState];
++  [shape addClip];
++  [colours drawFromPoint:NSMakePoint(NSMinX(rect) + 3 * s,
++                                     NSMinY(rect) + 24 * s)
++                 toPoint:NSMakePoint(NSMinX(rect) + 21 * s, NSMinY(rect))
++                 options:NSGradientDrawsBeforeStartingLocation |
++                         NSGradientDrawsAfterEndingLocation];
++  [NSGraphicsContext restoreGraphicsState];
++  [[NSColor colorWithSRGBRed:0xc9 / 255.0
++                       green:0x5a / 255.0
++                        blue:0xd0 / 255.0
++                       alpha:1] setFill];
++  [[NSBezierPath bezierPathWithOvalInRect:at(16.97, 4.15, 2.88)] fill];
++}
++
++- (void)drawRect:(NSRect)dirty {
++  [NSGraphicsContext saveGraphicsState];
++  NSAffineTransform* const size = [NSAffineTransform transform];
++  [size translateXBy:NSMidX(self.bounds) yBy:NSMidY(self.bounds)];
++  [size scaleBy:_size];
++  [size translateXBy:-NSMidX(self.bounds) yBy:-NSMidY(self.bounds)];
++  [size concat];
++
++  [self drawLights:YES];
++  const NSRect capsule = [self capsule];
++  const auto grey = [](int rgb) {
++    return [NSColor colorWithSRGBRed:((rgb >> 16) & 255) / 255.0
++                               green:((rgb >> 8) & 255) / 255.0
++                                blue:(rgb & 255) / 255.0
++                               alpha:1];
++  };
++  [grey(0x3b3c43) setFill];
++  [Capsule(capsule) fill];
++  [NSGraphicsContext saveGraphicsState];
++  [Capsule(capsule) addClip];
++  [self drawLights:NO];
++  [NSGraphicsContext restoreGraphicsState];
++  [grey(0x141518) setFill];
++  [Capsule(NSInsetRect(capsule, kBorder, kBorder)) fill];
++
++  [self drawLogo:NSMakeRect(NSMinX(capsule) + kLogoLeft,
++                            NSMidY(capsule) - kLogo / 2, kLogo, kLogo)];
++  NSAttributedString* const text = [self text];
++  [text drawAtPoint:NSMakePoint(NSMinX(capsule) + kTextLeft,
++                                std::round(NSMidY(capsule) -
++                                           text.size.height / 2) -
++                                    0.5)];
++  [NSGraphicsContext restoreGraphicsState];
++}
++@end
++
++NSView* BrowMakeMadeBy(NSString* name,
++                       void (^instagram)(void),
++                       void (^github)(void)) {
++  BrowMadeBy* const first = [[BrowMadeBy alloc] initWithName:name
++                                                      github:NO
++                                                     clicked:instagram];
++  BrowMadeBy* const second = [[BrowMadeBy alloc] initWithName:name
++                                                       github:YES
++                                                      clicked:github];
++  // Their room for the glow overlaps.
++  second.frameOrigin = NSMakePoint(first.capsuleWidth + kBetween, 0);
++  NSView* const both = [[NSView alloc] init];
++  both.translatesAutoresizingMaskIntoConstraints = NO;
++  [both addSubview:first];
++  [both addSubview:second];
++  // In the glow's room above them, which is empty at rest.
++  NSTextField* const heading = [NSTextField labelWithString:@"Made by"];
++  heading.font = [NSFont systemFontOfSize:12];
++  heading.textColor = NSColor.secondaryLabelColor;
++  heading.translatesAutoresizingMaskIntoConstraints = NO;
++  [both addSubview:heading];
++  [NSLayoutConstraint activateConstraints:@[
++    [heading.centerXAnchor constraintEqualToAnchor:both.centerXAnchor],
++    [heading.bottomAnchor
++        constraintEqualToAnchor:both.bottomAnchor
++                       constant:-(kRoom + kHeight + kAboveCapsules)],
++    [both.widthAnchor constraintEqualToConstant:NSMaxX(second.frame)],
++    [both.heightAnchor constraintEqualToConstant:NSHeight(second.frame)],
++  ]];
++  return both;
++}
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -56,6 +56,7 @@
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/link_rules.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
++#include "chrome/browser/ui/views/brow/made_by.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/music_notes.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+@@ -98,6 +99,8 @@ namespace {
+ 
+ constexpr char kReleasesUrl[] = "https://github.com/brow-app/brow/releases";
+ constexpr char kSourceUrl[] = "https://github.com/brow-app/brow";
++constexpr char kInstagramUrl[] = "https://www.instagram.com/efekaksa/";
++constexpr char kGitHubUrl[] = "https://github.com/efekaksa";
+ constexpr char kExtensionsUrl[] = "chrome://extensions/";
+ constexpr char kWebStoreUrl[] = "https://chromewebstore.google.com/";
+ constexpr char kPasswordsPref[] = "brow.passwords.enabled";
+@@ -2225,6 +2228,24 @@ class SettingsWindow : public ProfileObs
+               @"Clears everything brow keeps on this Mac and opens it again as "
+               @"if it were new.",
+               @"Start Fresh…", &SettingsWindow::AskForFreshStart);
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const auto open = [&](const char* url) {
++      return ^{
++        if (weak && weak->main_) {
++          weak->OpenPage(url);
++        }
++      };
++    };
++    NSView* const made_by =
++        BrowMakeMadeBy(@"@efekaksa", open(kInstagramUrl), open(kGitHubUrl));
++    NSView* const row = [[NSView alloc] init];
++    [row addSubview:made_by];
++    [NSLayoutConstraint activateConstraints:@[
++      [made_by.topAnchor constraintEqualToAnchor:row.topAnchor],
++      [made_by.bottomAnchor constraintEqualToAnchor:row.bottomAnchor],
++      [made_by.centerXAnchor constraintEqualToAnchor:row.centerXAnchor],
++    ]];
++    [form addWide:row gap:0];
+   }
+ 
+   void AskForFreshStart() {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -649,6 +649,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/library_view.mm",
+       "../brow/mac_files.h",
+       "../brow/mac_files.mm",
++      "../brow/made_by.h",
++      "../brow/made_by.mm",
+       "../brow/settings_kit.h",
+       "../brow/settings_kit.mm",
+       "../brow/settings_sync.cc",

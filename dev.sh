@@ -160,16 +160,30 @@ ___helium_run() {
 
     # brow: every run starts like new, welcome setup included.
     # "he run keep" goes on with the tabs and settings of the last run.
-    if [ "$1" = keep ]; then
+    # "he run keychain" starts like new too, but with your real keychain, so
+    # macOS asks for your password as it does after an update.
+    local -a keychain=(--use-mock-keychain)
+    local program="$_out_dir/brow.app/Contents/MacOS/brow"
+    if [ "$1" = keychain ]; then
+        shift
+        keychain=()
+        ___brow_dev_reset "$profile" || return
+        # macOS remembers which programs may read the key, by their signature.
+        # A copy with a new one every time is a stranger, so it asks.
+        cp "$program" "$program-stranger" &&
+            codesign --force --sign - --identifier "brow.stranger.$(date +%s)" \
+                "$program-stranger" 2>/dev/null || return
+        program="$program-stranger"
+    elif [ "$1" = keep ]; then
         shift
     else
         ___brow_dev_reset "$profile" || return
     fi
 
-    "$_out_dir/brow.app/Contents/MacOS/brow" \
+    "$program" \
     --user-data-dir="$profile" \
     --enable-ui-devtools \
-    --use-mock-keychain \
+    "${keychain[@]}" \
     --disable-features=DialMediaRouteProvider \
     "$@"
 }

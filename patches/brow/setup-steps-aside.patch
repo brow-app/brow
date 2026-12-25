@@ -1,0 +1,389 @@
+--- a/chrome/browser/ui/views/brow/welcome_kit.h
++++ b/chrome/browser/ui/views/brow/welcome_kit.h
+@@ -178,6 +178,11 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+ - (void)leaveInto:(NSRect)frame
+            reveal:(void (^)(void))reveal
+              done:(void (^)(void))done;
++// It covers the whole screen, the menu bar too, so it makes room when you go
++// to another app: only a small bar stays, with `hint` (may be nil) and a way
++// back. It comes back by itself with brow. Does nothing for a plain window.
++- (void)stepAside:(NSString*)hint;
++- (void)comeBack;
+ // Light, dark, or nil for the Mac's own; on every screen.
+ - (void)wear:(NSAppearance*)appearance;
+ // Command-W, or Skip Setup.
+--- a/chrome/browser/ui/views/brow/welcome_kit.mm
++++ b/chrome/browser/ui/views/brow/welcome_kit.mm
+@@ -3143,6 +3143,101 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+ 
+ @end
+ 
++// ---- What stays while the setup makes room for another app.
++
++// Glass, at the bottom of the screen: what to do there, and the way back.
++@interface BrowWelcomeBackBar : NSPanel
++- (instancetype)initWithHint:(NSString*)hint
++                      screen:(NSScreen*)screen
++                        back:(void (^)(void))back;
++@end
++
++@implementation BrowWelcomeBackBar
++
++- (instancetype)initWithHint:(NSString*)hint
++                      screen:(NSScreen*)screen
++                        back:(void (^)(void))back {
++  constexpr CGFloat kSide = 18;
++  constexpr CGFloat kAbove = 13;
++  constexpr CGFloat kRadius = 24;
++  BrowWelcomeButton* const button =
++      [BrowWelcomeButton buttonWithTitle:@"Back to Setup" run:back];
++  button.controlSize = NSControlSizeLarge;
++  NSMutableArray<NSView*>* const parts = [NSMutableArray array];
++  if (hint.length) {
++    NSTextField* const text = [NSTextField wrappingLabelWithString:hint];
++    text.font = [NSFont systemFontOfSize:13];
++    text.selectable = NO;
++    text.preferredMaxLayoutWidth =
++        std::min<CGFloat>(380, std::ceil(text.attributedStringValue.size.width) +
++                                   6);
++    [text.widthAnchor constraintEqualToConstant:text.preferredMaxLayoutWidth]
++        .active = YES;
++    [parts addObject:text];
++  }
++  [parts addObject:button];
++  NSStackView* const row = [NSStackView stackViewWithViews:parts];
++  row.spacing = 16;
++  row.edgeInsets = NSEdgeInsetsMake(
++      kAbove, hint.length ? kSide : kAbove, kAbove, kAbove);
++  const NSSize size = row.fittingSize;
++  const NSRect area = screen.visibleFrame;
++  const NSRect frame = NSMakeRect(std::round(NSMidX(area) - size.width / 2),
++                                  NSMinY(area) + 24, size.width, size.height);
++  if ((self = [super initWithContentRect:frame
++                               styleMask:NSWindowStyleMaskBorderless |
++                                         NSWindowStyleMaskNonactivatingPanel
++                                 backing:NSBackingStoreBuffered
++                                   defer:NO])) {
++    self.releasedWhenClosed = NO;
++    self.opaque = NO;
++    self.backgroundColor = NSColor.clearColor;
++    self.hasShadow = YES;
++    self.level = NSFloatingWindowLevel;
++    self.hidesOnDeactivate = NO;
++    self.movableByWindowBackground = YES;
++    self.animationBehavior = NSWindowAnimationBehaviorNone;
++    self.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
++                              NSWindowCollectionBehaviorFullScreenAuxiliary |
++                              NSWindowCollectionBehaviorIgnoresCycle;
++    NSView* const root = [[NSView alloc] init];
++    root.wantsLayer = YES;
++    root.layer.cornerRadius = std::min(kRadius, size.height / 2);
++    root.layer.cornerCurve = kCACornerCurveContinuous;
++    root.layer.masksToBounds = YES;
++    NSView* glass;
++    if (@available(macOS 26.0, *)) {
++      NSGlassEffectView* const real = [[NSGlassEffectView alloc] init];
++      real.cornerRadius = root.layer.cornerRadius;
++      real.contentView = row;
++      glass = real;
++    } else {
++      NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++      blur.material = NSVisualEffectMaterialMenu;
++      blur.state = NSVisualEffectStateActive;
++      row.frame = NSMakeRect(0, 0, size.width, size.height);
++      [blur addSubview:row];
++      glass = blur;
++    }
++    self.contentView = root;
++    glass.frame = root.bounds;
++    glass.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [root addSubview:glass];
++  }
++  return self;
++}
++
++- (void)appear {
++  self.alphaValue = 0;
++  [self orderFrontRegardless];
++  [self invalidateShadow];
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = 0.25;
++    self.animator.alphaValue = 1;
++  }];
++}
++@end
++
+ // ---- The window, or the screen.
+ 
+ @implementation BrowWelcomeShell {
+@@ -3175,6 +3270,9 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   NSMutableArray<BrowVeilWindow*>* _others;
+   BOOL _raised;
+   BOOL _leaving;
++  // While it makes room for another app.
++  BOOL _aside;
++  BrowWelcomeBackBar* _backBar;
+ }
+ @synthesize window = _window;
+ @synthesize stage = _stage;
+@@ -3293,6 +3391,7 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+ 
+ - (void)dealloc {
+   [NSNotificationCenter.defaultCenter removeObserver:self];
++  [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+ }
+ 
+ - (void)makeWindow {
+@@ -3350,6 +3449,15 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+              selector:@selector(screensChanged:)
+                  name:NSApplicationDidChangeScreenParametersNotification
+                object:nil];
++  [center addObserver:self
++             selector:@selector(browIsBack:)
++                 name:NSApplicationDidBecomeActiveNotification
++               object:nil];
++  [NSWorkspace.sharedWorkspace.notificationCenter
++      addObserver:self
++         selector:@selector(otherAppIsHere:)
++             name:NSWorkspaceDidActivateApplicationNotification
++           object:nil];
+ }
+ 
+ - (void)makeOpening {
+@@ -3520,7 +3628,7 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+ 
+ - (void)screensChanged:(NSNotification*)notification {
+   NSScreen* const screen = _window.screen ?: NSScreen.mainScreen;
+-  if (_leaving || !screen) {
++  if (_leaving || _aside || !screen) {
+     return;
+   }
+   [_window setFrame:screen.frame display:YES];
+@@ -3558,6 +3666,90 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+   }
+ }
+ 
++// ---- Room for another app.
++
++- (void)otherAppIsHere:(NSNotification*)notification {
++  NSRunningApplication* const app =
++      notification.userInfo[NSWorkspaceApplicationKey];
++  // Not for macOS's own questions, for a password say.
++  if (app.activationPolicy == NSApplicationActivationPolicyRegular &&
++      ![app isEqual:NSRunningApplication.currentApplication]) {
++    [self stepAside:nil];
++  }
++}
++
++- (void)browIsBack:(NSNotification*)notification {
++  [self comeBack];
++}
++
++- (void)stepAside:(NSString*)hint {
++  // (The opening is over in a moment.)
++  if (!_immersive || !_raised || _leaving || _aside) {
++    return;
++  }
++  _aside = YES;
++  NSApp.presentationOptions = NSApplicationPresentationDefault;
++  __weak BrowWelcomeShell* weakSelf = self;
++  _backBar = [[BrowWelcomeBackBar alloc]
++      initWithHint:hint
++            screen:_window.screen ?: NSScreen.mainScreen
++              back:^{
++                // Once the button is done: its bar goes away.
++                dispatch_async(dispatch_get_main_queue(), ^{
++                  [NSApp activateIgnoringOtherApps:YES];
++                  [weakSelf comeBack];
++                });
++              }];
++  _backBar.appearance = _window.appearance;
++  [_backBar appear];
++  constexpr NSTimeInterval kAway = 0.3;
++  NSArray<BrowVeilWindow*>* const veils =
++      [@[ _veil ] arrayByAddingObjectsFromArray:_others ?: @[]];
++  for (BrowVeilWindow* veil in veils) {
++    veil.ignoresMouseEvents = YES;
++    [veil blurTo:0 over:kAway];
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = kAway;
++        for (BrowVeilWindow* veil in veils) {
++          veil.animator.alphaValue = 0;
++        }
++      }
++      completionHandler:^{
++        BrowWelcomeShell* const shell = weakSelf;
++        if (shell && shell->_aside) {
++          for (BrowVeilWindow* veil in veils) {
++            [veil orderOut:nil];
++          }
++        }
++      }];
++}
++
++- (void)comeBack {
++  if (!_aside || _leaving) {
++    return;
++  }
++  _aside = NO;
++  [_backBar close];
++  _backBar = nil;
++  NSApp.presentationOptions =
++      NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
++  if (NSScreen* const screen = _window.screen ?: NSScreen.mainScreen) {
++    [_window setFrame:screen.frame display:YES];
++  }
++  constexpr NSTimeInterval kBack = 0.35;
++  _veil.ignoresMouseEvents = NO;
++  [_veil makeKeyAndOrderFront:nil];
++  [_veil blurTo:1 over:kBack];
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = kBack;
++    _veil.animator.alphaValue = 1;
++  }];
++  // The screens may be others by now.
++  [self coverOthers:kBack];
++}
++
+ // ---- The opening.
+ 
+ - (void)open {
+@@ -3962,6 +4154,8 @@ NSArray<NSString*>* BrowWelcomeServiceNa
+     NSApp.presentationOptions = NSApplicationPresentationDefault;
+   }
+   _leaving = YES;
++  [_backBar close];
++  _backBar = nil;
+   [_stage stop];
+   [_sound stop];
+   for (BrowVeilWindow* other in _others) {
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -23,6 +23,7 @@
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+ #include "base/strings/strcat.h"
+@@ -69,6 +70,8 @@
+ #include "chrome/common/pref_names.h"
+ #include "components/helium_services/pref_names.h"
+ #include "components/helium_services/schema.h"
++#include "components/os_crypt/async/browser/os_crypt_async.h"
++#include "components/os_crypt/async/common/encryptor.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/search_engines/template_url.h"
+@@ -548,6 +551,7 @@ class WelcomeWindow : public ProfileObse
+   }
+ 
+   void BringForward() {
++    [shell_ comeBack];
+     [shell_.window makeKeyAndOrderFront:nil];
+     [NSApp activateIgnoringOtherApps:YES];
+   }
+@@ -1674,11 +1678,16 @@ class WelcomeWindow : public ProfileObse
+       const Exporter& exporter = *here[exporter_];
+       [form addNote:exporter.steps];
+       NSString* const app = exporter.app;
++      NSString* const steps = exporter.steps;
+       [form addLink:[NSString stringWithFormat:@"Open %@", exporter.name]
+              action:^{
+                NSURL* const place = [NSWorkspace.sharedWorkspace
+                    URLForApplicationWithBundleIdentifier:app];
+                if (place) {
++                 // The setup would cover its menu bar.
++                 if (weak) {
++                   [weak->shell_ stepAside:HintFrom(steps)];
++                 }
+                  [NSWorkspace.sharedWorkspace
+                      openApplicationAtURL:place
+                             configuration:[NSWorkspaceOpenConfiguration
+@@ -1705,6 +1714,17 @@ class WelcomeWindow : public ProfileObse
+            }];
+   }
+ 
++  // "There, choose…" -> "Choose…", and what comes after it.
++  static NSString* HintFrom(NSString* steps) {
++    NSString* const there = @"There, ";
++    if ([steps hasPrefix:there]) {
++      steps = [steps substringFromIndex:there.length];
++      steps = [[steps substringToIndex:1].localizedUppercaseString
++          stringByAppendingString:[steps substringFromIndex:1]];
++    }
++    return [steps stringByAppendingString:@" Then come back here."];
++  }
++
+   void OpenBehind(const char* url) {
+     BrowserWindowInterface* const window =
+         profile_ ? FindWindow(profile_) : nullptr;
+@@ -2284,6 +2304,20 @@ void ShowImportWindow(Profile* profile)
+   WelcomeWindow::Instance() = new WelcomeWindow(profile, true);
+ }
+ 
++namespace {
++
++void OpenFirstWelcome(base::WeakPtr<Profile> profile) {
++  if (profile) {
++    profile->GetPrefs()->SetBoolean(kShownPref, true);
++    ShowWelcomeWindow(profile.get());
++  }
++  if (!WelcomeWindow::Instance()) {
++    ShowUnseenWindows();
++  }
++}
++
++}  // namespace
++
+ void WelcomeIfNew(Profile* profile) {
+   PrefService* const prefs = profile->GetPrefs();
+   PrefService* const local_state = g_browser_process->local_state();
+@@ -2300,7 +2334,7 @@ void WelcomeIfNew(Profile* profile) {
+     return;
+   }
+   if (prefs->GetBoolean(prefs::kHeliumDidOnboarding) ||
+-      prefs->GetBoolean(kShownPref)) {
++      prefs->GetBoolean(kShownPref) || g_first_welcome) {
+     return;
+   }
+   if (services) {
+@@ -2314,22 +2348,20 @@ void WelcomeIfNew(Profile* profile) {
+           switches::kNoFirstRun)) {
+     return;
+   }
+-  prefs->SetBoolean(kShownPref, true);
+   g_first_welcome = true;
+-  // After the browser window is there.
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+-      FROM_HERE,
+-      base::BindOnce(
+-          [](base::WeakPtr<Profile> profile) {
+-            if (profile) {
+-              ShowWelcomeWindow(profile.get());
+-            }
+-            if (!WelcomeWindow::Instance()) {
+-              ShowUnseenWindows();
+-            }
+-          },
+-          profile->GetWeakPtr()),
+-      base::Milliseconds(500));
++  // First macOS may ask for the password to its keychain, where brow keeps its
++  // key: in the middle of the opening that would be a pity. This runs once the
++  // key is there, right away if macOS has nothing to ask. (If you say no, brow
++  // says why it can't go on and quits; the setup comes the next time.)
++  g_browser_process->os_crypt_async()->GetInstance(base::BindOnce(
++      [](base::WeakPtr<Profile> profile,
++         scoped_refptr<os_crypt_async::Encryptor> encryptor) {
++        // After the browser window is there, and macOS's question gone.
++        base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++            FROM_HERE, base::BindOnce(&OpenFirstWelcome, std::move(profile)),
++            base::Milliseconds(500));
++      },
++      profile->GetWeakPtr()));
+ }
+ 
+ void HideBehindWelcome(gfx::NativeWindow window) {

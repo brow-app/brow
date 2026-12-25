@@ -1,0 +1,263 @@
+--- a/chrome/browser/ui/views/brow/peek.h
++++ b/chrome/browser/ui/views/brow/peek.h
+@@ -48,7 +48,10 @@ class Peeks : public TabStripModelObserv
+ 
+   void Open(tabs::TabInterface* opener, const content::OpenURLParams& params);
+   void OpenPage(tabs::TabInterface* opener,
+-                std::unique_ptr<content::WebContents> page);
++                std::unique_ptr<content::WebContents> page,
++                const GURL& url);
++  // Its page is there: puts it on the screen, if its tab is.
++  void Reveal(Peek* peek);
+ 
+   Peek* Find(const content::WebContents* page) const;
+   Peek* FindFor(const tabs::TabInterface* opener) const;
+--- a/chrome/browser/ui/views/brow/peek.mm
++++ b/chrome/browser/ui/views/brow/peek.mm
+@@ -19,6 +19,8 @@
+ #include "base/scoped_observation.h"
+ #include "base/strings/string_util.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/printing/print_view_manager_common.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -483,6 +485,47 @@ END_METADATA
+ 
+ // One page over one tab. Watches the page of that tab: going on there closes
+ // the Peek.
++// True if the address ends like a file that is downloaded, not shown.
++bool LooksLikeDownload(const GURL& url) {
++  static constexpr const char* kEndings[] = {
++      ".7z",  ".apk", ".app",  ".bin", ".bz2", ".crx", ".csv",     ".deb",
++      ".dmg", ".doc", ".docx", ".epub", ".exe", ".gz",  ".ipa",     ".iso",
++      ".jar", ".msi", ".pkg",  ".ppt", ".pptx", ".rar", ".rpm",     ".tar",
++      ".tgz", ".xip", ".xls",  ".xlsx", ".xz",  ".zip", ".mobileconfig"};
++  return std::ranges::any_of(kEndings, [&](const char* ending) {
++    return base::EndsWith(url.path(), ending,
++                          base::CompareCase::INSENSITIVE_ASCII);
++  });
++}
++
++// How long a slow website may keep the card waiting.
++constexpr base::TimeDelta kWaitForPage = base::Milliseconds(600);
++// The page of a download goes once the download surely runs without it.
++constexpr base::TimeDelta kLetDownloadStart = base::Seconds(30);
++
++// Tells what comes of the first link in the page of a Peek.
++class FirstPage : public content::WebContentsObserver {
++ public:
++  enum class Result { kPage, kDownload, kNothing };
++
++  FirstPage(content::WebContents* page,
++            base::RepeatingCallback<void(Result)> done)
++      : content::WebContentsObserver(page), done_(std::move(done)) {}
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (!handle->IsInPrimaryMainFrame() || handle->IsSameDocument()) {
++      return;
++    }
++    done_.Run(handle->HasCommitted() ? Result::kPage
++              : handle->IsDownload() ? Result::kDownload
++                                     : Result::kNothing);
++  }
++
++ private:
++  const base::RepeatingCallback<void(Result)> done_;
++};
++
+ class Peek : public content::WebContentsObserver,
+              public favicon::FaviconDriverObserver {
+  public:
+@@ -533,9 +576,27 @@ class Peek : public content::WebContents
+   content::WebContents* page() const { return page_; }
+   PeekView* view() const { return view_; }
+   bool shown() const { return shown_; }
++  // Its page hasn't come yet, so there's nothing on the screen.
++  bool waiting() const { return waiting_; }
++
++  // Shows nothing until there is a page: the link may be a download.
++  void WaitForPage(const GURL& url) {
++    if (!page_->GetController().IsInitialNavigation()) {
++      return;
++    }
++    waiting_ = true;
++    from_ = display::Screen::Get()->GetCursorScreenPoint();
++    first_page_ = std::make_unique<FirstPage>(
++        page_, base::BindRepeating(&Peek::OnFirstPage,
++                                   weak_factory_.GetWeakPtr()));
++    if (!LooksLikeDownload(url)) {
++      wait_.Start(FROM_HERE, kWaitForPage,
++                  base::BindOnce(&Peek::Reveal, base::Unretained(this)));
++    }
++  }
+ 
+   void SetShown(bool shown) {
+-    if (shown_ == shown) {
++    if (shown_ == shown || waiting_ || downloads_) {
+       return;
+     }
+     shown_ = shown;
+@@ -551,7 +612,8 @@ class Peek : public content::WebContents
+   }
+   void Grow() {
+     view_->Attach(page_);
+-    view_->GrowFrom(display::Screen::Get()->GetCursorScreenPoint());
++    view_->GrowFrom(from_.value_or(
++        display::Screen::Get()->GetCursorScreenPoint()));
+     view_->FocusPage();
+   }
+ 
+@@ -577,6 +639,10 @@ class Peek : public content::WebContents
+       return;
+     }
+     closing_ = true;
++    if (waiting_) {
++      Post(&Peek::RemoveSelf);
++      return;
++    }
+     if (FindBarController* find = FindBarController::From(peeks_->browser());
+         find && find->web_contents() == page_) {
+       find->ChangeWebContents(
+@@ -592,6 +658,8 @@ class Peek : public content::WebContents
+   std::unique_ptr<tabs::TabModel> TakeTab() {
+     BrowserWindowInterface* browser = peeks_->browser();
+     favicon_.Reset();
++    first_page_.reset();
++    wait_.Stop();
+     Observe(nullptr);
+     if (FindBarController* find = FindBarController::From(browser);
+         find && find->web_contents() == page_) {
+@@ -634,6 +702,63 @@ class Peek : public content::WebContents
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+         FROM_HERE, base::BindOnce(action, weak_factory_.GetWeakPtr()));
+   }
++  // Not from within the navigation: showing or closing changes its page.
++  void OnFirstPage(FirstPage::Result result) {
++    if (result == FirstPage::Result::kPage) {
++      came_ = true;
++      Post(&Peek::Reveal);
++    } else if (!came_ && result == FirstPage::Result::kDownload) {
++      Post(&Peek::LeaveToDownload);
++    } else if (!came_) {
++      // Went wrong, or goes on somewhere else.
++      wait_.Start(FROM_HERE, kWaitForPage,
++                  base::BindOnce(&Peek::Reveal, base::Unretained(this)));
++    }
++  }
++  void Reveal() {
++    if (came_) {
++      first_page_.reset();
++    }
++    wait_.Stop();
++    if (!waiting_ || closing_ || downloads_) {
++      return;
++    }
++    waiting_ = false;
++    peeks_->Reveal(this);
++  }
++  // It was a download. Its page has to stay for a moment, unseen: Chromium asks
++  // it whether the download may start.
++  void LeaveToDownload() {
++    if (closing_ || downloads_) {
++      return;
++    }
++    first_page_.reset();
++    wait_.Stop();
++    if (waiting_ || !shown_) {
++      Vanish();
++      return;
++    }
++    // The website was slow, so the card is there already.
++    closing_ = true;
++    view_->ShrinkThen(
++        base::BindOnce(&Peek::Vanish, weak_factory_.GetWeakPtr()));
++  }
++  void Vanish() {
++    downloads_ = true;
++    closing_ = true;
++    const bool was_shown = std::exchange(shown_, false);
++    if (was_shown) {
++      view_->SetVisible(false);
++      view_->Attach(nullptr);
++      if (opener()) {
++        opener()->GetContents()->Focus();
++      }
++    }
++    wait_.Start(FROM_HERE, kLetDownloadStart,
++                base::BindOnce(&Peek::RemoveSoon, base::Unretained(this)));
++  }
++  void RemoveSoon() { Post(&Peek::RemoveSelf); }
++
+   void AttachPage() {
+     if (shown_ && page_) {
+       view_->Attach(page_);
+@@ -652,6 +777,15 @@ class Peek : public content::WebContents
+   bool shown_ = false;
+   bool closing_ = false;
+   bool asked_ = false;
++  bool waiting_ = false;
++  // Its first page is there.
++  bool came_ = false;
++  // Its link was a download.
++  bool downloads_ = false;
++  // Where the pointer was at the click, on the screen.
++  std::optional<gfx::Point> from_;
++  std::unique_ptr<FirstPage> first_page_;
++  base::OneShotTimer wait_;
+   base::ScopedObservation<favicon::FaviconDriver,
+                           favicon::FaviconDriverObserver>
+       favicon_{this};
+@@ -821,7 +955,7 @@ class PeekHostImpl : public PeekHost {
+       return nullptr;
+     }
+     content::WebContents* const taken = page.get();
+-    peeks->OpenPage(tab, std::move(page));
++    peeks->OpenPage(tab, std::move(page), url);
+     return taken;
+   }
+ 
+@@ -936,7 +1070,8 @@ class PeekHostImpl : public PeekHost {
+     }
+     for (Peeks* peeks : AllPeeks()) {
+       Peek* const peek = peeks->FindFor(tab);
+-      if (peek && peek->page() && !peek->view()->is_closing()) {
++      if (peek && peek->page() && !peek->waiting() &&
++          !peek->view()->is_closing()) {
+         auto* const driver =
+             favicon::ContentFaviconDriver::FromWebContents(peek->page());
+         return driver ? driver->GetFavicon() : gfx::Image();
+@@ -990,7 +1125,7 @@ void Peeks::Open(tabs::TabInterface* ope
+   std::unique_ptr<content::WebContents> page =
+       content::WebContents::Create(create);
+   content::WebContents* const loading = page.get();
+-  OpenPage(opener, std::move(page));
++  OpenPage(opener, std::move(page), params.url);
+   content::OpenURLParams here = params;
+   here.frame_tree_node_id = content::FrameTreeNodeId();
+   loading->GetController().LoadURLWithParams(
+@@ -998,13 +1133,21 @@ void Peeks::Open(tabs::TabInterface* ope
+ }
+ 
+ void Peeks::OpenPage(tabs::TabInterface* opener,
+-                     std::unique_ptr<content::WebContents> page) {
++                     std::unique_ptr<content::WebContents> page,
++                     const GURL& url) {
+   if (Peek* old = FindFor(opener)) {
+     Remove(old);
+   }
+   peeks_.push_back(std::make_unique<Peek>(this, opener, std::move(page)));
+   Peek* const peek = peeks_.back().get();
+   peek->view()->SetBoundsRect(bounds_);
++  peek->WaitForPage(url);
++  if (!peek->waiting()) {
++    Reveal(peek);
++  }
++}
++
++void Peeks::Reveal(Peek* peek) {
+   Show();
+   if (peek->shown()) {
+     peek->Grow();
