@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="https://brow-app.github.io"><b>brow-app.github.io</b></a><br>
   Follow brow on X: <a href="https://x.com/brow_app">@brow_app</a>
 </p>
 
