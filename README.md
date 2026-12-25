@@ -73,7 +73,9 @@ itself. Only the websites are made up.
 - **Folders**, and folders inside folders, for saved tabs.
 - **Back to where it was**: when a saved tab wandered off to another page, click
   its icon to return to the page you saved.
-- **Clear** on the line closes everything below it; ⇧⌘T brings it all back.
+- **Clear** on the line closes everything below it; ⌘Z brings it all back.
+- **⌘Z** undoes what you did to your tabs: closing, Clear, saving, moving, pins, folders
+  and splits. In a text field it undoes your typing, as always.
 - **Auto-archive**: tabs you haven't looked at in 12 hours (you can change
   this) are closed and kept in the archive.
 - **Live folders** fill themselves: with the newest posts of a website, or with

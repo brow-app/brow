@@ -1,0 +1,780 @@
+--- /dev/null
++++ b/chrome/browser/ui/brow_undo_hook.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_UNDO_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_UNDO_HOOK_H_
++
++#include "ui/gfx/native_ui_types.h"
++
++namespace brow {
++
++// Cmd+Z that neither the website nor a text field wants: undoes the last thing
++// done to the tabs of `window`. False if there is nothing to undo, or if it is
++// text that is being edited.
++using UndoHook = bool (*)(gfx::NativeWindow window);
++extern UndoHook g_undo_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_UNDO_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/brow_live_folder_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
++#include "chrome/browser/ui/brow_undo_hook.h"
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
+ #include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+@@ -25,6 +26,7 @@
+ // brow: see brow_archive_hook.h.
+ brow::ShowArchiveHook brow::g_show_archive_hook = nullptr;
+ brow::NewTabHook brow::g_new_tab_hook = nullptr;
++brow::UndoHook brow::g_undo_hook = nullptr;
+ brow::AddressMenuHook brow::g_address_menu_hook = nullptr;
+ brow::SpaceSearchHook brow::g_space_search_hook = nullptr;
+ brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
+--- a/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
++++ b/chrome/browser/ui/cocoa/chrome_command_dispatcher_delegate.mm
+@@ -7,6 +7,7 @@
+ #include "base/apple/owned_objc.h"
+ #include "base/check.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/ui/brow_undo_hook.h"
+ #include "chrome/browser/global_keyboard_shortcuts_mac.h"
+ #include "components/input/native_web_keyboard_event.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+@@ -150,6 +151,17 @@
+     return ui::PerformKeyEquivalentResult::kHandled;
+   }
+ 
++  // brow: Cmd+Z that the website didn't want. Text keeps its own (the menu's).
++  constexpr NSEventModifierFlags kModifiers =
++      NSEventModifierFlagCommand | NSEventModifierFlagShift |
++      NSEventModifierFlagOption | NSEventModifierFlagControl;
++  if (event.type == NSEventTypeKeyDown &&
++      (event.modifierFlags & kModifiers) == NSEventModifierFlagCommand &&
++      [event.charactersIgnoringModifiers isEqualToString:@"z"] &&
++      brow::g_undo_hook && brow::g_undo_hook(gfx::NativeWindow(window))) {
++    return ui::PerformKeyEquivalentResult::kHandled;
++  }
++
+   CommandForKeyEventResult result = CommandForKeyEvent(event);
+ 
+   if (!result.found() && isRedispatch) {
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -524,6 +524,8 @@ if (!is_android) {
+       "brow_pins.cc",
+       "brow_pins_service.cc",
+       "brow_saved_tabs.cc",
++      "brow_undo.cc",
++      "brow_undo.h",
+       "helium_pins_navigation_throttle.cc",
+       "helium_pins_drag_tracker.cc",
+       "helium_pins_list.cc",
+--- a/chrome/browser/ui/tabs/brow_film.cc
++++ b/chrome/browser/ui/tabs/brow_film.cc
+@@ -392,6 +392,10 @@ void NotePressedTab(tabs::TabInterface*
+                              : tabs::TabHandle::Null();
+ }
+ 
++bool IsFilmTabDragging() {
++  return g_film_tab_dragging;
++}
++
+ void SetFilmTabDragging(bool dragging) {
+   if (dragging == g_film_tab_dragging) {
+     return;
+--- a/chrome/browser/ui/tabs/brow_film.h
++++ b/chrome/browser/ui/tabs/brow_film.h
+@@ -109,6 +109,7 @@ bool TakeNewFilmCreated();
+ // While a tab is dragged in the list, films aren't tidied up (a tab dragged
+ // out of a film leaves it on drop, not on the way).
+ void SetFilmTabDragging(bool dragging);
++bool IsFilmTabDragging();
+ 
+ // Runs `callback` whenever any film changes (members or widths).
+ base::CallbackListSubscription AddFilmChangedCallback(
+--- a/chrome/browser/ui/tabs/brow_folders.cc
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -817,6 +817,27 @@ void ForgetFolders(const std::string& sp
+   }
+ }
+ 
++base::ListValue GetFolderList(BrowserWindowInterface* browser) {
++  const std::string space = SpaceOf(browser);
++  const base::ListValue* const stored =
++      LocalState() && GetList(space)
++          ? LocalState()->GetDict(kFoldersPref).FindList(space)
++          : nullptr;
++  return stored ? stored->Clone() : base::ListValue();
++}
++
++void SetFolderList(BrowserWindowInterface* browser,
++                   const base::ListValue& folders) {
++  const std::string space = SpaceOf(browser);
++  if (space.empty() || !LocalState()) {
++    return;
++  }
++  ScopedDictPrefUpdate(LocalState(), kFoldersPref)
++      ->Set(space, folders.Clone());
++  AllFolders().erase(space);  // Read again when it's needed.
++  Callbacks().Notify();
++}
++
+ base::CallbackListSubscription AddFoldersChangedCallback(
+     base::RepeatingClosure callback) {
+   return Callbacks().Add(std::move(callback));
+--- a/chrome/browser/ui/tabs/brow_folders.h
++++ b/chrome/browser/ui/tabs/brow_folders.h
+@@ -135,6 +135,10 @@ void AddFoldersToSpace(const std::string
+ // The space is gone.
+ void ForgetFolders(const std::string& space);
+ bool HasFolders(const std::string& space);
++// Undo: the folders of the window's space, as they are stored.
++base::ListValue GetFolderList(BrowserWindowInterface* browser);
++void SetFolderList(BrowserWindowInterface* browser,
++                   const base::ListValue& folders);
+ 
+ base::CallbackListSubscription AddFoldersChangedCallback(
+     base::RepeatingClosure callback);
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.cc
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.cc
+@@ -936,6 +936,32 @@ void StashRestoredSavedState(
+   }
+ }
+ 
++void PutMarksBack(tabs::TabInterface* tab,
++                  const std::map<std::string, std::string>& marks) {
++  content::WebContents* const contents = tab->GetContents();
++  const SavedPlace before = GetSavedPlace(contents);
++  if (!marks.contains(kSavedTabKey)) {
++    contents->RemoveUserData(SavedTabData::UserDataKey());
++  }
++  if (!marks.contains(kStuckTabKey)) {
++    contents->RemoveUserData(StuckTabData::UserDataKey());
++  }
++  if (!marks.contains(kFolderKey)) {
++    RestoreFolderMark(contents, std::string());
++  }
++  if (IsSavedTab(contents)) {
++    // Its saved page may be a newer one than the marks know.
++    std::map<std::string, std::string> rest = marks;
++    rest.erase(kSavedTabKey);
++    StashRestoredSavedState(contents, rest);
++  } else {
++    StashRestoredSavedState(contents, marks);
++  }
++  PersistMarks(contents->GetWeakPtr());
++  NoteSavedTabChanged(contents, before);
++  RedrawTab(contents);
++}
++
+ void OffloadTab(tabs::TabInterface* tab) {
+   if (!tab || IsOffloadedTab(tab->GetContents())) {
+     return;
+--- a/chrome/browser/ui/tabs/brow_saved_tabs.h
++++ b/chrome/browser/ui/tabs/brow_saved_tabs.h
+@@ -169,6 +169,9 @@ int GetSavedTabCount(const TabStripModel
+ // For the session: the extra data to store for a tab, and reading it back.
+ std::map<std::string, std::string> GetSavedTabExtraData(
+     content::WebContents* contents);
++// Undo: sets a tab's marks (saved, row pin, folder) to exactly `marks`.
++void PutMarksBack(tabs::TabInterface* tab,
++                  const std::map<std::string, std::string>& marks);
+ void StashRestoredSavedState(
+     content::WebContents* contents,
+     const std::map<std::string, std::string>& extra_data);
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_undo.cc
+@@ -0,0 +1,478 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/brow_undo.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <optional>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/memory/raw_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/sessions/tab_restore_service_factory.h"
++#include "chrome/browser/ui/browser_live_tab_context.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/sessions/core/tab_restore_service.h"
++#include "components/split_tabs/split_tab_visual_data.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/mojom/window_open_disposition.mojom.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++// What belongs to one step arrives in several changes.
++constexpr base::TimeDelta kSettle = base::Milliseconds(300);
++// Restored tabs find their places by themselves first.
++constexpr base::TimeDelta kStart = base::Seconds(5);
++constexpr size_t kMaxSteps = 50;
++
++int g_not_undoable = 0;
++
++using Marks = std::map<std::string, std::string>;
++
++struct TabState {
++  tabs::TabHandle tab;
++  bool pinned = false;
++  Marks marks;
++  // The tabs it shares a split of two with, itself included, or none.
++  std::vector<tabs::TabHandle> split;
++};
++
++struct Snapshot {
++  Snapshot() = default;
++  Snapshot(Snapshot&&) = default;
++  Snapshot& operator=(Snapshot&&) = default;
++
++  std::vector<TabState> tabs;
++  // The tab you were on.
++  tabs::TabHandle active;
++  base::ListValue folders;
++};
++
++struct ClosedTab {
++  SessionID entry;
++  tabs::TabHandle tab;
++};
++
++struct Step {
++  Snapshot before;
++  // The last one first.
++  std::vector<ClosedTab> closed;
++};
++
++std::vector<tabs::TabHandle> GetSplit(const TabStripModel& model,
++                                      tabs::TabInterface* tab) {
++  std::vector<tabs::TabHandle> split;
++  if (tab->IsSplit()) {
++    for (tabs::TabInterface* other :
++         model.GetSplitData(*tab->GetSplit())->ListTabs()) {
++      split.push_back(other->GetHandle());
++    }
++  }
++  return split;
++}
++
++// The marks that you set; the others follow the page by themselves.
++Marks YourMarks(const Marks& marks) {
++  Marks yours;
++  for (const char* key : {kSavedTabKey, kStuckTabKey, kFolderKey, kFilmTabKey}) {
++    if (const auto it = marks.find(key); it != marks.end()) {
++      yours.insert(*it);
++    }
++  }
++  return yours;
++}
++
++// Folders without what isn't a step: being open, and their place in numbers.
++std::vector<std::string> FolderNames(const base::ListValue& folders) {
++  std::vector<std::string> names;
++  for (const base::Value& folder : folders) {
++    std::string all;
++    for (const char* key : {"id", "name", "parent"}) {
++      const std::string* const part = folder.GetDict().FindString(key);
++      all += (part ? *part : std::string()) + '\n';
++    }
++    names.push_back(std::move(all));
++  }
++  return names;
++}
++
++// Whether the tabs that are in both stand alike. New ones and closed ones
++// don't count.
++bool StandAlike(const Snapshot& a, const Snapshot& b) {
++  const auto common = [](const Snapshot& from, const Snapshot& other) {
++    std::vector<const TabState*> list;
++    for (const TabState& state : from.tabs) {
++      if (std::ranges::contains(other.tabs, state.tab, &TabState::tab)) {
++        list.push_back(&state);
++      }
++    }
++    return list;
++  };
++  const std::vector<const TabState*> was = common(a, b);
++  const std::vector<const TabState*> is = common(b, a);
++  for (size_t i = 0; i < was.size(); ++i) {
++    if (was[i]->tab != is[i]->tab || was[i]->pinned != is[i]->pinned ||
++        was[i]->split != is[i]->split ||
++        YourMarks(was[i]->marks) != YourMarks(is[i]->marks)) {
++      return false;
++    }
++  }
++  return FolderNames(a.folders) == FolderNames(b.folders);
++}
++
++class UndoSteps : public TabStripModelObserver {
++ public:
++  explicit UndoSteps(BrowserWindowInterface* browser)
++      : browser_(browser), model_(browser->GetTabStripModel()) {
++    model_->AddObserver(this);
++    folders_changed_ = AddFoldersChangedCallback(
++        base::BindRepeating(&UndoSteps::Changed, base::Unretained(this)));
++    settle_.Start(FROM_HERE, kStart, this, &UndoSteps::Settle);
++  }
++  UndoSteps(const UndoSteps&) = delete;
++  UndoSteps& operator=(const UndoSteps&) = delete;
++  ~UndoSteps() override = default;
++
++  bool Undo() {
++    if (!ready_ || IsFilmTabDragging()) {
++      return false;
++    }
++    Settle();
++    while (!steps_.empty()) {
++      Step step = std::move(steps_.back());
++      steps_.pop_back();
++      const bool reopened = Reopen(step);
++      const bool alike = StandAlike(step.before, Take());
++      if (!alike) {
++        PutBack(step.before);
++      }
++      if (tabs::TabInterface* const active = Find(step.before.active);
++          reopened && active && active != model_->GetActiveTab()) {
++        model_->ActivateTabAt(model_->GetIndexOfTab(active));
++      }
++      if (reopened || !alike) {
++        // What this changes is no step of its own.
++        quiet_ = true;
++        Changed();
++        return true;
++      }
++    }
++    return false;
++  }
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(
++      TabStripModel* model,
++      const TabStripModelChange& change,
++      const TabStripSelectionChange& selection) override {
++    if (change.type() == TabStripModelChange::kSelectionOnly ||
++        change.type() == TabStripModelChange::kReplaced) {
++      if (selection.active_tab_changed() && !settle_.IsRunning() &&
++          model_->GetActiveTab()) {
++        last_.active = model_->GetActiveTab()->GetHandle();
++      }
++      return;
++    }
++    if (change.type() == TabStripModelChange::kRemoved && !g_not_undoable) {
++      for (const auto& removed : change.GetRemove()->contents) {
++        if (removed.remove_reason ==
++            TabRemovedReason::kDeleted) {
++          closed_.emplace_back(removed.contents->GetVisibleURL(),
++                               removed.tab->GetHandle());
++        }
++      }
++    }
++    Changed();
++  }
++  void OnTabChangedAt(tabs::TabInterface* tab, TabChangeType type) override {
++    if (type == TabChangeType::kAll) {
++      Changed();
++    }
++  }
++  void OnTabPinnedStateChanged(tabs::TabInterface* tab, int index) override {
++    Changed();
++  }
++  void OnSplitTabChanged(const SplitTabChange& change) override { Changed(); }
++  void OnTabStripModelDestroyed(TabStripModel* model) override;
++
++ private:
++  void Changed() {
++    // Not later and later while a page keeps changing its title.
++    if (!settle_.IsRunning()) {
++      settle_.Start(FROM_HERE, kSettle, this, &UndoSteps::Settle);
++    }
++    others_changed_ |= g_not_undoable > 0;
++  }
++
++  // The tabs have come to rest: whatever changed since the last time is a step.
++  void Settle() {
++    settle_.Stop();
++    if (IsFilmTabDragging()) {
++      Changed();
++      return;
++    }
++    Snapshot now = Take();
++    std::vector<ClosedTab> closed = TakeClosed();
++    if (ready_ && !quiet_ && !others_changed_ &&
++        (!closed.empty() || !StandAlike(last_, now))) {
++      steps_.push_back({std::move(last_), std::move(closed)});
++      if (steps_.size() > kMaxSteps) {
++        steps_.erase(steps_.begin());
++      }
++    }
++    last_ = std::move(now);
++    ready_ = true;
++    quiet_ = false;
++    others_changed_ = false;
++  }
++
++  Snapshot Take() const {
++    Snapshot now;
++    for (int i = 0; i < model_->count(); ++i) {
++      tabs::TabInterface* const tab = model_->GetTabAtIndex(i);
++      TabState state{tab->GetHandle(), tab->IsPinned(),
++                     GetSavedTabExtraData(tab->GetContents()),
++                     GetSplit(*model_, tab)};
++      state.marks.merge(GetFilmExtraData(tab->GetContents()));
++      now.tabs.push_back(std::move(state));
++    }
++    if (tabs::TabInterface* const active = model_->GetActiveTab()) {
++      now.active = active->GetHandle();
++    }
++    now.folders = GetFolderList(browser_);
++    return now;
++  }
++
++  sessions::TabRestoreService* restore() const {
++    return TabRestoreServiceFactory::GetForProfile(browser_->GetProfile());
++  }
++
++  // The entries of the tabs closed here since the last time.
++  std::vector<ClosedTab> TakeClosed() {
++    std::vector<ClosedTab> found;
++    std::vector<std::pair<GURL, tabs::TabHandle>> closed =
++        std::exchange(closed_, {});
++    if (closed.empty() || !restore()) {
++      return found;
++    }
++    for (const auto& entry : restore()->entries()) {
++      if (closed.empty() || known_.contains(entry->id)) {
++        break;
++      }
++      if (entry->type != sessions::tab_restore::Type::TAB) {
++        continue;
++      }
++      const auto& tab =
++          static_cast<const sessions::tab_restore::Tab&>(*entry);
++      if (tab.navigations.empty()) {
++        continue;
++      }
++      const int index =
++          std::clamp(tab.normalized_navigation_index(), 0,
++                     static_cast<int>(tab.navigations.size()) - 1);
++      // Two of the same page: the one closed last is the newest entry.
++      const auto it = std::find_if(
++          closed.rbegin(), closed.rend(), [&](const auto& one) {
++            return one.first == tab.navigations[index].virtual_url();
++          });
++      if (it != closed.rend()) {
++        found.push_back({entry->id, it->second});
++        known_.insert(entry->id);
++        closed.erase(std::next(it).base());
++      }
++    }
++    return found;
++  }
++
++  bool Reopen(Step& step) {
++    bool any = false;
++    sessions::LiveTabContext* const context =
++        BrowserLiveTabContext::From(browser_);
++    for (const ClosedTab& closed : step.closed) {
++      if (!restore() || !context ||
++          !std::ranges::contains(
++              restore()->entries(), closed.entry,
++              [](const auto& entry) { return entry->id; })) {
++        continue;
++      }
++      std::set<tabs::TabInterface*> there;
++      for (int i = 0; i < model_->count(); ++i) {
++        there.insert(model_->GetTabAtIndex(i));
++      }
++      restore()->RestoreEntryById(
++          context, closed.entry, ui::mojom::WindowOpenDisposition::kUnknown);
++      for (int i = 0; i < model_->count(); ++i) {
++        tabs::TabInterface* const tab = model_->GetTabAtIndex(i);
++        if (!there.contains(tab)) {
++          any = true;
++          // It takes the closed one's place, in the steps before this one too.
++          Rename(step.before, closed.tab, tab->GetHandle());
++          for (Step& earlier : steps_) {
++            Rename(earlier.before, closed.tab, tab->GetHandle());
++          }
++          break;
++        }
++      }
++    }
++    return any;
++  }
++
++  static void Rename(Snapshot& snapshot,
++                     tabs::TabHandle from,
++                     tabs::TabHandle to) {
++    for (TabState& state : snapshot.tabs) {
++      if (state.tab == from) {
++        state.tab = to;
++      }
++      std::ranges::replace(state.split, from, to);
++    }
++    if (snapshot.active == from) {
++      snapshot.active = to;
++    }
++  }
++
++  // The tab, if it's still in this window.
++  tabs::TabInterface* Find(tabs::TabHandle handle) const {
++    tabs::TabInterface* const tab = handle.Get();
++    return tab && model_->GetIndexOfTab(tab) != TabStripModel::kNoTab ? tab
++                                                                      : nullptr;
++  }
++
++  void PutBack(const Snapshot& before) {
++    SetFolderList(browser_, before.folders);
++    for (const TabState& state : before.tabs) {
++      tabs::TabInterface* const tab = Find(state.tab);
++      if (!tab) {
++        continue;
++      }
++      if (tab->IsSplit() && GetSplit(*model_, tab) != state.split) {
++        model_->RemoveSplit(*tab->GetSplit());
++      }
++      if (tab->IsPinned() != state.pinned) {
++        model_->SetTabPinned(model_->GetIndexOfTab(tab), state.pinned);
++      }
++      const auto film = state.marks.find(kFilmTabKey);
++      const auto width = state.marks.find(kFilmWidthKey);
++      double share = 0.5;
++      if (width != state.marks.end()) {
++        base::StringToDouble(width->second, &share);
++      }
++      SetFilmDuringDrag(
++          tab, film == state.marks.end() ? std::string() : film->second, share);
++      PutMarksBack(tab, state.marks);
++    }
++
++    // The places of the tabs that were there before, filled in the old order;
++    // newer ones stay where they are.
++    std::vector<tabs::TabInterface*> old_order;
++    for (const TabState& state : before.tabs) {
++      if (tabs::TabInterface* const tab = Find(state.tab)) {
++        old_order.push_back(tab);
++      }
++    }
++    std::vector<tabs::TabInterface*> order;
++    auto next = old_order.begin();
++    for (int i = 0; i < model_->count(); ++i) {
++      tabs::TabInterface* const tab = model_->GetTabAtIndex(i);
++      order.push_back(std::ranges::contains(old_order, tab) ? *next++ : tab);
++    }
++    for (int i = 0; i < static_cast<int>(order.size()); ++i) {
++      if (model_->GetTabAtIndex(i) == order[i]) {
++        continue;
++      }
++      const std::vector<tabs::TabInterface*> unit =
++          GetSplitUnit(*model_, order[i]);
++      if (unit.size() > 1) {
++        MoveSplitUnit(model_, unit, i);
++      } else {
++        model_->MoveWebContentsAt(model_->GetIndexOfTab(order[i]), i,
++                                  /*select_after_move=*/false);
++      }
++    }
++
++    for (const TabState& state : before.tabs) {
++      if (state.split.size() != 2 || state.split.front() != state.tab) {
++        continue;
++      }
++      tabs::TabInterface* const one = Find(state.split[0]);
++      tabs::TabInterface* const two = Find(state.split[1]);
++      if (one && two && !one->IsSplit() && !two->IsSplit()) {
++        model_->AddToNewSplit(
++            {model_->GetIndexOfTab(one), model_->GetIndexOfTab(two)},
++            split_tabs::SplitTabVisualData(),
++            split_tabs::SplitTabCreatedSource::kTabContextMenu);
++      }
++    }
++  }
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const raw_ptr<TabStripModel> model_;
++  base::CallbackListSubscription folders_changed_;
++  base::OneShotTimer settle_;
++  bool ready_ = false;
++  bool quiet_ = false;
++  bool others_changed_ = false;
++  Snapshot last_;
++  std::vector<Step> steps_;
++  std::vector<std::pair<GURL, tabs::TabHandle>> closed_;
++  // Entries that already belong to a step.
++  std::set<SessionID> known_;
++};
++
++std::map<TabStripModel*, std::unique_ptr<UndoSteps>>& AllSteps() {
++  static base::NoDestructor<std::map<TabStripModel*, std::unique_ptr<UndoSteps>>>
++      all;
++  return *all;
++}
++
++void UndoSteps::OnTabStripModelDestroyed(TabStripModel* model) {
++  model->RemoveObserver(this);
++  AllSteps().erase(model);  // Deletes this.
++}
++
++}  // namespace
++
++void KeepUndoSteps(BrowserWindowInterface* browser) {
++  std::unique_ptr<UndoSteps>& steps = AllSteps()[browser->GetTabStripModel()];
++  if (!steps) {
++    steps = std::make_unique<UndoSteps>(browser);
++  }
++}
++
++bool UndoLastStep(BrowserWindowInterface* browser) {
++  const auto it = AllSteps().find(browser->GetTabStripModel());
++  return it != AllSteps().end() && it->second->Undo();
++}
++
++ScopedNotUndoable::ScopedNotUndoable() {
++  ++g_not_undoable;
++}
++
++ScopedNotUndoable::~ScopedNotUndoable() {
++  --g_not_undoable;
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_undo.h
+@@ -0,0 +1,31 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_BROW_UNDO_H_
++#define CHROME_BROWSER_UI_TABS_BROW_UNDO_H_
++
++class BrowserWindowInterface;
++
++namespace brow {
++
++// Cmd+Z for the tabs: from now on remembers how they stood before every step
++// (closing, Clear, saving, pinning, moving, folders, splits).
++void KeepUndoSteps(BrowserWindowInterface* browser);
++
++// Puts the tabs back to how they were before the last step. False if there is
++// none.
++bool UndoLastStep(BrowserWindowInterface* browser);
++
++// What happens while one of these is around was not done by you.
++class ScopedNotUndoable {
++ public:
++  ScopedNotUndoable();
++  ScopedNotUndoable(const ScopedNotUndoable&) = delete;
++  ScopedNotUndoable& operator=(const ScopedNotUndoable&) = delete;
++  ~ScopedNotUndoable();
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_TABS_BROW_UNDO_H_
+--- a/chrome/browser/ui/views/brow/tab_archive.cc
++++ b/chrome/browser/ui/views/brow/tab_archive.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/tab_list/tab_removed_reason.h"
++#include "chrome/browser/ui/tabs/brow_undo.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/pref_registry/pref_registry_syncable.h"
+@@ -195,6 +196,7 @@ void TabArchiver::Run() {
+     if (ShouldKeepInArchive(url)) {
+       AddArchivedTab(prefs, {url, contents->GetTitle(), now});
+     }
++    const ScopedNotUndoable by_itself;
+     model->CloseWebContentsAt(i, TabCloseTypes::CLOSE_NONE);
+   }
+ }
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -9,6 +9,7 @@
+ #include "chrome/browser/ui/views/brow/chromium_notices.h"
+ #include "chrome/browser/ui/views/brow/film_notice.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/brow_undo.h"
+ 
+ #include <stdint.h>
+ 
+@@ -42,6 +43,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/brow_undo_hook.h"
+ #include "chrome/browser/ui/brow_dark_sites.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
+@@ -418,6 +420,7 @@
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/menu_button.h"
+ #include "ui/views/controls/textfield/textfield.h"
++#include "ui/base/ime/input_method.h"
+ #include "ui/views/controls/webview/webview.h"
+ #include "ui/views/event_monitor.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+@@ -6894,6 +6897,27 @@ void BrowserView::AddedToWidget() {
+   }
+   if (browser()->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
+     brow_film_controller_ = std::make_unique<brow::FilmController>(browser());
++    brow::KeepUndoSteps(browser());
++    brow::g_undo_hook = [](gfx::NativeWindow window) {
++      BrowserView* const view =
++          BrowserView::GetBrowserViewForNativeWindow(window);
++      if (!view || !view->GetFocusManager()) {
++        return false;
++      }
++      views::View* const focused = view->GetFocusManager()->GetFocusedView();
++      if (focused && views::IsViewClass<views::WebView>(focused)) {
++        // A page: only while you write in it.
++        content::WebContents* const page =
++            views::AsViewClass<views::WebView>(focused)->web_contents();
++        if (page && page->IsFocusedElementEditable()) {
++          return false;
++        }
++      } else if (focused && view->GetWidget()->GetInputMethod() &&
++                 view->GetWidget()->GetInputMethod()->GetTextInputClient()) {
++        return false;  // A text field.
++      }
++      return brow::UndoLastStep(view->browser());
++    };
+     brow_peeks_ = std::make_unique<brow::Peeks>(this);
+     brow_peeks_->Place(multi_contents_view_->bounds());
+     brow_film_subscription_ = brow::AddFilmChangedCallback(base::BindRepeating(
