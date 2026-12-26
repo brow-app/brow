@@ -28,8 +28,24 @@ brow_configure() {
   gn_gen
 }
 
+# One at a time: a second start would overwrite the backup of the sources.
+brow_only_one() {
+  local running="$_root_dir/build/brow-release.pid" other
+  if (set -C; echo $$ > "$running") 2>/dev/null; then return 0; fi
+  other="$(cat "$running" 2>/dev/null || true)"
+  if ps -o command= -p "${other:-0}" 2>/dev/null | grep -q brow-release; then
+    echo "brow: a release build is running already (process $other)." \
+      "Nothing was started." >&2
+    return 1
+  fi
+  # Left behind by a build that was cut off.
+  rm -f "$running"
+  (set -C; echo $$ > "$running") 2>/dev/null
+}
+
 brow_build() {
-  trap 'python3 "$_root_dir/brow-domains.py" unsub' EXIT
+  brow_only_one || return 1
+  trap 'python3 "$_root_dir/brow-domains.py" unsub; rm -f "$_root_dir/build/brow-release.pid"' EXIT
   trap 'exit 130' INT TERM HUP
   python3 "$_root_dir/brow-domains.py" sub || return 1
   cd "$_src_dir"

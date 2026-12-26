@@ -1,0 +1,244 @@
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -19,7 +19,9 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "third_party/skia/include/core/SkBlendMode.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+@@ -140,6 +142,7 @@ FolderRowView::FolderRowView(BrowserWind
+                              std::string id)
+     : views::Button(base::BindRepeating(&FolderRowView::Toggle,
+                                         base::Unretained(this))),
++      HoverCardAnchorTarget(this),
+       browser_(browser),
+       host_(host),
+       id_(std::move(id)),
+@@ -180,9 +183,7 @@ void FolderRowView::Update(const Folder&
+   label_->SetText(folder.name);
+   GetViewAccessibility().SetName(folder.name.empty() ? u"Folder"
+                                                      : folder.name);
+-  if (icon_only_) {
+-    SetTooltipText(folder.name);
+-  }
++  name_ = folder.name.empty() ? u"Folder" : folder.name;
+   if (!known_) {
+     known_ = true;
+     open_ = folder.open;
+@@ -303,7 +304,57 @@ void FolderRowView::OnThemeChanged() {
+   SchedulePaint();
+ }
+ 
++void FolderRowView::OnMouseEntered(const ui::MouseEvent& event) {
++  views::Button::OnMouseEntered(event);
++  if (!IsValidHoverCardTarget()) {
++    return;
++  }
++  // Looked up now: pages in it may have a new title since.
++  std::vector<std::u16string> inside;
++  for (const FolderRow& row :
++       GetFolderRows(*browser_->GetTabStripModel(), browser_)) {
++    if (row.parent != id_) {
++      continue;
++    }
++    if (row.is_folder()) {
++      const std::optional<Folder> folder = FindFolder(browser_, row.folder);
++      inside.push_back(folder && !folder->name.empty() ? folder->name
++                                                       : u"Folder");
++    } else if (TabUIHelper* const helper = TabUIHelper::From(row.tab)) {
++      inside.push_back(helper->GetTitle());
++    }
++  }
++  SetHoverCardDataFrom(name_, inside);
++  host_->ShowFolderCard(this, HoverCardUpdateType::kHover);
++}
++
++void FolderRowView::OnMouseExited(const ui::MouseEvent& event) {
++  views::Button::OnMouseExited(event);
++  if (icon_only_) {
++    host_->ShowFolderCard(nullptr, HoverCardUpdateType::kHover);
++  }
++}
++
++bool FolderRowView::NeedsToShowThumbnail() const {
++  return false;
++}
++
++bool FolderRowView::IsValidHoverCardTarget() const {
++  return icon_only_ && !field_ && !dragging_ && GetWidget();
++}
++
++views::BubbleAnchor FolderRowView::GetAnchor() {
++  return views::BubbleAnchor(this);
++}
++
++views::BubbleBorder::Arrow FolderRowView::GetAnchorPosition() const {
++  return views::BubbleBorder::Arrow::TOP_LEFT;
++}
++
+ bool FolderRowView::OnMousePressed(const ui::MouseEvent& event) {
++  if (icon_only_) {
++    host_->ShowFolderCard(nullptr, HoverCardUpdateType::kEvent);
++  }
+   press_point_ = event.location();
+   return views::Button::OnMousePressed(event);
+ }
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -10,6 +10,8 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h"
++#include "chrome/browser/ui/views/tabs/hovercard/hover_card_update_type.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/gfx/animation/slide_animation.h"
+@@ -47,7 +49,8 @@ struct Folder;
+ class FolderRowView : public views::Button,
+                       public views::ContextMenuController,
+                       public views::TextfieldController,
+-                      public ui::SimpleMenuModel::Delegate {
++                      public ui::SimpleMenuModel::Delegate,
++                      public HoverCardAnchorTarget {
+   METADATA_HEADER(FolderRowView, views::Button)
+ 
+  public:
+@@ -60,6 +63,9 @@ class FolderRowView : public views::Butt
+     virtual void OnFolderDropped(const std::string& id, bool cancelled) = 0;
+     // It takes more room now, or less (GetRowWidth).
+     virtual void OnFolderResized() = 0;
++    // The card below it with its name and what is in it; null: no card.
++    virtual void ShowFolderCard(HoverCardAnchorTarget* folder,
++                                HoverCardUpdateType why) = 0;
+   };
+ 
+   FolderRowView(BrowserWindowInterface* browser, Host* host, std::string id);
+@@ -80,6 +86,8 @@ class FolderRowView : public views::Butt
+   // views::Button:
+   void Layout(PassKey) override;
+   void OnThemeChanged() override;
++  void OnMouseEntered(const ui::MouseEvent& event) override;
++  void OnMouseExited(const ui::MouseEvent& event) override;
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   bool OnMouseDragged(const ui::MouseEvent& event) override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
+@@ -89,6 +97,13 @@ class FolderRowView : public views::Butt
+   void AnimationProgressed(const gfx::Animation* animation) override;
+   void AnimationEnded(const gfx::Animation* animation) override;
+ 
++  // HoverCardAnchorTarget (tabs on top only: beside a folder in the sidebar
++  // stands its name):
++  bool NeedsToShowThumbnail() const override;
++  bool IsValidHoverCardTarget() const override;
++  views::BubbleAnchor GetAnchor() override;
++  views::BubbleBorder::Arrow GetAnchorPosition() const override;
++
+   // views::ContextMenuController:
+   void ShowContextMenuForViewImpl(
+       views::View* source,
+@@ -118,6 +133,7 @@ class FolderRowView : public views::Butt
+   bool open_ = true;
+   bool known_ = false;
+   bool icon_only_ = false;
++  std::u16string name_;
+   raw_ptr<views::Label> label_ = nullptr;
+   raw_ptr<views::Textfield> field_ = nullptr;
+   // 0: the flap is shut, 1: open.
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -1123,6 +1123,9 @@ void UnpinnedTabContainerView::BrowSyncF
+     }
+     brow::FolderRowView* const row = it->second;
+     it = brow_folder_rows_.erase(it);
++    if (row->IsMouseHovered()) {
++      ShowFolderCard(nullptr, HoverCardUpdateType::kEvent);
++    }
+     RemoveChildViewT(row);
+   }
+   for (const auto& [id, folder] : folders) {
+@@ -1322,6 +1325,17 @@ bool UnpinnedTabContainerView::IsBrowRow
+          collection_node_->GetController();
+ }
+ 
++void UnpinnedTabContainerView::ShowFolderCard(HoverCardAnchorTarget* folder,
++                                              HoverCardUpdateType why) {
++  if (!collection_node_ || !collection_node_->GetController()) {
++    return;
++  }
++  if (TabHoverCardController* const cards =
++          collection_node_->GetController()->GetHoverCardController()) {
++    cards->UpdateHoverCard(folder, why);
++  }
++}
++
+ void UnpinnedTabContainerView::OnFolderResized() {
+   auto animate = collection_node_->GetController()->ScopedAnimateLayout();
+   InvalidateLayout();
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -170,6 +170,8 @@ class UnpinnedTabContainerView
+                        const gfx::Point& point_in_screen) override;
+   void OnFolderDropped(const std::string& id, bool cancelled) override;
+   void OnFolderResized() override;
++  void ShowFolderCard(HoverCardAnchorTarget* folder,
++                      HoverCardUpdateType why) override;
+   // brow: the same three things in the top row, where everything goes from
+   // left to right. Returns whether dragged tabs would go into a folder (or
+   // onto a tab); otherwise `before` is what they'd be in front of.
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h"
+ 
++#include <algorithm>
++
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/performance_controls/tab_resource_usage_tab_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
+@@ -228,3 +230,20 @@ void HoverCardAnchorTarget::SetHoverCard
+     card_data.excess_tab_data = {u""};
+   }
+ }
++
++void HoverCardAnchorTarget::SetHoverCardDataFrom(
++    const std::u16string& name,
++    const std::vector<std::u16string>& inside) {
++  GroupCardData& card_data = hover_card_data_.emplace<GroupCardData>();
++  card_data.group_title_data = {name, false};
++  const size_t shown = std::min(inside.size(), tabs::TabGroupData::kMaxTabs);
++  for (size_t i = 0; i < shown; ++i) {
++    card_data.tab_title_data.push_back(
++        {l10n_util::GetStringFUTF16(IDS_LIST_BULLET, inside[i]), false});
++  }
++  if (inside.size() > shown) {
++    card_data.excess_tab_data = {l10n_util::GetStringFUTF16(
++        IDS_TAB_GROUPS_HOVER_CARD_FOOTER,
++        base::NumberToString16(inside.size() - shown))};
++  }
++}
+--- a/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h
++++ b/chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h
+@@ -7,6 +7,7 @@
+ 
+ #include <string>
+ #include <variant>
++#include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+@@ -85,6 +86,9 @@ class HoverCardAnchorTarget {
+   void SetHoverCardDataFrom(const tabs::TabData& data,
+                             const std::u16string& container_name = {});
+   void SetHoverCardDataFrom(const tabs::TabGroupData& group_data);
++  // brow: a folder and what is in it.
++  void SetHoverCardDataFrom(const std::u16string& name,
++                            const std::vector<std::u16string>& inside);
+ 
+  private:
+   raw_ptr<views::View> view_ = nullptr;
