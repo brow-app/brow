@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow: the sidebar takes each website's colours, a Space gets its own colour, pages glide side by side, a link opens as a Peek, a website is restyled with a boost, the look turns dark from the search, the Library slides in, and profile icons melt into each other">
+  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow with real websites: the window takes each page's colours, one click moves the tabs from the sidebar to the top, folders open, Spaces slide past, pages sit side by side, a link opens as a Peek, a website is restyled with a boost, the look turns dark from the search, the Library slides in, and profile icons melt into each other">
 </p>
 
 ---
@@ -37,8 +37,8 @@ never phones home.
 
 ## Features
 
-Everything you see brow do here, and in the film above, was recorded in brow itself,
-in the sidebar layout. Only the websites are made up.
+Everything you see brow do here, and in the film above, was recorded in brow itself.
+The clips below show the sidebar layout, with made-up websites.
 
 ### The sidebar
 
