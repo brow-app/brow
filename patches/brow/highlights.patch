@@ -1,0 +1,3281 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -129,6 +129,8 @@
+ #define IDC_BROW_NEXT_SPACE             34097
+ #define IDC_BROW_PREVIOUS_SPACE         34098
+ #define IDC_BROW_SCREENSHOT             34099
++#define IDC_BROW_SHOW_PENS              34078
++#define IDC_BROW_HIGHLIGHTS             34079
+ 
+ // Tab group Commands
+ #define IDC_ADD_NEW_TAB_TO_GROUP      34100
+--- a/chrome/browser/global_keyboard_shortcuts_mac.mm
++++ b/chrome/browser/global_keyboard_shortcuts_mac.mm
+@@ -164,6 +164,7 @@ const std::vector<KeyboardShortcutData>&
+       {true,  false, false, false, kVK_ANSI_D,            IDC_BROW_SAVE_TAB},
+       {true,  true,  false, false, kVK_ANSI_2,            IDC_BROW_SCREENSHOT},
+       {false, false, true,  false, kVK_ANSI_D,            IDC_BROW_DEVELOPER_MODE},
++      {true,  false, true,  false, kVK_ANSI_H,            IDC_BROW_HIGHLIGHTS},
+     });
+     // clang-format on
+ 
+--- a/chrome/browser/ui/brow_page_panel_hook.h
++++ b/chrome/browser/ui/brow_page_panel_hook.h
+@@ -26,6 +26,10 @@ using ScreenshotHook = void (*)(BrowserW
+                                 bool whole_page);
+ extern ScreenshotHook g_screenshot_hook;
+ 
++// brow: turns highlights mode on or off (page_marker.h).
++using HighlightsHook = void (*)(BrowserWindowInterface* browser);
++extern HighlightsHook g_highlights_hook;
++
+ // brow: turns developer mode on or off for the website in front.
+ using DeveloperModeHook = void (*)(BrowserWindowInterface* browser);
+ extern DeveloperModeHook g_developer_mode_hook;
+--- a/chrome/browser/ui/brow_shortcuts/browser_shortcut_metadata.cc
++++ b/chrome/browser/ui/brow_shortcuts/browser_shortcut_metadata.cc
+@@ -94,6 +94,8 @@ std::optional<BrowserShortcutCommandLabe
+       return Name(u"Hibernate Tab");
+     case IDC_BROW_SCREENSHOT:
+       return Name(u"Take Screenshot");
++    case IDC_BROW_HIGHLIGHTS:
++      return Name(u"Highlighter Mode");
+     case IDC_BROW_DEVELOPER_MODE:
+       return Name(u"Developer Mode");
+     case IDC_BROW_NEXT_SPACE:
+@@ -333,7 +335,7 @@ std::vector<int> GetBrowserShortcutComma
+   std::vector<int> commands = {
+       IDC_BROW_CLEAR_TABS, IDC_BROW_SAVE_TAB,       IDC_BROW_HIBERNATE_TAB,
+       IDC_BROW_NEXT_SPACE, IDC_BROW_PREVIOUS_SPACE, IDC_BROW_NEW_FOLDER,
+-      IDC_BROW_SCREENSHOT, IDC_BROW_DEVELOPER_MODE,
++      IDC_BROW_SCREENSHOT, IDC_BROW_HIGHLIGHTS, IDC_BROW_DEVELOPER_MODE,
+   };
+   if (ShouldUseVerticalCollapseLabel(prefs)) {
+     commands.push_back(IDC_SAVE_PAGE);
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/ui/brow_notice_hook.h"
+ #include "chrome/browser/ui/brow_page_panel_hook.h"
+ #include "chrome/browser/ui/brow_passwords_hook.h"
++#include "chrome/browser/ui/brow_marker_hook.h"
+ #include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/brow_settings_hook.h"
+ #include "chrome/browser/ui/brow_site_preview_hook.h"
+@@ -40,6 +41,7 @@ brow::ShowPasswordsHook brow::g_show_pas
+ brow::TogglePagePanelHook brow::g_toggle_page_panel_hook = nullptr;
+ brow::ScreenshotHook brow::g_screenshot_hook = nullptr;
+ brow::DeveloperModeHook brow::g_developer_mode_hook = nullptr;
++brow::HighlightsHook brow::g_highlights_hook = nullptr;
+ brow::BoostColoursHook brow::g_boost_colours_hook = nullptr;
+ brow::SpaceColoursHook brow::g_space_colours_hook = nullptr;
+ brow::NewProfileHook brow::g_new_profile_hook = nullptr;
+@@ -49,6 +51,7 @@ base::TimeTicks brow::g_bar_for_next_win
+ brow::SitePreviewHook brow::g_site_preview_hook = nullptr;
+ brow::TileCountdownHook brow::g_tile_countdown_hook = nullptr;
+ brow::PeekHost* brow::g_peek_host = nullptr;
++brow::MarkerHost* brow::g_marker_host = nullptr;
+ brow::AskNowHook brow::g_ask_now_hook = nullptr;
+ brow::AskHook brow::g_ask_hook = nullptr;
+ brow::KeepDownloadingHook brow::g_keep_downloading_hook = nullptr;
+@@ -1703,6 +1706,11 @@ void BrowserCommandController::HandleCom
+         brow::g_screenshot_hook(&*browser_, /*whole_page=*/false);
+       }
+       break;
++    case IDC_BROW_HIGHLIGHTS:
++      if (brow::g_highlights_hook) {
++        brow::g_highlights_hook(&*browser_);
++      }
++      break;
+     case IDC_BROW_DEVELOPER_MODE:
+       if (brow::g_developer_mode_hook) {
+         brow::g_developer_mode_hook(&*browser_);
+@@ -2125,6 +2133,7 @@ void BrowserCommandController::InitComma
+   command_updater_->UpdateCommandEnabled(IDC_BROW_HIBERNATE_TAB, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_SCREENSHOT, true);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_DEVELOPER_MODE, brow_window);
++  command_updater_->UpdateCommandEnabled(IDC_BROW_HIGHLIGHTS, true);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_NEXT_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_PREVIOUS_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_TAB, true);
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -170,6 +170,7 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterDictionaryPref("brow.boosts");
+   // brow: websites in developer mode, or not (views/brow/developer_mode.cc).
+   registry->RegisterDictionaryPref("brow.developer_sites");
++  registry->RegisterIntegerPref("brow.highlights.pen", 0);
+   registry->RegisterIntegerPref("brow.command_bar.offset_x", 0);
+   // brow: the rest of brow Settings.
+   registry->RegisterBooleanPref("brow.command_bar.open_tabs", true);
+--- a/chrome/browser/ui/views/brow/cite.cc
++++ b/chrome/browser/ui/views/brow/cite.cc
+@@ -65,8 +65,10 @@ void SayNo(gfx::NativeWindow window, con
+ }  // namespace
+ 
+ void CitePage(BrowserWindowInterface* browser, CitationStyle style) {
+-  content::WebContents* const contents =
+-      browser->GetTabStripModel()->GetActiveWebContents();
++  CiteContents(browser->GetTabStripModel()->GetActiveWebContents(), style);
++}
++
++void CiteContents(content::WebContents* contents, CitationStyle style) {
+   if (!contents) {
+     return;
+   }
+--- a/chrome/browser/ui/views/brow/cite.h
++++ b/chrome/browser/ui/views/brow/cite.h
+@@ -13,11 +13,17 @@
+ class BrowserWindowInterface;
+ class GURL;
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace brow {
+ 
+ // Cites the page in front: shows the citation, what to check about it, and
+ // copies it. All of it happens on this Mac.
+ void CitePage(BrowserWindowInterface* browser, CitationStyle style);
++// The same for any page, a Peek's or a split's too.
++void CiteContents(content::WebContents* contents, CitationStyle style);
+ 
+ // The same for a page read earlier. `source`: what it said about itself then
+ // (the value of GetSourceScript()), or empty.
+--- a/chrome/browser/ui/views/brow/library_view.h
++++ b/chrome/browser/ui/views/brow/library_view.h
+@@ -141,6 +141,8 @@ class LibraryView : public views::View,
+                          base::RepeatingClosure open);
+   void ShowEmpty(const std::u16string& title, const std::u16string& text);
+   void OpenPage(const GURL& url);
++  // To the page of a note, and there to the marked words.
++  void OpenNote(const GURL& url, const std::string& id);
+ 
+   raw_ptr<BrowserWindowInterface> browser_;
+   base::RepeatingClosure on_moved_;
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -18,6 +18,7 @@
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/i18n/case_conversion.h"
++#include "base/i18n/time_formatting.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -40,6 +41,7 @@
+ #include "chrome/browser/ui/views/brow/library_spaces.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
++#include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/favicon/core/favicon_service.h"
+@@ -69,6 +71,8 @@
+ #include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/geometry/brow_marker_stroke.h"
++#include "ui/gfx/geometry/insets_f.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/brow_motion.h"
+@@ -989,12 +993,23 @@ class MarkedWords : public views::Label
+   }
+ 
+   void OnPaintBackground(gfx::Canvas* canvas) override {
++    const bool deep = !color_utils::IsDark(
++        GetColorProvider()->GetColor(ui::kColorLabelForeground));
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    flags.setColor(StrokeOf(
+-        marker_, !color_utils::IsDark(GetColorProvider()->GetColor(
+-                     ui::kColorLabelForeground))));
+-    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), 5, flags);
++    unsigned line = 0;
++    for (const gfx::Rect& words :
++         GetSubstringBounds(gfx::Range(0, GetText().size()))) {
++      gfx::RectF place(words);
++      // The letters' height, not the line's.
++      place.Inset(gfx::InsetsF::VH(std::max(0.0f, (place.height() - 18) / 2), 0));
++      for (const gfx::BrowMarkerPass& pass : gfx::MakeBrowMarkerStroke(
++               static_cast<size_t>(marker_), deep, ++line, place,
++               font_list().GetFontSize(), true, true)) {
++        flags.setColor(pass.color);
++        canvas->DrawPath(pass.path, flags);
++      }
++    }
+   }
+ 
+  private:
+@@ -1028,20 +1043,30 @@ class NoteCard : public LibraryRow {
+       text->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+       text->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 7)));
+     }
+-    std::u16string where = ui::TimeFormat::Simple(
+-        ui::TimeFormat::FORMAT_ELAPSED, ui::TimeFormat::LENGTH_SHORT,
+-        base::Time::Now() - note.created);
+-    if (note.url.is_valid()) {
+-      where = base::StrCat({HostOf(note.url), u" \u00b7 ", where});
+-    }
++    // Websites change: this is what stood there on that day.
++    const std::u16string when = base::StrCat(
++        {note.quote.empty() ? u"Written on " : u"Highlighted on ",
++         DayOf(note.created)});
++    const std::u16string where =
++        note.url.is_valid() ? HostOf(note.url) : std::u16string();
+     auto* const place = AddPart(std::make_unique<views::Label>(where));
+     place->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+     place->SetElideBehavior(gfx::ELIDE_TAIL);
+     place->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
+     place->SetEnabledColor(ui::kColorLabelForegroundSecondary);
+     place->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 7)));
+-    GetViewAccessibility().SetName(
+-        base::StrCat({note.quote, u" ", note.text, u", ", where}));
++    place->SetVisible(!where.empty());
++    auto* const row = AddPart(std::make_unique<views::BoxLayoutView>());
++    row->SetInsideBorderInsets(gfx::Insets::TLBR(1, 7, 0, 0));
++    auto* const date = row->AddChildView(std::make_unique<views::Label>(when));
++    date->SetFontList(gfx::FontList().Derive(-2, gfx::Font::NORMAL,
++                                             gfx::Font::Weight::MEDIUM));
++    date->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++    date->SetBorder(views::CreatePaddedBorder(
++        views::CreateRoundedRectBorder(1, 5, ui::kColorSeparator),
++        gfx::Insets::VH(1, 5)));
++    GetViewAccessibility().SetName(base::StrCat(
++        {note.quote, u" ", note.text, u", ", where, u", ", when}));
+   }
+ 
+  private:
+@@ -1704,7 +1729,8 @@ void LibraryView::AddNotes(const std::u1
+   NotesStore* const store = NotesStore::Get(browser_->GetProfile());
+   if (!store || store->notes().empty()) {
+     ShowEmpty(u"No notes yet",
+-              store ? u"Words you mark on websites and your notes show up here."
++              store ? u"Right-click a website and choose Highlighter Mode, then pick a pen "
++                      u"and select words."
+                     : u"This window keeps no notes.");
+     return;
+   }
+@@ -1748,8 +1774,9 @@ void LibraryView::AddNotes(const std::u1
+     }
+     const base::RepeatingClosure open =
+         note.url.is_valid()
+-            ? base::BindRepeating(&LibraryView::OpenPage,
+-                                  weak_factory_.GetWeakPtr(), note.url)
++            ? base::BindRepeating(&LibraryView::OpenNote,
++                                  weak_factory_.GetWeakPtr(), note.url,
++                                  note.quote.empty() ? "" : note.id)
+             : base::DoNothing();
+     auto* const card =
+         list_->AddChildView(std::make_unique<NoteCard>(note, open));
+@@ -1964,6 +1991,16 @@ void LibraryView::OpenPage(const GURL& u
+   Close(/*animate=*/true);
+ }
+ 
++void LibraryView::OpenNote(const GURL& url, const std::string& id) {
++  NavigateParams params(browser_, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++  params.disposition = WindowOpenDisposition::kNewForegroundTab;
++  Navigate(&params);
++  if (params.navigated_or_inserted_contents && !id.empty()) {
++    GoToMark(params.navigated_or_inserted_contents, id);
++  }
++  Close(/*animate=*/true);
++}
++
+ void LibraryView::Layout(PassKey) {
+   // The tiles sit in the middle, closer together in a low window.
+   const int count = static_cast<int>(rail_.size());
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/marker_panels.h
+@@ -0,0 +1,78 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MARKER_PANELS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MARKER_PANELS_H_
++
++#import <AppKit/AppKit.h>
++
++// brow: what floats over a page while you mark it (page_marker.h): the row of
++// pens, and the card with a note. Plain AppKit, on glass.
++
++// The shared part: a small glass window next to some words.
++@interface BrowMarkerPanel : NSPanel
++// The panel belongs to these words (on the screen) and moves out of their way:
++// above them, or below if there's no room.
++- (void)openFor:(NSWindow*)parent words:(NSRect)words;
++- (void)dismiss;
++- (BOOL)holdsPointer;
++@end
++
++// The pens at the bottom of the page, on a glass capsule: a selector, and a
++// highlighter in each color. The one you hold stands taller.
++@interface BrowPenRow : NSPanel
++// 0-5, or -1: the selector.
++@property(nonatomic, readonly) NSInteger pen;
++@property(nonatomic, copy) void (^picked)(NSInteger pen);
++// From the menu of the cross at the end, or of a right-click.
++@property(nonatomic, copy) void (^hide)(void);
++@property(nonatomic, copy) void (^finish)(void);
+++ (CGFloat)width;
++- (instancetype)initWithPen:(NSInteger)pen;
++- (void)choosePen:(NSInteger)pen;
++// `page` is on the screen; the row stands in the middle of its lower edge.
++- (void)openFor:(NSWindow*)parent page:(NSRect)page;
++- (void)followPage:(NSRect)page;
++// The glass suits the page it lies on, not the window.
++- (void)setDark:(BOOL)dark;
++- (void)dismiss;
++@end
++
++// What stands in the place of the pens while they're hidden: a small
++// capsule with a highlighter.
++@interface BrowPensButton : NSPanel
++@property(nonatomic, copy) void (^show)(void);
++@property(nonatomic, copy) void (^finish)(void);
++// There's no room for the pens here: a click only offers to end the mode.
++@property(nonatomic) BOOL cramped;
++- (void)openFor:(NSWindow*)parent page:(NSRect)page;
++- (void)followPage:(NSRect)page;
++- (void)setDark:(BOOL)dark;
++- (void)dismiss;
++@end
++
++// The six colors, next to words you selected while the pens are away.
++@interface BrowColourPanel : BrowMarkerPanel
++- (instancetype)initWithPick:(void (^)(NSInteger colour))pick
++                        pens:(void (^)(void))pens;
++@end
++
++@interface BrowNoteCardPanel : BrowMarkerPanel <NSTextViewDelegate>
++// Changed with every key.
++@property(nonatomic, copy) void (^write)(NSString* text);
++@property(nonatomic, copy) void (^recolour)(NSInteger colour);
++@property(nonatomic, copy) void (^cite)(NSInteger style);
++@property(nonatomic, copy) void (^trash)(void);
++// It closed itself: Escape, or a click elsewhere while you were writing.
++@property(nonatomic, copy) void (^left)(void);
++// You're writing: the card stays, whatever the pointer does.
++@property(nonatomic, readonly) BOOL writing;
++// `date`: "26 Dec 2026", when the words were marked.
++- (instancetype)initWithColour:(NSInteger)colour
++                          text:(NSString*)text
++                          date:(NSString*)date;
++- (void)startWriting;
++@end
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MARKER_PANELS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/marker_panels.mm
+@@ -0,0 +1,1326 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/marker_panels.h"
++
++#import <QuartzCore/QuartzCore.h>
++
++#include <algorithm>
++#include <cmath>
++#include <initializer_list>
++#include <utility>
++#include <vector>
++
++#include "chrome/browser/ui/views/brow/notes_store.h"
++#include "skia/ext/skia_utils_mac.h"
++
++namespace {
++
++constexpr CGFloat kGap = 9;
++constexpr CGFloat kCardWidth = 316;
++constexpr CGFloat kFooter = 42;
++constexpr CGFloat kHeader = 40;
++
++bool IsDark(NSView* view) {
++  return [[view.effectiveAppearance bestMatchFromAppearancesWithNames:@[
++    NSAppearanceNameAqua, NSAppearanceNameDarkAqua
++  ]] isEqualToString:NSAppearanceNameDarkAqua];
++}
++
++NSColor* Ink(NSView* view, CGFloat alpha) {
++  return [NSColor colorWithWhite:IsDark(view) ? 1 : 0 alpha:alpha];
++}
++
++NSColor* DotColour(NSInteger colour) {
++  return skia::SkColorToSRGBNSColor(
++      brow::DotOf(static_cast<brow::Marker>(std::clamp<NSInteger>(colour, 0, 5))));
++}
++
++NSString* NameOfColour(NSInteger colour) {
++  const std::u16string name = brow::NameOf(
++      static_cast<brow::Marker>(std::clamp<NSInteger>(colour, 0, 5)));
++  return [NSString
++      stringWithCharacters:reinterpret_cast<const unichar*>(name.data())
++                    length:name.size()];
++}
++
++// Not an SF Symbol: theirs looks like a pencil at this size. A highlighter with
++// a slanted tip, and the stroke it leaves.
++NSString* const kHighlighterIcon = @"brow.highlighter";
++NSImage* HighlighterImage(CGFloat size, NSColor* ink) {
++  return [NSImage imageWithSize:NSMakeSize(size, size)
++                        flipped:YES
++                 drawingHandler:^BOOL(NSRect rect) {
++                   NSAffineTransform* const fit = [NSAffineTransform transform];
++                   [fit scaleBy:size / 24];
++                   [fit concat];
++                   NSBezierPath* const line = [NSBezierPath bezierPath];
++                   [line moveToPoint:NSMakePoint(10.5, 21)];
++                   [line lineToPoint:NSMakePoint(20.5, 21)];
++                   line.lineWidth = 3;
++                   line.lineCapStyle = NSLineCapStyleRound;
++                   [[ink colorWithAlphaComponent:0.38 * ink.alphaComponent]
++                       setStroke];
++                   [line stroke];
++                   NSAffineTransform* const lean = [NSAffineTransform transform];
++                   [lean translateXBy:12.6 yBy:10.4];
++                   [lean rotateByDegrees:42];
++                   [lean concat];
++                   [ink setStroke];
++                   [ink setFill];
++                   NSBezierPath* const body = [NSBezierPath bezierPath];
++                   [body moveToPoint:NSMakePoint(-3.9, 1.2)];
++                   [body lineToPoint:NSMakePoint(-3.9, -7.6)];
++                   [body curveToPoint:NSMakePoint(-2.3, -9.2)
++                       controlPoint1:NSMakePoint(-3.9, -8.5)
++                       controlPoint2:NSMakePoint(-3.2, -9.2)];
++                   [body lineToPoint:NSMakePoint(2.3, -9.2)];
++                   [body curveToPoint:NSMakePoint(3.9, -7.6)
++                       controlPoint1:NSMakePoint(3.2, -9.2)
++                       controlPoint2:NSMakePoint(3.9, -8.5)];
++                   [body lineToPoint:NSMakePoint(3.9, 1.2)];
++                   [body lineToPoint:NSMakePoint(2.3, 4.6)];
++                   [body lineToPoint:NSMakePoint(-2.3, 4.6)];
++                   [body closePath];
++                   [body moveToPoint:NSMakePoint(-3.9, 1.2)];
++                   [body lineToPoint:NSMakePoint(3.9, 1.2)];
++                   body.lineWidth = 1.6;
++                   body.lineJoinStyle = NSLineJoinStyleRound;
++                   [body stroke];
++                   NSBezierPath* const tip = [NSBezierPath bezierPath];
++                   [tip moveToPoint:NSMakePoint(-2.3, 4.6)];
++                   [tip lineToPoint:NSMakePoint(2.3, 4.6)];
++                   [tip lineToPoint:NSMakePoint(2.3, 6.6)];
++                   [tip lineToPoint:NSMakePoint(-2.3, 9.4)];
++                   [tip closePath];
++                   tip.lineWidth = 1;
++                   tip.lineJoinStyle = NSLineJoinStyleRound;
++                   [tip fill];
++                   [tip stroke];
++                   return YES;
++                 }];
++}
++
++void DrawText(NSString* text, NSPoint at, NSFont* font, NSColor* colour) {
++  [text drawAtPoint:at
++      withAttributes:@{
++        NSFontAttributeName : font,
++        NSForegroundColorAttributeName : colour
++      }];
++}
++
++}  // namespace
++
++// ---- One color, one icon, or an icon with a word.
++
++@interface BrowMarkerButton : NSView
++@property(nonatomic) NSInteger colour;  // -1: none.
++@property(nonatomic) CGFloat dot;
++@property(nonatomic) BOOL chosen;
++@property(nonatomic, copy) NSString* symbol;
++@property(nonatomic) CGFloat iconSize;  // 0: as usual.
++@property(nonatomic, copy) NSString* word;
++@property(nonatomic, copy) void (^run)(NSView* button);
++@end
++
++@implementation BrowMarkerButton {
++  BOOL _hot;
++  BOOL _pressed;
++}
++@synthesize colour = _colour;
++@synthesize dot = _dot;
++@synthesize chosen = _chosen;
++@synthesize symbol = _symbol;
++@synthesize iconSize = _iconSize;
++@synthesize word = _word;
++@synthesize run = _run;
++
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in self.trackingAreas) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:NSZeroRect
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveAlways |
++                                         NSTrackingInVisibleRect
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hot = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hot = NO;
++  self.needsDisplay = YES;
++}
++- (void)mouseDown:(NSEvent*)event {
++  _pressed = YES;
++  self.needsDisplay = YES;
++}
++- (void)mouseUp:(NSEvent*)event {
++  _pressed = NO;
++  self.needsDisplay = YES;
++  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++                    self.bounds)) {
++    [self accessibilityPerformPress];
++  }
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityButtonRole;
++}
++- (NSString*)accessibilityLabel {
++  return self.toolTip ?: self.word;
++}
++- (BOOL)accessibilityPerformPress {
++  // It may take this button away.
++  void (^run)(NSView*) = self.run;
++  if (run) {
++    run(self);
++  }
++  return YES;
++}
++- (void)viewDidChangeEffectiveAppearance {
++  self.needsDisplay = YES;
++}
++
++- (void)drawRect:(NSRect)dirty {
++  const NSRect bounds = self.bounds;
++  const NSPoint middle = NSMakePoint(NSMidX(bounds), NSMidY(bounds));
++  if (self.colour >= 0) {
++    const CGFloat size = self.dot * (_pressed ? 0.9 : _hot ? 1.14 : 1);
++    [DotColour(self.colour) setFill];
++    [[NSBezierPath
++        bezierPathWithOvalInRect:NSMakeRect(middle.x - size / 2,
++                                            middle.y - size / 2, size, size)]
++        fill];
++    if (self.chosen) {
++      const CGFloat ring = self.dot / 2 + 2.75;
++      NSBezierPath* const path = [NSBezierPath
++          bezierPathWithOvalInRect:NSMakeRect(middle.x - ring, middle.y - ring,
++                                              2 * ring, 2 * ring)];
++      path.lineWidth = 1.5;
++      [Ink(self, 0.62) setStroke];
++      [path stroke];
++    }
++    return;
++  }
++  if (_hot || self.chosen) {
++    const NSRect box = self.word
++                           ? NSInsetRect(bounds, 0, 2)
++                           : NSMakeRect(middle.x - 16, middle.y - 16, 32, 32);
++    [Ink(self, _pressed ? 0.15 : 0.08) setFill];
++    [[NSBezierPath bezierPathWithRoundedRect:box
++                                     xRadius:NSHeight(box) / 2
++                                     yRadius:NSHeight(box) / 2] fill];
++  }
++  NSColor* const ink = Ink(self, 0.86);
++  const CGFloat points = self.iconSize ?: self.word ? 12 : 14.5;
++  NSImage* const image =
++      [self.symbol isEqualToString:kHighlighterIcon]
++          ? HighlighterImage(points * 1.45, ink)
++          : [[NSImage imageWithSystemSymbolName:self.symbol
++                       accessibilityDescription:nil]
++      imageWithSymbolConfiguration:
++          [[NSImageSymbolConfiguration
++              configurationWithPointSize:points
++                                  weight:NSFontWeightRegular]
++              configurationByApplyingConfiguration:
++                  [NSImageSymbolConfiguration
++                      configurationWithPaletteColors:@[ ink ]]]];
++  const NSSize size = image.size;
++  const CGFloat x = self.word ? 9 : std::round((middle.x - size.width / 2) * 2) / 2;
++  [image drawInRect:NSMakeRect(x,
++                               std::round((middle.y - size.height / 2) * 2) / 2,
++                               size.width, size.height)
++           fromRect:NSZeroRect
++          operation:NSCompositingOperationSourceOver
++           fraction:1
++     respectFlipped:YES
++              hints:nil];
++  if (self.word) {
++    NSFont* const font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
++    DrawText(self.word,
++             NSMakePoint(x + size.width + 6,
++                         middle.y - (font.ascender - font.descender) / 2 - 0.5),
++             font, ink);
++  }
++}
++@end
++
++namespace {
++
++BrowMarkerButton* MakeDot(NSInteger colour, CGFloat size, void (^run)(NSView*)) {
++  BrowMarkerButton* const button = [[BrowMarkerButton alloc] init];
++  button.colour = colour;
++  button.dot = size;
++  button.run = run;
++  button.toolTip = NameOfColour(colour);
++  return button;
++}
++
++BrowMarkerButton* MakeIcon(NSString* symbol, NSString* name, void (^run)(NSView*)) {
++  BrowMarkerButton* const button = [[BrowMarkerButton alloc] init];
++  button.colour = -1;
++  button.symbol = symbol;
++  button.run = run;
++  button.toolTip = name;
++  return button;
++}
++
++}  // namespace
++
++// ---- Which way to cite: a small native menu.
++
++@interface BrowCiteMenu : NSObject
++@property(nonatomic, copy) void (^picked)(NSInteger style);
++@end
++@implementation BrowCiteMenu
++@synthesize picked = _picked;
++- (void)pick:(NSMenuItem*)item {
++  if (self.picked) {
++    self.picked(item.tag);
++  }
++}
+++ (void)showAt:(NSView*)view picked:(void (^)(NSInteger))picked {
++  BrowCiteMenu* const target = [[BrowCiteMenu alloc] init];
++  target.picked = picked;
++  NSMenu* const menu = [[NSMenu alloc] init];
++  menu.autoenablesItems = NO;
++  NSInteger tag = 0;
++  for (NSString* name in @[ @"MLA", @"Chicago", @"APA" ]) {
++    NSMenuItem* const item = [menu addItemWithTitle:name
++                                             action:@selector(pick:)
++                                      keyEquivalent:@""];
++    item.target = target;
++    item.tag = tag++;
++  }
++  [menu popUpMenuPositioningItem:nil
++                      atLocation:NSMakePoint(4, NSMaxY(view.bounds) + 5)
++                          inView:view];
++}
++@end
++
++// ---- The glass.
++
++// What lies behind is a hint of light, no letters behind the letters.
++@interface BrowMarkerFrost : NSView
++// 0: clear glass, 1: none.
++@property(nonatomic) CGFloat strength;
++@end
++@implementation BrowMarkerFrost
++@synthesize strength = _strength;
++- (BOOL)isFlipped {
++  return YES;
++}
++- (void)drawRect:(NSRect)dirty {
++  [[NSColor colorWithWhite:IsDark(self) ? 0.17 : 0.99
++                     alpha:self.strength] setFill];
++  NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
++}
++- (void)viewDidChangeEffectiveAppearance {
++  self.needsDisplay = YES;
++}
++@end
++
++@interface BrowMarkerPanel ()
++@property(nonatomic, readonly) NSView* page;
++- (instancetype)initWithSize:(NSSize)size radius:(CGFloat)radius;
++- (void)resizeTo:(CGFloat)height;
++@end
++
++@implementation BrowMarkerPanel {
++  BrowMarkerFrost* __strong _page;
++  NSRect _words;
++  BOOL _below;
++  BOOL _closing;
++}
++
++- (NSView*)page {
++  return _page;
++}
++
++- (instancetype)initWithSize:(NSSize)size radius:(CGFloat)radius {
++  if ((self = [super initWithContentRect:NSMakeRect(0, 0, size.width,
++                                                    size.height)
++                               styleMask:NSWindowStyleMaskBorderless |
++                                         NSWindowStyleMaskNonactivatingPanel
++                                 backing:NSBackingStoreBuffered
++                                   defer:NO])) {
++    self.releasedWhenClosed = NO;
++    self.opaque = NO;
++    self.backgroundColor = NSColor.clearColor;
++    self.hasShadow = YES;
++    self.hidesOnDeactivate = NO;
++    self.becomesKeyOnlyIfNeeded = YES;
++    self.animationBehavior = NSWindowAnimationBehaviorNone;
++    NSView* const root = [[NSView alloc] initWithFrame:self.frame];
++    root.wantsLayer = YES;
++    root.layer.cornerRadius = radius;
++    root.layer.cornerCurve =
++        radius * 2 >= size.height ? kCACornerCurveCircular
++                                  : kCACornerCurveContinuous;
++    root.layer.masksToBounds = YES;
++    _page = [[BrowMarkerFrost alloc] initWithFrame:root.bounds];
++    _page.strength = 0.86;
++    NSView* back;
++    if (@available(macOS 26, *)) {
++      NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++      glass.cornerRadius = radius;
++      glass.contentView = _page;
++      back = glass;
++    } else {
++      NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++      blur.material = NSVisualEffectMaterialMenu;
++      blur.state = NSVisualEffectStateActive;
++      _page.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++      [blur addSubview:_page];
++      back = blur;
++    }
++    back.frame = root.bounds;
++    back.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++    [root addSubview:back];
++    self.contentView = root;
++  }
++  return self;
++}
++
++- (BOOL)canBecomeKeyWindow {
++  return NO;
++}
++
++- (void)place {
++  const NSRect screen =
++      (self.parentWindow.screen ?: NSScreen.mainScreen).visibleFrame;
++  const NSSize size = self.frame.size;
++  const CGFloat x = std::clamp(
++      NSMidX(_words) - size.width / 2, NSMinX(screen) + kGap,
++      std::max(NSMinX(screen) + kGap, NSMaxX(screen) - size.width - kGap));
++  const CGFloat y = _below ? NSMinY(_words) - kGap - size.height
++                           : NSMaxY(_words) + kGap;
++  [self setFrameOrigin:NSMakePoint(std::round(x), std::round(y))];
++}
++
++- (void)openFor:(NSWindow*)parent words:(NSRect)words {
++  _words = words;
++  const NSRect screen = (parent.screen ?: NSScreen.mainScreen).visibleFrame;
++  _below = NSMaxY(words) + kGap + NSHeight(self.frame) > NSMaxY(screen) - kGap;
++  self.appearance = parent.effectiveAppearance;
++  self.alphaValue = 0;
++  [parent addChildWindow:self ordered:NSWindowAbove];
++  [self place];
++  [self invalidateShadow];
++  const NSRect rest = self.frame;
++  if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    [self setFrameOrigin:NSMakePoint(NSMinX(rest),
++                                     NSMinY(rest) + (_below ? 5 : -5))];
++  }
++  __weak BrowMarkerPanel* const weak = self;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.14;
++        context.timingFunction =
++            [CAMediaTimingFunction functionWithControlPoints:0.2:0.9:0.3:1];
++        self.animator.alphaValue = 1;
++        [self.animator setFrame:rest display:YES];
++      }
++      completionHandler:^{
++        BrowMarkerPanel* const panel = weak;
++        if (panel && !panel->_closing) {
++          panel.alphaValue = 1;
++          [panel place];
++        }
++      }];
++}
++
++// The side next to the words stays where it is.
++- (void)resizeTo:(CGFloat)height {
++  NSRect frame = self.frame;
++  if (NSHeight(frame) == height) {
++    return;
++  }
++  if (_below) {
++    frame.origin.y = NSMaxY(frame) - height;
++  }
++  frame.size.height = height;
++  [self setFrame:frame display:YES];
++  [self invalidateShadow];
++}
++
++- (void)dismiss {
++  if (_closing) {
++    return;
++  }
++  _closing = YES;
++  self.ignoresMouseEvents = YES;
++  NSWindow* const owner = self.parentWindow;
++  const BOOL key = self.keyWindow;
++  [owner removeChildWindow:self];
++  if (key) {
++    [owner makeKeyWindow];
++  }
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = 0.09;
++        self.animator.alphaValue = 0;
++      }
++      completionHandler:^{
++        [self orderOut:nil];
++        [self close];
++      }];
++}
++
++- (BOOL)holdsPointer {
++  // The way from the words to the panel belongs to it, too.
++  return !_closing && NSPointInRect(NSEvent.mouseLocation,
++                                    NSInsetRect(self.frame, -4, -kGap - 3));
++}
++@end
++
++// ---- The pens.
++
++namespace {
++
++constexpr CGFloat kRowHeight = 60;
++// What a pen in the hand sticks out at the top.
++constexpr CGFloat kRowTop = 20;
++// The pens are drawn 27 wide.
++constexpr CGFloat kPenScale = 1.16;
++constexpr CGFloat kPenWidth = 27 * kPenScale;
++constexpr CGFloat kPenLength = 96;
++constexpr CGFloat kPenPitch = 43;
++constexpr CGFloat kEnd = 62;
++constexpr CGFloat kFirstPen = kEnd + (kPenPitch - kPenWidth) / 2 + 3;
++constexpr CGFloat kRowWidth = 2 * (kEnd + 3) + 6 * kPenPitch;
++// Towards the lower edge they sink into the glass.
++constexpr CGFloat kSink = 20;
++constexpr CGFloat kPenBottom = 16;
++// How far down the tip starts, in the hand and in the row.
++constexpr CGFloat kPenUp = 7;
++constexpr CGFloat kPenDown = 28;
++
++NSColor* Darker(NSColor* colour) {
++  return [colour blendedColorWithFraction:0.17 ofColor:NSColor.blackColor];
++}
++
++NSGradient* Barrel(std::initializer_list<std::pair<CGFloat, int>> greys) {
++  NSMutableArray<NSColor*>* const colours = [NSMutableArray array];
++  std::vector<CGFloat> places;
++  for (const auto& [place, grey] : greys) {
++    [colours addObject:[NSColor colorWithSRGBRed:grey / 255.0
++                                           green:grey / 255.0
++                                            blue:std::min(255, grey + 5) / 255.0
++                                           alpha:1]];
++    places.push_back(place);
++  }
++  return [[NSGradient alloc] initWithColors:colours
++                                atLocations:places.data()
++                                 colorSpace:NSColorSpace.sRGBColorSpace];
++}
++
++}  // namespace
++
++// One highlighter: a white barrel, a slanted tip and a thin band in its color,
++// like the pens of macOS's own Markup.
++@interface BrowPenView : NSView
++@property(nonatomic) NSInteger colour;
++@property(nonatomic) BOOL held;
++@property(nonatomic, copy) void (^run)(void);
++@end
++@implementation BrowPenView {
++  BOOL _hot;
++}
++@synthesize colour = _colour;
++@synthesize held = _held;
++@synthesize run = _run;
++- (BOOL)isFlipped {
++  return YES;
++}
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (BOOL)isAccessibilityElement {
++  return YES;
++}
++- (NSAccessibilityRole)accessibilityRole {
++  return NSAccessibilityRadioButtonRole;
++}
++- (NSString*)accessibilityLabel {
++  return [NameOfColour(self.colour) stringByAppendingString:@" Highlighter"];
++}
++- (id)accessibilityValue {
++  return @(self.held);
++}
++- (BOOL)accessibilityPerformPress {
++  if (self.run) {
++    self.run();
++  }
++  return YES;
++}
++- (void)mouseDown:(NSEvent*)event {
++  [self accessibilityPerformPress];
++}
++- (void)updateTrackingAreas {
++  [super updateTrackingAreas];
++  for (NSTrackingArea* area in self.trackingAreas) {
++    [self removeTrackingArea:area];
++  }
++  [self addTrackingArea:[[NSTrackingArea alloc]
++                            initWithRect:NSZeroRect
++                                 options:NSTrackingMouseEnteredAndExited |
++                                         NSTrackingActiveAlways |
++                                         NSTrackingInVisibleRect
++                                   owner:self
++                                userInfo:nil]];
++}
++- (void)mouseEntered:(NSEvent*)event {
++  _hot = YES;
++  [self settle:YES];
++}
++- (void)mouseExited:(NSEvent*)event {
++  _hot = NO;
++  [self settle:YES];
++}
++// To its height: taller in the hand, a little under the pointer.
++- (void)settle:(BOOL)animated {
++  const CGFloat y = self.held ? kPenUp : _hot ? kPenDown - 4 : kPenDown;
++  const NSPoint place = NSMakePoint(NSMinX(self.frame), y);
++  if (!animated ||
++      NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    [self setFrameOrigin:place];
++    return;
++  }
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = 0.26;
++    context.timingFunction =
++        [CAMediaTimingFunction functionWithControlPoints:0.3:1.45:0.45:1];
++    [self.animator setFrameOrigin:place];
++  }];
++}
++- (void)drawRect:(NSRect)dirty {
++  NSColor* const ink = DotColour(self.colour);
++  NSGradient* const tint = [[NSGradient alloc]
++      initWithColors:@[ Darker(ink), ink, ink, Darker(ink) ]
++         atLocations:(const CGFloat[]){0, 0.34, 0.72, 1}
++          colorSpace:NSColorSpace.sRGBColorSpace];
++  NSBezierPath* const tip = [NSBezierPath bezierPath];
++  [tip moveToPoint:NSMakePoint(8.8, 14)];
++  [tip lineToPoint:NSMakePoint(8.8, 7.3)];
++  [tip curveToPoint:NSMakePoint(9.7, 5.8)
++      controlPoint1:NSMakePoint(8.8, 6.6)
++      controlPoint2:NSMakePoint(9.1, 6.1)];
++  [tip lineToPoint:NSMakePoint(16.5, 2)];
++  [tip curveToPoint:NSMakePoint(18.2, 2.9)
++      controlPoint1:NSMakePoint(17.6, 1.5)
++      controlPoint2:NSMakePoint(18.2, 1.9)];
++  [tip lineToPoint:NSMakePoint(18.2, 14)];
++  [tip closePath];
++  [tint drawInBezierPath:tip angle:0];
++  [Barrel({{0, 185}, {0.35, 244}, {0.7, 226}, {1, 175}})
++      drawInRect:NSMakeRect(7.6, 13.2, 11.8, 4.3)
++           angle:0];
++  NSBezierPath* const body = [NSBezierPath bezierPath];
++  [body moveToPoint:NSMakePoint(7.6, 17)];
++  [body lineToPoint:NSMakePoint(19.4, 17)];
++  [body curveToPoint:NSMakePoint(24, 26.5)
++      controlPoint1:NSMakePoint(19.7, 20.8)
++      controlPoint2:NSMakePoint(24, 21.3)];
++  [body lineToPoint:NSMakePoint(24, NSHeight(self.bounds))];
++  [body lineToPoint:NSMakePoint(3, NSHeight(self.bounds))];
++  [body lineToPoint:NSMakePoint(3, 26.5)];
++  [body curveToPoint:NSMakePoint(7.6, 17)
++      controlPoint1:NSMakePoint(3, 21.3)
++      controlPoint2:NSMakePoint(7.3, 20.8)];
++  [body closePath];
++  [Barrel({{0, 207}, {0.13, 238}, {0.36, 255}, {0.68, 247}, {0.9, 222}, {1, 195}})
++      drawInBezierPath:body
++                 angle:0];
++  [tint drawInRect:NSMakeRect(3, 27.5, 21, 4) angle:0];
++}
++@end
++
++// Glass with the pens in front of it; the pens stop at the capsule's edge.
++@interface BrowPenTray : NSView
++@end
++@implementation BrowPenTray
++- (BOOL)isFlipped {
++  return YES;
++}
++@end
++
++@implementation BrowPenRow {
++  NSMutableArray<BrowPenView*>* __strong _pens;
++  BrowMarkerButton* __strong _selector;
++  BrowPenTray* __strong _tray;
++  BOOL _closing;
++}
++@synthesize pen = _pen;
++@synthesize picked = _picked;
++@synthesize hide = _hide;
++@synthesize finish = _finish;
++
+++ (CGFloat)width {
++  return kRowWidth;
++}
++
++- (instancetype)initWithPen:(NSInteger)pen {
++  const NSRect all = NSMakeRect(0, 0, kRowWidth, kRowHeight + kRowTop);
++  if ((self = [super initWithContentRect:all
++                               styleMask:NSWindowStyleMaskBorderless |
++                                         NSWindowStyleMaskNonactivatingPanel
++                                 backing:NSBackingStoreBuffered
++                                   defer:NO])) {
++    self.releasedWhenClosed = NO;
++    self.opaque = NO;
++    self.backgroundColor = NSColor.clearColor;
++    self.hasShadow = YES;
++    self.hidesOnDeactivate = NO;
++    self.becomesKeyOnlyIfNeeded = YES;
++    self.animationBehavior = NSWindowAnimationBehaviorNone;
++    self.accessibilityLabel = @"Highlighters";
++    BrowPenTray* const root = [[BrowPenTray alloc] initWithFrame:all];
++    root.wantsLayer = YES;
++    self.contentView = root;
++
++    const NSRect capsule = NSMakeRect(0, kRowTop, kRowWidth, kRowHeight);
++    NSView* back;
++    if (@available(macOS 26, *)) {
++      NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++      glass.cornerRadius = kRowHeight / 2;
++      BrowMarkerFrost* const frost = [[BrowMarkerFrost alloc]
++          initWithFrame:NSMakeRect(0, 0, kRowWidth, kRowHeight)];
++      frost.strength = 0.8;
++      glass.contentView = frost;
++      back = glass;
++    } else {
++      NSVisualEffectView* const blur = [[NSVisualEffectView alloc] init];
++      blur.material = NSVisualEffectMaterialMenu;
++      blur.state = NSVisualEffectStateActive;
++      blur.wantsLayer = YES;
++      blur.layer.cornerRadius = kRowHeight / 2;
++      blur.layer.masksToBounds = YES;
++      back = blur;
++    }
++    back.frame = capsule;
++    [root addSubview:back];
++
++    __weak BrowPenRow* const weak = self;
++    _selector = MakeIcon(@"cursorarrow", @"Select Text", ^(NSView* button) {
++      [weak take:-1];
++    });
++    _selector.iconSize = 17;
++    _selector.frame = NSMakeRect(11, kRowTop, 42, kRowHeight);
++    [root addSubview:_selector];
++    NSBox* const line = [[NSBox alloc]
++        initWithFrame:NSMakeRect(kEnd, kRowTop + 18, 1, kRowHeight - 36)];
++    line.boxType = NSBoxCustom;
++    line.borderWidth = 0;
++    line.fillColor = NSColor.separatorColor;
++    [root addSubview:line];
++
++    NSBox* const second = [[NSBox alloc]
++        initWithFrame:NSMakeRect(kRowWidth - kEnd, kRowTop + 18, 1,
++                                 kRowHeight - 36)];
++    second.boxType = NSBoxCustom;
++    second.borderWidth = 0;
++    second.fillColor = NSColor.separatorColor;
++    [root addSubview:second];
++    BrowMarkerButton* const cross =
++        MakeIcon(@"xmark", @"Hide or Close", ^(NSView* button) {
++          NSMenu* const menu = [weak makeMenu];
++          [menu popUpMenuPositioningItem:nil
++                              atLocation:NSMakePoint(NSMidX(button.bounds) -
++                                                         menu.size.width / 2,
++                                                     -menu.size.height - 4)
++                                  inView:button];
++        });
++    cross.frame = NSMakeRect(kRowWidth - 53, kRowTop, 42, kRowHeight);
++    [root addSubview:cross];
++
++    BrowPenTray* const tray = _tray = [[BrowPenTray alloc]
++        initWithFrame:NSMakeRect(0, 0, kRowWidth, kRowHeight + kRowTop - 0.5)];
++    tray.wantsLayer = YES;
++    tray.layer.masksToBounds = YES;
++    [root addSubview:tray positioned:NSWindowBelow relativeTo:_selector];
++    _pens = [NSMutableArray array];
++    for (NSInteger i = 0; i < 6; ++i) {
++      BrowPenView* const view = [[BrowPenView alloc]
++          initWithFrame:NSMakeRect(kFirstPen + i * kPenPitch, kPenDown,
++                                   kPenWidth, kPenLength)];
++      view.bounds = NSMakeRect(0, 0, 27, kPenLength / kPenScale);
++      view.colour = i;
++      view.wantsLayer = YES;
++      view.toolTip = NameOfColour(i);
++      view.shadow = [[NSShadow alloc] init];
++      view.layer.shadowColor = NSColor.blackColor.CGColor;
++      view.layer.shadowOpacity = 0.2;
++      view.layer.shadowRadius = 2.5;
++      view.layer.shadowOffset = CGSizeMake(0, 1.5);
++      view.run = ^{
++        [weak take:i];
++      };
++      [tray addSubview:view];
++      [_pens addObject:view];
++    }
++    _pen = pen;
++    [self settle:NO];
++  }
++  return self;
++}
++
++- (BOOL)canBecomeKeyWindow {
++  return NO;
++}
++
++- (void)settle:(BOOL)animated {
++  for (BrowPenView* view in _pens) {
++    view.held = view.colour == _pen;
++    [view settle:animated];
++  }
++  _selector.chosen = _pen < 0;
++  _selector.needsDisplay = YES;
++}
++
++// A right-click anywhere on the capsule.
++- (void)sendEvent:(NSEvent*)event {
++  if (event.type != NSEventTypeRightMouseDown &&
++      !(event.type == NSEventTypeLeftMouseDown &&
++        (event.modifierFlags & NSEventModifierFlagControl))) {
++    [super sendEvent:event];
++    return;
++  }
++  [NSMenu popUpContextMenu:[self makeMenu]
++                 withEvent:event
++                   forView:self.contentView];
++}
++- (NSMenu*)makeMenu {
++  NSMenu* const menu = [[NSMenu alloc] init];
++  menu.autoenablesItems = NO;
++  [menu addItemWithTitle:@"Hide Pens"
++                  action:@selector(hidePens:)
++           keyEquivalent:@""]
++      .target = self;
++  [menu addItemWithTitle:@"Close Highlighter Mode"
++                  action:@selector(endMode:)
++           keyEquivalent:@""]
++      .target = self;
++  return menu;
++}
++- (void)hidePens:(id)sender {
++  if (self.hide) {
++    self.hide();
++  }
++}
++- (void)endMode:(id)sender {
++  if (self.finish) {
++    self.finish();
++  }
++}
++
++- (void)choosePen:(NSInteger)pen {
++  if (pen != _pen) {
++    _pen = pen;
++    [self settle:YES];
++  }
++}
++
++// Clicked. The pen you hold goes back into the row.
++- (void)take:(NSInteger)pen {
++  [self choosePen:pen == _pen ? -1 : pen];
++  if (self.picked) {
++    self.picked(_pen);
++  }
++}
++
++- (void)followPage:(NSRect)page {
++  [self setFrameOrigin:NSMakePoint(
++                           std::round(NSMidX(page) - kRowWidth / 2),
++                           std::round(NSMinY(page) + kPenBottom))];
++}
++
++- (void)setDark:(BOOL)dark {
++  self.appearance = [NSAppearance
++      appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
++}
++
++- (void)openFor:(NSWindow*)parent page:(NSRect)page {
++  [parent addChildWindow:self ordered:NSWindowAbove];
++  const CGFloat height = NSHeight(_tray.bounds);
++  const CGFloat from =
++      [_tray convertPointToLayer:NSMakePoint(0, height - kSink)].y / height;
++  const CGFloat to = [_tray convertPointToLayer:NSMakePoint(0, height)].y / height;
++  CAGradientLayer* const sink = [CAGradientLayer layer];
++  sink.frame = _tray.layer.bounds;
++  sink.colors = @[
++    (id)NSColor.blackColor.CGColor,
++    (id)[NSColor.blackColor colorWithAlphaComponent:0.06].CGColor
++  ];
++  sink.startPoint = CGPointMake(0.5, from);
++  sink.endPoint = CGPointMake(0.5, to);
++  _tray.layer.mask = sink;
++  [self followPage:page];
++  self.alphaValue = 0;
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = 0.16;
++    self.animator.alphaValue = 1;
++  }];
++  if (!NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
++    CASpringAnimation* const rise =
++        [CASpringAnimation animationWithKeyPath:@"transform.translation.y"];
++    rise.mass = 1;
++    rise.stiffness = 420;
++    rise.damping = 32;
++    rise.fromValue = @(self.contentView.layer.geometryFlipped ? 26 : -26);
++    rise.toValue = @0;
++    rise.duration = rise.settlingDuration;
++    [self.contentView.layer addAnimation:rise forKey:@"rise"];
++  }
++}
++
++- (void)dismiss {
++  if (_closing) {
++    return;
++  }
++  _closing = YES;
++  self.ignoresMouseEvents = YES;
++  [self.parentWindow removeChildWindow:self];
++  [self orderOut:nil];
++  [self close];
++}
++@end
++
++// ---- The pens, put away.
++
++@implementation BrowPensButton {
++  BOOL _closing;
++}
++@synthesize show = _show;
++@synthesize finish = _finish;
++@synthesize cramped = _cramped;
++
++// A capsule, like the pens' own.
++constexpr CGFloat kPensButton = 40;
++constexpr CGFloat kPensButtonWidth = 64;
++
++- (instancetype)init {
++  const NSRect all = NSMakeRect(0, 0, kPensButtonWidth, kPensButton);
++  if ((self = [super initWithContentRect:all
++                               styleMask:NSWindowStyleMaskBorderless |
++                                         NSWindowStyleMaskNonactivatingPanel
++                                 backing:NSBackingStoreBuffered
++                                   defer:NO])) {
++    self.releasedWhenClosed = NO;
++    self.opaque = NO;
++    self.backgroundColor = NSColor.clearColor;
++    self.hasShadow = YES;
++    self.hidesOnDeactivate = NO;
++    self.becomesKeyOnlyIfNeeded = YES;
++    self.animationBehavior = NSWindowAnimationBehaviorNone;
++    self.accessibilityLabel = @"Highlighter Mode";
++    BrowPenTray* const root = [[BrowPenTray alloc] initWithFrame:all];
++    root.wantsLayer = YES;
++    root.layer.cornerRadius = kPensButton / 2;
++    root.layer.masksToBounds = YES;
++    self.contentView = root;
++    BrowMarkerFrost* const frost = [[BrowMarkerFrost alloc] initWithFrame:all];
++    frost.strength = 0.8;
++    if (@available(macOS 26, *)) {
++      NSGlassEffectView* const glass = [[NSGlassEffectView alloc] init];
++      glass.cornerRadius = kPensButton / 2;
++      glass.contentView = frost;
++      glass.frame = all;
++      [root addSubview:glass];
++    } else {
++      [root addSubview:frost];
++    }
++    __weak BrowPensButton* const weak = self;
++    BrowMarkerButton* const button =
++        MakeIcon(kHighlighterIcon, @"Show Pens", ^(NSView* view) {
++          [weak click:view];
++        });
++    button.iconSize = 16;
++    button.frame = all;
++    [root addSubview:button];
++  }
++  return self;
++}
++- (BOOL)canBecomeKeyWindow {
++  return NO;
++}
++- (NSMenu*)makeMenu {
++  NSMenu* const menu = [[NSMenu alloc] init];
++  menu.autoenablesItems = NO;
++  if (!self.cramped) {
++    [menu addItemWithTitle:@"Show Pens"
++                    action:@selector(showPens:)
++             keyEquivalent:@""]
++        .target = self;
++  }
++  [menu addItemWithTitle:@"Close Highlighter Mode"
++                  action:@selector(endMode:)
++           keyEquivalent:@""]
++      .target = self;
++  return menu;
++}
++- (void)click:(NSView*)view {
++  if (!self.cramped) {
++    [self showPens:nil];
++    return;
++  }
++  NSMenu* const menu = [self makeMenu];
++  [menu popUpMenuPositioningItem:nil
++                      atLocation:NSMakePoint(NSMidX(view.bounds) -
++                                                 menu.size.width / 2,
++                                             -menu.size.height - 6)
++                          inView:view];
++}
++- (void)sendEvent:(NSEvent*)event {
++  if (event.type == NSEventTypeRightMouseDown ||
++      (event.type == NSEventTypeLeftMouseDown &&
++       (event.modifierFlags & NSEventModifierFlagControl))) {
++    [NSMenu popUpContextMenu:[self makeMenu]
++                   withEvent:event
++                     forView:self.contentView];
++    return;
++  }
++  [super sendEvent:event];
++}
++- (void)showPens:(id)sender {
++  if (self.show) {
++    self.show();
++  }
++}
++- (void)endMode:(id)sender {
++  if (self.finish) {
++    self.finish();
++  }
++}
++- (void)setDark:(BOOL)dark {
++  self.appearance = [NSAppearance
++      appearanceNamed:dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
++}
++- (void)followPage:(NSRect)page {
++  [self setFrameOrigin:NSMakePoint(
++                           std::round(NSMidX(page) - kPensButtonWidth / 2),
++                           std::round(NSMinY(page) + kPenBottom))];
++}
++- (void)openFor:(NSWindow*)parent page:(NSRect)page {
++  [parent addChildWindow:self ordered:NSWindowAbove];
++  [self followPage:page];
++  self.alphaValue = 0;
++  [NSAnimationContext runAnimationGroup:^(NSAnimationContext* context) {
++    context.duration = 0.18;
++    self.animator.alphaValue = 1;
++  }];
++}
++- (void)dismiss {
++  if (_closing) {
++    return;
++  }
++  _closing = YES;
++  self.ignoresMouseEvents = YES;
++  [self.parentWindow removeChildWindow:self];
++  [self orderOut:nil];
++  [self close];
++}
++@end
++
++// ---- The colors at the words.
++
++@implementation BrowColourPanel
++- (instancetype)initWithPick:(void (^)(NSInteger))pick
++                        pens:(void (^)(void))pens {
++  constexpr CGFloat kHeight = 44;
++  constexpr CGFloat kPitch = 32;
++  constexpr CGFloat kEdge = 8;
++  const CGFloat line = kEdge + 6 * kPitch + 5;
++  if ((self = [super initWithSize:NSMakeSize(line + 6 + kPitch + 6, kHeight)
++                           radius:kHeight / 2])) {
++    self.accessibilityLabel = @"Highlight";
++    for (NSInteger i = 0; i < 6; ++i) {
++      BrowMarkerButton* const dot = MakeDot(i, 19, ^(NSView* button) {
++        pick(i);
++      });
++      dot.frame = NSMakeRect(kEdge + i * kPitch, 0, kPitch, kHeight);
++      [self.page addSubview:dot];
++    }
++    NSBox* const divider =
++        [[NSBox alloc] initWithFrame:NSMakeRect(line, 13, 1, kHeight - 26)];
++    divider.boxType = NSBoxCustom;
++    divider.borderWidth = 0;
++    divider.fillColor = NSColor.separatorColor;
++    [self.page addSubview:divider];
++    BrowMarkerButton* const row =
++        MakeIcon(kHighlighterIcon, @"Show Pens", ^(NSView* button) {
++          pens();
++        });
++    row.frame = NSMakeRect(line + 6, 0, kPitch, kHeight);
++    [self.page addSubview:row];
++  }
++  return self;
++}
++@end
++
++// ---- The note.
++
++// The dot's name and when it was marked, or all six dots while you write.
++@interface BrowNoteHeader : NSView
++@property(nonatomic) NSInteger colour;
++@property(nonatomic, copy) NSString* date;
++@property(nonatomic) BOOL open;
++@end
++@implementation BrowNoteHeader
++@synthesize colour = _colour;
++@synthesize date = _date;
++@synthesize open = _open;
++- (BOOL)isFlipped {
++  return YES;
++}
++- (void)viewDidChangeEffectiveAppearance {
++  self.needsDisplay = YES;
++}
++- (void)drawRect:(NSRect)dirty {
++  // Websites change: this is what stood there on that day.
++  NSFont* const small = [NSFont systemFontOfSize:10.5
++                                          weight:NSFontWeightMedium];
++  NSString* const when =
++      self.open ? self.date
++                : [@"Highlighted on " stringByAppendingString:self.date];
++  const CGFloat width =
++      std::ceil([when sizeWithAttributes:@{NSFontAttributeName : small}].width);
++  const NSRect box = NSMakeRect(NSWidth(self.bounds) - 15 - width - 12, 12,
++                                width + 12, 18);
++  NSBezierPath* const frame =
++      [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(box, 0.5, 0.5)
++                                      xRadius:5
++                                      yRadius:5];
++  [Ink(self, 0.18) setStroke];
++  [frame stroke];
++  DrawText(when, NSMakePoint(NSMinX(box) + 6, NSMinY(box) + 2), small,
++           Ink(self, 0.6));
++  if (self.open) {
++    return;
++  }
++  [DotColour(self.colour) setFill];
++  [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(16, 15.5, 11, 11)] fill];
++  DrawText(NameOfColour(self.colour), NSMakePoint(34, 13.5),
++           [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
++           Ink(self, 0.58));
++}
++@end
++
++@interface BrowNoteText : NSTextView
++@property(nonatomic, copy) NSString* hint;
++@property(nonatomic, copy) void (^touched)(void);
++@end
++@implementation BrowNoteText
++@synthesize hint = _hint;
++@synthesize touched = _touched;
++- (BOOL)acceptsFirstMouse:(NSEvent*)event {
++  return YES;
++}
++- (void)mouseDown:(NSEvent*)event {
++  if (self.touched) {
++    self.touched();
++  }
++  [super mouseDown:event];
++}
++- (void)drawRect:(NSRect)dirty {
++  [super drawRect:dirty];
++  if (self.string.length == 0) {
++    DrawText(self.hint,
++             NSMakePoint(self.textContainerInset.width +
++                             self.textContainer.lineFragmentPadding,
++                         self.textContainerInset.height),
++             self.font, Ink(self, 0.36));
++  }
++}
++@end
++
++@implementation BrowNoteCardPanel {
++  BrowNoteHeader* __strong _header;
++  BrowNoteText* __strong _text;
++  NSScrollView* __strong _scroll;
++  NSBox* __strong _line;
++  BrowMarkerButton* __strong _citeButton;
++  BrowMarkerButton* __strong _trashButton;
++  NSMutableArray<BrowMarkerButton*>* __strong _dots;
++}
++@synthesize write = _write;
++@synthesize recolour = _recolour;
++@synthesize cite = _cite;
++@synthesize trash = _trash;
++@synthesize left = _left;
++@synthesize writing = _writing;
++
++- (instancetype)initWithColour:(NSInteger)colour
++                          text:(NSString*)text
++                          date:(NSString*)date {
++  if ((self = [super initWithSize:NSMakeSize(kCardWidth, 140) radius:20])) {
++    self.accessibilityLabel = @"Note";
++    __weak BrowNoteCardPanel* const weak = self;
++    _header = [[BrowNoteHeader alloc]
++        initWithFrame:NSMakeRect(0, 0, kCardWidth, kHeader)];
++    _header.colour = colour;
++    _header.date = date;
++    [self.page addSubview:_header];
++
++    _scroll = [[NSScrollView alloc] init];
++    _scroll.drawsBackground = NO;
++    _scroll.hasVerticalScroller = YES;
++    _scroll.autohidesScrollers = YES;
++    _scroll.scrollerStyle = NSScrollerStyleOverlay;
++    _text = [[BrowNoteText alloc]
++        initWithFrame:NSMakeRect(0, 0, kCardWidth, 20)];
++    _text.drawsBackground = NO;
++    _text.richText = NO;
++    _text.allowsUndo = YES;
++    _text.font = [NSFont systemFontOfSize:14];
++    _text.textColor = NSColor.labelColor;
++    _text.textContainerInset = NSMakeSize(11, 2);
++    _text.textContainer.widthTracksTextView = YES;
++    _text.verticallyResizable = YES;
++    _text.horizontallyResizable = NO;
++    _text.autoresizingMask = NSViewWidthSizable;
++    _text.hint = @"Write a note\u2026";
++    _text.string = text;
++    _text.delegate = self;
++    _text.touched = ^{
++      [weak startWriting];
++    };
++    _scroll.documentView = _text;
++    [self.page addSubview:_scroll];
++
++    _line = [[NSBox alloc] init];
++    _line.boxType = NSBoxCustom;
++    _line.borderWidth = 0;
++    _line.fillColor = NSColor.separatorColor;
++    [self.page addSubview:_line];
++
++    _citeButton = MakeIcon(@"quote.opening", nil, ^(NSView* button) {
++      [BrowCiteMenu showAt:button
++                    picked:^(NSInteger style) {
++                      if (weak.cite) {
++                        weak.cite(style);
++                      }
++                    }];
++    });
++    _citeButton.word = @"Cite";
++    [self.page addSubview:_citeButton];
++    _trashButton = MakeIcon(@"trash", @"Delete Highlight", ^(NSView* button) {
++      if (weak.trash) {
++        weak.trash();
++      }
++    });
++    [self.page addSubview:_trashButton];
++    [self arrange];
++  }
++  return self;
++}
++
++- (void)arrange {
++  [_text.layoutManager ensureLayoutForTextContainer:_text.textContainer];
++  const CGFloat needed =
++      std::ceil([_text.layoutManager
++                    usedRectForTextContainer:_text.textContainer]
++                    .size.height) +
++      4;
++  const CGFloat height = std::clamp<CGFloat>(needed, _writing ? 58 : 22, 210);
++  _scroll.frame = NSMakeRect(0, kHeader - 2, kCardWidth, height);
++  const CGFloat bottom = kHeader - 2 + height + 9;
++  _line.frame = NSMakeRect(0, bottom, kCardWidth, 1);
++  _citeButton.frame = NSMakeRect(9, bottom + 6, 64, 30);
++  _trashButton.frame = NSMakeRect(kCardWidth - 9 - 32, bottom + 6, 32, 30);
++  [self resizeTo:bottom + kFooter];
++}
++
++- (BOOL)canBecomeKeyWindow {
++  return _writing;
++}
++
++- (void)startWriting {
++  if (_writing) {
++    return;
++  }
++  _writing = YES;
++  _header.open = YES;
++  _header.needsDisplay = YES;
++  _dots = [NSMutableArray array];
++  __weak BrowNoteCardPanel* const weak = self;
++  for (NSInteger i = 0; i < 6; ++i) {
++    BrowMarkerButton* const dot = MakeDot(i, 13, ^(NSView* button) {
++      [weak chooseColour:i];
++    });
++    dot.chosen = i == _header.colour;
++    dot.frame = NSMakeRect(9 + i * 25, 8, 25, 26);
++    [self.page addSubview:dot];
++    [_dots addObject:dot];
++  }
++  [self arrange];
++  [self makeKeyAndOrderFront:nil];
++  [self makeFirstResponder:_text];
++  _text.selectedRange = NSMakeRange(_text.string.length, 0);
++}
++
++- (void)chooseColour:(NSInteger)colour {
++  _header.colour = colour;
++  for (BrowMarkerButton* dot in _dots) {
++    dot.chosen = dot.colour == colour;
++    dot.needsDisplay = YES;
++  }
++  if (self.recolour) {
++    self.recolour(colour);
++  }
++}
++
++- (void)textDidChange:(NSNotification*)notification {
++  _text.needsDisplay = YES;
++  [self arrange];
++  if (self.write) {
++    self.write([_text.string copy]);
++  }
++}
++
++- (BOOL)textView:(NSTextView*)view doCommandBySelector:(SEL)command {
++  if (command == @selector(cancelOperation:)) {
++    [self leave];
++    return YES;
++  }
++  return NO;
++}
++
++- (void)resignKeyWindow {
++  [super resignKeyWindow];
++  // Not while the menu of citations is open.
++  if (_writing && NSRunLoop.currentRunLoop.currentMode !=
++                      NSEventTrackingRunLoopMode) {
++    [self performSelector:@selector(leave) withObject:nil afterDelay:0];
++  }
++}
++
++- (void)leave {
++  void (^left)(void) = self.left;
++  self.left = nil;
++  if (left) {
++    left();
++  }
++}
++
++- (void)dismiss {
++  self.left = nil;
++  _text.delegate = nil;
++  [super dismiss];
++}
++@end
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/page_marker.h
+@@ -0,0 +1,54 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PAGE_MARKER_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PAGE_MARKER_H_
++
++#include <string>
++
++class BrowserWindowInterface;
++
++namespace base {
++class Time;
++}
++
++namespace content {
++class WebContents;
++}
++
++namespace brow {
++
++// brow: the marker on websites. A row of pens stands at the bottom of the page:
++// with one in your hand, the words you select are marked in its color, with the
++// selector you just select. Marked words are kept (notes_store.h), and found and marked again
++// when you come back to the page. Rest the pointer on them to see your note,
++// click to write one. The strokes are painted by the engine
++// (third_party/blink/renderer/core/paint/brow_marker.h), where the website
++// can't see them.
++//
++// All of it in Highlighter Mode, which every page has for itself (one side of a
++// split may be in it, the other not). Off: no pens, and no marks. The notes
++// themselves stay in the Library. The pens can be put away: the marks stay, and
++// the colors come up next to the words you select.
++//
++// Fills g_marker_host (chrome/browser/ui/brow_marker_hook.h).
++void InstallMarkerHost();
++
++// To be called for every page that shows up in a window; more than once does
++// no harm.
++void WatchForMarks(content::WebContents* contents);
++
++// Turns the mode on or off for the page in front.
++void ToggleHighlights(BrowserWindowInterface* browser);
++
++// "26 Dec 2026".
++std::u16string DayOf(base::Time time);
++
++// Goes to the words of the note `id` as soon as `contents` shows its page, and
++// turns the mode on for it. If they aren't there any more, it says so.
++void GoToMark(content::WebContents* contents, const std::string& id);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PAGE_MARKER_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/page_marker.mm
+@@ -0,0 +1,1243 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/page_marker.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/auto_reset.h"
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/json/json_writer.h"
++#include "base/json/string_escape.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/brow_marker_hook.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#import "chrome/browser/ui/views/brow/marker_panels.h"
++#include "chrome/browser/ui/views/brow/citation.h"
++#include "chrome/browser/ui/views/brow/cite.h"
++#include "chrome/browser/ui/views/brow/notes_store.h"
++#include "chrome/browser/ui/views/brow/notice.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/prefs/pref_service.h"
++#include "components/zoom/zoom_controller.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "ui/gfx/color_utils.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++// The pen in your hand: a Marker, or -1 for the selector.
++constexpr char kPenPref[] = "brow.highlights.pen";
++
++constexpr size_t kLongestQuote = 5000;
++constexpr base::TimeDelta kWatch = base::Milliseconds(60);
++constexpr base::TimeDelta kStay = base::Milliseconds(220);
++
++// Runs in a world of its own, so the website can neither see nor touch it.
++//
++// Words are found again by what they say, not by where they stand: all white
++// space is left out of the comparison, and if the same words stand in several
++// places, the ones with the same neighbours win.
++constexpr char kSetUp[] = R"JS((() => {
++if (globalThis.browMarker) return;
++const kSpace = /[\s\u200b\u00ad\u2060\ufeff]+/g;
++const kSkip = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|TEXTAREA|SELECT|OPTION|TITLE)$/;
++const strip = s => s.replace(kSpace, '');
++const quiet = {capture: true, passive: true};
++
++// ---- Telling brow. Nothing is polled: it waits for the next answer.
++const events = [];
++let waiting = null;
++const tell = e => {
++  if (waiting) { const w = waiting; waiting = null; w(e); }
++  else if (events.length < 30) events.push(e);
++};
++const next = () => events.length ? Promise.resolve(events.shift())
++                                 : new Promise(r => { waiting = r; });
++
++// ---- The page as one long string without spaces.
++const read = () => {
++  const seen = new Map(), nodes = [];
++  let text = '';
++  const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
++  while (walk.nextNode()) {
++    const node = walk.currentNode, parent = node.parentElement;
++    if (!parent) continue;
++    let shown = seen.get(parent);
++    if (shown === undefined) {
++      shown = !kSkip.test(parent.tagName) &&
++              parent.checkVisibility({visibilityProperty: true});
++      seen.set(parent, shown);
++    }
++    if (!shown) continue;
++    const part = strip(node.data);
++    if (!part) continue;
++    nodes.push([text.length, node]);
++    text += part;
++  }
++  return {text, nodes};
++};
++// The place of letter `i` in the page.
++const place = (page, i) => {
++  let low = 0, high = page.nodes.length - 1;
++  while (low < high) {
++    const m = (low + high + 1) >> 1;
++    if (page.nodes[m][0] <= i) low = m; else high = m - 1;
++  }
++  const [start, node] = page.nodes[low];
++  let left = i - start;
++  for (let k = 0; k < node.data.length; k++) {
++    if (!strip(node.data[k])) continue;
++    if (left-- === 0) return [node, k];
++  }
++  return [node, node.data.length];
++};
++const find = (page, note) => {
++  const q = strip(note.q);
++  if (!q) return null;
++  let best = -1, score = -1;
++  for (let i = page.text.indexOf(q), n = 0; i >= 0 && n < 2000;
++       i = page.text.indexOf(q, i + 1), n++) {
++    let s = 0;
++    for (let k = 1; k <= note.b.length &&
++         note.b[note.b.length - k] === page.text[i - k]; k++) s++;
++    for (let k = 0; k < note.a.length &&
++         note.a[k] === page.text[i + q.length + k]; k++) s++;
++    if (s > score) { score = s; best = i; }
++  }
++  if (best < 0) return null;
++  const range = document.createRange();
++  range.setStart(...place(page, best));
++  const [node, k] = place(page, best + q.length - 1);
++  range.setEnd(node, Math.min(k + 1, node.data.length));
++  return range;
++};
++
++// ---- The marks.
++let notes = [], goal = null, until = 0, count = 0;
++const marks = new Map();
++const isLight = range => {
++  const from = range.startContainer;
++  const e = from.nodeType === 1 ? from : from.parentElement;
++  const c = (getComputedStyle(e).color.match(/[\d.]+/g) || [0, 0, 0]).map(Number);
++  // rgb() has 0-255, the newer notations 0-1 or a lightness.
++  const high = getComputedStyle(e).color.startsWith('rgb') ? 255 : 1;
++  return (0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]) / high > 0.58;
++};
++const paint = mark => {
++  const name = '--brow-' + mark.note.m + (isLight(mark.range) ? 'd' : 'l') +
++               mark.number;
++  if (name === mark.name) return;
++  if (mark.name) CSS.highlights.delete(mark.name);
++  mark.name = name;
++  CSS.highlights.set(name, mark.ink);
++};
++// The pen goes over the words, from the first to the last.
++const draw = mark => {
++  const whole = mark.range, page = [];
++  let length = 0;
++  const walk = document.createTreeWalker(whole.commonAncestorContainer,
++                                         NodeFilter.SHOW_TEXT);
++  if (whole.commonAncestorContainer.nodeType === 3) {
++    page.push([0, whole.startContainer, whole.startOffset, whole.endOffset]);
++    length = whole.endOffset - whole.startOffset;
++  } else {
++    while (walk.nextNode()) {
++      const n = walk.currentNode;
++      if (!whole.intersectsNode(n)) continue;
++      const a = n === whole.startContainer ? whole.startOffset : 0;
++      const z = n === whole.endContainer ? whole.endOffset : n.data.length;
++      if (z > a) { page.push([length, n, a, z]); length += z - a; }
++    }
++  }
++  const time = Math.min(620, 220 + length * 3), begin = performance.now();
++  const step = now => {
++    const t = Math.min(1, (now - begin) / time);
++    if (t >= 1 || !marks.has(mark.note.id) || !page.length) {
++      mark.ink.clear(); mark.ink.add(whole); return;
++    }
++    const to = Math.max(1, length * (1 - (1 - t) ** 2.2));
++    const [start, node, a, z] = page.findLast(p => p[0] < to) || page[0];
++    const part = document.createRange();
++    try {
++      part.setStart(whole.startContainer, whole.startOffset);
++      part.setEnd(node, Math.min(z, a + Math.ceil(to - start)));
++      mark.ink.clear(); mark.ink.add(part);
++    } catch { mark.ink.clear(); mark.ink.add(whole); return; }
++    requestAnimationFrame(step);
++  };
++  step(begin);
++};
++const put = (note, range, fresh) => {
++  const mark = {note, range, number: ++count, ink: new Highlight(range)};
++  marks.set(note.id, mark);
++  if (fresh && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
++    draw(mark);
++  }
++  paint(mark);
++};
++const drop = id => {
++  const mark = marks.get(id);
++  if (mark) { CSS.highlights.delete(mark.name); marks.delete(id); }
++};
++const gone = mark => mark.range.collapsed || !mark.range.startContainer.isConnected;
++const look = () => {
++  let page = null;
++  for (const note of notes) {
++    const mark = marks.get(note.id);
++    if (mark && !gone(mark)) continue;
++    if (mark) drop(note.id);
++    page = page || read();
++    const range = find(page, note);
++    if (range) put(note, range, false);
++  }
++  if (goal && marks.has(goal)) {
++    const mark = marks.get(goal);
++    goal = null;
++    const e = mark.range.startContainer.parentElement;
++    e.scrollIntoView({block: 'center', behavior: 'instant'});
++    draw(mark);
++  }
++};
++// Pages go on changing after they have loaded.
++let soon = 0;
++const changes = new MutationObserver(() => {
++  if (soon) return;
++  soon = setTimeout(() => {
++    soon = 0;
++    look();
++    if (performance.now() > until) changes.disconnect();
++  }, 700);
++});
++const show = list => {
++  notes = list;
++  const ids = new Set(list.map(n => n.id));
++  for (const id of [...marks.keys()]) if (!ids.has(id)) drop(id);
++  for (const note of list) {
++    const mark = marks.get(note.id);
++    if (mark) { mark.note = note; paint(mark); }
++  }
++  changes.disconnect();
++  if (!list.length) return;
++  look();
++  until = performance.now() + 30000;
++  if (document.body) {
++    changes.observe(document.body, {childList: true, subtree: true});
++  }
++};
++// A website that goes dark while it's open.
++let repaint = 0;
++const colours = () => {
++  clearTimeout(repaint);
++  repaint = setTimeout(() => {
++    for (const mark of marks.values()) if (!gone(mark)) paint(mark);
++  }, 350);
++};
++matchMedia('(prefers-color-scheme: dark)').addEventListener('change', colours);
++const dress = new MutationObserver(() => { if (marks.size) colours(); });
++for (const e of [document.documentElement, document.body]) {
++  if (e) dress.observe(e, {attributes: true});
++}
++
++// ---- Selecting.
++const linesOf = range => {
++  const lines = [];
++  for (const r of range.getClientRects()) {
++    if (r.width < 1 || r.height < 1) continue;
++    const l = lines.find(k => Math.abs(k.y + k.h / 2 - r.y - r.height / 2) <
++                              Math.min(k.h, r.height) / 2);
++    if (l) {
++      const right = Math.max(l.x + l.w, r.right), low = Math.max(l.y + l.h, r.bottom);
++      l.x = Math.min(l.x, r.x); l.y = Math.min(l.y, r.y);
++      l.w = right - l.x; l.h = low - l.y;
++    } else if (lines.length < 400) {
++      lines.push({x: r.x, y: r.y, w: r.width, h: r.height});
++    }
++  }
++  return lines.sort((a, b) => a.y - b.y);
++};
++const box = l => {
++  const v = visualViewport;
++  return {x: (l.x - v.offsetLeft) * v.scale, y: (l.y - v.offsetTop) * v.scale,
++          w: l.w * v.scale, h: l.h * v.scale};
++};
++const chosen = () => {
++  const s = getSelection();
++  if (!s.rangeCount || s.isCollapsed) return null;
++  const range = s.getRangeAt(0);
++  const c = range.commonAncestorContainer;
++  const e = c.nodeType === 1 ? c : c.parentElement;
++  if (!e || e.isContentEditable || e.closest('input,textarea')) return null;
++  return strip(s.toString()).length > 1 ? range : null;
++};
++// The color of the pen in your hand; -1: you just select; -2: the pens are away,
++// and brow asks for a color.
++let pen = -1, timer = 0, asked = false;
++const mark = () => {
++  const range = pen === -1 ? null : chosen();
++  if (!range) return;
++  if (pen >= 0) { tell({t: 'select'}); return; }
++  const line = linesOf(range).find(l => l.y + l.h > 4 && l.y < innerHeight - 4);
++  if (line) { asked = true; tell({t: 'ask', ...box(line)}); }
++};
++const unask = () => { if (asked) { asked = false; tell({t: 'unask'}); } };
++addEventListener('pointerdown', () => {
++  clearTimeout(timer); leave(); unask();
++}, quiet);
++addEventListener('mouseup', e => {
++  if (e.button || pen === -1) return;
++  clearTimeout(timer);
++  // A word is clicked twice, a paragraph three times.
++  timer = setTimeout(mark, e.detail > 1 ? 330 : 30);
++}, quiet);
++addEventListener('scroll', () => { leave(); unask(); }, quiet);
++addEventListener('keydown', e => {
++  if (e.key === 'Escape' && pen >= 0) tell({t: 'esc'});
++  if (!/^(Meta|Shift|Control|Alt)$/.test(e.key)) unask();
++}, quiet);
++// Selected with the keyboard.
++addEventListener('keyup', e => {
++  if (e.key === 'Shift' && pen === -2 && !asked) mark();
++}, quiet);
++
++// The words, and a few before and after them.
++const take = () => {
++  const range = chosen();
++  if (!range) return null;
++  const page = read();
++  let from = -1, to = -1, words = '', block = null;
++  for (const [start, node] of page.nodes) {
++    if (!range.intersectsNode(node)) continue;
++    const a = node === range.startContainer ? range.startOffset : 0;
++    const z = node === range.endContainer ? range.endOffset : node.data.length;
++    const part = node.data.slice(a, z);
++    if (!strip(part)) continue;
++    if (from < 0) from = start + strip(node.data.slice(0, a)).length;
++    to = start + strip(node.data.slice(0, z)).length;
++    let e = node.parentElement;
++    while (e && getComputedStyle(e).display.startsWith('inline')) e = e.parentElement;
++    if (block && e !== block) words += ' ';
++    block = e;
++    words += part;
++  }
++  if (from < 0) return null;
++  return {quote: words.replace(/\s+/g, ' ').trim().slice(0, 5000),
++          before: page.text.slice(Math.max(0, from - 60), from),
++          after: page.text.slice(to, to + 60)};
++};
++
++// ---- The pointer on a mark.
++const at = (x, y) => {
++  const p = document.caretPositionFromPoint(x, y);
++  if (!p) return null;
++  let hit = null;
++  for (const mark of marks.values()) {
++    if (gone(mark)) continue;
++    try {
++      if (mark.range.comparePoint(p.offsetNode, p.offset) !== 0) continue;
++    } catch { continue; }
++    const line = linesOf(mark.range).find(l => x >= l.x - 3 && x <= l.x + l.w + 3 &&
++                                               y >= l.y - 2 && y <= l.y + l.h + 2);
++    if (line) hit = {id: mark.note.id, line};
++  }
++  return hit;
++};
++let over = null, rest = 0, last = 0;
++const leave = () => {
++  clearTimeout(rest);
++  if (over) { over = null; tell({t: 'out'}); }
++};
++addEventListener('mousemove', e => {
++  if (!marks.size || e.buttons || e.timeStamp - last < 45) return;
++  last = e.timeStamp;
++  const hit = at(e.clientX, e.clientY);
++  if ((hit && hit.id) === over) return;
++  leave();
++  if (hit) {
++    over = hit.id;
++    rest = setTimeout(() => {
++      if (over === hit.id) tell({t: 'over', id: hit.id, ...box(hit.line)});
++    }, 200);
++  }
++}, quiet);
++document.documentElement.addEventListener('mouseleave', leave, quiet);
++addEventListener('click', e => {
++  if (!marks.size || !getSelection().isCollapsed || e.button ||
++      (e.target.closest && e.target.closest('a,button,input,label,summary'))) return;
++  const hit = at(e.clientX, e.clientY);
++  if (hit) {
++    clearTimeout(rest);
++    tell({t: 'click', id: hit.id, ...box(hit.line)});
++  }
++}, quiet);
++
++globalThis.browMarker = {
++  next, show, take,
++  hold: n => { pen = n; },
++  // Marked just now, from the words that are selected.
++  add: note => {
++    const range = chosen();
++    if (!range) return null;
++    asked = false;
++    const own = range.cloneRange(), line = linesOf(range)[0];
++    notes = [...notes, note];
++    getSelection().removeAllRanges();
++    put(note, own, true);
++    return line ? box(line) : null;
++  },
++  go: id => { goal = id; look(); return !goal; },
++  arrived: () => { const there = !goal; goal = null; return there; },
++};
++})())JS";
++
++std::string HostlessKey(const GURL& url) {
++  return url.GetWithoutRef().spec();
++}
++
++NSString* DateOf(base::Time time) {
++  NSDateFormatter* const format = [[NSDateFormatter alloc] init];
++  format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
++  format.dateFormat = @"d MMM yyyy";
++  return [format stringFromDate:time.ToNSDate()];
++}
++
++class PageMarker : public content::WebContentsObserver,
++                   public content::WebContentsUserData<PageMarker> {
++ public:
++  ~PageMarker() override {
++    ClosePanels();
++    std::erase(All(), this);
++    UpdateAllRows();
++  }
++
++  bool CanTurnOn() { return !!Frame(); }
++  bool IsOn() const { return on_; }
++  void SetOn(bool on) {
++    if (on_ == on) {
++      return;
++    }
++    on_ = on;
++    pens_hidden_ = false;
++    if (!on) {
++      ClosePanels();
++    }
++    Show();
++    UpdateRowSoon();
++  }
++  bool ArePensHidden() const { return on_ && pens_hidden_; }
++  void SetPensHidden(bool hidden) {
++    pens_hidden_ = hidden;
++    CloseColours();
++    UpdateRowSoon();
++  }
++
++  // It came to the front, perhaps.
++  static void UpdateAllRowsSoon() { UpdateAllRows(); }
++
++  void GoTo(const std::string& id) {
++    goal_ = id;
++    Look();
++  }
++
++  // content::WebContentsObserver:
++  void DidFinishNavigation(content::NavigationHandle* handle) override {
++    if (!handle->IsInPrimaryMainFrame() || !handle->HasCommitted()) {
++      return;
++    }
++    CloseCard();
++    CloseColours();
++    UpdateRowSoon();
++    if (handle->IsSameDocument()) {
++      Show();
++      return;
++    }
++    ++page_;
++    set_up_ = false;
++    // From the back/forward cache: it's all there already.
++    if (handle->IsServedFromBackForwardCache()) {
++      Show();
++    }
++  }
++  void DOMContentLoaded(content::RenderFrameHost* frame) override {
++    if (frame->IsInPrimaryMainFrame()) {
++      Show();
++    }
++  }
++  void OnVisibilityChanged(content::Visibility visibility) override {
++    if (visibility == content::Visibility::HIDDEN) {
++      ClosePanels();
++    }
++    UpdateAllRows();
++  }
++  void OnWebContentsFocused(content::RenderWidgetHost* host) override {
++    if (IsOn()) {
++      UpdateAllRows();
++    }
++  }
++  void PrimaryMainFrameWasResized(bool width_changed) override {
++    if (row_ || button_) {
++      UpdateRowSoon();
++    }
++  }
++  void OnBackgroundColorChanged() override {
++    if (row_ || button_) {
++      UpdateRowSoon();
++    }
++  }
++  void DidToggleFullscreenModeForTab(bool fullscreen,
++                                     bool will_cause_resize) override {
++    UpdateRowSoon();
++  }
++  void PrimaryMainFrameRenderProcessGone(
++      base::TerminationStatus status) override {
++    ++page_;
++    set_up_ = false;
++    ClosePanels();
++  }
++  void WebContentsDestroyed() override { ClosePanels(); }
++
++ private:
++  friend class content::WebContentsUserData<PageMarker>;
++
++  explicit PageMarker(content::WebContents* contents)
++      : content::WebContentsObserver(contents),
++        content::WebContentsUserData<PageMarker>(*contents) {
++    Profile* const profile =
++        Profile::FromBrowserContext(contents->GetBrowserContext());
++    changes_.Init(profile->GetPrefs());
++    changes_.Add(kPenPref, base::BindRepeating(&PageMarker::OnPenChanged,
++                                               base::Unretained(this)));
++    All().push_back(this);
++    notes_changed_ = Store()->AddChangedCallback(base::BindRepeating(
++        &PageMarker::OnNotesChanged, base::Unretained(this)));
++    Show();
++  }
++
++  static std::vector<PageMarker*>& All() {
++    static base::NoDestructor<std::vector<PageMarker*>> all;
++    return *all;
++  }
++
++  NotesStore* Store() {
++    return NotesStore::Get(
++        Profile::FromBrowserContext(web_contents()->GetBrowserContext()));
++  }
++
++  content::RenderFrameHost* Frame() {
++    content::RenderFrameHost* const frame =
++        web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
++    return frame && frame->IsRenderFrameLive() &&
++                   frame->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() &&
++                   web_contents()->GetContentsMimeType() != "application/pdf"
++               ? frame
++               : nullptr;
++  }
++
++  void Run(content::RenderFrameHost* frame,
++           const std::string& script,
++           content::RenderFrameHost::JavaScriptResultCallback done = {}) {
++    frame->ExecuteJavaScriptInIsolatedWorld(
++        base::UTF8ToUTF16(script), std::move(done),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  static base::DictValue ToDict(const Note& note) {
++    return base::DictValue()
++        .Set("id", note.id)
++        .Set("q", base::UTF16ToUTF8(note.quote))
++        .Set("b", base::UTF16ToUTF8(note.before))
++        .Set("a", base::UTF16ToUTF8(note.after))
++        .Set("m", static_cast<int>(note.marker));
++  }
++
++  static std::string ToJson(const base::DictValue& dict) {
++    return base::WriteJson(dict).value_or("{}");
++  }
++
++  // Puts the marks on the page, and listens to it.
++  void Show() {
++    content::RenderFrameHost* const frame = Frame();
++    if (!frame) {
++      return;
++    }
++    base::ListValue list;
++    if (IsOn()) {
++      const std::string here = HostlessKey(frame->GetLastCommittedURL());
++      for (const Note& note : Store()->notes()) {
++        if (!note.quote.empty() && HostlessKey(note.url) == here) {
++          list.Append(ToDict(note));
++        }
++      }
++    }
++    if (!set_up_) {
++      // A page costs nothing while the marker is off.
++      if (!IsOn()) {
++        return;
++      }
++      set_up_ = true;
++      Run(frame, kSetUp);
++      Listen();
++    }
++    Run(frame, base::StrCat({"globalThis.browMarker?.show(",
++                             base::WriteJson(list).value_or("[]"), ")"}));
++    TellPen();
++    Look();
++  }
++
++  // No pen writes while the mode is off. Without the row, the page asks.
++  void TellPen() {
++    if (content::RenderFrameHost* const frame = Frame(); frame && set_up_) {
++      Run(frame, base::StrCat({"globalThis.browMarker?.hold(",
++                               base::NumberToString(!on_   ? -1
++                                                    : row_ ? Pen()
++                                                           : -2),
++                               ")"}));
++    }
++  }
++
++  void OnNotesChanged() {
++    // While you write, only the text changes; the page doesn't need to know.
++    if (!quiet_) {
++      Show();
++    }
++  }
++
++  // Asks for the next thing that happens; the page answers when it does.
++  void Listen() {
++    if (content::RenderFrameHost* const frame = Frame()) {
++      Run(frame, "/*brow:wait*/globalThis.browMarker?.next()",
++          base::BindOnce(&PageMarker::OnEvent, weak_factory_.GetWeakPtr(),
++                         page_));
++    }
++  }
++
++  void OnEvent(int page, base::Value value) {
++    const base::DictValue* const dict = value.GetIfDict();
++    // An answer without anything in it: the page is gone.
++    if (page != page_ || !dict) {
++      return;
++    }
++    Listen();
++    const std::string* const type = dict->FindString("t");
++    if (!type || !IsOn()) {
++      return;
++    }
++    if (*type == "esc") {
++      Hold(-1);
++    } else if (*type == "out") {
++      // The card closes by itself, once the pointer isn't on it either.
++      on_words_ = false;
++    } else if (*type == "select") {
++      Take(Pen());
++    } else if (*type == "ask") {
++      AskColour(ToScreen(*dict));
++    } else if (*type == "unask") {
++      CloseColours();
++    } else if (*type == "over" || *type == "click") {
++      if (const std::string* const id = dict->FindString("id")) {
++        on_words_ = true;
++        OpenCard(*id, ToScreen(*dict), *type == "click");
++      }
++    }
++  }
++
++  // From the page's pixels to the screen's.
++  NSRect ToScreen(const base::DictValue& dict) {
++    const double zoom = blink::ZoomLevelToZoomFactor(
++        zoom::ZoomController::GetZoomLevelForWebContents(web_contents()));
++    const auto get = [&](const char* key) {
++      return std::clamp(dict.FindDouble(key).value_or(0) * zoom, -20000.0,
++                        20000.0);
++    };
++    const gfx::Rect page = web_contents()->GetContainerBounds();
++    gfx::Rect rect(page.x() + get("x"), page.y() + get("y"), get("w"),
++                   get("h"));
++    rect.Intersect(page);
++    return gfx::ScreenRectToNSRect(rect);
++  }
++
++  NSWindow* Window() {
++    NSWindow* const window =
++        web_contents()
++            ? web_contents()->GetTopLevelNativeWindow().GetNativeNSWindow()
++            : nil;
++    return window.visible ? window : nil;
++  }
++
++  // The pen is the same for all pages, as if it were in your hand.
++  int Pen() const { return changes_.prefs()->GetInteger(kPenPref); }
++  void Hold(int pen) { changes_.prefs()->SetInteger(kPenPref, pen); }
++
++  // Light or dark, as the page is.
++  bool IsPageDark() {
++    if (const std::optional<SkColor> colour =
++            web_contents()->GetBackgroundColor()) {
++      return color_utils::IsDark(*colour);
++    }
++    return [Window().effectiveAppearance.name
++        isEqualToString:NSAppearanceNameDarkAqua];
++  }
++
++  // Every page on the screen has its own pens; not the one below a Peek. They
++  // must fit, too: beside others a page can be narrow, or partly out of sight.
++  enum class Tool { kNone, kPens, kButton, kCrampedButton };
++  Tool WantedTool() {
++    if (!on_ || !Frame() || !Window() ||
++        web_contents()->GetVisibility() == content::Visibility::HIDDEN ||
++        web_contents()->IsFullscreen()) {
++      return Tool::kNone;
++    }
++    BrowserWindowInterface* const window = FindWindowOfPage(web_contents());
++    if (!window) {
++      return Tool::kNone;
++    }
++    content::WebContents* const peek =
++        g_peek_host ? g_peek_host->GetShownPage(window) : nullptr;
++    if (peek && peek != web_contents()) {
++      return Tool::kNone;
++    }
++    const NSRect page =
++        gfx::ScreenRectToNSRect(web_contents()->GetContainerBounds());
++    const NSRect frame = Window().frame;
++    const CGFloat half = BrowPenRow.width / 2;
++    if (!NSPointInRect(NSMakePoint(NSMidX(page), NSMidY(page)), frame)) {
++      return Tool::kNone;
++    }
++    const bool fits = NSWidth(page) >= 2 * half + 12 &&
++                      NSMidX(page) - half >= NSMinX(frame) &&
++                      NSMidX(page) + half <= NSMaxX(frame);
++    return !fits          ? Tool::kCrampedButton
++           : pens_hidden_ ? Tool::kButton
++                          : Tool::kPens;
++  }
++
++  void UpdateRow() {
++    const Tool tool = WantedTool();
++    UpdateButton(tool);
++    if (tool != Tool::kPens) {
++      if (row_) {
++        [row_ dismiss];
++        row_ = nil;
++        TellPen();
++      }
++      return;
++    }
++    CloseColours();
++    const NSRect page =
++        gfx::ScreenRectToNSRect(web_contents()->GetContainerBounds());
++    if (row_ && row_.parentWindow == Window()) {
++      [row_ followPage:page];
++      [row_ setDark:IsPageDark()];
++      return;
++    }
++    [row_ dismiss];
++    row_ = [[BrowPenRow alloc] initWithPen:Pen()];
++    const base::WeakPtr<PageMarker> weak = weak_factory_.GetWeakPtr();
++    row_.picked = ^(NSInteger pen) {
++      if (weak) {
++        weak->Hold(static_cast<int>(pen));
++      }
++    };
++    row_.finish = ^{
++      if (weak) {
++        weak->SetOn(false);
++      }
++    };
++    row_.hide = ^{
++      if (weak) {
++        weak->SetPensHidden(true);
++      }
++    };
++    TellPen();
++    [row_ setDark:IsPageDark()];
++    [row_ openFor:Window() page:page];
++    Follow();
++  }
++
++  // The small button in place of the pens.
++  void UpdateButton(Tool tool) {
++    if (tool != Tool::kButton && tool != Tool::kCrampedButton) {
++      [button_ dismiss];
++      button_ = nil;
++      return;
++    }
++    const NSRect page =
++        gfx::ScreenRectToNSRect(web_contents()->GetContainerBounds());
++    if (!button_ || button_.parentWindow != Window()) {
++      [button_ dismiss];
++      button_ = [[BrowPensButton alloc] init];
++      const base::WeakPtr<PageMarker> weak = weak_factory_.GetWeakPtr();
++      button_.show = ^{
++        if (weak) {
++          weak->SetPensHidden(false);
++        }
++      };
++      button_.finish = ^{
++        if (weak) {
++          weak->SetOn(false);
++        }
++      };
++      [button_ setDark:IsPageDark()];
++      [button_ openFor:Window() page:page];
++      Follow();
++    }
++    button_.cramped = tool == Tool::kCrampedButton;
++    [button_ setDark:IsPageDark()];
++    [button_ followPage:page];
++  }
++
++  // The page moves without a change of its size, too: the Library opens, or
++  // the sidebar goes.
++  void Follow() {
++    const base::WeakPtr<PageMarker> weak = weak_factory_.GetWeakPtr();
++    NSView* const view = web_contents()->GetNativeView().GetNativeNSView();
++    view.postsFrameChangedNotifications = YES;
++    StopFollowing();
++    moved_ = [NSNotificationCenter.defaultCenter
++        addObserverForName:NSViewFrameDidChangeNotification
++                    object:view
++                     queue:nil
++                usingBlock:^(NSNotification* notification) {
++                  if (weak) {
++                    weak->UpdateRowSoon();
++                  }
++                }];
++  }
++
++  // After whatever is happening right now, and all pages at once: when one
++  // comes to the front, another one goes.
++  void UpdateRowSoon() {
++    if (!row_soon_) {
++      row_soon_ = true;
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(&PageMarker::UpdateRowNow,
++                                    weak_factory_.GetWeakPtr()));
++    }
++  }
++  void UpdateRowNow() {
++    row_soon_ = false;
++    UpdateRow();
++  }
++  static void UpdateAllRows() {
++    for (PageMarker* const marker : All()) {
++      marker->UpdateRowSoon();
++    }
++  }
++
++  void StopFollowing() {
++    if (moved_) {
++      [NSNotificationCenter.defaultCenter removeObserver:moved_];
++      moved_ = nil;
++    }
++  }
++
++  void OnPenChanged() {
++    [row_ choosePen:Pen()];
++    TellPen();
++  }
++
++  // The colors, next to the words you selected.
++  void AskColour(NSRect words) {
++    CloseColours();
++    CloseCard();
++    NSWindow* const window = Window();
++    if (!window || row_ || !NSApp.active || NSIsEmptyRect(words)) {
++      return;
++    }
++    const base::WeakPtr<PageMarker> weak = weak_factory_.GetWeakPtr();
++    colours_ = [[BrowColourPanel alloc]
++        initWithPick:^(NSInteger colour) {
++          if (weak) {
++            weak->CloseColours();
++            weak->Take(static_cast<int>(colour));
++          }
++        }
++        pens:^{
++          if (weak) {
++            weak->SetPensHidden(false);
++          }
++        }];
++    [colours_ openFor:window words:words];
++  }
++  void CloseColours() {
++    BrowColourPanel* const colours = colours_;
++    colours_ = nil;
++    [colours dismiss];
++  }
++
++  void Take(int colour) {
++    if (content::RenderFrameHost* const frame = Frame(); frame && colour >= 0) {
++      Run(frame, "globalThis.browMarker?.take()",
++          base::BindOnce(&PageMarker::OnTaken, weak_factory_.GetWeakPtr(),
++                         page_, colour, frame->GetLastCommittedURL()));
++    }
++  }
++
++  void OnTaken(int page, int colour, const GURL& url, base::Value value) {
++    const base::DictValue* const dict = value.GetIfDict();
++    content::RenderFrameHost* const frame = Frame();
++    if (page != page_ || !dict || !frame) {
++      return;
++    }
++    const auto get = [&](const char* key) {
++      const std::string* const text = dict->FindString(key);
++      std::u16string words = text ? base::UTF8ToUTF16(*text) : u"";
++      words.resize(std::min(words.size(), kLongestQuote));
++      return words;
++    };
++    Note note;
++    note.url = url;
++    note.page_title = web_contents()->GetTitle();
++    note.quote = get("quote");
++    note.before = get("before");
++    note.after = get("after");
++    if (note.quote.empty()) {
++      return;
++    }
++    note.marker = static_cast<Marker>(std::clamp(colour, 0, 5));
++    note.created = note.changed = base::Time::Now();
++    {
++      base::AutoReset<bool> quiet(&quiet_, true);
++      note.id = Store()->Put(note);
++    }
++    Run(frame,
++        base::StrCat({"globalThis.browMarker?.add(", ToJson(ToDict(note)),
++                      ")"}));
++    // Who wrote the page and when, for a citation. Changes with the page, so
++    // it's read now.
++    Run(frame, GetSourceScript(),
++        base::BindOnce(&PageMarker::OnSource, weak_factory_.GetWeakPtr(),
++                       note.id));
++  }
++
++  void OnSource(const std::string& id, base::Value value) {
++    const Note* const found = Store()->Find(id);
++    if (found && value.is_string() && value.GetString().size() < 20000) {
++      Note note = *found;
++      note.source = value.GetString();
++      base::AutoReset<bool> quiet(&quiet_, true);
++      Store()->Put(std::move(note));
++    }
++  }
++
++  void OpenCard(const std::string& id, NSRect words, bool write) {
++    if (card_ && card_id_ == id) {
++      if (write) {
++        [card_ startWriting];
++      }
++      return;
++    }
++    if (card_.writing && !write) {
++      return;
++    }
++    const Note* const note = Store()->Find(id);
++    NSWindow* const window = Window();
++    if (!note || !window || !NSApp.active || NSIsEmptyRect(words)) {
++      return;
++    }
++    CloseCard();
++    card_id_ = id;
++    card_ = [[BrowNoteCardPanel alloc]
++        initWithColour:static_cast<NSInteger>(note->marker)
++                  text:base::SysUTF16ToNSString(note->text)
++                  date:DateOf(note->created)];
++    const base::WeakPtr<PageMarker> weak = weak_factory_.GetWeakPtr();
++    card_.write = ^(NSString* text) {
++      if (weak) {
++        weak->Change([&](Note& changed) {
++          changed.text = base::SysNSStringToUTF16(text);
++        });
++      }
++    };
++    card_.recolour = ^(NSInteger colour) {
++      if (weak) {
++        weak->Change([&](Note& changed) {
++          changed.marker = static_cast<Marker>(colour);
++        });
++        weak->Show();
++      }
++    };
++    card_.cite = ^(NSInteger style) {
++      if (weak) {
++        weak->Cite(static_cast<CitationStyle>(style));
++      }
++    };
++    card_.trash = ^{
++      if (weak) {
++        weak->Remove();
++      }
++    };
++    card_.left = ^{
++      if (weak) {
++        weak->CloseCard();
++      }
++    };
++    [card_ openFor:window words:words];
++    if (write) {
++      [card_ startWriting];
++    }
++    away_ = base::TimeTicks();
++    watch_.Start(FROM_HERE, kWatch,
++                 base::BindRepeating(&PageMarker::Watch,
++                                     base::Unretained(this)));
++  }
++
++  template <typename Changer>
++  void Change(Changer changer) {
++    if (const Note* const found = Store()->Find(card_id_)) {
++      Note note = *found;
++      changer(note);
++      note.changed = base::Time::Now();
++      base::AutoReset<bool> quiet(&quiet_, true);
++      Store()->Put(std::move(note));
++    }
++  }
++
++  void Cite(CitationStyle style) {
++    const Note* const note = Store()->Find(card_id_);
++    if (!note) {
++      return;
++    }
++    const Note copy = *note;
++    CloseCard();
++    CiteEarlierPage(web_contents()->GetTopLevelNativeWindow(), copy.source,
++                    copy.page_title, copy.url, copy.created, style);
++  }
++
++  void Remove() {
++    const std::string id = card_id_;
++    const Note* const note = Store()->Find(id);
++    const bool written = note && !note->text.empty();
++    CloseCard();
++    if (!written) {
++      Store()->Remove(id);
++      return;
++    }
++    // Your own words don't go without a question.
++    Notice notice;
++    notice.icon = "bin";
++    notice.title = "Delete this highlight?";
++    notice.text = "Your note goes with it.";
++    notice.buttons = {"Delete", "Cancel"};
++    notice.destructive = true;
++    ShowNotice(web_contents()->GetTopLevelNativeWindow(), notice,
++               base::BindOnce(
++                   [](base::WeakPtr<PageMarker> self, const std::string& id,
++                      int button, bool checked) {
++                     if (self && button == 0) {
++                       self->Store()->Remove(id);
++                     }
++                   },
++                   weak_factory_.GetWeakPtr(), id));
++  }
++
++  // Only while a card is open: closes it a moment after the pointer left.
++  void Watch() {
++    if (!card_) {
++      watch_.Stop();
++      return;
++    }
++    if (card_.writing) {
++      return;
++    }
++    if (!NSApp.active || !Window()) {
++      CloseCard();
++      return;
++    }
++    if (on_words_ || [card_ holdsPointer]) {
++      away_ = base::TimeTicks();
++    } else if (away_.is_null()) {
++      away_ = base::TimeTicks::Now();
++    } else if (base::TimeTicks::Now() - away_ > kStay) {
++      CloseCard();
++    }
++  }
++
++  void CloseCard() {
++    watch_.Stop();
++    BrowNoteCardPanel* const card = card_;
++    card_ = nil;
++    [card dismiss];
++  }
++  void ClosePanels() {
++    CloseCard();
++    CloseColours();
++    [row_ dismiss];
++    row_ = nil;
++    [button_ dismiss];
++    button_ = nil;
++    StopFollowing();
++  }
++
++  // Coming from the Library: to the words of one note.
++  void Look() {
++    content::RenderFrameHost* const frame = Frame();
++    if (goal_.empty() || !frame || !set_up_) {
++      return;
++    }
++    const Note* const note = Store()->Find(goal_);
++    if (!note || HostlessKey(note->url) !=
++                     HostlessKey(frame->GetLastCommittedURL())) {
++      return;
++    }
++    Run(frame, base::StrCat({"globalThis.browMarker?.go(",
++                             base::GetQuotedJSONString(goal_), ")"}));
++    goal_.clear();
++    // Some pages fill up slowly.
++    arrived_.Start(FROM_HERE, base::Seconds(6),
++                   base::BindOnce(&PageMarker::AskArrived,
++                                  base::Unretained(this), note->created));
++  }
++
++  void AskArrived(base::Time marked) {
++    if (content::RenderFrameHost* const frame = Frame()) {
++      Run(frame, "globalThis.browMarker?.arrived()",
++          base::BindOnce(
++              [](base::WeakPtr<PageMarker> self, int page, base::Time marked,
++                 base::Value there) {
++                if (!self || page != self->page_ ||
++                    there.GetIfBool().value_or(true) || !self->Window()) {
++                  return;
++                }
++                Notice notice;
++                notice.icon = "book";
++                notice.title = "These words aren't on the page any more";
++                notice.text = base::StrCat(
++                    {"The website has changed since you highlighted them on ",
++                     base::SysNSStringToUTF8(DateOf(marked)),
++                     ". Your highlight stays in the Library."});
++                notice.buttons = {"OK"};
++                ShowNotice(self->web_contents()->GetTopLevelNativeWindow(),
++                           notice, base::DoNothing());
++              },
++              weak_factory_.GetWeakPtr(), page_, marked));
++    }
++  }
++
++  PrefChangeRegistrar changes_;
++  base::CallbackListSubscription notes_changed_;
++  // Counts pages, so late answers of the last one are ignored.
++  int page_ = 0;
++  bool set_up_ = false;
++  // brow changes a note itself and tells the page on its own.
++  bool quiet_ = false;
++  bool on_words_ = false;
++  std::string goal_;
++  std::string card_id_;
++  bool on_ = false;
++  bool pens_hidden_ = false;
++  BrowColourPanel* __strong colours_;
++  bool row_soon_ = false;
++  BrowPenRow* __strong row_;
++  BrowPensButton* __strong button_;
++  id __strong moved_;
++  BrowNoteCardPanel* __strong card_;
++  base::TimeTicks away_;
++  base::RepeatingTimer watch_;
++  base::OneShotTimer arrived_;
++  base::WeakPtrFactory<PageMarker> weak_factory_{this};
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(PageMarker);
++
++class Host : public MarkerHost {
++ public:
++  bool CanTurnOn(content::WebContents* contents) override {
++    PageMarker* const marker = Get(contents);
++    return marker && marker->CanTurnOn();
++  }
++  bool IsOn(content::WebContents* contents) override {
++    PageMarker* const marker = Get(contents);
++    return marker && marker->IsOn();
++  }
++  void SetOn(content::WebContents* contents, bool on) override {
++    if (PageMarker* const marker = Get(contents)) {
++      marker->SetOn(on);
++    }
++  }
++  bool ArePensHidden(content::WebContents* contents) override {
++    PageMarker* const marker = Get(contents);
++    return marker && marker->ArePensHidden();
++  }
++  void ShowPens(content::WebContents* contents) override {
++    if (PageMarker* const marker = Get(contents)) {
++      marker->SetPensHidden(false);
++    }
++  }
++
++ private:
++  static PageMarker* Get(content::WebContents* contents) {
++    return contents ? PageMarker::FromWebContents(contents) : nullptr;
++  }
++};
++
++}  // namespace
++
++void InstallMarkerHost() {
++  static base::NoDestructor<Host> host;
++  g_marker_host = host.get();
++}
++
++void WatchForMarks(content::WebContents* contents) {
++  // Private windows keep no notes.
++  if (contents && NotesStore::Get(Profile::FromBrowserContext(
++                      contents->GetBrowserContext()))) {
++    PageMarker::CreateForWebContents(contents);
++    PageMarker::UpdateAllRowsSoon();
++  }
++}
++
++std::u16string DayOf(base::Time time) {
++  return base::SysNSStringToUTF16(DateOf(time));
++}
++
++void ToggleHighlights(BrowserWindowInterface* browser) {
++  content::WebContents* const page = GetPageInFront(browser);
++  PageMarker* const marker =
++      page ? PageMarker::FromWebContents(page) : nullptr;
++  if (marker && (marker->IsOn() || marker->CanTurnOn())) {
++    marker->SetOn(!marker->IsOn());
++  }
++}
++
++void GoToMark(content::WebContents* contents, const std::string& id) {
++  WatchForMarks(contents);
++  if (PageMarker* const marker = PageMarker::FromWebContents(contents)) {
++    marker->SetOn(true);
++    marker->GoTo(id);
++  }
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -728,6 +728,7 @@ class PagePanel : public views::BubbleDi
+       case kViewSource:
+       case kDeveloperTools:
+       case kDeveloperMode:
++      case kHighlights:
+         Leave(base::BindOnce(
+             [](BrowserWindowInterface* browser, int command) {
+               chrome::ExecuteCommand(browser, command);
+@@ -736,6 +737,7 @@ class PagePanel : public views::BubbleDi
+                       : id == kPrint         ? IDC_PRINT
+                       : id == kViewSource    ? IDC_VIEW_SOURCE
+                       : id == kDeveloperMode ? IDC_BROW_DEVELOPER_MODE
++                      : id == kHighlights    ? IDC_BROW_HIGHLIGHTS
+                                              : IDC_DEV_TOOLS));
+         return;
+       case kSiteSettings:
+@@ -770,6 +772,7 @@ class PagePanel : public views::BubbleDi
+     kViewSource,
+     kDeveloperTools,
+     kDeveloperMode,
++    kHighlights,
+     kSiteSettings,
+     kManageExtensions,
+     kCiteMla,
+@@ -1087,6 +1090,7 @@ class PagePanel : public views::BubbleDi
+     menu_->AddItem(kPrint, u"Print\u2026");
+     if (url_.SchemeIsHTTPOrHTTPS()) {
+       menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++      menu_->AddItem(kHighlights, u"Highlighter Mode");
+       menu_->AddItem(kCiteMla, u"Cite This Page (MLA)\u2026");
+       menu_->AddItem(kCiteChicago, u"Cite This Page (Chicago)\u2026");
+       menu_->AddItem(kCiteApa, u"Cite This Page (APA)\u2026");
+--- a/chrome/browser/ui/views/brow/peek.mm
++++ b/chrome/browser/ui/views/brow/peek.mm
+@@ -39,6 +39,7 @@
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -1198,6 +1199,7 @@ void Peeks::OpenPage(tabs::TabInterface*
+     Remove(old);
+   }
+   page->Resize(gfx::Rect(PageSize(bounds_)));
++  WatchForMarks(page.get());
+   peeks_.push_back(std::make_unique<Peek>(this, opener, std::move(page)));
+   Peek* const peek = peeks_.back().get();
+   peek->view()->SetBoundsRect(bounds_);
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -178,6 +178,10 @@ const std::vector<Numbered>& GetNumbered
+        "chevron.left.forwardslash.chevron.right",
+        {},
+        true},
++      {IDC_BROW_HIGHLIGHTS,
++       u"Highlighter Mode",
++       "highlighter",
++       {u"marker", u"mark text", u"highlights", u"pens"}},
+       {IDC_BROW_DEVELOPER_MODE,
+        u"Developer Mode for This Website",
+        "wrench.and.screwdriver",
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -53,6 +53,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.command_bar.open_tabs",
+     "brow.film.default_percent",
+     "brow.film.enabled",
++    "brow.highlights.pen",
+     "brow.layout.one_click",
+     "brow.little_window.enabled",
+     "brow.little_window.handoff",
+--- a/chrome/browser/ui/views/brow/shortcuts_page.mm
++++ b/chrome/browser/ui/views/brow/shortcuts_page.mm
+@@ -79,6 +79,7 @@ const std::vector<Group>& GetGroups() {
+        {{IDC_FOCUS_LOCATION, u"Edit Address"},
+         {IDC_COPY_OR_INSPECT_SHORTCUT, u"Copy Link"},
+         {IDC_BROW_SCREENSHOT, u"Take Screenshot"},
++        {IDC_BROW_HIGHLIGHTS, u"Highlighter Mode"},
+         {IDC_BACK, u"Back"},
+         {IDC_FORWARD, u"Forward"},
+         {IDC_RELOAD, u"Reload"},
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -588,6 +588,10 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/citation.h",
+       "../brow/cite.cc",
+       "../brow/cite.h",
++      "../brow/marker_panels.h",
++      "../brow/marker_panels.mm",
++      "../brow/page_marker.h",
++      "../brow/page_marker.mm",
+       "../brow/command_bar.cc",
+       "../brow/command_bar.h",
+       "../brow/search_commands.h",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/ui/views/brow/peek.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/page_panel.h"
++#include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/passwords_panel.h"
+@@ -1125,6 +1126,8 @@ BrowserView::BrowserView(BrowserWindowIn
+   // brow: the logo in the address bar opens the panel about the page.
+   brow::g_toggle_page_panel_hook = &brow::TogglePagePanel;
+   brow::g_screenshot_hook = &brow::ToggleScreenshotTool;
++  brow::g_highlights_hook = &brow::ToggleHighlights;
++  brow::InstallMarkerHost();
+   // brow: "Change Colours" in the right-click menu.
+   brow::g_space_colours_hook = &brow::ShowSpaceColours;
+   // brow: resting on a pinned or saved tab shows what's new there.
+@@ -5267,9 +5270,11 @@ void BrowserView::OnTabStripModelChanged
+   if (change.type() == TabStripModelChange::kInserted) {
+     for (const auto& contents : change.GetInsert()->contents) {
+       brow::WatchForBoosts(contents.contents);
++      brow::WatchForMarks(contents.contents);
+     }
+   } else if (change.type() == TabStripModelChange::kReplaced) {
+     brow::WatchForBoosts(change.GetReplace()->new_contents);
++    brow::WatchForMarks(change.GetReplace()->new_contents);
+   }
+ #endif
+   // (A move only matters to the pages of a strip on show.)
+--- a/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
++++ b/third_party/blink/renderer/core/frame/local_frame_mojo_handler.cc
+@@ -1025,7 +1025,11 @@ void LocalFrameMojoHandler::JavaScriptEx
+       wants_result
+           ? mojom::blink::WantResultOption::kWantResultDateAndRegExpAllowed
+           : mojom::blink::WantResultOption::kNoResult,
+-      mojom::blink::PromiseResultOption::kDoNotWait,
++      // brow: a script that begins like this answers when something happens in
++      // the page, so nobody has to ask again and again (page_marker.mm).
++      javascript.starts_with("/*brow:wait*/")
++          ? mojom::blink::PromiseResultOption::kAwait
++          : mojom::blink::PromiseResultOption::kDoNotWait,
+       /*script_injector_id=*/String());
+ }
+ 
+--- a/chrome/browser/renderer_context_menu/render_view_context_menu.cc
++++ b/chrome/browser/renderer_context_menu/render_view_context_menu.cc
+@@ -114,6 +114,7 @@
+ #include "chrome/browser/sync/send_tab_to_self_sync_service_factory.h"
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/translate/translate_service.h"
++#include "chrome/browser/ui/brow_marker_hook.h"
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -819,6 +820,9 @@ int CollapseCommandsForUMA(int id) {
+ 
+ // Returns UMA enum value for command specified by `id` or -1 if not found.
+ int FindUMAEnumValueForCommand(int id, UmaEnumIdLookupType type) {
++  if (id == IDC_BROW_HIGHLIGHTS || id == IDC_BROW_SHOW_PENS) {
++    return 0;
++  }
+   if (RenderViewContextMenu::IsContentCustomCommandId(id)) {
+     return 0;
+   }
+@@ -2678,6 +2682,23 @@ bool RenderViewContextMenu::IsFullPagePl
+           (!embedder_web_contents_ || !embedder_web_contents_->IsSavable()));
+ }
+ 
++namespace {
++
++// brow: Highlighter Mode, for the page you clicked on.
++void AppendBrowHighlighterItems(ui::SimpleMenuModel& menu,
++                                content::WebContents* page) {
++  if (!brow::g_marker_host || !brow::g_marker_host->CanTurnOn(page)) {
++    return;
++  }
++  menu.AddCheckItem(IDC_BROW_HIGHLIGHTS, u"Highlighter Mode");
++  if (brow::g_marker_host->ArePensHidden(page)) {
++    menu.AddItem(IDC_BROW_SHOW_PENS, u"Show Pens");
++  }
++  menu.AddSeparator(ui::NORMAL_SEPARATOR);
++}
++
++}  // namespace
++
+ void RenderViewContextMenu::AppendPageItems() {
+   AppendExitFullscreenItem();
+ 
+@@ -2691,6 +2712,7 @@ void RenderViewContextMenu::AppendPageIt
+     menu_model_.AddItemWithStringId(IDC_FORWARD, IDS_CONTENT_CONTEXT_FORWARD);
+     menu_model_.AddItemWithStringId(IDC_RELOAD, IDS_CONTENT_CONTEXT_RELOAD);
+     menu_model_.AddSeparator(ui::NORMAL_SEPARATOR);
++    AppendBrowHighlighterItems(menu_model_, embedder_web_contents_);
+ 
+     // Save as & Print
+     menu_model_.AddItemWithStringId(IDC_SAVE_PAGE,
+@@ -2719,6 +2741,7 @@ void RenderViewContextMenu::AppendPageIt
+   if (!glic_below_search) {
+     MaybeAppendOpenGlicItem();
+   }
++  AppendBrowHighlighterItems(menu_model_, embedder_web_contents_);
+   menu_model_.AddItemWithStringId(IDC_SAVE_PAGE,
+                                   IDS_CONTENT_CONTEXT_SAVEPAGEAS);
+   menu_model_.AddItemWithStringId(IDC_PRINT, IDS_CONTENT_CONTEXT_PRINT);
+@@ -3558,6 +3581,10 @@ bool RenderViewContextMenu::IsCommandIdE
+     return false;
+   }
+ 
++  if (id == IDC_BROW_HIGHLIGHTS || id == IDC_BROW_SHOW_PENS) {
++    return true;
++  }
++
+   if (id == IDC_SAVE_PAGE &&
+       (content_restrictions & CONTENT_RESTRICTION_SAVE)) {
+     return false;
+@@ -3860,6 +3887,11 @@ bool RenderViewContextMenu::IsCommandIdC
+     return true;
+   }
+ 
++  if (id == IDC_BROW_HIGHLIGHTS) {
++    return brow::g_marker_host &&
++           brow::g_marker_host->IsOn(embedder_web_contents_);
++  }
++
+   // See if the video is set to looping.
+   if (id == IDC_CONTENT_CONTEXT_LOOP) {
+     return (params_.media_flags & ContextMenuData::kMediaLoop) != 0;
+@@ -3971,6 +4003,15 @@ void RenderViewContextMenu::ExecuteComma
+   }
+ 
+   switch (id) {
++    case IDC_BROW_HIGHLIGHTS:
++      brow::g_marker_host->SetOn(
++          embedder_web_contents_,
++          !brow::g_marker_host->IsOn(embedder_web_contents_));
++      break;
++    case IDC_BROW_SHOW_PENS:
++      brow::g_marker_host->ShowPens(embedder_web_contents_);
++      break;
++
+     case IDC_CONTENT_CONTEXT_OPENLINKNEWTAB: {
+       ui::mojom::WindowOpenDisposition new_tab_disposition =
+           ui::mojom::WindowOpenDisposition::kNewBackgroundTab;
+--- /dev/null
++++ b/chrome/browser/ui/brow_marker_hook.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_MARKER_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_MARKER_HOOK_H_
++
++namespace content {
++class WebContents;
++}
++
++namespace brow {
++
++// brow: Highlighter Mode (views/brow/page_marker.h), for code that can't depend
++// on it. Every page has its own. Set by the browser window; null until the
++// first one opens. Defined in browser_command_controller.cc.
++class MarkerHost {
++ public:
++  virtual ~MarkerHost() = default;
++
++  // Websites in normal windows; private ones keep no notes.
++  virtual bool CanTurnOn(content::WebContents* contents) = 0;
++  virtual bool IsOn(content::WebContents* contents) = 0;
++  virtual void SetOn(content::WebContents* contents, bool on) = 0;
++  // The mode is on, and the pens were put away.
++  virtual bool ArePensHidden(content::WebContents* contents) = 0;
++  virtual void ShowPens(content::WebContents* contents) = 0;
++};
++extern MarkerHost* g_marker_host;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_MARKER_HOOK_H_

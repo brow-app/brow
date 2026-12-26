@@ -1,0 +1,819 @@
+--- a/chrome/browser/ui/views/brow/archive_panel.mm
++++ b/chrome/browser/ui/views/brow/archive_panel.mm
+@@ -41,6 +41,7 @@
+ #include "ui/base/window_open_disposition.h"
+ #include "ui/gfx/vector_icon_types.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/bubble/bubble_dialog_model_host.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/combobox/combobox.h"
+@@ -261,8 +262,10 @@ class ArchiveListView : public views::Bo
+               [](views::ImageView* view,
+                  const favicon_base::FaviconImageResult& result) {
+                 if (!result.image.IsEmpty()) {
+-                  view->SetImage(
+-                      ui::ImageModel::FromImage(result.image));
++                  view->SetImage(ui::ImageModel::FromImageSkia(
++                      views::GetReadableBrowLogo(
++                          result.image.AsImageSkia(),
++                          views::GetBrowBackdrop(view))));
+                 }
+               },
+               base::Unretained(icon_view)),
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -79,6 +79,7 @@
+ #include "ui/gfx/text_elider.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/bubble/bubble_border.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/button.h"
+@@ -302,7 +303,7 @@ class Row : public views::Button {
+ 
+   void SetFavicon(const gfx::Image& image) {
+     favicon_ = image;
+-    glyph_->SetImage(ui::ImageModel::FromImage(image));
++    UpdateColours();
+   }
+ 
+   void SetChosen(bool chosen) {
+@@ -317,7 +318,8 @@ class Row : public views::Button {
+   // The same icon in front of the field.
+   void ShowIconIn(Glyph* glyph, SkColor colour) const {
+     if (favicon_) {
+-      glyph->SetImage(ui::ImageModel::FromImage(*favicon_));
++      glyph->SetImage(ui::ImageModel::FromImageSkia(views::GetReadableBrowLogo(
++          favicon_->AsImageSkia(), views::GetBrowBackdrop(glyph))));
+     } else {
+       glyph->SetSymbol(*symbol_, colour);
+     }
+@@ -524,7 +526,11 @@ class Row : public views::Button {
+     if (has_tile_) {
+       glyph_->SetTile(tile);
+     }
+-    if (!favicon_) {
++    if (favicon_) {
++      glyph_->SetImage(ui::ImageModel::FromImageSkia(views::GetReadableBrowLogo(
++          favicon_->AsImageSkia(),
++          chosen_ ? accent : views::GetBrowBackdrop(this))));
++    } else {
+       glyph_->SetSymbol(*symbol_, has_tile_ ? on_tile : main);
+     }
+   }
+@@ -1293,7 +1299,8 @@ class SearchPanel : public SearchView,
+     const SkColor colour =
+         GetColorProvider()->GetColor(ui::kColorLabelForegroundSecondary);
+     if (bang_logo_) {
+-      glyph_->SetImage(ui::ImageModel::FromImage(*bang_logo_));
++      glyph_->SetImage(ui::ImageModel::FromImageSkia(views::GetReadableBrowLogo(
++          bang_logo_->AsImageSkia(), views::GetBrowBackdrop(glyph_))));
+     } else if (static_cast<size_t>(chosen_) < row_views_.size()) {
+       row_views_[chosen_]->ShowIconIn(glyph_, colour);
+     } else {
+--- a/chrome/browser/ui/views/brow/library_spaces.mm
++++ b/chrome/browser/ui/views/brow/library_spaces.mm
+@@ -59,6 +59,7 @@
+ #include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/text_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/controls/scroll_view.h"
+@@ -69,6 +70,8 @@ namespace brow {
+ 
+ // Nullopt outside of a space with colours of its own.
+ std::optional<SkColor> InkOfColumn(const views::View* view);
++// What a column looks like behind `view`.
++SkColor BackdropOfColumn(const views::View* view);
+ 
+ namespace {
+ 
+@@ -191,6 +194,7 @@ void PaintLogo(gfx::Canvas* canvas,
+     }
+   }
+   if (!logo.isNull()) {
++    logo = views::GetReadableBrowLogo(logo, BackdropOfColumn(view));
+     canvas->DrawImageInt(logo, 0, 0, logo.width(), logo.height(), at.x(),
+                          at.y(), kIconSize, kIconSize, true);
+   }
+@@ -581,6 +585,20 @@ class LibrarySpaceColumn : public views:
+     return (brush_ ? brush_ : more_)->GetBoundsInScreen();
+   }
+   std::optional<SkColor> ink() const { return ink_; }
++  SkColor GetBackdrop() const {
++    const SkColor window = views::GetBrowBackdrop(this);
++    if (look_.kind == SpaceLook::Kind::kColour) {
++      const WindowTint tint = MakeSpaceTint(look_, IsDarkAround());
++      return color_utils::AlphaBlend(tint.middle(), window, tint.cover);
++    }
++    if (look_.kind == SpaceLook::Kind::kClear || colours_.empty()) {
++      return window;
++    }
++    const bool dark =
++        color_utils::IsDark(GetColorProvider()->GetColor(ui::kColorSysBase));
++    return color_utils::AlphaBlend(
++        TameWebsiteColour(colours_.front(), dark, 0.10), window, 0.65f);
++  }
+ 
+   const std::string& id() const { return id_; }
+   LibrarySpaces* page() { return page_; }
+@@ -942,6 +960,16 @@ std::optional<SkColor> InkOfColumn(const
+   return std::nullopt;
+ }
+ 
++SkColor BackdropOfColumn(const views::View* view) {
++  for (const views::View* parent = view; parent; parent = parent->parent()) {
++    if (const auto* const column =
++            views::AsViewClass<LibrarySpaceColumn>(parent)) {
++      return column->GetBackdrop();
++    }
++  }
++  return views::GetBrowBackdrop(view);
++}
++
+ void LibrarySpaces::SidewaysScroll::OnScrollEvent(ui::ScrollEvent* event) {
+   if (event->type() == ui::EventType::kScroll &&
+       std::abs(event->x_offset()) > std::abs(event->y_offset())) {
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -67,6 +67,7 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/brow_motion.h"
+ #include "ui/views/border.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/context_menu_controller.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/button/image_button.h"
+@@ -1544,7 +1545,10 @@ LibraryRow* LibraryView::AddPageRow(cons
+                 [](LibraryRow* row,
+                    const favicon_base::FaviconImageResult& result) {
+                   if (!result.image.IsEmpty()) {
+-                    row->SetPicture(ui::ImageModel::FromImage(result.image));
++                    row->SetPicture(ui::ImageModel::FromImageSkia(
++                        views::GetReadableBrowLogo(
++                            result.image.AsImageSkia(),
++                            views::GetBrowBackdrop(row))));
+                   }
+                 },
+                 base::Unretained(row)),
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -42,6 +42,7 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "ui/views/animation/brow_motion.h"
+ #include "ui/views/animation/ink_drop.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/button/image_button.h"
+ #include "ui/views/controls/button/image_button_factory.h"
+@@ -317,6 +318,7 @@ void SplitPaneBar::ShowAddressOf(content
+         base::BindRepeating(
+             [](SplitPaneBar* bar, content::WebContents* contents) {
+               if (contents == bar->web_contents()) {
++                bar->Refresh();  // The logo has to stand out from it.
+                 bar->SchedulePaint();
+               }
+             },
+@@ -511,7 +513,21 @@ void SplitPaneBar::Refresh() {
+           favicon::ContentFaviconDriver::FromWebContents(contents)) {
+     const gfx::Image favicon = driver->GetFavicon();
+     if (!favicon.IsEmpty()) {
+-      icon = ui::ImageModel::FromImage(favicon);
++      // On the page's own colour, if it has one here.
++      const BrowserView* const window =
++          GetWidget() ? BrowserView::GetBrowserViewForNativeWindow(
++                            GetWidget()->GetNativeWindow())
++                      : nullptr;
++      const std::optional<SkColor> colour = GetWebsiteColour(contents);
++      const SkColor behind =
++          colour && GetColorProvider() &&
++                  (!window || window->brow_shows_website_colours())
++              ? TameWebsiteColour(
++                    *colour, !color_utils::IsDark(GetColorProvider()->GetColor(
++                                 kColorToolbarButtonIcon)))
++              : views::GetBrowBackdrop(this);
++      icon = ui::ImageModel::FromImageSkia(
++          views::GetReadableBrowLogo(favicon.AsImageSkia(), behind));
+     }
+   }
+   field_->Set(address, url, IsNotSecure(contents, url), icon);
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -417,6 +417,7 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/accessibility/view_accessibility_utils.h"
+ #include "ui/views/animation/compositor_animation_runner.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/controls/button/menu_button.h"
+ #include "ui/views/controls/textfield/textfield.h"
+@@ -2817,9 +2818,9 @@ void BrowserView::UpdateBrowPageTint() {
+   }
+   // A sidebar that floats has the page behind it, not the glass.
+   std::optional<brow::SidebarInk> ink;
++  std::optional<brow::PageBeneath> beneath;
+   if (brow_sidebar_floats_ && !brow_new_space_look_ &&
+       !brow::IsGlassNewTab(GetActiveWebContents())) {
+-    std::optional<brow::PageBeneath> beneath;
+     if (brow_beneath_page_ && brow_beneath_page_.get() == GetActiveWebContents()) {
+       beneath = brow_beneath_;
+     } else {
+@@ -2883,6 +2884,32 @@ void BrowserView::UpdateBrowPageTint() {
+       }
+     }
+   }
++  // What the tabs lie on, for logos that would be lost on it.
++  SkColor backdrop = GetColorProvider()->GetColor(ui::kColorSysBase);
++  if (ink) {
++    const SkColor grey =
++        ink->dark_text ? SK_ColorWHITE : SkColorSetRGB(0x3C, 0x3C, 0x3C);
++    backdrop = color_utils::AlphaBlend(brow::ToSkColor(beneath->lightest),
++                                       brow::ToSkColor(beneath->darkest),
++                                       0.5f);
++    backdrop = color_utils::AlphaBlend(grey, backdrop, ink->under);
++    if (own) {
++      backdrop =
++          color_utils::AlphaBlend(tint->middle(), backdrop, tint->cover);
++    }
++    backdrop = color_utils::AlphaBlend(grey, backdrop, ink->over);
++  } else if (tint) {
++    backdrop = color_utils::AlphaBlend(tint->middle(), backdrop, tint->cover);
++  }
++  const bool new_backdrop = views::SetBrowBackdrop(
++      GetWidget(), backdrop,
++      color_utils::GetResultingPaintColor(
++          GetColorProvider()->GetColor(kColorTabBackgroundActiveFrameActive),
++          backdrop));
++  if (LocationBarView* const address =
++          new_backdrop ? GetLocationBarView() : nullptr) {
++    address->UpdateBrowLogo();
++  }
+   // Only when it changes: switching re-runs OnThemeChanged (and this).
+   if (GetWidget()->color_mode_override() != mode) {
+     GetWidget()->SetColorModeOverride(mode);
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -169,6 +169,7 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/bubble/bubble_dialog_delegate_view.h"
+ #include "ui/views/button_drag_utils.h"
+ #include "ui/views/controls/button/image_button.h"
+@@ -3013,7 +3014,13 @@ ui::ImageModel LocationBarView::GetLocat
+                                  GetWebContents())
+                            : nullptr;
+       if (driver && driver->FaviconIsValid()) {
+-        const gfx::ImageSkia logo = driver->GetFavicon().AsImageSkia();
++        const BrowserView* const window =
++            browser_ ? BrowserView::GetBrowserViewForBrowser(browser_)
++                     : nullptr;
++        // (With tabs on top it lies over the tab you're on.)
++        const gfx::ImageSkia logo = views::GetReadableBrowLogo(
++            driver->GetFavicon().AsImageSkia(),
++            views::GetBrowBackdrop(this, window && window->IsBrowTopRow()));
+         if (!logo.isNull()) {
+           return ui::ImageModel::FromImageSkia(
+               gfx::ImageSkiaOperations::CreateResizedImage(
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -119,6 +119,7 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+@@ -168,40 +169,6 @@ TabStripUserGestureDetails GetGestureDet
+   return gesture_detail;
+ }
+ 
+-// brow: whether a logo is plain white (or black) and the text is the opposite,
+-// like GitHub's white cat on a light sidebar.
+-bool IsHardToSee(const SkBitmap& logo, SkColor text) {
+-  double sum = 0;
+-  int count = 0;
+-  for (int y = 0; y < logo.height(); ++y) {
+-    for (int x = 0; x < logo.width(); ++x) {
+-      const SkColor color = logo.getColor(x, y);
+-      if (SkColorGetA(color) < 0x80) {
+-        continue;
+-      }
+-      const int max = std::max({SkColorGetR(color), SkColorGetG(color),
+-                                SkColorGetB(color)});
+-      const int min = std::min({SkColorGetR(color), SkColorGetG(color),
+-                                SkColorGetB(color)});
+-      const double value = max / 255.0;
+-      // Coloured, or black and white: visible either way.
+-      if (max - min > 24 || (value > 0.25 && value < 0.75)) {
+-        return false;
+-      }
+-      sum += value;
+-      ++count;
+-    }
+-  }
+-  if (count == 0 || count > logo.width() * logo.height() * 9 / 10) {
+-    return false;  // A filled square shows its own edges.
+-  }
+-  const double logo_value = sum / count;
+-  const bool light_logo = logo_value > 0.9;
+-  const bool dark_logo = logo_value < 0.15;
+-  const bool light_text = color_utils::GetRelativeLuminance(text) > 0.5f;
+-  return (light_logo && !light_text) || (dark_logo && light_text);
+-}
+-
+ // brow: the "/" between a saved tab's logo and the page it has moved to.
+ class BrowSlashView : public views::View {
+   METADATA_HEADER(BrowSlashView, views::View)
+@@ -543,6 +510,14 @@ TabView::TabView(TabCollectionNode* coll
+   brow_saved_page_subscription_ =
+       brow::AddSavedPageChangedCallback(base::BindRepeating(
+           &TabView::OnBrowSavedPageChanged, base::Unretained(this)));
++  brow_backdrop_subscription_ =
++      views::AddBrowBackdropChangedCallback(base::BindRepeating(
++          [](TabView* view, const views::Widget* widget) {
++            if (view->brow_other_website_ && view->GetWidget() == widget) {
++              view->UpdateBrowSavedLogo();
++            }
++          },
++          base::Unretained(this)));
+   if (tab) {
+     brow_peek_mark_ = AddChildView(std::make_unique<brow::PeekMark>(
+         tab->GetHandle(),
+@@ -1038,10 +1013,8 @@ void TabView::UpdateBrowSavedLogo() {
+     return;
+   }
+   brow_saved_logo_->SetImage(ui::ImageModel::FromImageSkia(
+-      IsHardToSee(logo.AsBitmap(), brow_pin_color_)
+-          ? gfx::ImageSkiaOperations::CreateColorMask(logo.AsImageSkia(),
+-                                                      brow_pin_color_)
+-          : logo.AsImageSkia()));
++      views::GetReadableBrowLogo(logo.AsImageSkia(),
++                                 views::GetBrowBackdrop(this, active_))));
+ }
+ 
+ void TabView::OnBrowSavedPageChanged(content::WebContents* contents) {
+@@ -1719,6 +1692,7 @@ void TabView::ResetCollectionNode() {
+   // execution during the rest of this cleanup.
+   tab_data_changed_subscription_ = base::CallbackListSubscription();
+   brow_saved_page_subscription_ = base::CallbackListSubscription();
++  brow_backdrop_subscription_ = base::CallbackListSubscription();
+   tab_state_changed_subscription_ = base::CallbackListSubscription();
+   collapsed_state_changed_subscription_ = base::CallbackListSubscription();
+   node_destroyed_subscription_ = base::CallbackListSubscription();
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -301,6 +301,7 @@ class TabView : public views::View,
+   void UpdateBrowSavedLogo();
+   void OnBrowSavedPageChanged(content::WebContents* contents);
+   base::CallbackListSubscription brow_saved_page_subscription_;
++  base::CallbackListSubscription brow_backdrop_subscription_;
+   // The logo of the page open over this tab.
+   raw_ptr<brow::PeekMark> brow_peek_mark_ = nullptr;
+   void SetBrowHoverSide(BrowSide side);
+--- a/chrome/browser/ui/views/tabs/tab/tab_icon.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_icon.cc
+@@ -43,6 +43,7 @@
+ #include "ui/gfx/scoped_canvas.h"
+ #include "ui/native_theme/native_theme.h"
+ #include "ui/views/border.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/cascading_property.h"
+ #include "ui/views/interaction/element_tracker_views.h"
+ #include "ui/views/property_effects.h"
+@@ -147,6 +148,16 @@ TabIcon::TabIcon()
+       base::BindRepeating(&TabIcon::OnDiscardRingTreatmentEnabledChanged,
+                           base::Unretained(this)));
+   OnDiscardRingTreatmentEnabledChanged();
++#if BUILDFLAG(IS_MAC)
++  brow_backdrop_subscription_ =
++      views::AddBrowBackdropChangedCallback(base::BindRepeating(
++          [](TabIcon* icon, const views::Widget* widget) {
++            if (icon->GetWidget() == widget) {
++              icon->UpdateThemedFavicon();
++            }
++          },
++          base::Unretained(this)));
++#endif
+ }
+ 
+ TabIcon::~TabIcon() = default;
+@@ -474,6 +485,9 @@ void TabIcon::SetDiscarded(bool discarde
+     } else {
+       tab_discard_animation_.Hide();
+     }
++#if BUILDFLAG(IS_MAC)
++    UpdateThemedFavicon();
++#endif
+   }
+ }
+ 
+@@ -576,6 +590,18 @@ void TabIcon::UpdateThemedFavicon() {
+         is_active_tab_);
+   } else {
+     themed_favicon_ = gfx::ImageSkia();
++#if BUILDFLAG(IS_MAC)
++    // brow: a logo that can't be told apart from what is behind it (a black one
++    // on a dark sidebar, a red one on red) gets lighter or darker.
++    if (!favicon_.IsEmpty()) {
++      themed_favicon_ =
++          views::MakeBrowLogoReadable(
++              favicon_.Rasterize(GetColorProvider()),
++              views::GetBrowBackdrop(this, is_active_tab_),
++              was_discard_indicator_shown_)
++              .value_or(gfx::ImageSkia());
++    }
++#endif
+   }
+ 
+   SchedulePaint();
+--- a/chrome/browser/ui/views/tabs/tab/tab_icon.h
++++ b/chrome/browser/ui/views/tabs/tab/tab_icon.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_TAB_TAB_ICON_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_TAB_TAB_ICON_H_
+ 
++#include "base/callback_list.h"
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
+@@ -214,6 +215,9 @@ class TabIcon : public views::View, publ
+ 
+   bool is_monochrome_favicon_ = false;
+ 
++  // brow: what lies behind the tabs changes with the page and the space.
++  base::CallbackListSubscription brow_backdrop_subscription_;
++
+   // If there is enough space, increased the size of the discard ring beyond the
+   // default favicon size, by this amount.
+   static constexpr int kIncreasedDiscardIndicatorRadiusDp = 2;
+--- a/ui/views/BUILD.gn
++++ b/ui/views/BUILD.gn
+@@ -141,6 +141,7 @@ component("views") {
+     "animation/ink_drop_highlight_observer.h",
+     "animation/ink_drop_host.h",
+     "animation/brow_motion.h",
++    "brow_logo.h",
+     "animation/ink_drop_impl.h",
+     "animation/ink_drop_mask.h",
+     "animation/ink_drop_observer.h",
+@@ -413,6 +414,7 @@ component("views") {
+     "animation/ink_drop_highlight.cc",
+     "animation/ink_drop_host.cc",
+     "animation/brow_motion.cc",
++    "brow_logo.cc",
+     "animation/ink_drop_impl.cc",
+     "animation/ink_drop_mask.cc",
+     "animation/ink_drop_painted_layer_delegates.cc",
+--- /dev/null
++++ b/ui/views/brow_logo.cc
+@@ -0,0 +1,290 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "ui/views/brow_logo.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++#include "base/no_destructor.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/image/image_skia_rep.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace views {
++
++namespace {
++
++constexpr char kWindowKey[] = "brow-backdrop";
++constexpr char kSelectedKey[] = "brow-backdrop-selected";
++
++base::RepeatingCallbackList<void(const Widget*)>& GetCallbacks() {
++  static base::NoDestructor<base::RepeatingCallbackList<void(const Widget*)>>
++      callbacks;
++  return *callbacks;
++}
++
++// Kept in the pointer itself; opaque, so never null.
++void* ToProperty(SkColor color) {
++  return reinterpret_cast<void*>(
++      static_cast<uintptr_t>(SkColorSetA(color, 0xFF)));
++}
++
++// How light a color looks, and its color as two axes.
++struct Oklab {
++  float l = 0;
++  float a = 0;
++  float b = 0;
++};
++
++float Linear(float v) {
++  return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
++}
++
++float Encoded(float v) {
++  v = std::clamp(v, 0.0f, 1.0f);
++  return v <= 0.0031308f ? v * 12.92f
++                         : 1.055f * std::pow(v, 1 / 2.4f) - 0.055f;
++}
++
++Oklab ToOklab(float red, float green, float blue) {
++  const float r = Linear(red);
++  const float g = Linear(green);
++  const float b = Linear(blue);
++  const float l =
++      std::cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
++  const float m =
++      std::cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
++  const float s =
++      std::cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
++  return {0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
++          1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
++          0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s};
++}
++
++Oklab ToOklab(SkColor color) {
++  return ToOklab(SkColorGetR(color) / 255.0f, SkColorGetG(color) / 255.0f,
++                 SkColorGetB(color) / 255.0f);
++}
++
++SkColor ToSkColor(const Oklab& c, U8CPU alpha) {
++  const auto cube = [](float v) { return v * v * v; };
++  const float l = cube(c.l + 0.3963377774f * c.a + 0.2158037573f * c.b);
++  const float m = cube(c.l - 0.1055613458f * c.a - 0.0638541728f * c.b);
++  const float s = cube(c.l - 0.0894841775f * c.a - 1.2914855480f * c.b);
++  const auto byte = [](float v) {
++    return static_cast<U8CPU>(std::lround(Encoded(v) * 255));
++  };
++  return SkColorSetARGB(
++      alpha, byte(4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s),
++      byte(-1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s),
++      byte(-0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s));
++}
++
++float Smooth(float from, float to, float v) {
++  const float t = std::clamp((v - from) / (to - from), 0.0f, 1.0f);
++  return t * t * (3 - 2 * t);
++}
++
++float Luminance(float red, float green, float blue) {
++  return 0.2126f * Linear(red) + 0.7152f * Linear(green) +
++         0.0722f * Linear(blue);
++}
++
++// Grey, black or white.
++float Greyness(const Oklab& color) {
++  return 1 - Smooth(0.03f, 0.07f, std::hypot(color.a, color.b));
++}
++
++class Judge {
++ public:
++  Judge(SkColor backdrop, bool asleep)
++      : red_(SkColorGetR(backdrop) / 255.0f),
++        green_(SkColorGetG(backdrop) / 255.0f),
++        blue_(SkColorGetB(backdrop) / 255.0f),
++        backdrop_(ToOklab(backdrop)),
++        luminance_(Luminance(red_, green_, blue_)),
++        light_(backdrop_.l < 0.62f),
++        asleep_(asleep) {}
++
++  bool asleep() const { return asleep_; }
++
++  // 0: stands out, 1: can't be told apart.
++  float Lost(SkColor color) const {
++    const float red = SkColorGetR(color) / 255.0f;
++    const float green = SkColorGetG(color) / 255.0f;
++    const float blue = SkColorGetB(color) / 255.0f;
++    if (asleep_) {
++      // As TabIcon draws it: grey, and at half strength.
++      const float grey =
++          std::min(1.0f, 0.213f * red + 0.715f * green + 0.072f * blue +
++                             (light_ ? 0.2f : 0.0f));
++      return 1 - Smooth(1.6f, 2.1f,
++                        Contrast((grey + red_) / 2, (grey + green_) / 2,
++                                 (grey + blue_) / 2));
++    }
++    const float contrast = Contrast(red, green, blue);
++    const Oklab shown = ToOklab(color);
++    const float grey = Greyness(shown);
++    // A color can be told apart by its hue alone.
++    const float distance =
++        std::hypot(shown.l - backdrop_.l, shown.a - backdrop_.a,
++                   shown.b - backdrop_.b);
++    const float other =
++        std::min(1 - Smooth(0.12f, 0.20f, distance),
++                 1 - Smooth(1.5f, 2.0f, contrast));
++    return std::lerp(other, 1 - Smooth(2.1f, 3.0f, contrast), grey);
++  }
++
++  SkColor Fix(SkColor color) const {
++    const Oklab old = ToOklab(color);
++    Oklab fixed;
++    fixed.l = light_ ? 0.96f - 0.20f * old.l : 0.16f + 0.25f * (1 - old.l);
++    // (Very light and very dark colors can't be strong ones.)
++    fixed.a = old.a * 0.6f;
++    fixed.b = old.b * 0.6f;
++    // What is black or white in a logo that changes trades places, so the
++    // drawing in it stays.
++    const float grey = Greyness(old);
++    const Oklab other = {std::lerp(old.l, 1 - old.l, grey), old.a, old.b};
++    const float lost = Lost(color);
++    return ToSkColor({std::lerp(other.l, fixed.l, lost),
++                      std::lerp(other.a, fixed.a, lost),
++                      std::lerp(other.b, fixed.b, lost)},
++                     SkColorGetA(color));
++  }
++
++ private:
++  float Contrast(float red, float green, float blue) const {
++    const float luminance = Luminance(red, green, blue);
++    return (std::max(luminance, luminance_) + 0.05f) /
++           (std::min(luminance, luminance_) + 0.05f);
++  }
++
++  const float red_;
++  const float green_;
++  const float blue_;
++  const Oklab backdrop_;
++  const float luminance_;
++  // Whether what is lost has to get lighter.
++  const bool light_;
++  const bool asleep_;
++};
++
++bool IsLost(const SkBitmap& logo, const Judge& judge) {
++  double all = 0;
++  double lost = 0;
++  double grey = 0;
++  int left = logo.width();
++  int top = logo.height();
++  int right = -1;
++  int bottom = -1;
++  for (int y = 0; y < logo.height(); ++y) {
++    for (int x = 0; x < logo.width(); ++x) {
++      const SkColor color = logo.getColor(x, y);
++      if (SkColorGetA(color) < 0x40) {
++        continue;
++      }
++      const double weight = SkColorGetA(color) / 255.0;
++      all += weight;
++      const double gone = weight * judge.Lost(color);
++      lost += gone;
++      grey += gone * Greyness(ToOklab(color));
++      left = std::min(left, x);
++      top = std::min(top, y);
++      right = std::max(right, x);
++      bottom = std::max(bottom, y);
++    }
++  }
++  if (all <= 0) {
++    return false;
++  }
++  const double share = lost / all;
++  const double filled = all / ((right - left + 1.0) * (bottom - top + 1.0));
++  // Asleep, a tile is a pale patch whatever its shade: its drawing is what
++  // tells it apart, and that would be lost.
++  if (judge.asleep() && filled > 0.5) {
++    return false;
++  }
++  // Logos in color, tiles and discs stay as they are for as long as there is a
++  // drawing on them that can be seen.
++  if (filled > 0.7 || grey < 0.7 * lost) {
++    return share > 0.96;
++  }
++  return share > 0.45;
++}
++
++}  // namespace
++
++bool SetBrowBackdrop(Widget* widget, SkColor window, SkColor selected) {
++  void* const first = ToProperty(window);
++  void* const second = ToProperty(selected);
++  if (widget->GetNativeWindowProperty(kWindowKey) == first &&
++      widget->GetNativeWindowProperty(kSelectedKey) == second) {
++    return false;
++  }
++  widget->SetNativeWindowProperty(kWindowKey, first);
++  widget->SetNativeWindowProperty(kSelectedKey, second);
++  GetCallbacks().Notify(widget);
++  return true;
++}
++
++SkColor GetBrowBackdrop(const View* view, bool selected) {
++  const Widget* const widget = view->GetWidget();
++  if (widget) {
++    if (void* const color = widget->GetNativeWindowProperty(
++            selected ? kSelectedKey : kWindowKey)) {
++      return static_cast<SkColor>(reinterpret_cast<uintptr_t>(color));
++    }
++  }
++  const ui::ColorProvider* const colors = view->GetColorProvider();
++  return colors ? colors->GetColor(ui::kColorSysBase) : SK_ColorWHITE;
++}
++
++base::CallbackListSubscription AddBrowBackdropChangedCallback(
++    base::RepeatingCallback<void(const Widget*)> callback) {
++  return GetCallbacks().Add(std::move(callback));
++}
++
++std::optional<gfx::ImageSkia> MakeBrowLogoReadable(const gfx::ImageSkia& logo,
++                                                   SkColor backdrop,
++                                                   bool asleep) {
++  if (logo.isNull()) {
++    return std::nullopt;
++  }
++  const Judge judge(backdrop, asleep);
++  // The one for sharp screens decides for all.
++  const gfx::ImageSkiaRep& best =
++      logo.GetRepresentation(2.0f);
++  if (best.is_null() || !IsLost(best.GetBitmap(), judge)) {
++    return std::nullopt;
++  }
++  gfx::ImageSkia readable;
++  for (const gfx::ImageSkiaRep& rep : logo.image_reps()) {
++    const SkBitmap& from = rep.GetBitmap();
++    SkBitmap to;
++    to.allocN32Pixels(from.width(), from.height());
++    for (int y = 0; y < from.height(); ++y) {
++      for (int x = 0; x < from.width(); ++x) {
++        const SkColor color = from.getColor(x, y);
++        *to.getAddr32(x, y) =
++            SkPreMultiplyColor(SkColorGetA(color) ? judge.Fix(color) : color);
++      }
++    }
++    readable.AddRepresentation(gfx::ImageSkiaRep(to, rep.scale()));
++  }
++  return readable;
++}
++
++gfx::ImageSkia GetReadableBrowLogo(const gfx::ImageSkia& logo,
++                                   SkColor backdrop,
++                                   bool asleep) {
++  return MakeBrowLogoReadable(logo, backdrop, asleep).value_or(logo);
++}
++
++}  // namespace views
+--- /dev/null
++++ b/ui/views/brow_logo.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_VIEWS_BROW_LOGO_H_
++#define UI_VIEWS_BROW_LOGO_H_
++
++#include <optional>
++
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/views_export.h"
++
++namespace views {
++
++class View;
++class Widget;
++
++// What a window's tabs lie on: its colour (that of a website or a space, or the
++// page beneath a sidebar that floats), and the fill of the tab you're on. Returns
++// whether that is new.
++VIEWS_EXPORT bool SetBrowBackdrop(Widget* widget,
++                                  SkColor window,
++                                  SkColor selected);
++
++// The one behind `view`; without one, the usual colour of a window.
++VIEWS_EXPORT SkColor GetBrowBackdrop(const View* view, bool selected = false);
++
++// Runs when a window's changes.
++VIEWS_EXPORT base::CallbackListSubscription AddBrowBackdropChangedCallback(
++    base::RepeatingCallback<void(const Widget*)> callback);
++
++// `logo` so that it can be told apart from `backdrop`, if it can't be now: the
++// parts that would be lost get lighter or darker and keep their hue. nullopt if
++// it is fine as it is. `asleep`: it is drawn grey and faded.
++VIEWS_EXPORT std::optional<gfx::ImageSkia> MakeBrowLogoReadable(
++    const gfx::ImageSkia& logo,
++    SkColor backdrop,
++    bool asleep = false);
++
++// The same, for where `logo` just gets drawn.
++VIEWS_EXPORT gfx::ImageSkia GetReadableBrowLogo(const gfx::ImageSkia& logo,
++                                                SkColor backdrop,
++                                                bool asleep = false);
++
++}  // namespace views
++
++#endif  // UI_VIEWS_BROW_LOGO_H_

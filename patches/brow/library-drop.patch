@@ -1,0 +1,681 @@
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -619,7 +619,16 @@ class Page {
+   }
+ 
+   drop(event) {
+-    const data = event.dataTransfer?.getData(DRAG_TYPE);
++    let data = event.dataTransfer?.getData(DRAG_TYPE);
++    if (!data && event.dataTransfer && !this.view.dragging) {
++      // From the Library itself: a highlight says its words, a page its address.
++      const said = event.dataTransfer.getData('text/plain');
++      const url = event.dataTransfer.getData('text/uri-list');
++      const thing = this.material.things.find((t) => t.kind === 'highlight' ?
++          said && t.text === said : url && t.kind === 'link' &&
++              t.source?.url === url);
++      data = thing && JSON.stringify(thing);
++    }
+     const pos = this.view.posAtCoords(
+         {left: event.clientX, top: event.clientY})?.pos ??
+         this.state.doc.content.size;
+--- /dev/null
++++ b/chrome/browser/ui/brow_drop_hook.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_BROW_DROP_HOOK_H_
++#define CHROME_BROWSER_UI_BROW_DROP_HOOK_H_
++
++#include "content/public/browser/web_contents_view_delegate.h"
++
++namespace content {
++struct DropData;
++class WebContents;
++}  // namespace content
++
++namespace brow {
++
++// brow: something is about to be dropped on a page. True: it came out of the
++// Library, and `done` will be run once the person has said what they want
++// (views/brow/library_drop.h); false: `done` is untouched. Set by the browser
++// window; null until the first one opens. Defined in
++// browser_command_controller.cc.
++using DropHook = bool (*)(
++    content::WebContents* contents,
++    const content::DropData& data,
++    content::WebContentsViewDelegate::DropCompletionCallback& done);
++extern DropHook g_drop_hook;
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_BROW_DROP_HOOK_H_
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/brow_carry_tab_hook.h"
++#include "chrome/browser/ui/brow_drop_hook.h"
+ #include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/brow_live_folder_hook.h"
+ #include "chrome/browser/ui/brow_new_tab_hook.h"
+@@ -52,6 +53,7 @@ brow::SitePreviewHook brow::g_site_previ
+ brow::TileCountdownHook brow::g_tile_countdown_hook = nullptr;
+ brow::PeekHost* brow::g_peek_host = nullptr;
+ brow::MarkerHost* brow::g_marker_host = nullptr;
++brow::DropHook brow::g_drop_hook = nullptr;
+ brow::AskNowHook brow::g_ask_now_hook = nullptr;
+ brow::AskHook brow::g_ask_hook = nullptr;
+ brow::KeepDownloadingHook brow::g_keep_downloading_hook = nullptr;
+--- a/chrome/browser/ui/views/brow/citation.cc
++++ b/chrome/browser/ui/views/brow/citation.cc
+@@ -666,6 +666,40 @@ std::vector<CitationPart> Cite(const Sou
+   }
+ }
+ 
++std::u16string NameIn(const Source& source, std::u16string_view both) {
++  if (const auto& authors = source.authors; !authors.empty()) {
++    return authors.size() == 1   ? authors[0].last
++           : authors.size() == 2 ? base::StrCat({authors[0].last, both,
++                                                 authors[1].last})
++                                 : authors[0].last + u" et al.";
++  }
++  return source.title.empty()
++             ? u"[Unknown author]"
++             : base::StrCat({u"\u201c", source.title, u"\u201d"});
++}
++
++std::u16string CiteInText(const Source& source, CitationStyle style) {
++  std::u16string name =
++      NameIn(source, style == CitationStyle::kApa ? u" & " : u" and ");
++  const std::u16string year = source.published.year
++                                  ? base::NumberToString16(source.published.year)
++                                  : u"n.d.";
++  switch (style) {
++    case CitationStyle::kMla:
++      return base::StrCat({u"(", name, u")"});
++    case CitationStyle::kChicago:
++      return base::StrCat({u"(", name, u" ", year, u")"});
++    case CitationStyle::kApa:
++      // The comma goes inside the quotation marks.
++      if (name.ends_with(u'\u201d')) {
++        name.insert(name.size() - 1, u",");
++      } else {
++        name += u",";
++      }
++      return base::StrCat({u"(", name, u" ", year, u")"});
++  }
++}
++
+ std::u16string ToPlainText(const std::vector<CitationPart>& parts) {
+   std::u16string text;
+   for (const CitationPart& part : parts) {
+--- a/chrome/browser/ui/views/brow/citation.h
++++ b/chrome/browser/ui/views/brow/citation.h
+@@ -7,6 +7,7 @@
+ 
+ #include <array>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "base/time/time.h"
+@@ -74,6 +75,12 @@ struct CitationPart {
+   bool italic = false;
+ };
+ std::vector<CitationPart> Cite(const Source& source, CitationStyle style);
++// What stands in brackets in the text: the author's last name, or the title
++// where there is no author to name. `both` stands between two authors.
++std::u16string NameIn(const Source& source, std::u16string_view both);
++// "(“Istanbul”)", "(“Istanbul” n.d.)", "(“Istanbul,” n.d.)".
++// (notes-page/sources.js does the same for notes.)
++std::u16string CiteInText(const Source& source, CitationStyle style);
+ std::u16string ToPlainText(const std::vector<CitationPart>& parts);
+ std::u16string ToHtml(const std::vector<CitationPart>& parts);
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_drop.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_DROP_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_DROP_H_
++
++#include <string>
++
++#include "base/files/file_path.h"
++#include "chrome/browser/ui/views/brow/citation.h"
++
++namespace views {
++class View;
++}
++
++namespace brow {
++
++struct Note;
++
++// brow: things from the Library dropped into a website's text field. A small
++// menu asks what should arrive there, a citation or the thing itself, as in
++// brow's own notes. Everywhere else a drop is what it always was.
++void InstallDropHook();
++
++// A file is being dragged out of one of brow's lists.
++void SetDraggedFile(const base::FilePath& path);
++// Starts dragging a highlight, or a page.
++void DragNote(views::View* from, const Note& note);
++void DragPage(views::View* from, const Source& source);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LIBRARY_DROP_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/library_drop.mm
+@@ -0,0 +1,368 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/library_drop.h"
++
++#import <AppKit/AppKit.h>
++
++#include <memory>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include "base/base64.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/sys_string_conversions.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/ui/brow_drop_hook.h"
++#include "chrome/browser/ui/views/brow/notes_store.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/common/drop_data.h"
++#include "ui/base/dragdrop/drag_drop_types.h"
++#include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
++#include "ui/base/dragdrop/os_exchange_data.h"
++#include "ui/display/screen.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/views/button_drag_utils.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++// The menu's choices; the block gets the item's tag.
++@interface BrowDropMenu : NSObject
++@property(nonatomic) NSInteger picked;
++@end
++
++@implementation BrowDropMenu
++@synthesize picked = _picked;
++- (void)pick:(NSMenuItem*)item {
++  self.picked = item.tag;
++}
++@end
++
++namespace brow {
++
++namespace {
++
++using Done = content::WebContentsViewDelegate::DropCompletionCallback;
++
++// What was last dragged out of the Library.
++struct Dragged {
++  base::FilePath path;
++  Source source;
++  std::u16string quote;
++  base::TimeTicks when;
++};
++std::optional<Dragged>& LastDragged() {
++  static base::NoDestructor<std::optional<Dragged>> dragged;
++  return *dragged;
++}
++
++// A drop much later is another drag of the same file, out of the Finder.
++constexpr base::TimeDelta kLongestDrag = base::Seconds(90);
++
++// Bigger pictures go as files only.
++constexpr size_t kLargestPicture = 8 * 1024 * 1024;
++
++// What is under the pointer: 0 no text field, 1 one for plain text, 2 one that
++// takes pictures and links as well. (Google Docs draws its page itself.)
++constexpr char kWhatIsThere[] = R"((() => {
++  let x = $1 * innerWidth, y = $2 * innerHeight, root = document, e = null;
++  for (let i = 0; i < 12; i++) {
++    const next = root.elementFromPoint(x, y);
++    if (!next || next === e) break;
++    e = next;
++    if (e.shadowRoot) { root = e.shadowRoot; continue; }
++    if (e.tagName !== 'IFRAME') break;
++    let inner = null;
++    try { inner = e.contentDocument; } catch {}
++    if (!inner) return 0;
++    const box = e.getBoundingClientRect();
++    x -= box.left + e.clientLeft; y -= box.top + e.clientTop; root = inner;
++  }
++  if (!e) return 0;
++  const field = e.closest('textarea, input');
++  if (field) {
++    return !field.disabled && !field.readOnly && (field.tagName !== 'INPUT' ||
++        /^(text|search|url)$/.test(field.type)) ? 1 : 0;
++  }
++  return e.isContentEditable ||
++      e.closest('.kix-appview-editor, [role=textbox]') ? 2 : 0;
++})())";
++
++bool IsPicture(const base::FilePath& path) {
++  const std::string end = base::ToLowerASCII(path.Extension());
++  return end == ".png" || end == ".jpg" || end == ".jpeg" || end == ".gif" ||
++         end == ".webp" || end == ".avif";
++}
++// Programs, archives and the like are no sources: they are simply dropped.
++bool IsSource(const base::FilePath& path) {
++  const std::string end = base::ToLowerASCII(path.Extension());
++  for (const char* const known :
++       {".pdf", ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".mp3", ".m4a", ".wav",
++        ".heic", ".svg", ".tiff", ".bmp", ".doc", ".docx", ".pages", ".rtf",
++        ".txt", ".md", ".epub", ".ppt", ".pptx", ".key", ".xls", ".xlsx",
++        ".csv", ".numbers"}) {
++    if (end == known) {
++      return true;
++    }
++  }
++  return IsPicture(path);
++}
++
++bool IsSame(const Dragged& dragged, const content::DropData& data) {
++  if (base::TimeTicks::Now() - dragged.when > kLongestDrag) {
++    return false;
++  }
++  if (!dragged.path.empty()) {
++    return data.filenames.size() == 1 && data.filenames[0].path == dragged.path;
++  }
++  if (!dragged.quote.empty()) {
++    return data.text && *data.text == dragged.quote;
++  }
++  return !data.url_infos.empty() &&
++         data.url_infos[0].url == dragged.source.url;
++}
++
++// 0: nothing was picked. 1 to 3: a citation in that style. 4: the thing itself.
++constexpr NSInteger kItself = 4;
++NSInteger Ask(const Dragged& dragged, bool plain) {
++  BrowDropMenu* const target = [[BrowDropMenu alloc] init];
++  NSMenu* const menu = [[NSMenu alloc] init];
++  menu.autoenablesItems = NO;
++  NSMenu* const styles = [[NSMenu alloc] init];
++  styles.autoenablesItems = NO;
++  for (size_t i = 0; i < kCitationStyles.size(); ++i) {
++    NSMenuItem* const item = [styles
++        addItemWithTitle:base::SysUTF16ToNSString(NameOf(kCitationStyles[i]))
++                  action:@selector(pick:)
++           keyEquivalent:@""];
++    item.target = target;
++    item.tag = static_cast<NSInteger>(i) + 1;
++  }
++  const bool quote = !dragged.quote.empty();
++  NSMenuItem* const cite =
++      [menu addItemWithTitle:quote ? @"Quote with Citation" : @"In-Text Citation"
++                      action:nil
++               keyEquivalent:@""];
++  cite.submenu = styles;
++  NSMenuItem* const itself =
++      [menu addItemWithTitle:quote                    ? @"Quote Only"
++                             : !dragged.path.empty() ? @"Media"
++                                                      : @"Link"
++                      action:@selector(pick:)
++               keyEquivalent:@""];
++  itself.target = target;
++  itself.tag = kItself;
++  if (plain && !dragged.path.empty()) {
++    itself.enabled = NO;
++    itself.toolTip = @"This field takes only text.";
++  }
++  [menu popUpMenuPositioningItem:nil
++                      atLocation:NSEvent.mouseLocation
++                          inView:nil];
++  return target.picked;
++}
++
++// The words, and nothing of the file.
++content::DropData OnlyText(content::DropData data, std::u16string text) {
++  data.filenames.clear();
++  data.url_infos.clear();
++  data.html.reset();
++  data.file_contents.clear();
++  data.text = std::move(text);
++  return data;
++}
++
++std::optional<std::string> ReadPicture(const base::FilePath& path) {
++  std::string bytes;
++  if (!base::ReadFileToStringWithMaxSize(path, &bytes, kLargestPicture)) {
++    return std::nullopt;
++  }
++  std::string end = base::ToLowerASCII(path.Extension()).substr(1);
++  if (end == "jpg") {
++    end = "jpeg";
++  }
++  return base::StrCat({"<img src=\"data:image/", end, ";base64,",
++                       base::Base64Encode(bytes), "\">"});
++}
++
++void OnPicked(Dragged dragged, bool plain, content::DropData data, Done done) {
++  const NSInteger picked = Ask(dragged, plain);
++  if (!picked) {
++    std::move(done).Run(std::nullopt);
++    return;
++  }
++  if (picked != kItself) {
++    std::u16string words =
++        CiteInText(dragged.source, kCitationStyles[picked - 1]);
++    if (!dragged.quote.empty()) {
++      words = base::StrCat({u"\u201c", dragged.quote, u"\u201d ", words});
++    }
++    std::move(done).Run(OnlyText(std::move(data), std::move(words)));
++    return;
++  }
++  if (dragged.path.empty()) {
++    if (!dragged.quote.empty()) {
++      std::move(done).Run(OnlyText(std::move(data), dragged.quote));
++      return;
++    }
++    // A link by its name where that is possible, else its address.
++    const std::u16string address = base::UTF8ToUTF16(dragged.source.url.spec());
++    data.text = address;
++    if (!plain) {
++      data.html = base::StrCat(
++          {u"<a href=\"", base::EscapeForHTML(address), u"\">",
++           base::EscapeForHTML(dragged.source.title.empty()
++                                   ? address
++                                   : dragged.source.title),
++           u"</a>"});
++    }
++    std::move(done).Run(std::move(data));
++    return;
++  }
++  // The file, for websites that take files; for the others the picture, or the
++  // file's name, as they would open the file in place of the page.
++  data.text = dragged.source.title;
++  if (!IsPicture(dragged.path)) {
++    std::move(done).Run(std::move(data));
++    return;
++  }
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++      base::BindOnce(&ReadPicture, dragged.path),
++      base::BindOnce(
++          [](content::DropData data, Done done,
++             std::optional<std::string> html) {
++            if (html) {
++              data.html = base::UTF8ToUTF16(*html);
++            }
++            std::move(done).Run(std::move(data));
++          },
++          std::move(data), std::move(done)));
++}
++
++bool OnDrop(content::WebContents* contents,
++            const content::DropData& data,
++            Done& done) {
++  std::optional<Dragged>& last = LastDragged();
++  if (!last || !contents || done.is_null() || !IsSame(*last, data)) {
++    return false;
++  }
++  content::RenderFrameHost* const frame = contents->GetPrimaryMainFrame();
++  const gfx::Rect box = contents->GetContainerBounds();
++  if (!frame->IsRenderFrameLive() || box.IsEmpty() ||
++      !frame->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() ||
++      (!last->path.empty() && !IsSource(last->path))) {
++    return false;
++  }
++  const gfx::Point at = display::Screen::Get()->GetCursorScreenPoint();
++  const std::string script = base::ReplaceStringPlaceholders(
++      kWhatIsThere,
++      {base::NumberToString(double(at.x() - box.x()) / box.width()),
++       base::NumberToString(double(at.y() - box.y()) / box.height())},
++      nullptr);
++  frame->ExecuteJavaScriptInIsolatedWorld(
++      base::UTF8ToUTF16(script),
++      base::BindOnce(
++          [](Dragged dragged, content::DropData data, Done done,
++             base::Value there) {
++            const int kind = there.GetIfInt().value_or(0);
++            if (!kind) {
++              // Not a text field: as always.
++              std::move(done).Run(std::move(data));
++              return;
++            }
++            // From a task of its own: the menu runs a loop of its own.
++            base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++                FROM_HERE,
++                base::BindOnce(&OnPicked, std::move(dragged), kind == 1,
++                               std::move(data), std::move(done)));
++          },
++          *last, data, std::move(done)),
++      ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  return true;
++}
++
++void StartDrag(views::View* from,
++               Dragged dragged,
++               const std::u16string& name,
++               std::unique_ptr<ui::OSExchangeData> data) {
++  views::Widget* const widget = from->GetWidget();
++  if (!widget) {
++    return;
++  }
++  dragged.when = base::TimeTicks::Now();
++  LastDragged() = std::move(dragged);
++  button_drag_utils::SetDragImage(GURL(), name, gfx::ImageSkia(), nullptr,
++                                  data.get());
++  gfx::Point at = display::Screen::Get()->GetCursorScreenPoint();
++  views::View::ConvertPointFromScreen(from, &at);
++  views::View::ConvertPointToWidget(from, &at);
++  widget->RunDragDropLoop(
++      from, std::move(data), at,
++      ui::DragDropTypes::DRAG_COPY | ui::DragDropTypes::DRAG_LINK,
++      ui::mojom::DragEventSource::kMouse);
++}
++
++}  // namespace
++
++void InstallDropHook() {
++  g_drop_hook = &OnDrop;
++}
++
++void SetDraggedFile(const base::FilePath& path) {
++  Dragged dragged;
++  dragged.path = path;
++  // Nothing more is known about a file, and nothing is guessed.
++  dragged.source.title = path.BaseName().RemoveExtension().LossyDisplayName();
++  dragged.when = base::TimeTicks::Now();
++  LastDragged() = std::move(dragged);
++}
++
++void DragNote(views::View* from, const Note& note) {
++  Dragged dragged;
++  if (const std::optional<base::DictValue> facts =
++          base::JSONReader::ReadDict(note.source, base::JSON_PARSE_RFC)) {
++    dragged.source = ReadSource(*facts, note.url, note.created);
++  } else {
++    dragged.source.url = note.url;
++    dragged.source.accessed = note.created;
++  }
++  if (dragged.source.title.empty()) {
++    dragged.source.title = note.page_title;
++  }
++  dragged.quote = note.quote;
++  const std::u16string& words = note.quote.empty() ? note.text : note.quote;
++  auto data = std::make_unique<ui::OSExchangeData>();
++  data->SetString(words);
++  const std::u16string name =
++      words.size() > 40 ? base::StrCat({words.substr(0, 38), u"\u2026"}) : words;
++  if (note.quote.empty()) {
++    // Your own words: nothing to cite.
++    dragged = Dragged();
++  }
++  StartDrag(from, std::move(dragged), name, std::move(data));
++}
++
++void DragPage(views::View* from, const Source& source) {
++  Dragged dragged;
++  dragged.source = source;
++  auto data = std::make_unique<ui::OSExchangeData>();
++  data->SetURL(source.url, source.title);
++  StartDrag(from, std::move(dragged), source.title, std::move(data));
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -47,6 +47,7 @@
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
+ #include "chrome/browser/ui/views/brow/rename_field.h"
++#include "chrome/browser/ui/views/brow/library_drop.h"
+ #include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/browser/ui/views/brow/tab_archive.h"
+ #include "chrome/browser/ui/views/brow/tag_dots.h"
+@@ -896,6 +897,7 @@ class DownloadRow : public LibraryRow {
+   }
+   void DragOut() {
+     if (HasFile()) {
++      SetDraggedFile(GetPath());
+       DragFile(GetPath(), image_.IsEmpty() ? nullptr : &image_,
+                GetWidget()->GetNativeView());
+     }
+@@ -2235,6 +2237,7 @@ void LibraryView::AddNoteCard(const Note
+           : base::DoNothing();
+   auto* const card =
+       list_->AddChildView(std::make_unique<NoteCard>(note, open));
++  card->SetDrag(base::BindRepeating(&DragNote, base::Unretained(card), note));
+   if (note.url.is_valid()) {
+     card->AddMenuItem(u"Open Website", open);
+     for (const CitationStyle style : kCitationStyles) {
+@@ -2701,6 +2704,13 @@ LibraryRow* LibraryView::AddPageRow(cons
+                                            ui::TimeFormat::LENGTH_SHORT,
+                                            base::Time::Now() - time)}));
+   row->AddMenuItem(u"Open", open);
++  Source source;
++  source.title = title;
++  source.site = site;
++  source.url = url;
++  source.accessed = time;
++  row->SetDrag(
++      base::BindRepeating(&DragPage, base::Unretained(row), source));
+   TagPage(row, url, title);
+   shown_urls_.push_back(url);
+   // The logo comes from this Mac's own store, once the row is in sight.
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -127,20 +127,6 @@ std::u16string SiteOf(const GURL& url) {
+   return base::UTF8ToUTF16(host);
+ }
+ 
+-// What stands in brackets in the text: the author's last name, or the title
+-// where there is no author to name.
+-std::u16string NameIn(const Source& source, std::u16string_view both) {
+-  if (const auto& authors = source.authors; !authors.empty()) {
+-    return authors.size() == 1   ? authors[0].last
+-           : authors.size() == 2 ? base::StrCat({authors[0].last, both,
+-                                                 authors[1].last})
+-                                 : authors[0].last + u" et al.";
+-  }
+-  return source.title.empty()
+-             ? u"[Unknown author]"
+-             : base::StrCat({u"\u201c", source.title, u"\u201d"});
+-}
+-
+ base::ListValue EntryOf(const Source& source, CitationStyle style) {
+   base::ListValue entry;
+   for (const CitationPart& part : Cite(source, style)) {
+--- a/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
++++ b/chrome/browser/ui/views/brow/sidebar_downloads_view.mm
+@@ -2,6 +2,7 @@
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
+ 
++#include "chrome/browser/ui/views/brow/library_drop.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ 
+ #import <AppKit/AppKit.h>
+@@ -418,7 +419,10 @@ class SidebarDownloadRow : public views:
+       dragging_ = true;
+       SetState(STATE_NORMAL);
+       download::DownloadItem* const item = GetItem();
+-      DragFile(item ? item->GetTargetFilePath() : file_.path,
++      const base::FilePath path =
++          item ? item->GetTargetFilePath() : file_.path;
++      SetDraggedFile(path);
++      DragFile(path,
+                icon_image_.IsEmpty() ? nullptr : &icon_image_,
+                GetWidget()->GetNativeView());
+       return true;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -592,6 +592,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/notes_page.cc",
+       "../brow/notes_page.h",
+       "../brow/marker_panels.mm",
++      "../brow/library_drop.h",
++      "../brow/library_drop.mm",
+       "../brow/page_marker.h",
+       "../brow/page_marker.mm",
+       "../brow/command_bar.cc",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -52,6 +52,7 @@
+ #include "chrome/browser/ui/views/brow/peek.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/page_panel.h"
++#include "chrome/browser/ui/views/brow/library_drop.h"
+ #include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/browser/ui/views/brow/tag_dots.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+@@ -1129,6 +1130,7 @@ BrowserView::BrowserView(BrowserWindowIn
+   brow::g_screenshot_hook = &brow::ToggleScreenshotTool;
+   brow::g_highlights_hook = &brow::ToggleHighlights;
+   brow::InstallMarkerHost();
++  brow::InstallDropHook();
+   brow::InstallTagDots();
+   // brow: "Change Colours" in the right-click menu.
+   brow::g_space_colours_hook = &brow::ShowSpaceColours;
+--- a/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.mm
++++ b/chrome/browser/ui/views/tab_contents/chrome_web_contents_view_delegate_views_mac.mm
+@@ -8,6 +8,7 @@
+ #include <optional>
+ 
+ #import "chrome/browser/renderer_host/chrome_render_widget_host_view_mac_delegate.h"
++#include "chrome/browser/ui/brow_drop_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
+ #include "chrome/browser/ui/cocoa/renderer_context_menu/render_view_context_menu_mac_cocoa.h"
+@@ -189,6 +190,11 @@ bool ChromeWebContentsViewDelegateViewsM
+ void ChromeWebContentsViewDelegateViewsMac::OnPerformingDrop(
+     const content::DropData& drop_data,
+     DropCompletionCallback callback) {
++  // brow: out of the Library, into a text field?
++  if (brow::g_drop_hook &&
++      brow::g_drop_hook(web_contents_, drop_data, callback)) {
++    return;
++  }
+   if (!callback.is_null()) std::move(callback).Run(std::move(drop_data));
+ }
+ 

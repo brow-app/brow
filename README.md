@@ -22,7 +22,7 @@
 ---
 
 > [!WARNING]
-> **Early release.** brow is at version 0.3.3 and is a personal project.
+> **Early release.** brow is at version 0.3.4 and is a personal project.
 > Many features are new and not fully tested yet, so expect bugs, odd
 > glitches and the occasional crash. There are no automatic updates: check
 > [Releases](../../releases) for new versions. Found a problem? Please
@@ -201,6 +201,22 @@ Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearanc
 - It shows a little preview of your latest download and a progress ring while
   a file comes in.
 
+### Highlights, notes and canvases
+
+- **Highlighter Mode**: right-click a page and pick a pen. The words you select
+  stay marked, and a click on them opens a note.
+- **Notes** are written in Markdown or on Word-like pages with styles, tables,
+  footnotes, comments and tracked changes. Word files open, and notes export to
+  Word, Markdown, web pages and more.
+- **Your Material** keeps your highlights, links and pictures next to the text.
+  Drag in a quote, and its citation and bibliography entry come along.
+- **Canvases** are free boards for pictures, notes, links and drawings.
+- **Cite This Page** in MLA, Chicago or APA, made on your Mac. What a page
+  doesn't say is marked as unknown, so check it before you use it.
+- **Tags** in six colors for tabs, files, pictures and highlights, all listed in
+  the Library.
+- Not there yet: highlights in PDFs.
+
 ### Passwords
 - brow offers to save your passwords, fills them in and suggests strong ones.
   They stay on your Mac, locked with a key in your keychain, and aren't synced.
@@ -264,6 +280,7 @@ brow wouldn't exist without:
 - [ungoogled-chromium](https://github.com/ungoogled-software/ungoogled-chromium)
   and [ungoogled-chromium-macos](https://github.com/ungoogled-software/ungoogled-chromium-macos),
 - [Chromium](https://www.chromium.org/) by The Chromium Authors,
+- [ProseMirror](https://prosemirror.net) (MIT), the text editor inside brow's notes.
 - [Cra](https://github.com/crabrowser/cra) (MIT), another browser for people
   who miss Arc. The Library's icons, the download that flies into its box, the
   ring you pull to make a new space, the notes on the now-playing card, how

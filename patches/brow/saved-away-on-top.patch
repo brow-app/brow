@@ -1,0 +1,194 @@
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -236,6 +236,16 @@ TopRowView::TopRowView(BrowserView* brow
+   }
+ 
+   cover_ = AddChildView(std::make_unique<Cover>(this));
++  keep_ = cover_->AddChildView(RemoveChildViewT(add_button(
++      base::BindRepeating(
++          [](TopRowView* row) {
++            if (TabView* const tab = row->GetActiveTabView()) {
++              tab->KeepBrowPage();
++            }
++          },
++          base::Unretained(this)),
++      GetSymbolIcon("plus.square.on.square"), u"Save this page as a new tab")));
++  keep_->SetVisible(false);
+   now_playing_ =
+       AddChildView(std::make_unique<SidebarNowPlayingView>(browser));
+   now_playing_->SetInRow();
+@@ -687,6 +697,15 @@ void TopRowView::PlaceAddress() {
+                        kTopRowButtonWidth, kTopRowButtonWidth);
+   }
+ 
++  keep_->SetVisible(tab->CanKeepBrowPage());
++  if (keep_->GetVisible()) {
++    // Before reload.
++    const int middle = x + tab->width() - 16 - 2 * kTopRowButtonWidth;
++    keep_->SetBounds(middle - kTopRowButtonWidth / 2,
++                     (place.height() - kTopRowButtonWidth) / 2,
++                     kTopRowButtonWidth, kTopRowButtonWidth);
++  }
++
+   // It comes as the tab grows into it.
+   const double full = std::max(1, GetTabStripViewTargetBounds(tab).width());
+   const double amount =
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -113,6 +113,8 @@ class TopRowView : public BaseTabStripRe
+ 
+   std::vector<raw_ptr<views::View>> nav_buttons_;
+   raw_ptr<views::View> reload_ = nullptr;
++  // For a saved tab on another page: that page as a new saved tab.
++  raw_ptr<ToolbarButton> keep_ = nullptr;
+   // Back to the sidebar, for those who change with one click.
+   raw_ptr<ToolbarButton> sidebar_button_ = nullptr;
+   BooleanPrefMember one_click_layout_;
+--- a/chrome/browser/ui/views/tabs/common/brow_top_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_top_row.h
+@@ -50,6 +50,15 @@ inline constexpr int kTopRowLogoX = 11;
+ inline constexpr int kTopRowTextX = 37;
+ // Each button at the right end of a field.
+ inline constexpr int kTopRowButtonWidth = 26;
++// "saved logo / the address", for a saved tab that has left its saved page: as
++// much room before the slash as after it.
++inline constexpr int kTopRowSlashGap = 7;
++inline constexpr int kTopRowSlashWidth = 6;
++inline constexpr int kTopRowSlashHeight = 14;
++inline constexpr int kTopRowAwayStart =
++    16 + 2 * kTopRowSlashGap + kTopRowSlashWidth;
++// Narrower than this, there's no button to keep that page.
++inline constexpr int kTopRowKeepMinWidth = 230;
+ 
+ constexpr bool IsTopRow(TabStripOrientation orientation) {
+ #if BUILDFLAG(IS_MAC)
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -942,6 +942,10 @@ void TabView::OnMouseReleased(const ui::
+       (event.location() - brow_press_point_).Length() > 5) {
+     return;
+   }
++  LeaveBrowSavedPage(side == BrowSide::kSavedPage);
++}
++
++void TabView::LeaveBrowSavedPage(bool back) {
+   // Once the click is over: the list changes under this view.
+   base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+       FROM_HERE,
+@@ -963,7 +967,7 @@ void TabView::OnMouseReleased(const ui::
+               toasts->MaybeShowToast(std::move(params));
+             }
+           },
+-          GetTabInterface()->GetHandle(), side == BrowSide::kSavedPage));
++          GetTabInterface()->GetHandle(), back));
+ }
+ 
+ void TabView::OnMouseMoved(const ui::MouseEvent& event) {
+@@ -1012,6 +1016,10 @@ void TabView::UpdateBrowAway() {
+     brow_press_side_ = BrowSide::kNone;
+     SetBrowHoverSide(BrowSide::kNone);
+     InvalidateLayout();
++    if (brow_here_) {
++      // The address bar over this tab moves.
++      PreferredSizeChanged();
++    }
+     SchedulePaint();
+   }
+ }
+@@ -1399,7 +1407,12 @@ TabView::BrowRowWidths TabView::GetBrowR
+     }
+   }
+   if (tab->IsActivated()) {
+-    return {brow::kTopRowActiveWidth, brow::kTopRowActiveMinWidth};
++    // The other logo and the button to keep the page don't cost the address
++    // its room.
++    const int more = brow_away_ && !tab->IsPinned()
++                         ? brow::kTopRowAwayStart + brow::kTopRowButtonWidth
++                         : 0;
++    return {brow::kTopRowActiveWidth + more, brow::kTopRowActiveMinWidth};
+   }
+   if (tab->IsPinned() || brow::IsSavedTab(tab)) {
+     return {brow::kTopRowIconWidth, brow::kTopRowIconWidth};
+@@ -1412,6 +1425,9 @@ int TabView::GetBrowRowEndRoom() const {
+   if (!pinned_) {
+     room += brow::kTopRowButtonWidth;
+   }
++  if (CanKeepBrowPage()) {
++    room += brow::kTopRowButtonWidth;
++  }
+   if (alert_indicator_->showing_alert_state().has_value()) {
+     room += 22;
+   }
+@@ -1420,7 +1436,16 @@ int TabView::GetBrowRowEndRoom() const {
+ 
+ int TabView::GetBrowRowStartRoom() const {
+   // The saved page's logo and the slash stay to the left of the address bar.
+-  return brow_away_ && !pinned_ ? 29 : 0;
++  return brow_away_ && !pinned_ ? brow::kTopRowAwayStart : 0;
++}
++
++bool TabView::CanKeepBrowPage() const {
++  return brow_here_ && brow_away_ && !pinned_ &&
++         width() >= brow::kTopRowKeepMinWidth;
++}
++
++void TabView::KeepBrowPage() {
++  LeaveBrowSavedPage(/*back=*/false);
+ }
+ 
+ void TabView::SetBrowCover(double amount) {
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -154,6 +154,11 @@ class TabView : public views::View,
+   // what a saved tab away from its page shows left of its name.
+   int GetBrowRowEndRoom() const;
+   int GetBrowRowStartRoom() const;
++  // The page a saved tab has moved to can become a saved tab of its own. Here
++  // that is a button: where the sidebar has the name to click, there is the
++  // address.
++  bool CanKeepBrowPage() const;
++  void KeepBrowPage();
+ 
+   // HoverCardAnchorTarget:
+   bool NeedsToShowThumbnail() const override;
+@@ -291,6 +296,8 @@ class TabView : public views::View,
+   BrowSide brow_press_side_ = BrowSide::kNone;
+   gfx::Point brow_press_point_;
+   void UpdateBrowAway();
++  // Back to the saved page, or the page it is on becomes a saved tab.
++  void LeaveBrowSavedPage(bool back);
+   void UpdateBrowSavedLogo();
+   void OnBrowSavedPageChanged(content::WebContents* contents);
+   base::CallbackListSubscription brow_saved_page_subscription_;
+--- a/chrome/browser/ui/views/tabs/common/tab_view_top_row_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_top_row_layout.cc
+@@ -91,6 +91,9 @@ views::ProposedLayout TabViewTopRowLayou
+   if (here) {
+     // Reload has its place here (see brow::TopRowView).
+     right -= brow::kTopRowButtonWidth;
++    if (tab.CanKeepBrowPage()) {
++      right -= brow::kTopRowButtonWidth;
++    }
+   }
+   place(tab.alert_indicator_, sound, right - kIcon / 2);
+   if (sound) {
+@@ -99,14 +102,16 @@ views::ProposedLayout TabViewTopRowLayou
+ 
+   // A saved tab that has left its saved page: "logo / title", and on another
+   // website "saved logo / logo title".
+-  constexpr int kSlashGap = 7;
+-  constexpr int kSlashWidth = 6;
++  constexpr int kSlashGap = brow::kTopRowSlashGap;
++  constexpr int kSlashWidth = brow::kTopRowSlashWidth;
+   const bool away = tab.brow_away_ && !tab.pinned_;
+   const bool two_logos = away && tab.brow_other_website_;
+   const auto place_slash = [&] {
+     layouts.child_layouts.emplace_back(
+         tab.brow_slash_.get(), away,
+-        away ? gfx::Rect(left, 0, kSlashWidth, height) : gfx::Rect());
++        away ? gfx::Rect(left, (height - brow::kTopRowSlashHeight) / 2,
++                         kSlashWidth, brow::kTopRowSlashHeight)
++             : gfx::Rect());
+     if (away) {
+       left += kSlashWidth + kSlashGap;
+     }

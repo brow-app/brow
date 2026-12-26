@@ -1,0 +1,776 @@
+--- a/third_party/blink/renderer/core/highlight/highlight_registry.cc
++++ b/third_party/blink/renderer/core/highlight/highlight_registry.cc
+@@ -28,12 +28,24 @@
+ #include "third_party/blink/renderer/core/layout/hit_test_result.h"
+ #include "third_party/blink/renderer/core/layout/layout_object.h"
+ #include "third_party/blink/renderer/core/layout/layout_text.h"
++#include "third_party/blink/renderer/core/paint/brow_marker.h"
+ #include "third_party/blink/renderer/platform/instrumentation/use_counter.h"
++#include "third_party/blink/renderer/platform/bindings/script_state.h"
+ 
+ namespace blink {
+ 
+ namespace {
+ 
++// brow: the words you marked are none of the website's business. Only brow's
++// own scripts, which run in a world of their own, see them.
++bool IsHiddenFrom(ScriptState* script_state, const AtomicString& name) {
++  return IsBrowMarker(name) && script_state->World().IsMainWorld();
++}
++
++}  // namespace
++
++namespace {
++
+ // Returns whether a custom highlight should tint `element` as a whole: it is a
+ // replaced box (the only kind PaintCustomHighlights paints) that opts in as a
+ // selection leaf, so ::selection and ::highlight() both paint the same types
+@@ -375,18 +387,57 @@ void HighlightRegistry::RemoveForTesting
+   }
+ }
+ 
++wtf_size_t HighlightRegistry::size() const {
++  wtf_size_t size = 0;
++  for (const auto& entry : highlights_) {
++    if (!IsBrowMarker(entry->highlight_name)) {
++      ++size;
++    }
++  }
++  return size;
++}
++
++bool HighlightRegistry::GetMapEntry(ScriptState* script_state,
++                                    const String& key,
++                                    Highlight*& value) {
++  const AtomicString name(key);
++  const auto iterator = GetMapIterator(name);
++  if (iterator == highlights_.end() || IsHiddenFrom(script_state, name)) {
++    return false;
++  }
++  value = iterator->Get()->highlight;
++  return true;
++}
++
+ HighlightRegistry* HighlightRegistry::setForBinding(
+     ScriptState* script_state,
+     AtomicString highlight_name,
+     Member<Highlight> highlight,
+     ExceptionState& exception_state) {
++  if (IsHiddenFrom(script_state, highlight_name)) {
++    return this;
++  }
+   UseCounter::Count(ExecutionContext::From(script_state),
+                     WebFeature::kHighlightAPIRegisterHighlight);
+   Set(highlight_name, highlight);
+   return this;
+ }
+ 
+-void HighlightRegistry::clearForBinding(ScriptState*, ExceptionState&) {
++void HighlightRegistry::clearForBinding(ScriptState* script_state,
++                                        ExceptionState&) {
++  // brow: all but the words you marked.
++  Vector<AtomicString> hidden;
++  Vector<AtomicString> others;
++  for (const auto& entry : highlights_) {
++    (IsHiddenFrom(script_state, entry->highlight_name) ? hidden : others)
++        .push_back(entry->highlight_name);
++  }
++  if (!hidden.empty()) {
++    for (const AtomicString& name : others) {
++      deleteForBinding(script_state, name, ASSERT_NO_EXCEPTION);
++    }
++    return;
++  }
+   for (const auto& highlight_registry_map_entry : highlights_) {
+     highlight_registry_map_entry->highlight->DeregisterFrom(this);
+   }
+@@ -395,9 +446,12 @@ void HighlightRegistry::clearForBinding(
+   ScheduleRepaint();
+ }
+ 
+-bool HighlightRegistry::deleteForBinding(ScriptState*,
++bool HighlightRegistry::deleteForBinding(ScriptState* script_state,
+                                          const AtomicString& highlight_name,
+                                          ExceptionState&) {
++  if (IsHiddenFrom(script_state, highlight_name)) {
++    return false;
++  }
+   auto highlights_iterator = GetMapIterator(highlight_name);
+   if (highlights_iterator != highlights_.end()) {
+     highlights_iterator->Get()->highlight->DeregisterFrom(this);
+@@ -447,11 +501,15 @@ HighlightRegistry::IterationSource::Iter
+   highlight_registry.active_iterators_.insert(this);
+ }
+ 
+-bool HighlightRegistry::IterationSource::FetchNextItem(ScriptState*,
++bool HighlightRegistry::IterationSource::FetchNextItem(ScriptState* script_state,
+                                                        String& key,
+                                                        Highlight*& value) {
+   HighlightRegistryMapEntry* entry =
+       AdvanceAndGetNext(registry_->highlights_, registry_->active_iterators_);
++  while (entry && IsHiddenFrom(script_state, entry->highlight_name)) {
++    entry =
++        AdvanceAndGetNext(registry_->highlights_, registry_->active_iterators_);
++  }
+   if (!entry) {
+     return false;
+   }
+@@ -558,6 +616,10 @@ HeapVector<Member<HighlightHitResult>> H
+   }
+   Vector<AtomicString> highlight_names_at_hit_node(
+       active_highlights_in_node_iterator->value);
++  highlight_names_at_hit_node.erase(
++      std::remove_if(highlight_names_at_hit_node.begin(),
++                     highlight_names_at_hit_node.end(), IsBrowMarker),
++      highlight_names_at_hit_node.end());
+   std::sort(highlight_names_at_hit_node.begin(),
+             highlight_names_at_hit_node.end(),
+             [this](const AtomicString& highlight_name1,
+--- a/third_party/blink/renderer/core/highlight/highlight_registry.h
++++ b/third_party/blink/renderer/core/highlight/highlight_registry.h
+@@ -58,7 +58,8 @@ class CORE_EXPORT HighlightRegistry : pu
+                                    ExceptionState&);
+   void clearForBinding(ScriptState*, ExceptionState&);
+   bool deleteForBinding(ScriptState*, const AtomicString&, ExceptionState&);
+-  wtf_size_t size() const { return highlights_.size(); }
++  // brow: without the words you marked, which the website doesn't get to see.
++  wtf_size_t size() const;
+ 
+   const HighlightRegistryMap& GetHighlights() const { return highlights_; }
+   // Returns the active custom highlight names for a replaced element (e.g.
+@@ -157,14 +158,7 @@ class CORE_EXPORT HighlightRegistry : pu
+ 
+   bool GetMapEntry(ScriptState*,
+                    const String& key,
+-                   Highlight*& value) override {
+-    auto iterator = GetMapIterator(AtomicString(key));
+-    if (iterator == highlights_.end())
+-      return false;
+-
+-    value = iterator->Get()->highlight;
+-    return true;
+-  }
++                   Highlight*& value) override;
+ 
+   HighlightRegistryMapIterable::IterationSource* CreateIterationSource(
+       ScriptState*) override;
+--- a/third_party/blink/renderer/core/highlight/highlight_style_utils.cc
++++ b/third_party/blink/renderer/core/highlight/highlight_style_utils.cc
+@@ -21,6 +21,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_theme.h"
+ #include "third_party/blink/renderer/core/page/focus_controller.h"
+ #include "third_party/blink/renderer/core/page/page.h"
++#include "third_party/blink/renderer/core/paint/brow_marker.h"
+ #include "third_party/blink/renderer/core/paint/paint_info.h"
+ #include "third_party/blink/renderer/core/paint/text_paint_style.h"
+ #include "third_party/blink/renderer/core/style/computed_style.h"
+@@ -370,6 +371,9 @@ Color HighlightStyleUtils::HighlightBack
+       return Color::kTransparent;
+     }
+   }
++  if (pseudo == kPseudoIdHighlight && IsBrowMarker(pseudo_argument)) {
++    return ColorOfBrowMarker(pseudo_argument);
++  }
+ 
+   const ComputedStyle* pseudo_style =
+       HighlightPseudoStyle(style, pseudo, pseudo_argument);
+--- /dev/null
++++ b/third_party/blink/renderer/core/paint/brow_marker.cc
+@@ -0,0 +1,147 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "third_party/blink/renderer/core/paint/brow_marker.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include "cc/paint/paint_flags.h"
++#include "third_party/blink/renderer/core/dom/text.h"
++#include "third_party/blink/renderer/core/editing/markers/custom_highlight_marker.h"
++#include "third_party/blink/renderer/core/editing/markers/document_marker_controller.h"
++#include "third_party/blink/renderer/core/layout/inline/inline_cursor.h"
++#include "third_party/blink/renderer/core/layout/layout_object.h"
++#include "third_party/blink/renderer/platform/graphics/graphics_context.h"
++#include "third_party/blink/renderer/platform/graphics/graphics_context_state_saver.h"
++#include "third_party/skia/include/core/SkBlendMode.h"
++#include "ui/gfx/geometry/brow_marker_stroke.h"
++
++namespace blink {
++
++namespace {
++
++constexpr char kPrefix[] = "--brow-";
++constexpr unsigned kPrefixLength = sizeof(kPrefix) - 1;
++
++struct Look {
++  size_t marker = 0;
++  bool deep = false;
++  unsigned seed = 0;
++};
++
++Look LookOf(const AtomicString& name) {
++  Look look;
++  if (name.length() > kPrefixLength + 2) {
++    look.marker = std::min<size_t>(name[kPrefixLength] - '0', 5);
++    look.deep = name[kPrefixLength + 1] == 'd';
++    for (unsigned i = kPrefixLength + 2; i < name.length(); ++i) {
++      look.seed = look.seed * 31 + name[i];
++    }
++  }
++  return look;
++}
++
++}  // namespace
++
++bool IsBrowMarker(const AtomicString& name) {
++  return name.GetString().starts_with(kPrefix);
++}
++
++bool HasBrowMarker(const Text& text) {
++  const DocumentMarkerController& markers = text.GetDocument().Markers();
++  return markers.PossiblyHasMarkers(DocumentMarker::kCustomHighlight) &&
++         std::ranges::any_of(
++             markers.MarkersFor(text,
++                                DocumentMarker::MarkerTypes::CustomHighlight()),
++             [](const auto& marker) {
++               return IsBrowMarker(
++                   To<CustomHighlightMarker>(*marker).GetHighlightName());
++             });
++}
++
++Color ColorOfBrowMarker(const AtomicString& name) {
++  const Look look = LookOf(name);
++  return Color::FromSkColor(gfx::GetBrowMarkerColor(look.marker, look.deep));
++}
++
++void PaintBrowMarker(GraphicsContext& context,
++                     const AtomicString& name,
++                     const gfx::RectF& rect,
++                     float font_size,
++                     bool starts,
++                     bool ends) {
++  Look look = LookOf(name);
++  GraphicsContextStateSaver saver(context);
++  // A boost changes the website's colors, not those of your pens. If it turns
++  // light into dark, the ink has to suit that.
++  std::optional<BrowBoost> boost;
++  if (context.GetBrowBoost()) {
++    boost = *context.GetBrowBoost();
++    const auto light = [&](const SkColor4f& color) {
++      const SkColor4f now = boost->Apply(color);
++      return 0.3f * now.fR + 0.59f * now.fG + 0.11f * now.fB;
++    };
++    if (light(SkColors::kWhite) < light(SkColors::kBlack)) {
++      look.deep = !look.deep;
++    }
++    context.SetBrowBoost(std::nullopt);
++  }
++  // Next to another piece it stops at a whole pixel, so nothing shows between
++  // them.
++  constexpr float kRoom = 100;
++  const float left = starts ? rect.x() - kRoom : std::round(rect.x());
++  const float right = ends ? rect.right() + kRoom : std::round(rect.right());
++  context.Clip(gfx::RectF(left, rect.y() - kRoom, right - left,
++                          rect.height() + 2 * kRoom));
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setStyle(cc::PaintFlags::kFill_Style);
++  // As ink does: it never covers a letter that was there before.
++  flags.setBlendMode(look.deep ? SkBlendMode::kLighten : SkBlendMode::kDarken);
++  for (const gfx::BrowMarkerPass& pass :
++       gfx::MakeBrowMarkerStroke(look.marker, look.deep, look.seed, rect,
++                                 font_size, starts, ends)) {
++    flags.setColor(SkColor4f::FromColor(pass.color));
++    context.DrawPath(pass.path, flags, AutoDarkMode::Disabled());
++  }
++  if (boost) {
++    context.SetBrowBoost(std::move(boost));
++  }
++}
++
++bool BrowMarkerGoesOn(const InlineCursor& text,
++                      const AtomicString& name,
++                      bool before) {
++  InlineCursor other(text);
++  // While painting, a cursor may know only a part of its line.
++  other.ExpandRootToContainingBlock();
++  if (before) {
++    other.MoveToPreviousInlineLeafOnLine();
++  } else {
++    other.MoveToNextInlineLeafOnLine();
++  }
++  if (!other || !other.Current().IsText()) {
++    return false;
++  }
++  const Node* const node = other.Current().GetNode();
++  if (node == text.Current().GetNode()) {
++    return true;
++  }
++  const auto* const other_text = DynamicTo<Text>(node);
++  if (!other_text) {
++    return false;
++  }
++  // What is marked is one run of words: it covers the side facing this text.
++  return std::ranges::any_of(
++      other_text->GetDocument().Markers().MarkersFor(
++          *other_text, DocumentMarker::MarkerTypes::CustomHighlight()),
++      [&](const auto& marker) {
++        return To<CustomHighlightMarker>(*marker).GetHighlightName() == name &&
++               (before ? marker->EndOffset() == other_text->length()
++                       : marker->StartOffset() == 0);
++      });
++}
++
++}  // namespace blink
+--- /dev/null
++++ b/third_party/blink/renderer/core/paint/brow_marker.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_BROW_MARKER_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_BROW_MARKER_H_
++
++#include "third_party/blink/renderer/core/core_export.h"
++#include "third_party/blink/renderer/platform/graphics/color.h"
++#include "third_party/blink/renderer/platform/wtf/text/atomic_string.h"
++#include "ui/gfx/geometry/rect_f.h"
++
++namespace blink {
++
++class GraphicsContext;
++class InlineCursor;
++class Text;
++
++// brow: words you marked on a page are custom highlights (CSS.highlights)
++// named "--brow-<color 0-5><l or d>-<number>": l is the pale stroke for dark
++// text, d the deep one for light text, and the number makes each stroke a
++// little different. The website can neither see them nor take them away (see
++// highlight_registry.cc).
++CORE_EXPORT bool IsBrowMarker(const AtomicString& name);
++bool HasBrowMarker(const Text& text);
++Color ColorOfBrowMarker(const AtomicString& name);
++
++// Paints the stroke behind the words in `rect`. A line is often painted in
++// several pieces (a link in the middle): the strokes of all of them fit
++// together, and only `starts` and `ends` have the marker's frayed ends.
++void PaintBrowMarker(GraphicsContext& context,
++                     const AtomicString& name,
++                     const gfx::RectF& rect,
++                     float font_size,
++                     bool starts,
++                     bool ends);
++
++// Whether the marker comes from the text before `text` on its line, or goes on
++// in the one after it.
++bool BrowMarkerGoesOn(const InlineCursor& text,
++                      const AtomicString& name,
++                      bool before);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_PAINT_BROW_MARKER_H_
+--- a/third_party/blink/renderer/core/paint/build.gni
++++ b/third_party/blink/renderer/core/paint/build.gni
+@@ -29,6 +29,8 @@ blink_core_sources_paint = [
+   "box_painter_base.h",
+   "box_reflection_utils.cc",
+   "box_reflection_utils.h",
++  "brow_marker.cc",
++  "brow_marker.h",
+   "clip_path_clipper.cc",
+   "clip_path_clipper.h",
+   "clip_rect.cc",
+--- a/third_party/blink/renderer/core/paint/highlight_painter.cc
++++ b/third_party/blink/renderer/core/paint/highlight_painter.cc
+@@ -25,6 +25,7 @@
+ #include "third_party/blink/renderer/core/layout/layout_text_fragment.h"
+ #include "third_party/blink/renderer/core/layout/svg/layout_svg_inline_text.h"
+ #include "third_party/blink/renderer/core/layout/text_decoration_offset.h"
++#include "third_party/blink/renderer/core/paint/brow_marker.h"
+ #include "third_party/blink/renderer/core/paint/highlight_overlay.h"
+ #include "third_party/blink/renderer/core/paint/line_relative_rect.h"
+ #include "third_party/blink/renderer/core/paint/marker_range_mapping_context.h"
+@@ -903,6 +904,12 @@ void HighlightPainter::PaintHighlightOve
+                   ? ComputeBackgroundRectForSelection(merged.from, merged.to)
+                   : ComputeBackgroundRect(cursor_.CurrentText(), merged.from,
+                                           merged.to);
++          if (layer.type == HighlightLayerType::kCustom && !rotation &&
++              IsBrowMarker(layer.PseudoArgument())) {
++            PaintBrowStroke(layer.PseudoArgument(), merged.from, merged.to,
++                            part_rect);
++            return;
++          }
+           PaintHighlightBackground(paint_info_.context, originating_style_,
+                                    merged.inner.color, part_rect, rotation);
+         };
+@@ -1011,6 +1018,38 @@ void HighlightPainter::PaintHighlightOve
+   }
+ }
+ 
++void HighlightPainter::PaintBrowStroke(const AtomicString& name,
++                                       unsigned from,
++                                       unsigned to,
++                                       const PhysicalRect& part_rect) {
++  gfx::RectF rect(part_rect);
++  float font_size = originating_style_.ComputedFontSize();
++  // Small raised numbers and the like lie on the stroke of the line around
++  // them.
++  if (const LayoutBlockFlow* const block = cursor_.GetLayoutBlockFlow();
++      block && font_size < 0.9f * block->Style().ComputedFontSize()) {
++    InlineCursor line(cursor_);
++    line.ExpandRootToContainingBlock();
++    line.MoveToContainingLine();
++    if (line) {
++      font_size = block->Style().ComputedFontSize();
++      const PhysicalRect line_rect(
++          box_origin_ + line.Current().OffsetInContainerFragment() -
++              cursor_.Current().OffsetInContainerFragment(),
++          line.Current().Size());
++      const float middle = gfx::RectF(line_rect).CenterPoint().y();
++      rect.set_y(middle - font_size * 0.58f);
++      rect.set_height(font_size * 1.16f);
++    }
++  }
++  const TextOffsetRange& all = fragment_item_.TextOffset();
++  PaintBrowMarker(
++      paint_info_.context, name, rect, font_size,
++      from > all.start ||
++          !BrowMarkerGoesOn(cursor_, name, /*before=*/true),
++      to < all.end || !BrowMarkerGoesOn(cursor_, name, /*before=*/false));
++}
++
+ void HighlightPainter::PaintHighlightBackground(
+     GraphicsContext& context,
+     const ComputedStyle& style,
+--- a/third_party/blink/renderer/core/paint/highlight_painter.h
++++ b/third_party/blink/renderer/core/paint/highlight_painter.h
+@@ -198,6 +198,11 @@ class CORE_EXPORT HighlightPainter {
+                               bool paint_marker_backgrounds,
+                               std::optional<AffineTransform> rotation);
+ 
++  // brow: the marker's stroke behind the words `from`..`to` of this text.
++  void PaintBrowStroke(const AtomicString& name,
++                       unsigned from,
++                       unsigned to,
++                       const PhysicalRect& part_rect);
+   static void PaintHighlightBackground(
+       GraphicsContext& context,
+       const ComputedStyle& style,
+--- a/third_party/blink/renderer/core/paint/text_fragment_painter.cc
++++ b/third_party/blink/renderer/core/paint/text_fragment_painter.cc
+@@ -22,6 +22,7 @@
+ #include "third_party/blink/renderer/core/layout/text_decoration_offset.h"
+ #include "third_party/blink/renderer/core/mobile_metrics/mobile_friendliness_checker.h"
+ #include "third_party/blink/renderer/core/paint/box_model_object_painter.h"
++#include "third_party/blink/renderer/core/paint/brow_marker.h"
+ #include "third_party/blink/renderer/core/paint/highlight_painter.h"
+ #include "third_party/blink/renderer/core/paint/inline_paint_context.h"
+ #include "third_party/blink/renderer/core/paint/line_relative_rect.h"
+@@ -452,6 +453,13 @@ void TextFragmentPainter::Paint(const Pa
+     }
+   }
+ 
++  // brow: the marker reaches a little past the words.
++  if (const auto* const text = DynamicTo<Text>(layout_object->GetNode());
++      text && !svg_inline_text && HasBrowMarker(*text)) {
++    visual_rect.Outset(
++        static_cast<int>(std::ceil(0.45f * style.ComputedFontSize())) + 2);
++  }
++
+   // Ensure the selection bounds are recorded on the paint chunk regardless of
+   // whether the display item that contains the actual selection painting is
+   // reused.
+--- a/ui/gfx/geometry/BUILD.gn
++++ b/ui/gfx/geometry/BUILD.gn
+@@ -86,6 +86,8 @@ component("geometry") {
+ 
+ component("geometry_skia") {
+   sources = [
++    "brow_marker_stroke.cc",
++    "brow_marker_stroke.h",
+     "linear_gradient.cc",
+     "linear_gradient.h",
+     "mask_filter_info.cc",
+--- /dev/null
++++ b/ui/gfx/geometry/brow_marker_stroke.cc
+@@ -0,0 +1,202 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "ui/gfx/geometry/brow_marker_stroke.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "third_party/skia/include/core/SkPoint.h"
++
++namespace gfx {
++
++namespace {
++
++// Three shades each, for passes that lie over each other: pale, then deep.
++constexpr std::array<std::array<SkColor, 6>, 6> kShades = {{
++    {0xFFFCEBA6, 0xFFFADF80, 0xFFF7D560, 0xFF5C4B12, 0xFF6B5815, 0xFF786318},
++    {0xFFFFDCBE, 0xFFFFC99B, 0xFFFFBB82, 0xFF6C3F20, 0xFF7E4925, 0xFF8C522A},
++    {0xFFFFCAD5, 0xFFFFB1C1, 0xFFFF9FB2, 0xFF6C2C3E, 0xFF7E3348, 0xFF8B3A50},
++    {0xFFDBCFFF, 0xFFCAB8FF, 0xFFBDA6FD, 0xFF4B3C78, 0xFF57468D, 0xFF624F9D},
++    {0xFFB5D7FF, 0xFF9ACCFF, 0xFF88BFFD, 0xFF2D527F, 0xFF315F98, 0xFF346AAB},
++    {0xFFA9EDC6, 0xFF87E4B0, 0xFF72DAA1, 0xFF2A6049, 0xFF2E7354, 0xFF317E5B},
++}};
++
++// A number from 0 to 1 that is always the same for the same place.
++float Chance(unsigned seed, int a, int b = 0) {
++  uint32_t h = seed * 0x9E3779B1u ^ static_cast<uint32_t>(a) * 0x85EBCA77u ^
++               static_cast<uint32_t>(b) * 0xC2B2AE3Du;
++  h = (h ^ (h >> 15)) * 0x2C1B3C6Du;
++  h = (h ^ (h >> 12)) * 0x297A2D39u;
++  h ^= h >> 15;
++  return (h & 0xFFFFFF) / static_cast<float>(0xFFFFFF);
++}
++
++float Between(float from, float to, float chance) {
++  return from + (to - from) * chance;
++}
++
++// A soft wave along the line: `wavelength` between its turns.
++float Wave(unsigned seed, int which, float x, float wavelength) {
++  const float at = x / wavelength;
++  const int turn = static_cast<int>(std::floor(at));
++  const float t = at - turn;
++  const float ease = t * t * (3 - 2 * t);
++  return Between(Chance(seed, turn, which), Chance(seed, turn + 1, which),
++                 ease) *
++             2 -
++         1;
++}
++
++}  // namespace
++
++SkColor GetBrowMarkerColor(size_t marker, bool deep) {
++  return kShades[std::min<size_t>(marker, 5)][deep ? 4 : 1];
++}
++
++std::vector<BrowMarkerPass> MakeBrowMarkerStroke(size_t marker,
++                                                 bool deep,
++                                                 unsigned seed,
++                                                 const RectF& words,
++                                                 float font_size,
++                                                 bool starts,
++                                                 bool ends) {
++  std::vector<BrowMarkerPass> passes;
++  if (words.IsEmpty() || font_size <= 0) {
++    return passes;
++  }
++  marker = std::min<size_t>(marker, 5);
++  // 100 units are the size of the type.
++  const float unit = font_size / 100;
++  // Small type gets a coarser pen, or its texture would be too fine to see.
++  const float coarse = std::clamp(26 / font_size, 1.0f, 1.8f);
++  // Another stroke for every line.
++  const unsigned line =
++      seed * 131 + static_cast<unsigned>(std::lround(words.y() / 4));
++  const float left = words.x() / unit;
++  const float right = words.right() / unit;
++  const float top = words.CenterPoint().y() / unit - 59;
++
++  struct Pass {
++    int shade;
++    float top;
++    float bottom;
++    // How far in front of the words it begins and behind them it stops.
++    float before_min;
++    float before_max;
++    float after_min;
++    float after_max;
++  };
++  constexpr std::array<Pass, 4> kPasses = {{
++      {0, 3, 45, -14, 4, -18, 8},
++      {0, 45, 114, 1, 15, 2, 15},
++      {1, 13, 63, 5, 13, 4, 13},
++      {2, 48, 95, 7, 15, 3, 11},
++  }};
++
++  for (int i = 0; i < static_cast<int>(kPasses.size()); ++i) {
++    const Pass& pass = kPasses[i];
++    const auto sway = [&](float x) {
++      return 2.6f * Wave(line, 10 + i, x, 430);
++    };
++    const float x0 =
++        starts ? left - Between(pass.before_min, pass.before_max,
++                                Chance(line, i, 1)) *
++                            (pass.before_min < 0 ? 1 : coarse)
++               : left - 60;
++    const float x1 =
++        ends ? right + Between(pass.after_min, pass.after_max,
++                               Chance(line, i, 2)) *
++                           (pass.after_min < 0 ? 1 : coarse)
++             : right + 60;
++    if (x1 - x0 < 12) {
++      continue;
++    }
++    std::vector<SkPoint> points;
++    const auto add = [&](float x, float y) {
++      points.push_back(SkPoint::Make(x * unit, (top + y) * unit));
++    };
++    // The edges bend a little every now and then.
++    const auto edge = [&](float y, int which, bool forward) {
++      constexpr float kStep = 46;
++      const int first = static_cast<int>(std::ceil((x0 + 16) / kStep));
++      const int last = static_cast<int>(std::floor((x1 - 16) / kStep));
++      for (int n = 0; n <= last - first; ++n) {
++        const int k = forward ? first + n : last - n;
++        const float x = k * kStep + 14 * (Chance(line, k, which) - 0.5f);
++        add(x, y + sway(x) +
++                   coarse * 1.5f * (2 * Chance(line, k, which + 1) - 1));
++      }
++    };
++    // Bristles of different thickness, each with its own reach.
++    const auto tip = [&](float x, int side, float reach) {
++      std::vector<std::array<float, 2>> bristles;
++      float y = pass.top;
++      for (int n = 0; y < pass.bottom - 3; ++n) {
++        const auto chance = [&](int which) {
++          return Chance(line, n * 8 + which, 100 + i * 2 + (side > 0));
++        };
++        const float height = std::min(pass.bottom - y,
++                                      Between(5, 17, chance(0)) * coarse);
++        const float far =
++            x + side * coarse * Between(-reach * 0.6f, reach, chance(1));
++        bristles.push_back({far - side * 3 * chance(2), y});
++        bristles.push_back({far, y + height * 0.45f});
++        bristles.push_back({far - side * coarse * Between(1, 5, chance(3)),
++                            y + height * 0.92f});
++        y += height;
++      }
++      if (side < 0) {
++        std::ranges::reverse(bristles);
++      }
++      for (const auto& [bx, by] : bristles) {
++        add(bx, by + sway(x));
++      }
++    };
++    edge(pass.top, 200 + i * 4, /*forward=*/true);
++    tip(x1, 1, 13);
++    edge(pass.bottom, 202 + i * 4, /*forward=*/false);
++    tip(x0, -1, 7);
++
++    SkPathBuilder path(SkPathFillType::kEvenOdd);
++    path.moveTo(points.front());
++    for (size_t n = 1; n < points.size(); ++n) {
++      path.lineTo(points[n]);
++    }
++    path.close();
++    if (i == 1) {
++      // Where the pen ran dry: thin slits near the lower edge.
++      constexpr float kCell = 105;
++      for (int cell = static_cast<int>(std::floor(left / kCell));
++           cell <= static_cast<int>(right / kCell); ++cell) {
++        if (Chance(line, cell, 300) < 0.25f) {
++          continue;
++        }
++        const float length = Between(22, 84, Chance(line, cell, 301));
++        const float x =
++            cell * kCell + (kCell - length) * Chance(line, cell, 302);
++        const float y = Between(97, 107, Chance(line, cell, 303)) + sway(x);
++        const float thick = coarse * Between(0.7f, 1.7f, Chance(line, cell, 304));
++        if ((starts && x < x0 + 10) || (ends && x + length > x1 - 10)) {
++          continue;
++        }
++        const auto at = [&](float px, float py) {
++          return SkPoint::Make(px * unit, (top + py) * unit);
++        };
++        path.moveTo(at(x, y));
++        path.lineTo(at(x + length * 0.5f, y - thick));
++        path.lineTo(at(x + length, y + 0.3f));
++        path.lineTo(at(x + length * 0.4f, y + thick));
++        path.close();
++      }
++    }
++    passes.push_back(
++        {path.detach(), kShades[marker][pass.shade + (deep ? 3 : 0)]});
++  }
++  return passes;
++}
++
++}  // namespace gfx
+--- /dev/null
++++ b/ui/gfx/geometry/brow_marker_stroke.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_GFX_GEOMETRY_BROW_MARKER_STROKE_H_
++#define UI_GFX_GEOMETRY_BROW_MARKER_STROKE_H_
++
++#include <array>
++#include <cstddef>
++#include <vector>
++
++#include "base/component_export.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "ui/gfx/geometry/rect_f.h"
++
++namespace gfx {
++
++// brow: the marker's stroke, as on brow's website: a few quick passes that
++// don't match up, in three shades of one color, with frayed ends. Used by the
++// page (blink's brow_marker.cc) and by brow's own notes (library_view.mm).
++//
++// The same `seed` and place always give the same stroke, so words painted in
++// several pieces (a link in the middle) fit together. Only where it `starts`
++// and `ends` does it have ends. `marker` is brow::Marker as a number, `deep`
++// is for light text.
++struct BrowMarkerPass {
++  SkPath path;
++  SkColor color;
++};
++COMPONENT_EXPORT(GEOMETRY_SKIA)
++std::vector<BrowMarkerPass> MakeBrowMarkerStroke(size_t marker,
++                                                 bool deep,
++                                                 unsigned seed,
++                                                 const RectF& words,
++                                                 float font_size,
++                                                 bool starts,
++                                                 bool ends);
++
++// The color most of it has.
++COMPONENT_EXPORT(GEOMETRY_SKIA)
++SkColor GetBrowMarkerColor(size_t marker, bool deep);
++
++}  // namespace gfx
++
++#endif  // UI_GFX_GEOMETRY_BROW_MARKER_STROKE_H_
+--- a/third_party/blink/renderer/core/paint/highlight_overlay.cc
++++ b/third_party/blink/renderer/core/paint/highlight_overlay.cc
+@@ -11,6 +11,7 @@
+ #include "third_party/blink/renderer/core/editing/markers/text_match_marker.h"
+ #include "third_party/blink/renderer/core/highlight/highlight_registry.h"
+ #include "third_party/blink/renderer/core/layout/layout_text.h"
++#include "third_party/blink/renderer/core/paint/brow_marker.h"
+ #include "third_party/blink/renderer/core/paint/marker_range_mapping_context.h"
+ #include "third_party/blink/renderer/platform/fonts/text_fragment_paint_info.h"
+ #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+@@ -447,6 +448,14 @@ HeapVector<HighlightLayer> HighlightOver
+         layers[i].type == HighlightLayerType::kSearchTextActiveMatch
+             ? SearchTextIsActiveMatch::kYes
+             : SearchTextIsActiveMatch::kNo);
++    // brow: the marker has no style of its own in the page.
++    if (layers[i].type == HighlightLayerType::kCustom &&
++        IsBrowMarker(layers[i].PseudoArgument())) {
++      layers[i].text_style.background_color =
++          ColorOfBrowMarker(layers[i].PseudoArgument());
++      layers[i].text_style.properties_using_current_color.Remove(
++          HighlightStyleUtils::HighlightColorProperty::kBackgroundColor);
++    }
+     layers[i].decorations_in_effect =
+         layers[i].style && layers[i].style->HasAppliedTextDecorations()
+             ? layers[i].style->TextDecorationsInEffect()

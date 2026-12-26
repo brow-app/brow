@@ -1,0 +1,1114 @@
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/citation.cc
+@@ -0,0 +1,708 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/citation.h"
++
++#include <algorithm>
++#include <array>
++#include <string_view>
++#include <utility>
++
++#include "base/containers/fixed_flat_set.h"
++#include "base/i18n/case_conversion.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++
++namespace brow {
++
++namespace {
++
++// Reads what the page says about itself: the tags journals use, then the
++// structured data for search engines, then those for sharing.
++constexpr char kSourceScript[] = R"JS(
++(() => {
++  const metas = [...document.querySelectorAll('meta[content]')];
++  const all = (...names) => {
++    for (const name of names) {
++      const found = metas.filter(
++          m => (m.getAttribute('name') || m.getAttribute('property') ||
++                m.getAttribute('itemprop') || '').toLowerCase() === name)
++          .map(m => m.content.trim()).filter(Boolean);
++      if (found.length) return found;
++    }
++    return [];
++  };
++  const one = (...names) => all(...names)[0] || '';
++  const things = [];
++  const walk = (value, depth) => {
++    if (!value || typeof value !== 'object' || depth > 4) return;
++    if (Array.isArray(value)) return value.forEach(v => walk(v, depth + 1));
++    things.push(value);
++    walk(value['@graph'], depth + 1);
++  };
++  for (const s of document.querySelectorAll(
++           'script[type="application/ld+json"]')) {
++    try { walk(JSON.parse(s.textContent), 0); } catch (e) {}
++  }
++  const type = t => [].concat(t['@type'] || []).join(' ');
++  // Several articles are a list of others, unless one says it is this page.
++  const link = v => typeof v === 'string' ? v : (v && (v['@id'] || v.url)) || '';
++  const here = u => {
++    try {
++      const a = new URL(u, location.href);
++      return a.host === location.host && a.pathname === location.pathname;
++    } catch (e) { return false; }
++  };
++  const articles =
++      things.filter(t => /Article|Posting|Report|Thesis|Book/.test(type(t)));
++  const about = (articles.length === 1 ? articles[0] : articles.find(
++                    t => [t.url, t['@id'], link(t.mainEntityOfPage)].some(
++                        u => u && typeof u === 'string' && here(u)))) ||
++      things.find(t => /WebPage/.test(type(t))) || {};
++  const name = v => typeof v === 'string' ? v : (v && v.name) || '';
++  const str = v => typeof v === 'string' || typeof v === 'number' ?
++      String(v) : '';
++  const date = text => {
++    text = str(text).trim();
++    const iso = /^(\d{4})(?:[-\/.](\d{1,2})(?:[-\/.](\d{1,2}))?)?(?!\d)/
++                    .exec(text);
++    if (iso) return [+iso[1], +(iso[2] || 0), +(iso[3] || 0)];
++    // Only a date with its month in letters: 03/04/2024 means two days.
++    const year = /\b(1[4-9]|20)\d\d\b/.exec(text);
++    if (!year) return [];
++    const d = /[a-z]{3}/i.test(text) ? new Date(text) : NaN;
++    return isNaN(d) || d.getFullYear() !== +year[0] || !/\b\d{1,2}\b/.test(text) ?
++        [+year[0]] : [d.getFullYear(), d.getMonth() + 1, d.getDate()];
++  };
++  let authors = all('citation_author', 'dc.creator', 'dcterms.creator')
++                    .flatMap(a => a.split(/\s*;\s*/))
++                    .map(a => ({name: a, group: false}));
++  if (!authors.length) {
++    authors = [].concat(about.author || []).map(a => ({
++      name: name(a).toString(),
++      group: !!a && /Organization/.test(type(a))
++    }));
++  }
++  if (!authors.length) {
++    authors = all('author', 'article:author', 'parsely-author', 'byl')
++                  .map(a => ({name: a, group: false}));
++  }
++  const time = document.querySelector('time[itemprop="datePublished"], ' +
++                                      'time[pubdate]');
++  const heading = document.querySelector('h1');
++  return JSON.stringify({
++    authors,
++    title: one('citation_title', 'dc.title', 'og:title', 'twitter:title') ||
++        str(about.headline) || (heading && heading.innerText.trim()) ||
++        document.title,
++    site: one('og:site_name', 'application-name') ||
++        name([].concat(about.isPartOf || [])[0]) || name(about.publisher),
++    publisher: one('citation_publisher', 'dc.publisher') ||
++        name(about.publisher),
++    date: date(one('citation_publication_date', 'citation_date',
++                   'citation_online_date', 'article:published_time',
++                   'dc.date', 'dcterms.date', 'date', 'pubdate',
++                   'parsely-pub-date') ||
++               about.datePublished ||
++               (time && time.getAttribute('datetime'))),
++    modified: date(about.dateModified || one('article:modified_time')),
++    journal: one('citation_journal_title'),
++    volume: one('citation_volume'),
++    issue: one('citation_issue'),
++    first: one('citation_firstpage'),
++    last: one('citation_lastpage'),
++    doi: one('citation_doi', 'dc.identifier'),
++  });
++})()
++)JS";
++
++// Stand in for what the page doesn't say: never a guess, and hard to miss.
++constexpr char16_t kUnknownAuthor[] = u"[Unknown author]";
++constexpr char16_t kUnknownTitle[] = u"[Unknown title]";
++constexpr char16_t kUnknownDate[] = u"[unknown date]";
++
++constexpr std::array<const char16_t*, 12> kMonths = {
++    u"January", u"February", u"March",     u"April",   u"May",      u"June",
++    u"July",    u"August",   u"September", u"October", u"November", u"December",
++};
++// As MLA shortens them.
++constexpr std::array<const char16_t*, 12> kShortMonths = {
++    u"Jan.", u"Feb.", u"Mar.",  u"Apr.", u"May",  u"June",
++    u"July", u"Aug.", u"Sept.", u"Oct.", u"Nov.", u"Dec.",
++};
++
++std::u16string Trim(std::u16string_view text) {
++  return base::CollapseWhitespace(text, /*trim_sequences_with_line_breaks=*/
++                                  true);
++}
++
++bool SameName(const std::u16string& a, const std::u16string& b) {
++  return !a.empty() && base::i18n::ToLower(a) == base::i18n::ToLower(b);
++}
++
++Source::Date ReadDate(const base::ListValue* list) {
++  const auto number = [&](size_t i, int most) {
++    const int value =
++        list && list->size() > i ? (*list)[i].GetIfInt().value_or(0) : 0;
++    return value > 0 && value <= most ? value : 0;
++  };
++  Source::Date date{number(0, 2200), number(1, 12), number(2, 31)};
++  if (date.year < 1400) {
++    return {};
++  }
++  if (!date.month) {
++    date.day = 0;
++  }
++  return date;
++}
++
++// "Ludwig van Beethoven Jr." -> "van Beethoven", "Ludwig, Jr."
++Source::Author ReadAuthor(std::u16string name, bool group) {
++  name = Trim(name);
++  if (base::StartsWith(name, u"by ", base::CompareCase::INSENSITIVE_ASCII)) {
++    name = Trim(name.substr(3));
++  }
++  if (group) {
++    return {name, u""};
++  }
++  if (const size_t comma = name.find(u','); comma != std::u16string::npos) {
++    return {Trim(name.substr(0, comma)), Trim(name.substr(comma + 1))};
++  }
++  std::vector<std::u16string> words = base::SplitString(
++      name, u" ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
++  if (words.size() < 2) {
++    return {name, u""};
++  }
++  static constexpr auto kSuffixes = base::MakeFixedFlatSet<std::u16string_view>(
++      {u"jr", u"jr.", u"sr", u"sr.", u"ii", u"iii", u"iv"});
++  static constexpr auto kParticles =
++      base::MakeFixedFlatSet<std::u16string_view>(
++          {u"van", u"von", u"der", u"den", u"de", u"da", u"di", u"du", u"dos",
++           u"del", u"della", u"la", u"le", u"ten", u"ter", u"bin", u"ibn",
++           u"al"});
++  std::u16string suffix;
++  if (words.size() > 2 && kSuffixes.contains(base::ToLowerASCII(words.back()))) {
++    suffix = words.back();
++    words.pop_back();
++  }
++  size_t last = words.size() - 1;
++  // (Only as written small: "Van Morrison" has a first name.)
++  while (last > 1 && kParticles.contains(words[last - 1])) {
++    --last;
++  }
++  Source::Author author;
++  author.last = base::JoinString(
++      std::vector<std::u16string>(words.begin() + last, words.end()), u" ");
++  author.first = base::JoinString(
++      std::vector<std::u16string>(words.begin(), words.begin() + last), u" ");
++  if (!suffix.empty()) {
++    author.first += u", " + suffix;
++  }
++  return author;
++}
++
++// "Kyoto - Wikipedia" -> "Kyoto".
++std::u16string WithoutSite(const std::u16string& title,
++                           const std::u16string& site) {
++  if (site.empty() || title.size() <= site.size() + 3 ||
++      !SameName(title.substr(title.size() - site.size()), site)) {
++    return title;
++  }
++  const std::u16string rest =
++      Trim(title.substr(0, title.size() - site.size()));
++  static constexpr std::u16string_view kMarks = u"-|\u2013\u2014\u00b7:";
++  if (rest.size() < 2 ||
++      kMarks.find(rest.back()) == std::u16string_view::npos) {
++    return title;
++  }
++  return Trim(rest.substr(0, rest.size() - 1));
++}
++
++std::u16string HostOf(const GURL& url) {
++  std::string_view host = url.host();
++  if (host.starts_with("www.")) {
++    host.remove_prefix(4);
++  }
++  return base::UTF8ToUTF16(host);
++}
++
++// The address to give: the DOI when there is one, without what follows "#"
++// and the usual trackers.
++std::u16string AddressOf(const Source& source, bool with_scheme) {
++  if (!source.doi.empty()) {
++    return base::UTF8ToUTF16("https://doi.org/" + source.doi);
++  }
++  if (!source.url.SchemeIsHTTPOrHTTPS()) {
++    return u"";
++  }
++  GURL::Replacements replacements;
++  replacements.ClearRef();
++  replacements.ClearUsername();
++  replacements.ClearPassword();
++  std::string kept;
++  for (const std::string& pair :
++       base::SplitString(source.url.query(), "&", base::KEEP_WHITESPACE,
++                         base::SPLIT_WANT_NONEMPTY)) {
++    if (!pair.starts_with("utm_") && !pair.starts_with("fbclid=") &&
++        !pair.starts_with("gclid=")) {
++      base::StrAppend(&kept, {kept.empty() ? "" : "&", pair});
++    }
++  }
++  if (kept.empty()) {
++    replacements.ClearQuery();
++  } else {
++    replacements.SetQueryStr(kept);
++  }
++  std::string address = source.url.ReplaceComponents(replacements).spec();
++  if (!with_scheme) {
++    address.erase(0, address.find("://") + 3);
++  }
++  if (address.ends_with("/")) {
++    address.pop_back();
++  }
++  return base::UTF8ToUTF16(address);
++}
++
++std::u16string Number(int number) {
++  return base::NumberToString16(number);
++}
++
++// "12 Mar. 2024"
++std::u16string DayMonthYear(const Source::Date& date) {
++  std::u16string text;
++  if (date.day) {
++    text = Number(date.day) + u" ";
++  }
++  if (date.month) {
++    base::StrAppend(&text, {kShortMonths[date.month - 1], u" "});
++  }
++  return text + Number(date.year);
++}
++
++// "March 12, 2024"
++std::u16string MonthDayYear(const Source::Date& date) {
++  if (!date.month) {
++    return Number(date.year);
++  }
++  return date.day ? base::StrCat({kMonths[date.month - 1], u" ",
++                                  Number(date.day), u", ", Number(date.year)})
++                  : base::StrCat({kMonths[date.month - 1], u" ",
++                                  Number(date.year)});
++}
++
++Source::Date DateOf(base::Time time) {
++  base::Time::Exploded parts;
++  time.LocalExplode(&parts);
++  return {parts.year, parts.month, parts.day_of_month};
++}
++
++bool EndsASentence(const std::u16string& text) {
++  return !text.empty() &&
++         std::u16string_view(u".?!\u2026").find(text.back()) !=
++             std::u16string_view::npos;
++}
++
++// With its full stop, unless it has one.
++std::u16string Sentence(const std::u16string& text) {
++  return EndsASentence(text) ? text : text + u".";
++}
++
++std::u16string Turned(const Source::Author& author) {
++  return author.first.empty() ? author.last
++                              : base::StrCat({author.last, u", ", author.first});
++}
++
++std::u16string Straight(const Source::Author& author) {
++  if (author.first.empty()) {
++    return author.last;
++  }
++  // A suffix goes behind the last name again.
++  const size_t comma = author.first.find(u',');
++  return comma == std::u16string::npos
++             ? base::StrCat({author.first, u" ", author.last})
++             : base::StrCat({author.first.substr(0, comma), u" ", author.last,
++                             author.first.substr(comma + 1)});
++}
++
++// "Jane Q." -> "J. Q.", "Jean-Paul" -> "J.-P."
++std::u16string Initials(const std::u16string& first) {
++  const size_t comma = first.find(u',');
++  std::vector<std::u16string> letters;
++  for (const std::u16string& word :
++       base::SplitString(first.substr(0, comma), u" ", base::TRIM_WHITESPACE,
++                         base::SPLIT_WANT_NONEMPTY)) {
++    std::vector<std::u16string> parts;
++    for (const std::u16string& part : base::SplitString(
++             word, u"-", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      // (Two units for a letter outside the basic plane.)
++      const size_t size = part[0] >= 0xD800 && part[0] < 0xDC00 ? 2 : 1;
++      parts.push_back(base::i18n::ToUpper(part.substr(0, size)) + u".");
++    }
++    letters.push_back(base::JoinString(parts, u"-"));
++  }
++  std::u16string text = base::JoinString(letters, u" ");
++  if (comma != std::u16string::npos) {
++    text += first.substr(comma);
++  }
++  return text;
++}
++
++std::u16string TitleOf(const Source& source) {
++  return source.title.empty() ? kUnknownTitle : source.title;
++}
++
++std::u16string MlaAuthors(const Source& source) {
++  const auto& authors = source.authors;
++  if (authors.empty()) {
++    return kUnknownAuthor;
++  }
++  std::u16string text = Turned(authors[0]);
++  if (authors.size() == 2) {
++    base::StrAppend(&text, {u", and ", Straight(authors[1])});
++  } else if (authors.size() > 2) {
++    text += u", et al.";
++  }
++  return text;
++}
++
++std::u16string ChicagoAuthors(const Source& source) {
++  const auto& authors = source.authors;
++  if (authors.empty()) {
++    return kUnknownAuthor;
++  }
++  std::u16string text = Turned(authors[0]);
++  // More than six: the first three.
++  const bool many = authors.size() > 6;
++  const size_t shown = many ? 3 : authors.size();
++  for (size_t i = 1; i < shown; ++i) {
++    base::StrAppend(&text, {!many && i + 1 == shown ? u", and " : u", ",
++                            Straight(authors[i])});
++  }
++  return many ? text + u", et al." : text;
++}
++
++std::u16string ApaAuthors(const Source& source) {
++  const auto& authors = source.authors;
++  std::vector<std::u16string> names;
++  for (const Source::Author& author : authors) {
++    names.push_back(author.first.empty()
++                        ? author.last
++                        : base::StrCat({author.last, u", ",
++                                        Initials(author.first)}));
++  }
++  if (names.empty()) {
++    return kUnknownAuthor;
++  }
++  if (names.size() == 1) {
++    return names[0];
++  }
++  if (names.size() > 20) {
++    // The first nineteen and the last.
++    const std::u16string last = names.back();
++    names.resize(19);
++    return base::StrCat({base::JoinString(names, u", "), u", . . . ", last});
++  }
++  const std::u16string last = names.back();
++  names.pop_back();
++  return base::StrCat({base::JoinString(names, u", "), u", & ", last});
++}
++
++std::vector<CitationPart> CiteMla(const Source& source) {
++  std::vector<CitationPart> parts;
++  if (!source.by_everyone) {
++    parts.push_back({Sentence(MlaAuthors(source)) + u" "});
++  }
++  parts.push_back({base::StrCat({u"\u201c", Sentence(TitleOf(source)), u"\u201d "})});
++  const bool in_journal = !source.journal.empty();
++  parts.push_back({in_journal ? source.journal : source.site, /*italic=*/true});
++  std::u16string rest;
++  if (in_journal) {
++    if (!source.volume.empty()) {
++      base::StrAppend(&rest, {u", vol. ", source.volume});
++    }
++    if (!source.issue.empty()) {
++      base::StrAppend(&rest, {u", no. ", source.issue});
++    }
++  } else if (!source.publisher.empty() &&
++             !SameName(source.publisher, source.site)) {
++    base::StrAppend(&rest, {u", ", source.publisher});
++  }
++  base::StrAppend(&rest, {u", ", source.published.year
++                                     ? DayMonthYear(source.published)
++                                     : kUnknownDate});
++  if (in_journal && !source.pages.empty()) {
++    // (Some journals number their articles instead: "e0185809".)
++    const bool numbered = !base::IsAsciiDigit(source.pages[0]);
++    const bool one = source.pages.find(u'\u2013') == std::u16string::npos;
++    base::StrAppend(&rest, {numbered ? u", " : one ? u", p. " : u", pp. ",
++                            source.pages});
++  }
++  if (const std::u16string address = AddressOf(source, /*with_scheme=*/false);
++      !address.empty()) {
++    base::StrAppend(&rest, {u", ", address});
++  }
++  rest += u".";
++  if (source.doi.empty() && !source.accessed.is_null()) {
++    base::StrAppend(&rest, {u" Accessed ",
++                            DayMonthYear(DateOf(source.accessed)), u"."});
++  }
++  parts.push_back({rest});
++  return parts;
++}
++
++std::vector<CitationPart> CiteChicago(const Source& source) {
++  std::vector<CitationPart> parts;
++  if (!source.by_everyone) {
++    parts.push_back({Sentence(ChicagoAuthors(source)) + u" "});
++  }
++  parts.push_back({base::StrCat({u"\u201c", Sentence(TitleOf(source)), u"\u201d "})});
++  std::u16string rest;
++  if (!source.journal.empty()) {
++    parts.push_back({source.journal, /*italic=*/true});
++    if (!source.volume.empty()) {
++      base::StrAppend(&rest, {u" ", source.volume});
++    }
++    if (!source.issue.empty()) {
++      base::StrAppend(&rest, {u", no. ", source.issue});
++    }
++    base::StrAppend(&rest, {u" (", source.published.year
++                                       ? Number(source.published.year)
++                                       : kUnknownDate, u")"});
++    if (!source.pages.empty()) {
++      base::StrAppend(&rest, {u": ", source.pages});
++    }
++    rest += u".";
++  } else {
++    rest = source.site;
++    if (source.published.year) {
++      base::StrAppend(&rest, {u", ", MonthDayYear(source.published), u"."});
++    } else {
++      base::StrAppend(&rest, {u", ", kUnknownDate, u"."});
++      if (!source.accessed.is_null()) {
++        base::StrAppend(&rest, {u" Accessed ",
++                                MonthDayYear(DateOf(source.accessed)), u"."});
++      }
++    }
++  }
++  if (const std::u16string address = AddressOf(source, /*with_scheme=*/true);
++      !address.empty()) {
++    base::StrAppend(&rest, {u" ", address, u"."});
++  }
++  parts.push_back({rest});
++  return parts;
++}
++
++std::vector<CitationPart> CiteApa(const Source& source) {
++  std::vector<CitationPart> parts;
++  const std::u16string authors = ApaAuthors(source);
++  std::u16string date = kUnknownDate;
++  if (source.published.year) {
++    date = Number(source.published.year);
++    if (source.journal.empty() && source.published.month) {
++      base::StrAppend(&date,
++                      {u", ", kMonths[source.published.month - 1]});
++      if (source.published.day) {
++        base::StrAppend(&date, {u" ", Number(source.published.day)});
++      }
++    }
++  }
++  const std::u16string when = base::StrCat({u"(", date, u"). "});
++  const bool in_journal = !source.journal.empty();
++  const std::u16string title = Sentence(TitleOf(source)) + u" ";
++  if (source.by_everyone) {
++    // The title takes the author's place.
++    parts.push_back({title, /*italic=*/true});
++    parts.push_back({when});
++  } else {
++    parts.push_back({base::StrCat({Sentence(authors), u" ", when})});
++    parts.push_back({title, !in_journal});
++  }
++  std::u16string rest;
++  if (in_journal) {
++    parts.push_back({source.journal, /*italic=*/true});
++    if (!source.volume.empty()) {
++      parts.push_back({u", "});
++      parts.push_back({source.volume, /*italic=*/true});
++      if (!source.issue.empty()) {
++        base::StrAppend(&rest, {u"(", source.issue, u")"});
++      }
++    }
++    if (!source.pages.empty()) {
++      base::StrAppend(&rest, {u", ", source.pages});
++    }
++    rest += u".";
++  } else if (source.authors.size() != 1 ||
++             !SameName(Straight(source.authors[0]), source.site)) {
++    rest = Sentence(source.site);
++  }
++  if (const std::u16string address = AddressOf(source, /*with_scheme=*/true);
++      !address.empty()) {
++    base::StrAppend(&rest, {rest.empty() ? u"" : u" ", address});
++  }
++  parts.push_back({rest});
++  return parts;
++}
++
++}  // namespace
++
++Source::Source() = default;
++Source::Source(const Source&) = default;
++Source::Source(Source&&) = default;
++Source& Source::operator=(const Source&) = default;
++Source& Source::operator=(Source&&) = default;
++Source::~Source() = default;
++
++const char16_t* NameOf(CitationStyle style) {
++  switch (style) {
++    case CitationStyle::kMla:
++      return u"MLA";
++    case CitationStyle::kChicago:
++      return u"Chicago";
++    case CitationStyle::kApa:
++      return u"APA";
++  }
++}
++
++const char* GetSourceScript() {
++  return kSourceScript;
++}
++
++Source ReadSource(const base::DictValue& dict,
++                  const GURL& url,
++                  base::Time accessed) {
++  const auto text = [&](const char* key) {
++    const std::string* const value = dict.FindString(key);
++    // (A page can say anything: nothing endless.)
++    return value ? Trim(base::UTF8ToUTF16(value->substr(0, 1000)))
++                 : std::u16string();
++  };
++  Source source;
++  source.url = url;
++  source.accessed = accessed;
++  source.site = text("site");
++  source.publisher = text("publisher");
++  source.published = ReadDate(dict.FindList("date"));
++  const bool wikipedia =
++      url.host() == "wikipedia.org" || url.host().ends_with(".wikipedia.org");
++  if (wikipedia) {
++    // As of its last change.
++    source.by_everyone = true;
++    source.site = u"Wikipedia";
++    source.publisher = u"Wikimedia Foundation";
++    source.published = ReadDate(dict.FindList("modified"));
++  }
++  if (source.site.empty()) {
++    source.site = HostOf(url);
++  }
++  source.title = WithoutSite(text("title"), source.site);
++  if (const base::ListValue* const authors = dict.FindList("authors");
++      authors && !wikipedia) {
++    for (const base::Value& value : *authors) {
++      const base::DictValue* const author = value.GetIfDict();
++      const std::string* const name =
++          author ? author->FindString("name") : nullptr;
++      // (Some give the address of a page about the author.)
++      if (!name || name->empty() || name->size() > 200 ||
++          name->find("://") != std::string::npos ||
++          source.authors.size() == 50) {
++        continue;
++      }
++      const std::u16string clean = Trim(base::UTF8ToUTF16(*name));
++      const bool group = author->FindBool("group").value_or(false) ||
++                         SameName(clean, source.site) ||
++                         SameName(clean, source.publisher);
++      Source::Author read = ReadAuthor(clean, group);
++      if (!read.last.empty() &&
++          std::ranges::none_of(source.authors, [&](const auto& other) {
++            return other.last == read.last && other.first == read.first;
++          })) {
++        source.authors.push_back(std::move(read));
++      }
++    }
++  }
++  source.journal = text("journal");
++  source.volume = text("volume");
++  source.issue = text("issue");
++  source.pages = text("first");
++  if (const std::u16string last = text("last");
++      !source.pages.empty() && !last.empty() && last != source.pages) {
++    base::StrAppend(&source.pages, {u"\u2013", last});
++  }
++  std::string doi = base::UTF16ToUTF8(text("doi"));
++  for (const std::string_view start :
++       {"https://doi.org/", "http://dx.doi.org/", "doi:"}) {
++    if (base::StartsWith(doi, start, base::CompareCase::INSENSITIVE_ASCII)) {
++      doi = std::string(
++          base::TrimWhitespaceASCII(doi.substr(start.size()), base::TRIM_ALL));
++      break;
++    }
++  }
++  if (doi.starts_with("10.") && doi.find('/') != std::string::npos) {
++    source.doi = doi;
++  }
++  return source;
++}
++
++std::vector<CitationPart> Cite(const Source& source, CitationStyle style) {
++  switch (style) {
++    case CitationStyle::kMla:
++      return CiteMla(source);
++    case CitationStyle::kChicago:
++      return CiteChicago(source);
++    case CitationStyle::kApa:
++      return CiteApa(source);
++  }
++}
++
++std::u16string ToPlainText(const std::vector<CitationPart>& parts) {
++  std::u16string text;
++  for (const CitationPart& part : parts) {
++    text += part.text;
++  }
++  return text;
++}
++
++std::u16string ToHtml(const std::vector<CitationPart>& parts) {
++  std::u16string html;
++  for (const CitationPart& part : parts) {
++    const std::u16string text = base::EscapeForHTML(part.text);
++    base::StrAppend(&html, {part.italic ? u"<i>" : u"", text,
++                            part.italic ? u"</i>" : u""});
++  }
++  return html;
++}
++
++std::u16string GetCitationAdvice(const Source& source, CitationStyle style) {
++  std::vector<std::u16string> missing;
++  if (source.authors.empty() && !source.by_everyone) {
++    missing.push_back(u"author");
++  }
++  if (source.title.empty()) {
++    missing.push_back(u"title");
++  }
++  if (!source.published.year) {
++    missing.push_back(u"date");
++  }
++  std::u16string advice;
++  if (!missing.empty()) {
++    advice = base::StrCat({u"brow couldn't find the ",
++                           base::JoinString(missing, u" or the "),
++                           u" on this page. Fill it in yourself. "});
++  }
++  if (source.by_everyone) {
++    advice += u"Many people wrote this page, so there is no author to name. ";
++  }
++  if (!source.title.empty()) {
++    base::StrAppend(&advice, {u"The title is as the page writes it: ",
++                              NameOf(style),
++                              u" may want other capital letters. "});
++  }
++  return advice + u"Check the citation before you send it anywhere.";
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/citation.h
+@@ -0,0 +1,86 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_CITATION_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_CITATION_H_
++
++#include <array>
++#include <string>
++#include <vector>
++
++#include "base/time/time.h"
++#include "base/values.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++// Where something was read, as the page itself tells it.
++struct Source {
++  Source();
++  Source(const Source&);
++  Source(Source&&);
++  Source& operator=(const Source&);
++  Source& operator=(Source&&);
++  ~Source();
++
++  struct Author {
++    std::u16string last;
++    // Empty for an organization, or a single name.
++    std::u16string first;
++  };
++  // 0: not known.
++  struct Date {
++    int year = 0;
++    int month = 0;
++    int day = 0;
++  };
++
++  std::vector<Author> authors;
++  // Written by everyone, like Wikipedia: no author to name.
++  bool by_everyone = false;
++  std::u16string title;
++  std::u16string site;
++  std::u16string publisher;
++  Date published;
++  // Set for an article in a journal.
++  std::u16string journal;
++  std::u16string volume;
++  std::u16string issue;
++  std::u16string pages;
++  std::string doi;
++  GURL url;
++  base::Time accessed;
++};
++
++// brow: citations, put together on this Mac from what a page says about
++// itself; nothing is looked up anywhere.
++enum class CitationStyle { kMla, kChicago, kApa };
++
++inline constexpr std::array<CitationStyle, 3> kCitationStyles = {
++    CitationStyle::kMla, CitationStyle::kChicago, CitationStyle::kApa};
++
++const char16_t* NameOf(CitationStyle style);
++
++// The script that asks a page: its value is JSON for ReadSource().
++const char* GetSourceScript();
++Source ReadSource(const base::DictValue& dict,
++                  const GURL& url,
++                  base::Time accessed);
++
++// A citation in pieces, as parts of it are italic.
++struct CitationPart {
++  std::u16string text;
++  bool italic = false;
++};
++std::vector<CitationPart> Cite(const Source& source, CitationStyle style);
++std::u16string ToPlainText(const std::vector<CitationPart>& parts);
++std::u16string ToHtml(const std::vector<CitationPart>& parts);
++
++// What to look at before using it. Never empty: a page can be wrong about
++// itself, too.
++std::u16string GetCitationAdvice(const Source& source, CitationStyle style);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_CITATION_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/cite.cc
+@@ -0,0 +1,122 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/cite.h"
++
++#include <optional>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/json/json_reader.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/notice.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/clipboard/clipboard_buffer.h"
++#include "ui/base/clipboard/scoped_clipboard_writer.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++void Show(gfx::NativeWindow window, const Source& source, CitationStyle style) {
++  const std::vector<CitationPart> citation = Cite(source, style);
++  Notice notice;
++  notice.icon = "book";
++  notice.title =
++      base::StrCat({base::UTF16ToUTF8(NameOf(style)), " Citation"});
++  notice.text = base::UTF16ToUTF8(base::StrCat(
++      {ToPlainText(citation), u"\n\n", GetCitationAdvice(source, style)}));
++  notice.buttons = {"Copy", "Cancel"};
++  ShowNotice(window, notice,
++             base::BindOnce(
++                 [](std::u16string text, std::u16string html, int button,
++                    bool checked) {
++                   if (button == 0) {
++                     // With its italics, where they can be pasted.
++                     ui::ScopedClipboardWriter writer(
++                         ui::ClipboardBuffer::kCopyPaste);
++                     writer.WriteText(text);
++                     writer.WriteHTML(html, std::string());
++                   }
++                 },
++                 ToPlainText(citation), ToHtml(citation)));
++}
++
++void SayNo(gfx::NativeWindow window, const char* text) {
++  Notice notice;
++  notice.icon = "book";
++  notice.title = "This page can't be cited";
++  notice.text = text;
++  notice.buttons = {"OK"};
++  ShowNotice(window, notice, base::DoNothing());
++}
++
++}  // namespace
++
++void CitePage(BrowserWindowInterface* browser, CitationStyle style) {
++  content::WebContents* const contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents) {
++    return;
++  }
++  const gfx::NativeWindow window = contents->GetTopLevelNativeWindow();
++  content::NavigationEntry* const entry =
++      contents->GetController().GetLastCommittedEntry();
++  const GURL url = contents->GetLastCommittedURL();
++  if (!entry || !url.SchemeIsHTTPOrHTTPS()) {
++    SayNo(window, "Citations work for websites.");
++    return;
++  }
++  if (entry->GetHttpStatusCode() >= 400 ||
++      entry->GetPageType() == content::PAGE_TYPE_ERROR) {
++    SayNo(window, "The website answered with an error instead of the page.");
++    return;
++  }
++  if (contents->GetContentsMimeType() == "application/pdf") {
++    SayNo(window, "brow can't read who wrote a PDF yet.");
++    return;
++  }
++  contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++      base::UTF8ToUTF16(GetSourceScript()),
++      base::BindOnce(
++          [](base::WeakPtr<content::WebContents> contents, const GURL& url,
++             const std::u16string& title, CitationStyle style,
++             base::Value value) {
++            // Gone, or on another page by now.
++            if (!contents || contents->GetLastCommittedURL() != url) {
++              return;
++            }
++            CiteEarlierPage(contents->GetTopLevelNativeWindow(),
++                            value.is_string() ? value.GetString() : "", title,
++                            url, base::Time::Now(), style);
++          },
++          contents->GetWeakPtr(), url, contents->GetTitle(), style),
++      ISOLATED_WORLD_ID_CHROME_INTERNAL);
++}
++
++void CiteEarlierPage(gfx::NativeWindow window,
++                     const std::string& source,
++                     const std::u16string& title,
++                     const GURL& url,
++                     base::Time read,
++                     CitationStyle style) {
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(source, base::JSON_PARSE_RFC);
++  if (!dict) {
++    dict = base::DictValue().Set("title", base::UTF16ToUTF8(title));
++  }
++  Show(window, ReadSource(*dict, url, read), style);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/cite.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_CITE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_CITE_H_
++
++#include <string>
++
++#include "chrome/browser/ui/views/brow/citation.h"
++#include "ui/gfx/native_ui_types.h"
++
++class BrowserWindowInterface;
++class GURL;
++
++namespace brow {
++
++// Cites the page in front: shows the citation, what to check about it, and
++// copies it. All of it happens on this Mac.
++void CitePage(BrowserWindowInterface* browser, CitationStyle style);
++
++// The same for a page read earlier. `source`: what it said about itself then
++// (the value of GetSourceScript()), or empty.
++void CiteEarlierPage(gfx::NativeWindow window,
++                     const std::string& source,
++                     const std::u16string& title,
++                     const GURL& url,
++                     base::Time read,
++                     CitationStyle style);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_CITE_H_
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -36,6 +36,7 @@
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/views/brow/archive_panel.h"
+ #include "chrome/browser/ui/views/brow/boosts.h"
++#include "chrome/browser/ui/views/brow/cite.h"
+ #include "chrome/browser/ui/views/brow/library_spaces.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
+@@ -1754,6 +1755,20 @@ void LibraryView::AddNotes(const std::u1
+         list_->AddChildView(std::make_unique<NoteCard>(note, open));
+     if (note.url.is_valid()) {
+       card->AddMenuItem(u"Open Website", open);
++      for (const CitationStyle style : kCitationStyles) {
++        card->AddMenuItem(
++            base::StrCat({u"Cite (", NameOf(style), u")\u2026"}),
++            base::BindRepeating(
++                [](base::WeakPtr<LibraryView> self, const Note& note,
++                   CitationStyle style) {
++                  if (self) {
++                    CiteEarlierPage(self->GetWidget()->GetNativeWindow(),
++                                    note.source, note.page_title, note.url,
++                                    note.created, style);
++                  }
++                },
++                weak_factory_.GetWeakPtr(), note, style));
++      }
+     }
+     card->AddMenuItem(
+         u"Delete Note\u2026",
+--- a/chrome/browser/ui/views/brow/notes_store.cc
++++ b/chrome/browser/ui/views/brow/notes_store.cc
+@@ -79,6 +79,9 @@ std::optional<Note> FromDict(const base:
+   if (const std::string* const url = dict.FindString("url")) {
+     note.url = GURL(*url);
+   }
++  if (const std::string* const source = dict.FindString("source")) {
++    note.source = *source;
++  }
+   note.page_title = text("title");
+   note.quote = text("quote");
+   note.before = text("before");
+@@ -96,6 +99,7 @@ base::DictValue ToDict(const Note& note)
+   return base::DictValue()
+       .Set("id", note.id)
+       .Set("url", note.url.spec())
++      .Set("source", note.source)
+       .Set("title", base::UTF16ToUTF8(note.page_title))
+       .Set("quote", base::UTF16ToUTF8(note.quote))
+       .Set("before", base::UTF16ToUTF8(note.before))
+--- a/chrome/browser/ui/views/brow/notes_store.h
++++ b/chrome/browser/ui/views/brow/notes_store.h
+@@ -57,6 +57,8 @@ struct Note {
+   std::u16string before;
+   std::u16string after;
+   Marker marker = Marker::kLemon;
++  // What the page says about itself, for a citation (citation.h).
++  std::string source;
+   // Yours.
+   std::u16string text;
+   base::Time created;
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -39,6 +39,7 @@
+ #include "chrome/browser/ui/views/brow/settings_window.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #include "chrome/browser/ui/views/brow/space_creation.h"
++#include "chrome/browser/ui/views/brow/cite.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+@@ -342,6 +343,19 @@ class Collector {
+           base::BindRepeating([](Browser* browser) {
+             ToggleScreenshotTool(browser, /*whole_page=*/true);
+           }));
++      if (contents->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++        for (const CitationStyle style : kCitationStyles) {
++          const std::u16string name = NameOf(style);
++          Add("cite:" + base::UTF16ToUTF8(name),
++              base::StrCat({u"Cite This Page (", name, u")"}), "quote.closing",
++              {u"citation", u"bibliography", u"reference", u"source", name},
++              base::BindRepeating(
++                  [](CitationStyle style, Browser* browser) {
++                    CitePage(browser, style);
++                  },
++                  style));
++        }
++      }
+     }
+     if (tab && CanHibernateTab(*model, tab)) {
+       AddNumberedOne(IDC_BROW_HIBERNATE_TAB, u"Hibernate Tab", "moon.zzz",
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -584,6 +584,10 @@ source_set("vertical_tab_strip_region_vi
+     # brow: the downloads corner button.
+     sources += [
+       "../brow/archive_panel.h",
++      "../brow/citation.cc",
++      "../brow/citation.h",
++      "../brow/cite.cc",
++      "../brow/cite.h",
+       "../brow/command_bar.cc",
+       "../brow/command_bar.h",
+       "../brow/search_commands.h",
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -38,6 +38,7 @@
+ #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
+ #include "chrome/browser/ui/views/brow/boosts.h"
++#include "chrome/browser/ui/views/brow/cite.h"
+ #include "chrome/browser/ui/views/brow/extension_icons.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+@@ -744,6 +745,14 @@ class PagePanel : public views::BubbleDi
+             },
+             browser_, url_));
+         return;
++      case kCiteMla:
++      case kCiteChicago:
++      case kCiteApa:
++        Leave(base::BindOnce(&CitePage, browser_,
++                             id == kCiteMla       ? CitationStyle::kMla
++                             : id == kCiteChicago ? CitationStyle::kChicago
++                                                  : CitationStyle::kApa));
++        return;
+       case kManageExtensions:
+         Leave(base::BindOnce(
+             [](BrowserWindowInterface* browser) {
+@@ -763,6 +772,9 @@ class PagePanel : public views::BubbleDi
+     kDeveloperMode,
+     kSiteSettings,
+     kManageExtensions,
++    kCiteMla,
++    kCiteChicago,
++    kCiteApa,
+     // One of Chromium's address bar icons is kFirstAction + i.
+     kFirstAction = 100,
+   };
+@@ -1073,6 +1085,12 @@ class PagePanel : public views::BubbleDi
+     }
+     menu_->AddItem(kFind, u"Find in Page\u2026");
+     menu_->AddItem(kPrint, u"Print\u2026");
++    if (url_.SchemeIsHTTPOrHTTPS()) {
++      menu_->AddSeparator(ui::NORMAL_SEPARATOR);
++      menu_->AddItem(kCiteMla, u"Cite This Page (MLA)\u2026");
++      menu_->AddItem(kCiteChicago, u"Cite This Page (Chicago)\u2026");
++      menu_->AddItem(kCiteApa, u"Cite This Page (APA)\u2026");
++    }
+     menu_->AddSeparator(ui::NORMAL_SEPARATOR);
+     menu_->AddItem(kViewSource, u"View Source");
+     menu_->AddItem(kDeveloperTools, u"Developer Tools");

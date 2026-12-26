@@ -1,0 +1,715 @@
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -78,6 +78,10 @@
+ #include "ui/base/base_window.h"
+ #include "ui/base/page_transition_types.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/brow_peek_hook.h"  // nogncheck
++#endif
++
+ #if BUILDFLAG(ENABLE_EXTENSIONS)
+ #include "chrome/browser/resource_coordinator/tab_lifecycle_unit_external.h"
+ #endif
+@@ -669,7 +673,19 @@ base::ListValue TabsQueryFunction::Build
+         continue;
+       }
+ 
+-      result.Append(CreateTabObjectHelper(tab->GetContents(), extension(),
++      content::WebContents* contents = tab->GetContents();
++#if BUILDFLAG(IS_MAC)
++      // brow: who asks for the page in front means the one of a Peek, if there
++      // is one over the tab.
++      if (query_info_.active.value_or(false) && brow::g_peek_host) {
++        if (content::WebContents* const peek =
++                brow::g_peek_host->GetShownPage(browser);
++            peek && tab == tab_list->GetActiveTab()) {
++          contents = peek;
++        }
++      }
++#endif
++      result.Append(CreateTabObjectHelper(contents, extension(),
+                                           source_context_type(), browser, i)
+                         .ToValue());
+     }
+--- a/chrome/browser/ui/brow_peek_hook.h
++++ b/chrome/browser/ui/brow_peek_hook.h
+@@ -7,6 +7,7 @@
+ 
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <vector>
+ 
+ #include "base/callback_list.h"
+@@ -27,6 +28,10 @@ namespace tabs {
+ class TabInterface;
+ }
+ 
++namespace views {
++class View;
++}
++
+ namespace brow {
+ 
+ // brow: Peek, a link that opens over the page you're on. Its page belongs to
+@@ -63,7 +68,14 @@ class PeekHost {
+   virtual bool IsPeek(content::WebContents* page) = 0;
+   // ...that is on the screen, in the window in front.
+   virtual bool IsInFront(content::WebContents* page) = 0;
+-  // ...closes itself. True if that was one.
++  // The page of the Peek on the screen of `browser`, or null: the page that
++  // extensions act on then...
++  virtual content::WebContents* GetShownPage(
++      const BrowserWindowInterface* browser) = 0;
++  // ...and where the pop-up of one of them opens.
++  virtual views::View* GetExtensionAnchor(const BrowserWindowInterface* browser,
++                                          const std::string& extension) = 0;
++  // A Peek's page closes itself. True if that was one.
+   virtual bool ClosePage(content::WebContents* page) = 0;
+   // ...was asked whether it can go. True if that was one.
+   virtual bool BeforeUnloadFired(content::WebContents* page, bool proceed) = 0;
+--- a/chrome/browser/ui/extensions/extension_action_view_model.cc
++++ b/chrome/browser/ui/extensions/extension_action_view_model.cc
+@@ -27,6 +27,7 @@
+ #include "chrome/browser/extensions/extension_view_host_factory.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_list/tab_list_interface.h"
++#include "build/build_config.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/extensions/extension_action_delegate.h"
+ #include "chrome/browser/ui/extensions/extension_popup_types.h"
+@@ -55,6 +56,10 @@
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/native_theme/native_theme.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/brow_peek_hook.h"  // nogncheck
++#endif
++
+ static_assert(BUILDFLAG(ENABLE_EXTENSIONS_CORE));
+ 
+ using extensions::ActionInfo;
+@@ -618,6 +623,14 @@ void ExtensionActionViewModel::InspectPo
+ }
+ 
+ content::WebContents* ExtensionActionViewModel::GetCurrentWebContents() const {
++#if BUILDFLAG(IS_MAC)
++  // brow: a Peek is the page you're looking at.
++  if (content::WebContents* const peek =
++          brow::g_peek_host ? brow::g_peek_host->GetShownPage(browser_)
++                            : nullptr) {
++    return peek;
++  }
++#endif
+   if (delegate_) {
+     if (auto* web_contents = delegate_->GetActiveWebContents()) {
+       return web_contents;
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/extension_icons.cc
+@@ -0,0 +1,257 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/extension_icons.h"
++
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/extensions/extension_context_menu_model.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/extensions/extensions_container.h"
++#include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/mojom/menu_source_type.mojom.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/brow_motion.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/menu/menu_runner.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kIconButton = 26;
++constexpr int kIconStep = kIconButton + 1;
++
++ToolbarActionViewModel* FindAction(BrowserWindowInterface* browser,
++                                   const std::string& id) {
++  ExtensionsContainer* const container = ExtensionsContainer::From(*browser);
++  return container ? container->GetActionForId(id) : nullptr;
++}
++
++}  // namespace
++
++ExtensionMenu::ExtensionMenu(BrowserWindowInterface* browser,
++                             const std::string& id)
++    : browser_(browser), id_(id) {}
++
++ExtensionMenu::~ExtensionMenu() = default;
++
++void ExtensionMenu::ShowContextMenuForViewImpl(
++    views::View* source,
++    const gfx::Point& point,
++    ui::mojom::MenuSourceType source_type) {
++  if (runner_ && runner_->IsRunning()) {
++    return;
++  }
++  runner_.reset();
++  ToolbarActionViewModel* const action = FindAction(browser_, id_);
++  ui::MenuModel* const menu =
++      action ? action->GetContextMenu(extensions::ExtensionContextMenuModel::
++                                          ContextMenuSource::kToolbarAction)
++             : nullptr;
++  if (!menu) {
++    return;
++  }
++  runner_ = std::make_unique<views::MenuRunner>(
++      menu, views::MenuRunner::HAS_MNEMONICS | views::MenuRunner::CONTEXT_MENU);
++  // The menu may have closed what this belongs to when it is done.
++  const base::WeakPtr<ExtensionMenu> weak = weak_factory_.GetWeakPtr();
++  runner_->RunMenuAt(source->GetWidget(), /*button_controller=*/nullptr,
++                     gfx::Rect(point, gfx::Size()),
++                     views::MenuAnchorPosition::kTopLeft, source_type);
++  // It points to a menu that belongs to the extension.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE, base::BindOnce(&ExtensionMenu::Forget, weak));
++}
++
++void ExtensionMenu::Forget() {
++  if (runner_ && !runner_->IsRunning()) {
++    runner_.reset();
++  }
++}
++
++class ExtensionIcons::Icon : public views::ImageButton {
++  METADATA_HEADER(Icon, views::ImageButton)
++
++ public:
++  Icon(BrowserWindowInterface* browser,
++       const std::string& id,
++       ToolbarActionViewModel* action,
++       base::RepeatingClosure changed)
++      : views::ImageButton(
++            base::BindRepeating(&Icon::Run, base::Unretained(this))),
++        browser_(browser),
++        id_(id),
++        menu_(browser, id),
++        subscription_(action->RegisterIconUpdateObserver(std::move(changed))) {
++    views::ConfigureVectorImageButton(this);
++    SetPreferredSize(gfx::Size(kIconButton, kIconButton));
++    const std::u16string name = action->GetActionName();
++    GetViewAccessibility().SetName(name.empty() ? u"Extension" : name);
++    SetTooltipText(name);
++    set_context_menu_controller(&menu_);
++    views::EnableBrowPressHighlight(this);
++    views::EnableBrowPressSpring(this);
++  }
++  ~Icon() override { set_context_menu_controller(nullptr); }
++
++  const std::string& id() const { return id_; }
++
++  void Show(content::WebContents* page) {
++    ToolbarActionViewModel* const action = FindAction(browser_, id_);
++    if (!action) {
++      return;
++    }
++    const ui::ImageModel image =
++        action->GetIcon(page, gfx::Size(kIconButton, kIconButton));
++    if (!image.IsEmpty()) {
++      SetImageModel(STATE_NORMAL, image);
++    }
++  }
++
++  // views::ImageButton:
++  bool OnMousePressed(const ui::MouseEvent& event) override {
++    // Its pop-up closes, and the end of this click must not open it again.
++    if (event.IsOnlyLeftMouseButton()) {
++      ToolbarActionViewModel* const action = FindAction(browser_, id_);
++      closes_popup_ = action && action->IsShowingPopup();
++      if (closes_popup_) {
++        action->HidePopup();
++      }
++    }
++    return views::ImageButton::OnMousePressed(event);
++  }
++
++ private:
++  void Run() {
++    if (std::exchange(closes_popup_, false)) {
++      return;
++    }
++    if (ToolbarActionViewModel* const action = FindAction(browser_, id_)) {
++      action->ExecuteUserAction(
++          ToolbarActionViewModel::InvocationSource::kToolbarButton);
++    }
++  }
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const std::string id_;
++  bool closes_popup_ = false;
++  ExtensionMenu menu_;
++  base::CallbackListSubscription subscription_;
++};
++
++BEGIN_METADATA(ExtensionIcons, Icon)
++END_METADATA
++
++ExtensionIcons::ExtensionIcons(BrowserWindowInterface* browser)
++    : browser_(browser), model_(ToolbarActionsModel::Get(browser->GetProfile())) {
++  if (model_) {
++    observation_.Observe(model_);
++  }
++  Rebuild();
++}
++
++ExtensionIcons::~ExtensionIcons() = default;
++
++void ExtensionIcons::Show(content::WebContents* page) {
++  page_ = page ? page->GetWeakPtr() : nullptr;
++  if (!page) {
++    return;
++  }
++  for (Icon* icon : icons_) {
++    icon->Show(page);
++  }
++}
++
++views::View* ExtensionIcons::GetAnchor(const std::string& id) {
++  for (Icon* icon : icons_) {
++    if (icon->id() == id && icon->GetVisible() && !icon->size().IsEmpty()) {
++      return icon;
++    }
++  }
++  return this;
++}
++
++void ExtensionIcons::Layout(PassKey) {
++  // As many as there is room for.
++  int x = 0;
++  for (Icon* icon : icons_) {
++    const bool fits = x + kIconButton <= width();
++    icon->SetBoundsRect(fits ? gfx::Rect(x, (height() - kIconButton) / 2,
++                                         kIconButton, kIconButton)
++                             : gfx::Rect());
++    x += kIconStep;
++  }
++}
++
++gfx::Size ExtensionIcons::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  const int count = static_cast<int>(icons_.size());
++  return gfx::Size(count ? count * kIconStep - 1 : 0, kIconButton);
++}
++
++void ExtensionIcons::OnToolbarActionAdded(const std::string& id) {
++  RebuildSoon();
++}
++void ExtensionIcons::OnToolbarActionRemoved(const std::string& id) {
++  RebuildSoon();
++}
++void ExtensionIcons::OnToolbarActionUpdated(const std::string& id) {
++  Show(page_.get());
++}
++void ExtensionIcons::OnToolbarModelInitialized() {
++  RebuildSoon();
++}
++void ExtensionIcons::OnToolbarPinnedActionsChanged() {
++  RebuildSoon();
++}
++void ExtensionIcons::OnToolbarActionsModelShutdown() {
++  observation_.Reset();
++  model_ = nullptr;
++}
++
++void ExtensionIcons::RebuildSoon() {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(&ExtensionIcons::Rebuild, weak_factory_.GetWeakPtr()));
++}
++
++void ExtensionIcons::Rebuild() {
++  icons_.clear();
++  RemoveAllChildViews();
++  if (model_) {
++    for (const std::string& id : model_->pinned_action_ids()) {
++      if (ToolbarActionViewModel* const action = FindAction(browser_, id)) {
++        icons_.push_back(AddChildView(std::make_unique<Icon>(
++            browser_, id, action,
++            base::BindRepeating(
++                [](base::WeakPtr<ExtensionIcons> icons) {
++                  if (icons) {
++                    icons->Show(icons->page_.get());
++                  }
++                },
++                weak_factory_.GetWeakPtr()))));
++      }
++    }
++  }
++  Show(page_.get());
++  PreferredSizeChanged();
++  if (parent()) {
++    parent()->InvalidateLayout();
++  }
++}
++
++BEGIN_METADATA(ExtensionIcons)
++END_METADATA
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/extension_icons.h
+@@ -0,0 +1,105 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_EXTENSION_ICONS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_EXTENSION_ICONS_H_
++
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
++#include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/context_menu_controller.h"
++#include "ui/views/view.h"
++
++class BrowserWindowInterface;
++
++namespace content {
++class WebContents;
++}
++
++namespace views {
++class MenuRunner;
++}
++
++namespace brow {
++
++// The right-click menu of an extension (Options, Remove, ...), the same one as
++// on its icon in the address bar, for any other view that stands for it.
++class ExtensionMenu : public views::ContextMenuController {
++ public:
++  ExtensionMenu(BrowserWindowInterface* browser, const std::string& id);
++  ExtensionMenu(const ExtensionMenu&) = delete;
++  ExtensionMenu& operator=(const ExtensionMenu&) = delete;
++  ~ExtensionMenu() override;
++
++  // views::ContextMenuController:
++  void ShowContextMenuForViewImpl(
++      views::View* source,
++      const gfx::Point& point,
++      ui::mojom::MenuSourceType source_type) override;
++
++ private:
++  void Forget();
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  // Not its model: the extension may go while this is there.
++  const std::string id_;
++  std::unique_ptr<views::MenuRunner> runner_;
++  base::WeakPtrFactory<ExtensionMenu> weak_factory_{this};
++};
++
++// The extensions you keep in the address bar, in a row, for the page of a Peek.
++class ExtensionIcons : public views::View,
++                       public ToolbarActionsModel::Observer {
++  METADATA_HEADER(ExtensionIcons, views::View)
++
++ public:
++  explicit ExtensionIcons(BrowserWindowInterface* browser);
++  ExtensionIcons(const ExtensionIcons&) = delete;
++  ExtensionIcons& operator=(const ExtensionIcons&) = delete;
++  ~ExtensionIcons() override;
++
++  // How they look for `page` (an extension may have another icon or a number
++  // for every page).
++  void Show(content::WebContents* page);
++  // What the pop-up of that extension hangs from: its icon, or this row.
++  views::View* GetAnchor(const std::string& id);
++
++  // views::View:
++  void Layout(PassKey) override;
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++
++  // ToolbarActionsModel::Observer:
++  void OnToolbarActionAdded(const std::string& id) override;
++  void OnToolbarActionRemoved(const std::string& id) override;
++  void OnToolbarActionUpdated(const std::string& id) override;
++  void OnToolbarModelInitialized() override;
++  void OnToolbarPinnedActionsChanged() override;
++  void OnToolbarActionsModelShutdown() override;
++
++ private:
++  class Icon;
++
++  // Soon, never from within a click or a menu of one of the icons.
++  void RebuildSoon();
++  void Rebuild();
++
++  const raw_ptr<BrowserWindowInterface> browser_;
++  base::WeakPtr<content::WebContents> page_;
++  raw_ptr<ToolbarActionsModel> model_ = nullptr;
++  std::vector<raw_ptr<Icon>> icons_;
++  base::ScopedObservation<ToolbarActionsModel, ToolbarActionsModel::Observer>
++      observation_{this};
++  base::WeakPtrFactory<ExtensionIcons> weak_factory_{this};
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_EXTENSION_ICONS_H_
+--- a/chrome/browser/ui/views/brow/page_panel.mm
++++ b/chrome/browser/ui/views/brow/page_panel.mm
+@@ -38,6 +38,7 @@
+ #include "chrome/browser/ui/toolbar/toolbar_action_view_model.h"
+ #include "chrome/browser/ui/toolbar/toolbar_actions_model.h"
+ #include "chrome/browser/ui/views/brow/boosts.h"
++#include "chrome/browser/ui/views/brow/extension_icons.h"
+ #include "chrome/browser/ui/views/brow/screenshot_tool.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -305,14 +306,17 @@ class ExtensionTile : public Tile {
+   ExtensionTile(PressedCallback on_press,
+                 PressedCallback on_pin,
+                 const std::u16string& name,
+-                const ui::ImageModel& picture)
+-      : Tile(std::move(on_press), name, kTileRadius) {
++                const ui::ImageModel& picture,
++                std::unique_ptr<ExtensionMenu> menu)
++      : Tile(std::move(on_press), name, kTileRadius), menu_(std::move(menu)) {
+     SetPicture(picture);
++    set_context_menu_controller(menu_.get());
+     SetNotifyEnterExitOnChild(true);
+     pin_ = AddChildView(std::make_unique<Pin>(std::move(on_pin)));
+     pin_->SetProperty(views::kViewIgnoredByLayoutKey, true);
+     pin_->SetVisible(false);
+   }
++  ~ExtensionTile() override { set_context_menu_controller(nullptr); }
+ 
+   void SetPinned(bool pinned) {
+     pin_->SetPinned(pinned);
+@@ -349,6 +353,7 @@ class ExtensionTile : public Tile {
+     }
+   }
+ 
++  const std::unique_ptr<ExtensionMenu> menu_;
+   raw_ptr<Pin> pin_ = nullptr;
+ };
+ 
+@@ -688,7 +693,16 @@ class PagePanel : public views::BubbleDi
+ 
+   // ToolbarActionsModel::Observer:
+   void OnToolbarActionAdded(const std::string& id) override {}
+-  void OnToolbarActionRemoved(const std::string& id) override {}
++  void OnToolbarActionRemoved(const std::string& id) override {
++    std::erase_if(extensions_, [&](const auto& extension) {
++      if (extension.first != id) {
++        return false;
++      }
++      // Its menu may still be closing.
++      extension.second->SetVisible(false);
++      return true;
++    });
++  }
+   void OnToolbarActionUpdated(const std::string& id) override {}
+   void OnToolbarModelInitialized() override {}
+   void OnToolbarPinnedActionsChanged() override { ShowPins(); }
+@@ -878,7 +892,8 @@ class PagePanel : public views::BubbleDi
+                               entry.id),
+           base::BindRepeating(&PagePanel::ChangePin, base::Unretained(this),
+                               entry.id),
+-          entry.name, entry.picture);
++          entry.name, entry.picture,
++          std::make_unique<ExtensionMenu>(browser_, entry.id));
+       extensions_.emplace_back(entry.id, tile.get());
+       add(std::move(tile));
+     }
+--- a/chrome/browser/ui/views/brow/peek.mm
++++ b/chrome/browser/ui/views/brow/peek.mm
+@@ -1007,6 +1007,18 @@ class PeekHostImpl : public PeekHost {
+     return peek && peek->shown() && peek->view()->GetWidget() &&
+            peek->view()->GetWidget()->IsActive();
+   }
++  content::WebContents* GetShownPage(
++      const BrowserWindowInterface* browser) override {
++    Peeks* const peeks = PeeksOf(browser);
++    Peek* const peek = peeks ? peeks->GetShown() : nullptr;
++    return peek ? peek->page() : nullptr;
++  }
++  views::View* GetExtensionAnchor(const BrowserWindowInterface* browser,
++                                  const std::string& extension) override {
++    Peeks* const peeks = PeeksOf(browser);
++    Peek* const peek = peeks ? peeks->GetShown() : nullptr;
++    return peek ? peek->view()->bar()->GetExtensionAnchor(extension) : nullptr;
++  }
+   bool ClosePage(content::WebContents* page) override {
+     Peek* const peek = FindPeek(page);
+     if (peek) {
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -7,6 +7,7 @@
+ #include "chrome/browser/ui/brow_nav_icons.h"
+ 
+ #include "chrome/browser/ui/views/brow/developer_mode.h"
++#include "chrome/browser/ui/views/brow/extension_icons.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "ui/gfx/canvas.h"
+@@ -276,6 +277,11 @@ std::unique_ptr<views::View> SplitPaneBa
+ void SplitPaneBar::SetForPeek() {
+   for_peek_ = true;
+   field_->SetCanProcessEventsWithinSubtree(false);
++  extensions_ = AddChildView(std::make_unique<ExtensionIcons>(browser_));
++}
++
++views::View* SplitPaneBar::GetExtensionAnchor(const std::string& id) {
++  return extensions_ ? extensions_->GetAnchor(id) : this;
+ }
+ 
+ void SplitPaneBar::SetForDeveloper(bool developer) {
+@@ -341,6 +347,15 @@ void SplitPaneBar::Layout(PassKey) {
+   if (for_peek_) {
+     close_button_->SetBoundsRect(gfx::Rect());
+     separate_button_->SetBoundsRect(gfx::Rect());
++    // The address keeps room to read.
++    constexpr int kLeastAddress = 180;
++    const int room =
++        std::clamp(right - left - kLeastAddress, 0,
++                   extensions_->GetPreferredSize().width());
++    extensions_->SetBounds(right - room, button_y, room, kButtonSize);
++    if (room) {
++      right -= room + 6;
++    }
+   } else {
+     close_button_->SetBounds(right - kButtonSize, button_y, kButtonSize,
+                              kButtonSize);
+@@ -476,6 +491,9 @@ void SplitPaneBar::Refresh() {
+   if (!contents || toolbar_) {
+     return;
+   }
++  if (extensions_) {
++    extensions_->Show(contents);
++  }
+   const GURL url = contents->GetVisibleURL();
+   if (for_developer_) {
+     developer_->ShowAddress(url);
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -6,6 +6,7 @@
+ #define CHROME_BROWSER_UI_VIEWS_BROW_SPLIT_PANE_BAR_H_
+ 
+ #include <memory>
++#include <string>
+ 
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+@@ -24,6 +25,7 @@ class Label;
+ namespace brow {
+ 
+ class DeveloperStrip;
++class ExtensionIcons;
+ 
+ // The bar along the top of one pane in split view and the film strip. Each
+ // has its own back, forward and reload for its page. On the active pane (in
+@@ -46,8 +48,10 @@ class SplitPaneBar : public views::View,
+   // Gives the toolbar back, or null if this bar doesn't hold it.
+   std::unique_ptr<views::View> TakeToolbar();
+   // On the card of a Peek: no Separate, no close (they're beside the card), and
+-  // the address is only shown.
++  // the address is only shown. There the pinned extensions have their place.
+   void SetForPeek();
++  // What the pop-up of an extension hangs from.
++  views::View* GetExtensionAnchor(const std::string& id);
+   // The bar of a page on its own whose website is in developer mode.
+   void SetForDeveloper(bool developer);
+   bool for_developer() const { return for_developer_; }
+@@ -102,6 +106,7 @@ class SplitPaneBar : public views::View,
+   bool for_peek_ = false;
+   bool for_developer_ = false;
+   raw_ptr<DeveloperStrip> developer_ = nullptr;
++  raw_ptr<ExtensionIcons> extensions_ = nullptr;
+   raw_ptr<views::View> close_button_ = nullptr;
+   base::CallbackListSubscription website_colour_subscription_;
+ };
+--- a/chrome/browser/ui/views/extensions/extension_action_delegate_desktop.cc
++++ b/chrome/browser/ui/views/extensions/extension_action_delegate_desktop.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/check.h"
+ #include "base/check_deref.h"
++#include "build/build_config.h"
+ #include "chrome/browser/extensions/extension_view_host.h"
+ #include "chrome/browser/extensions/extension_view_host_factory.h"
+ #include "chrome/browser/ui/extensions/accelerator_priority.h"
+@@ -18,6 +19,10 @@
+ #include "extensions/common/command.h"
+ #include "ui/views/view.h"
+ 
++#if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/brow_peek_hook.h"
++#endif
++
+ using extensions::ActionInfo;
+ 
+ ExtensionActionDelegateDesktop::ExtensionActionDelegateDesktop(
+@@ -60,6 +65,14 @@ void ExtensionActionDelegateDesktop::DoT
+   popup_host_observation_.Observe(popup_host_.get());
+   extensions_container_views_->SetPopupOwner(model_);
+ 
++#if BUILDFLAG(IS_MAC)
++  // brow: over a Peek it opens from the Peek's own icons.
++  if (brow::g_peek_host && brow::g_peek_host->GetShownPage(browser_)) {
++    ShowPopup(std::move(host), show_action, by_user, std::move(callback));
++    return;
++  }
++#endif
++
+   extensions_container_views_->PopOutAction(
+       model_->GetId(),
+       base::BindOnce(&ExtensionActionDelegateDesktop::ShowPopup,
+@@ -88,6 +101,19 @@ void ExtensionActionDelegateDesktop::Sho
+   // completed rendering on the screen.
+   has_opened_popup_ = true;
+ 
++#if BUILDFLAG(IS_MAC)
++  if (views::View* const icon = brow::g_peek_host
++                                    ? brow::g_peek_host->GetExtensionAnchor(
++                                          browser_, model_->GetId())
++                                    : nullptr) {
++    ExtensionPopup::ShowPopup(browser_, std::move(host),
++                              views::BubbleAnchor(icon),
++                              views::BubbleBorder::TOP_RIGHT, show_action,
++                              std::move(callback));
++    return;
++  }
++#endif
++
+   views::BubbleBorder::Arrow arrow =
+       extensions_container_views_ ? extensions_container_views_->GetPopupArrow()
+                                   : views::BubbleBorder::TOP_RIGHT;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -994,6 +994,8 @@ source_set("browser_view") {
+     sources += [
+       "../brow/developer_mode.cc",
+       "../brow/developer_mode.h",
++      "../brow/extension_icons.cc",
++      "../brow/extension_icons.h",
+       "../brow/split_pane_bar.cc",
+       "../brow/split_pane_bar.h",
+       "../brow/page_beneath.cc",
