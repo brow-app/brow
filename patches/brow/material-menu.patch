@@ -1,0 +1,188 @@
+--- a/chrome/browser/resources/brow_notes/canvas.js
++++ b/chrome/browser/resources/brow_notes/canvas.js
+@@ -549,14 +549,7 @@ export class Canvas {
+     }
+   }
+   openThing(thing) {
+-    if (thing.kind === 'document') {
+-      this.page.openUrl(`chrome://notes/${thing.note}`);
+-      return;
+-    }
+-    const url = thing.source?.url || thing.url;
+-    if (url) {
+-      this.page.openUrl(url, thing.kind === 'highlight' ? thing.note : '');
+-    }
++    this.page.openThing(thing);
+   }
+ 
+   drawArrow(dom, i) {
+--- a/chrome/browser/resources/brow_notes/material.js
++++ b/chrome/browser/resources/brow_notes/material.js
+@@ -4,6 +4,7 @@
+ 
+ import {button, el} from './dom.js';
+ import {icon} from './icons.js';
++import {showMenu} from './menus.js';
+ import {CITE_STYLES} from './sources.js';
+ import {MARKERS} from './toolbar.js';
+ 
+@@ -303,6 +304,55 @@ export class Material {
+     }
+   }
+ 
++  // The menu under the right mouse button.
++  entries(thing, listed, cited) {
++    const {page} = this;
++    const {source} = thing;
++    const all = [];
++    if (thing.kind === 'folder') {
++      all.push({name: 'Open Tab', off: !thing.tabs.length, run() {},
++                more: thing.tabs.map((tab) => ({
++                  name: tab.title || tab.url,
++                  run: () => page.openUrl(tab.url),
++                }))});
++    } else if (thing.kind === 'document' || source?.url || thing.url) {
++      all.push({
++        // brow can't show it: Finder does.
++        name: thing.outside ? 'Show in Finder' :
++            thing.kind === 'highlight' ? 'Go to Its Place' : 'Open',
++        run: () => page.openThing(thing),
++      });
++    }
++    all.push(null);
++    if (page.board) {
++      all.push({name: 'Add to Canvas', run: () => page.board.addThing(thing)});
++      return all;
++    }
++    if (!source) {
++      return all;
++    }
++    const here = () => page.state.selection.to;
++    if (thing.kind === 'highlight') {
++      all.push({name: 'Insert Quote with Citation',
++                run: () => page.insertQuote(thing, page.textPlace(here()))});
++    }
++    all.push(
++        {name: 'Insert In-Text Citation',
++         run: () => page.insertCitation(source, page.textPlace(here()))});
++    if (thing.kind !== 'highlight') {
++      all.push({name: thing.kind === 'image' ? 'Insert Picture' :
++                                               'Insert as Media',
++                run: () => page.insertMedia(source, here())});
++    }
++    if (!cited) {
++      all.push(null, {
++        name: listed ? 'Take Out of Bibliography' : 'Add to Bibliography',
++        run: () => page.toggleListed(source),
++      });
++    }
++    return all;
++  }
++
+   row(thing, cites) {
+     const {board} = this.page;
+     const listed = thing.source &&
+@@ -334,6 +384,14 @@ export class Material {
+       lifted = new LiftedCard(row, e);
+     });
+     row.addEventListener('dragend', () => lifted?.goHome());
++    row.addEventListener('contextmenu', (e) => {
++      e.preventDefault();
++      const entries = this.entries(thing, Boolean(listed), Boolean(cited));
++      if (entries.some(Boolean)) {
++        showMenu({left: e.clientX, right: e.clientX,
++                  top: e.clientY, bottom: e.clientY}, entries);
++      }
++    });
+     return row;
+   }
+ }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -577,6 +577,18 @@ class Page {
+     send('notesOpen', url, note);
+   }
+ 
++  // Something from "Your material", where it lives.
++  openThing(thing) {
++    if (thing.kind === 'document') {
++      this.openUrl(`chrome://notes/${thing.note}`);
++      return;
++    }
++    const url = thing.source?.url || thing.url;
++    if (url) {
++      this.openUrl(url, thing.kind === 'highlight' ? thing.note : '');
++    }
++  }
++
+   // --- Sources ---
+ 
+   withSource(tr, source) {
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -43,6 +43,7 @@
+ #include "chrome/browser/ui/views/brow/library_drop.h"
+ #include "chrome/browser/ui/views/brow/notes_media_mac.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
++#include "chrome/browser/ui/views/brow/open_file.h"
+ #include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/grit/browser_resources.h"
+ #include "components/prefs/pref_service.h"
+@@ -295,6 +296,9 @@ base::ListValue GetMaterial(const NotesS
+     }
+     things.push_back({thing.time, base::DictValue()
+                                       .Set("kind", kind)
++                                      .Set("outside",
++                                           file && !OpensInBrow(
++                                                       {.path = thing.path}))
+                                       .Set("title", title)
+                                       .Set("site", site)
+                                       .Set("text", "")
+@@ -654,11 +658,10 @@ class NotesPageHandler : public content:
+           !IsKnownFile(path)) {
+         return;
+       }
+-      if (KindOf(path) == "file") {
+-        platform_util::ShowItemInFolder(profile(), path);
+-        return;
+-      }
+-    } else if (!url.SchemeIsHTTPOrHTTPS()) {
++      OpenOwnFile(window, path);
++      return;
++    }
++    if (!url.SchemeIsHTTPOrHTTPS()) {
+       return;
+     }
+     NavigateParams params(window, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
+@@ -671,6 +674,31 @@ class NotesPageHandler : public content:
+     }
+   }
+ 
++  // As in the Library's folders. What brow can't show is shown in Finder.
++  void OpenOwnFile(BrowserWindowInterface* window, const base::FilePath& path) {
++    const MacFile file{.path = path};
++    if (GetFileKind(file) == FileKind::kLink) {
++      base::ThreadPool::PostTaskAndReplyWithResult(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++          base::BindOnce(&ReadLinkFile, path),
++          base::BindOnce(&NotesPageHandler::OnLinkRead,
++                         weak_factory_.GetWeakPtr(), path));
++    } else if (OpensInBrow(file)) {
++      OpenLibraryFile(window, file);
++    } else {
++      platform_util::ShowItemInFolder(profile(), path);
++    }
++  }
++  void OnLinkRead(const base::FilePath& path, GURL url) {
++    BrowserWindowInterface* const window =
++        FindWindowOfPage(web_ui()->GetWebContents());
++    if (window && url.SchemeIsHTTPOrHTTPS()) {
++      OpenLibraryLink(window, url);
++    } else {
++      platform_util::ShowItemInFolder(profile(), path);
++    }
++  }
++
+   // [token, MIME type, bytes as base64]
+   void OnKeepPicture(const base::ListValue& args) {
+     std::string bytes;

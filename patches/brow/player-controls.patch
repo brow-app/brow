@@ -1,0 +1,514 @@
+--- a/chrome/browser/ui/views/brow/small_player.mm
++++ b/chrome/browser/ui/views/brow/small_player.mm
+@@ -33,7 +33,9 @@ namespace {
+ constexpr CGFloat kWidth = 400;
+ constexpr CGFloat kMostHeight = 420;
+ constexpr CGFloat kSoundWidth = 300;
+-constexpr CGFloat kSoundHeight = 122;
++constexpr CGFloat kSoundHeight = 150;
++// The row with the volume below the buttons.
++constexpr CGFloat kVolumeRow = 28;
+ constexpr CGFloat kTime = 70;
+ constexpr CGFloat kMargin = 18;
+ constexpr CGFloat kFromPointer = 14;
+@@ -43,9 +45,13 @@ constexpr CGFloat kSoundRadius = 22;
+ // hold of it.
+ constexpr CGFloat kLeast = 140;
+ constexpr CGFloat kCorner = 18;
++// How long the pointer rests on a film before everything over it goes.
++constexpr NSTimeInterval kRest = 2;
+ // Larger than most screens; more would only cost memory.
+ constexpr CGFloat kMostPicture = 2000;
+ constexpr size_t kMostMoving = 40 * 1024 * 1024;
++// As loud as the last one was.
++float g_volume = 1;
+ 
+ }  // namespace
+ 
+@@ -229,6 +235,125 @@ constexpr size_t kMostMoving = 40 * 1024
+ }
+ @end
+ 
++// How loud it is: a speaker (a click turns the sound off and on) and a slider.
++@interface BrowPlayerVolume : NSView
++- (instancetype)initWithFrame:(NSRect)frame
++                       player:(AVPlayer*)player
++                     overFilm:(BOOL)film;
++- (void)stop;
++@end
++@implementation BrowPlayerVolume {
++  AVPlayer* _player;
++  BrowPlayerButton* _speaker;
++  NSSlider* _slider;
++}
++- (instancetype)initWithFrame:(NSRect)frame
++                       player:(AVPlayer*)player
++                     overFilm:(BOOL)film {
++  if (!(self = [super initWithFrame:frame])) {
++    return nil;
++  }
++  _player = player;
++  const CGFloat height = frame.size.height;
++  NSColor* const colour = film ? NSColor.whiteColor : NSColor.labelColor;
++  if (film) {
++    // White on a dark ground: to be seen on any film.
++    self.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
++    self.wantsLayer = YES;
++    self.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:.55].CGColor;
++    self.layer.cornerRadius = height / 2;
++  }
++  _speaker = [[BrowPlayerButton alloc] init];
++  _speaker.bordered = NO;
++  _speaker.imagePosition = NSImageOnly;
++  _speaker.contentTintColor = film ? colour : NSColor.secondaryLabelColor;
++  _speaker.target = self;
++  _speaker.action = @selector(turnOffOrOn);
++  _speaker.refusesFirstResponder = YES;
++  _speaker.frame = NSMakeRect(film ? 6 : 0, (height - 20) / 2, 22, 20);
++  [self addSubview:_speaker];
++
++  _slider = [NSSlider sliderWithValue:1
++                             minValue:0
++                             maxValue:1
++                               target:self
++                               action:@selector(slide)];
++  _slider.controlSize = NSControlSizeSmall;
++  _slider.trackFillColor = colour;
++  _slider.continuous = YES;
++  _slider.refusesFirstResponder = YES;
++  _slider.accessibilityLabel = @"Volume";
++  const CGFloat left = film ? 30 : 26;
++  _slider.frame = NSMakeRect(left, (height - 18) / 2,
++                             frame.size.width - left - (film ? 9 : 0), 18);
++  [self addSubview:_slider];
++  // macOS's own controls and keys may change it too.
++  for (NSString* const what in @[ @"volume", @"muted" ]) {
++    [_player addObserver:self forKeyPath:what options:0 context:nil];
++  }
++  [self refresh];
++  return self;
++}
++- (void)observeValueForKeyPath:(NSString*)what
++                      ofObject:(id)object
++                        change:(NSDictionary*)change
++                       context:(void*)context {
++  __weak BrowPlayerVolume* const weak = self;
++  dispatch_async(dispatch_get_main_queue(), ^{
++    [weak refresh];
++  });
++}
++- (void)slide {
++  _player.muted = NO;
++  _player.volume = _slider.floatValue;
++  [self refresh];
++}
++- (void)turnOffOrOn {
++  if (_player.muted || _player.volume <= 0) {
++    _player.muted = NO;
++    if (_player.volume <= 0) {
++      _player.volume = .5;
++    }
++  } else {
++    _player.muted = YES;
++  }
++  [self refresh];
++}
++- (void)refresh {
++  if (!_player) {
++    return;
++  }
++  const float loud = _player.muted ? 0 : _player.volume;
++  g_volume = _player.volume;
++  _slider.floatValue = loud;
++  NSString* const help = loud > 0 ? @"Mute" : @"Unmute";
++  // (Setting the same picture again would draw it again.)
++  NSString* const symbol = loud <= 0    ? @"speaker.slash.fill"
++                           : loud < .34 ? @"speaker.wave.1.fill"
++                           : loud < .67 ? @"speaker.wave.2.fill"
++                                        : @"speaker.wave.3.fill";
++  if (![_speaker.identifier isEqualToString:symbol]) {
++    _speaker.identifier = symbol;
++    _speaker.image = [[NSImage imageWithSystemSymbolName:symbol
++                                accessibilityDescription:help]
++        imageWithSymbolConfiguration:
++            [NSImageSymbolConfiguration
++                configurationWithPointSize:11
++                                    weight:NSFontWeightMedium]];
++    _speaker.toolTip = help;
++  }
++}
++- (void)stop {
++  for (NSString* const what in @[ @"volume", @"muted" ]) {
++    [_player removeObserver:self forKeyPath:what];
++  }
++  _player = nil;
++}
++- (BOOL)mouseDownCanMoveWindow {
++  return NO;
++}
++@end
++
+ // A sound: its name, where it is, and the buttons, as in Voice Memos.
+ @interface BrowSoundControls : NSView
+ - (instancetype)initWithPlayer:(AVPlayer*)player
+@@ -318,18 +443,18 @@ constexpr size_t kMostMoving = 40 * 1024
+                   size:22
+                   help:@"Pause"
+                 action:@selector(playOrPause)];
+-  _play.frame = NSMakeRect(kMiddle - 18, 11, 36, 36);
++  _play.frame = NSMakeRect(kMiddle - 18, 11 + kVolumeRow, 36, 36);
+   _playing = YES;
+   NSButton* const back = [self button:@"gobackward.15"
+                                  size:16
+                                  help:@"Back 15 Seconds"
+                                action:@selector(goBack)];
+-  back.frame = NSMakeRect(kMiddle - 18 - 44, 13, 32, 32);
++  back.frame = NSMakeRect(kMiddle - 18 - 44, 13 + kVolumeRow, 32, 32);
+   NSButton* const on = [self button:@"goforward.15"
+                                size:16
+                                help:@"Forward 15 Seconds"
+                              action:@selector(goOn)];
+-  on.frame = NSMakeRect(kMiddle + 18 + 12, 13, 32, 32);
++  on.frame = NSMakeRect(kMiddle + 18 + 12, 13 + kVolumeRow, 32, 32);
+   _play.contentTintColor = on.contentTintColor = back.contentTintColor =
+       NSColor.labelColor;
+   [self refresh];
+@@ -474,7 +599,21 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+ }
+ }  // namespace
+ 
++@interface BrowSmallPlayer () <AVPlayerViewDelegate>
++@end
++
+ @implementation BrowSmallPlayer {
++  // Over a film; gone while the pointer rests.
++  AVPlayerView* _film;
++  NSButton* _close;
++  BrowPlayerVolume* _volume;
++  NSTimeInterval _moved;
++  BOOL _waiting;
++  BOOL _resting;
++  BOOL _fullScreen;
++  NSTimeInterval _looked;
++  // Had the keyboard before a click in here; gets it back.
++  __weak NSWindow* _before;
+   AVPlayer* _player;
+   id _progress;
+   BrowSoundControls* _controls;
+@@ -500,6 +639,7 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+     return nil;
+   }
+   _player = player;
++  _player.volume = g_volume;
+   self.releasedWhenClosed = NO;
+   self.opaque = NO;
+   self.backgroundColor = NSColor.clearColor;
+@@ -522,10 +662,21 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+          selector:@selector(finish)
+              name:NSWindowWillCloseNotification
+            object:parent];
++  [NSNotificationCenter.defaultCenter
++      addObserver:self
++         selector:@selector(otherLostKeys:)
++             name:NSWindowDidResignKeyNotification
++           object:nil];
+   [self watchKeys];
+   return self;
+ }
+ 
++- (void)otherLostKeys:(NSNotification*)notification {
++  if (notification.object != self) {
++    _before = notification.object;
++  }
++}
++
+ // It opens without taking the keyboard from the page. Until you click somewhere
+ // else, Escape still closes this first, not what lies behind it.
+ - (void)watchKeys {
+@@ -603,6 +754,8 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+     picture.controlsStyle = AVPlayerViewControlsStyleFloating;
+     picture.showsFullScreenToggleButton = YES;
+     picture.videoGravity = AVLayerVideoGravityResizeAspect;
++    picture.delegate = self;
++    _film = picture;
+     shown = picture;
+   } else {
+     shown = [[BrowPlayerStill alloc] initWithFrame:all
+@@ -640,6 +793,176 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+   close.frame = NSMakeRect(9, size.height - 31, 24, 24);
+   close.autoresizingMask = NSViewMinYMargin | NSViewMaxXMargin;
+   [ground addSubview:close];
++  if (!player) {
++    return;
++  }
++  _close = close;
++  constexpr CGFloat kVolume = 98;
++  _volume = [[BrowPlayerVolume alloc]
++      initWithFrame:NSMakeRect(size.width - 9 - kVolume, size.height - 31,
++                               kVolume, 24)
++             player:player
++           overFilm:YES];
++  _volume.autoresizingMask = NSViewMinYMargin | NSViewMinXMargin;
++  _volume.hidden = YES;
++  [ground addSubview:_volume];
++  [ground addTrackingArea:[[NSTrackingArea alloc]
++                              initWithRect:NSZeroRect
++                                   options:NSTrackingMouseMoved |
++                                           NSTrackingMouseEnteredAndExited |
++                                           NSTrackingActiveAlways |
++                                           NSTrackingInVisibleRect
++                                     owner:self
++                                  userInfo:nil]];
++  [self pointerMoved];
++}
++
++// --- What lies over a film goes while the pointer rests ---
++
++- (void)mouseEntered:(NSEvent*)event {
++  [self pointerMoved];
++}
++- (void)mouseMoved:(NSEvent*)event {
++  [self pointerMoved];
++}
++- (void)mouseExited:(NSEvent*)event {
++  // Soon, not at once: it may only pass the edge.
++  _moved = NSProcessInfo.processInfo.systemUptime - kRest + .5;
++  [NSObject cancelPreviousPerformRequestsWithTarget:self
++                                           selector:@selector(lookAtPointer)
++                                             object:nil];
++  _waiting = NO;
++  [self waitFor:.5];
++}
++
++- (void)pointerMoved {
++  if (!_film) {
++    return;
++  }
++  _moved = NSProcessInfo.processInfo.systemUptime;
++  [self rest:NO];
++  if (_moved - _looked > .25) {
++    _looked = _moved;
++    // (macOS makes its controls during this move.)
++    [self performSelector:@selector(chooseVolume)
++               withObject:nil
++               afterDelay:.05];
++  }
++  [self waitFor:kRest];
++}
++
++// macOS's controls over the film: what lies beside the film's own view. Theirs
++// have no name to ask for, and none before the pointer has been here.
++- (NSArray<NSView*>*)controls {
++  NSView* at = _film;
++  while (at.subviews.count == 1) {
++    at = at.subviews.firstObject;
++  }
++  return at.subviews.count
++             ? [at.subviews
++                   subarrayWithRange:NSMakeRange(1, at.subviews.count - 1)]
++             : @[];
++}
++
++// macOS shows a volume slider where there's room for it. Ours is for the rest,
++// and only if there's something to hear.
++- (void)chooseVolume {
++  if (!_film || _resting) {
++    return;
++  }
++  BOOL sound = NO;
++  for (AVPlayerItemTrack* const track in _player.currentItem.tracks) {
++    sound |= [track.assetTrack.mediaType isEqualToString:AVMediaTypeAudio];
++  }
++  NSMutableArray<NSView*>* const views =
++      [NSMutableArray arrayWithArray:[self controls]];
++  BOOL ours = sound && views.count > 0;
++  while (ours && views.count) {
++    NSView* const view = views.lastObject;
++    [views removeLastObject];
++    if (view.hidden) {
++      continue;
++    }
++    ours = ![view isKindOfClass:[NSSlider class]] ||
++           view.frame.size.width < 30;
++    [views addObjectsFromArray:view.subviews];
++  }
++  _volume.hidden = !ours;
++}
++
++- (void)waitFor:(NSTimeInterval)seconds {
++  if (_waiting || !_film) {
++    return;
++  }
++  _waiting = YES;
++  // (Doesn't run while a menu is open or something is dragged.)
++  [self performSelector:@selector(lookAtPointer)
++             withObject:nil
++             afterDelay:seconds];
++}
++
++- (void)lookAtPointer {
++  _waiting = NO;
++  const NSTimeInterval left =
++      _moved + kRest - NSProcessInfo.processInfo.systemUptime;
++  if (left > .02) {
++    [self waitFor:left];
++    return;
++  }
++  // A paused film keeps them.
++  if (_fullScreen || _player.rate <= 0 || NSEvent.pressedMouseButtons ||
++      self.childWindows.count) {
++    [self waitFor:kRest];
++    return;
++  }
++  [self rest:YES];
++}
++
++- (void)rest:(BOOL)rest {
++  if (_resting == rest || !_film) {
++    return;
++  }
++  _resting = rest;
++  // (Without controls, macOS leaves their glass where it was.)
++  NSArray<NSView*>* const over =
++      [[self controls] arrayByAddingObjectsFromArray:@[ _close, _volume ]];
++  if (!rest) {
++    for (NSView* const view in over) {
++      view.hidden = view == _volume;
++    }
++    [self chooseVolume];
++  }
++  __weak BrowSmallPlayer* const weak = self;
++  [NSAnimationContext
++      runAnimationGroup:^(NSAnimationContext* context) {
++        context.duration = rest ? .25 : .15;
++        for (NSView* const view in over) {
++          view.animator.alphaValue = rest ? 0 : 1;
++        }
++      }
++      completionHandler:^{
++        [weak hideResting];
++      }];
++}
++
++// So that a click can't hit what isn't seen.
++- (void)hideResting {
++  if (_resting) {
++    for (NSView* const view in [self controls]) {
++      view.hidden = YES;
++    }
++    _close.hidden = YES;
++    _volume.hidden = YES;
++  }
++}
++
++- (void)playerViewWillEnterFullScreen:(AVPlayerView*)view {
++  _fullScreen = YES;
++  [self rest:NO];
++}
++- (void)playerViewDidExitFullScreen:(AVPlayerView*)view {
++  _fullScreen = NO;
++  [self pointerMoved];
+ }
+ 
+ - (void)showControlsFor:(AVPlayer*)player
+@@ -679,6 +1002,11 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+                                                    name:name
+                                                   close:close];
+   [root addSubview:_controls];
++  _volume = [[BrowPlayerVolume alloc]
++      initWithFrame:NSMakeRect(16, 13, kSoundWidth - 32, 20)
++             player:player
++           overFilm:NO];
++  [root addSubview:_volume];
+   // Also runs when it stops, starts or jumps.
+   __weak BrowSoundControls* const weak = _controls;
+   _progress = [player
+@@ -715,6 +1043,10 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+ 
+ - (void)finish {
+   [NSNotificationCenter.defaultCenter removeObserver:self];
++  [NSObject cancelPreviousPerformRequestsWithTarget:self];
++  [_volume stop];
++  _volume = nil;
++  _film = nil;
+   if (_watch) {
+     [NSEvent removeMonitor:_watch];
+     _watch = nil;
+@@ -725,6 +1057,10 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+   }
+   [_player pause];
+   [_player replaceCurrentItemWithPlayerItem:nil];
++  NSWindow* const before = _before;
++  if (self.keyWindow && before.visible) {
++    [before makeKeyWindow];
++  }
+   [self.parentWindow removeChildWindow:self];
+   [self orderOut:nil];
+   if (g_player == self) {
+@@ -808,6 +1144,11 @@ CAKeyframeAnimation* MovingOf(
+ 
+ namespace brow {
+ 
++bool IsSmallPlayerInUse() {
++  return g_player &&
++         (g_player.keyWindow || NSApp.currentEvent.window == g_player);
++}
++
+ void PlayInSmallPlayer(const base::FilePath& path,
+                        const std::u16string& name,
+                        gfx::NativeWindow parent,
+--- a/chrome/browser/ui/views/brow/library_panel.cc
++++ b/chrome/browser/ui/views/brow/library_panel.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/views/brow/library_view.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
++#include "chrome/browser/ui/views/brow/small_player.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/mojom/dialog_button.mojom.h"
+@@ -78,7 +79,9 @@ class LibraryPanel : public views::Bubbl
+     // "Delete this note?", ...) lies on it and would be gone with it.
+     // Nor may a right-click menu take it away: it would be gone before you see
+     // it.
+-    if (!active && !HasCardOpen(widget->GetNativeWindow()) && !IsMenuOpen()) {
++    // The small player only lies over it.
++    if (!active && !HasCardOpen(widget->GetNativeWindow()) && !IsMenuOpen() &&
++        !IsSmallPlayerInUse()) {
+       Leave();
+     }
+   }
+--- a/chrome/browser/ui/views/brow/notice.mm
++++ b/chrome/browser/ui/views/brow/notice.mm
+@@ -11,6 +11,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/ui/views/brow/small_player.h"
+ #include "ui/base/cocoa/menu_utils.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+ 
+@@ -92,8 +93,8 @@ base::ScopedClosureRunner WatchOtherWind
+                   object:nil
+                    queue:nil
+               usingBlock:^(NSNotification* notification) {
+-                if (IsMenuOpen()) {
+-                  return;  // The menu itself.
++                if (IsMenuOpen() || IsSmallPlayerInUse()) {
++                  return;  // The menu itself, or the player.
+                 }
+                 for (NSWindow* at = notification.object; at;
+                      at = at.parentWindow) {
+--- a/chrome/browser/ui/views/brow/small_player.h
++++ b/chrome/browser/ui/views/brow/small_player.h
+@@ -33,6 +33,10 @@ void ShowInSmallPlayer(const base::FileP
+                        base::OnceClosure cannot,
+                        const gfx::Rect& beside = gfx::Rect());
+ 
++// Whether the click or key at work is one in the small player. It belongs to
++// what lies below it, so nothing there should close.
++bool IsSmallPlayerInUse();
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_SMALL_PLAYER_H_
