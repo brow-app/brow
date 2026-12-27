@@ -1,0 +1,807 @@
+--- a/chrome/browser/ui/tabs/brow_folders.cc
++++ b/chrome/browser/ui/tabs/brow_folders.cc
+@@ -130,6 +130,10 @@ FolderList* GetList(const std::string& s
+         folder.parent = *parent;
+       }
+       folder.open = dict->FindBool("open").value_or(true);
++      folder.colour = dict->FindInt("colour").value_or(-1);
++      if (const std::string* icon = dict->FindString("icon")) {
++        folder.icon = *icon;
++      }
+       folder.spot = dict->FindInt("spot").value_or(0);
+       list.push_back(std::move(folder));
+     }
+@@ -161,6 +165,8 @@ void Save(const std::string& space) {
+                       .Set("name", base::UTF16ToUTF8(folder.name))
+                       .Set("parent", folder.parent)
+                       .Set("open", folder.open)
++                      .Set("colour", folder.colour)
++                      .Set("icon", folder.icon)
+                       .Set("spot", folder.spot));
+   }
+   ScopedDictPrefUpdate update(LocalState(), kFoldersPref);
+@@ -534,6 +540,19 @@ void RenameFolder(BrowserWindowInterface
+   }
+ }
+ 
++void SetFolderAppearance(BrowserWindowInterface* browser,
++                         const std::string& id,
++                         int colour,
++                         const std::string& icon) {
++  FolderList* list = GetList(browser);
++  Folder* folder = list ? Find(*list, id) : nullptr;
++  if (!folder) return;
++  folder->colour = colour;
++  folder->icon = icon;
++  Save(SpaceOf(browser));
++  Callbacks().Notify();
++}
++
+ void SetFolderOpen(BrowserWindowInterface* browser,
+                    const std::string& id,
+                    bool open) {
+--- a/chrome/browser/ui/tabs/brow_folders.h
++++ b/chrome/browser/ui/tabs/brow_folders.h
+@@ -45,6 +45,10 @@ struct Folder {
+   // The folder it is in, or "".
+   std::string parent;
+   bool open = true;
++  // Tag colour number (0..5); -1 means the standard folder colour.
++  int colour = -1;
++  // Optional SF Symbol name shown on the folder in the tab strip.
++  std::string icon;
+   // Where an empty folder is: above this tab, or (not known yet, or that tab
+   // is gone) below this many saved tabs. A folder with tabs is where they are.
+   tabs::TabHandle next;
+@@ -87,6 +91,10 @@ void AddFolder(BrowserWindowInterface* b
+ void RenameFolder(BrowserWindowInterface* browser,
+                   const std::string& id,
+                   const std::u16string& name);
++void SetFolderAppearance(BrowserWindowInterface* browser,
++                         const std::string& id,
++                         int colour,
++                         const std::string& icon);
+ void SetFolderOpen(BrowserWindowInterface* browser,
+                    const std::string& id,
+                    bool open);
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -21,6 +21,9 @@
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_tags.h"
++#include "chrome/browser/ui/views/tabs/common/folder_icon_picker.h"
++#include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "third_party/skia/include/core/SkBlendMode.h"
+ #include "third_party/skia/include/core/SkPath.h"
+@@ -38,6 +41,7 @@
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/transform.h"
++#include "ui/gfx/text_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/label.h"
+@@ -58,12 +62,6 @@ constexpr int kTrailingInset = 8;
+ // Room for the mark of a live folder.
+ constexpr int kLiveMark = 20;
+ 
+-constexpr int kRename = 1;
+-constexpr int kCheckNow = 11;
+-constexpr int kStopUpdating = 12;
+-constexpr int kNewInside = 2;
+-constexpr int kDelete = 3;
+-
+ int IconX() {
+   return GetLayoutConstant(LayoutConstant::kTabHorizontalPadding) +
+          kLeadingInset;
+@@ -180,6 +178,9 @@ int FolderRowView::GetRowWidth() const {
+ }
+ 
+ void FolderRowView::Update(const Folder& folder) {
++  colour_ = folder.colour;
++  icon_ = folder.icon;
++  SchedulePaint();
+   label_->SetText(folder.name);
+   GetViewAccessibility().SetName(folder.name.empty() ? u"Folder"
+                                                      : folder.name);
+@@ -431,12 +432,26 @@ void FolderRowView::PaintButtonContents(
+   if (icon_only_) {
+     PaintFolder(canvas,
+                 gfx::PointF(kTopRowIconWidth / 2.0f - 10, height() / 2.0f - 8),
+-                fg, static_cast<float>(flap_.GetCurrentValue()));
++                colour_ >= 0 && colour_ < static_cast<int>(kMarkers.size())
++                    ? DotOf(kMarkers[colour_])
++                    : fg,
++                static_cast<float>(flap_.GetCurrentValue()));
++    if (!icon_.empty()) {
++      canvas->DrawStringRect(base::UTF8ToUTF16(icon_), gfx::FontList(), fg,
++                             gfx::Rect(0, 0, width(), height()));
++    }
+     return;
+   }
+   // The folder's left edge and middle are those of the favicons.
+-  PaintFolder(canvas, gfx::PointF(IconX() - 1.5f, height() / 2.0f - 8), fg,
++  PaintFolder(canvas, gfx::PointF(IconX() - 1.5f, height() / 2.0f - 8),
++              colour_ >= 0 && colour_ < static_cast<int>(kMarkers.size())
++                  ? DotOf(kMarkers[colour_])
++                  : fg,
+               static_cast<float>(flap_.GetCurrentValue()));
++  if (!icon_.empty()) {
++    canvas->DrawImageInt(RenderSpaceIcon(icon_, fg, 12), IconX() + 2,
++                         height() / 2 - 6);
++  }
+   if (IsLive()) {
+     // It fills itself: a dot with two waves, where a tab has its x.
+     cc::PaintFlags flags;
+@@ -484,53 +499,51 @@ void FolderRowView::ShowContextMenuForVi
+     views::View* source,
+     const gfx::Point& point,
+     ui::mojom::MenuSourceType source_type) {
+-  menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+-  menu_model_->AddItem(kNewInside, u"New Folder Inside");
+-  menu_model_->AddItem(kRename, u"Rename");
+-  if (IsLive()) {
+-    menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+-    menu_model_->AddItem(kCheckNow, u"Look for New Tabs Now");
+-    menu_model_->AddItem(kStopUpdating, u"Stop Updating");
+-  }
+-  menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+-  menu_model_->AddItem(kDelete, u"Delete Folder and Keep Tabs");
+-  menu_runner_ = std::make_unique<views::MenuRunner>(
+-      menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
+-  menu_runner_->RunMenuAt(GetWidget(), nullptr,
+-                          gfx::Rect(point, gfx::Size()),
+-                          views::MenuAnchorPosition::kTopLeft, source_type);
++  ShowFolderAppearanceMenu(
++      this, base::UTF16ToUTF8(name_), icon_, colour_, IsLive(),
++      base::BindRepeating(
++          [](base::WeakPtr<FolderRowView> self, int colour) {
++            if (self) SetFolderAppearance(self->browser_, self->id_, colour,
++                                          self->icon_);
++          },
++          weak_factory_.GetWeakPtr()),
++      base::BindRepeating(
++          [](base::WeakPtr<FolderRowView> self, std::string icon) {
++            if (self) SetFolderAppearance(self->browser_, self->id_,
++                                          self->colour_, icon);
++          },
++          weak_factory_.GetWeakPtr()),
++      base::BindRepeating(
++          [](base::WeakPtr<FolderRowView> self, int action) {
++            if (!self) return;
++            switch (action) {
++              case 1:
++                self->StartRename();
++                break;
++              case 2:
++                AddFolder(self->browser_, self->id_, {});
++                break;
++              case 3:
++                DeleteFolder(self->browser_, self->id_);
++                break;
++              case 4:
++                SetFolderAppearance(self->browser_, self->id_, self->colour_, "");
++                break;
++              case 5:
++                g_live_folder_hooks->check_now(self->browser_, self->id_);
++                break;
++              case 6:
++                g_live_folder_hooks->stop(self->id_);
++                self->InvalidateLayout();
++                self->SchedulePaint();
++                break;
++            }
++          },
++          weak_factory_.GetWeakPtr()));
+ }
+ 
+ void FolderRowView::ExecuteCommand(int command_id, int event_flags) {
+-  // After the menu is gone (deleting removes this row).
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE, base::BindOnce(
+-                     [](base::WeakPtr<FolderRowView> self, int command) {
+-                       if (!self) {
+-                         return;
+-                       }
+-                       switch (command) {
+-                         case kRename:
+-                           self->StartRename();
+-                           break;
+-                         case kNewInside:
+-                           AddFolder(self->browser_, self->id_, {});
+-                           break;
+-                         case kCheckNow:
+-                           g_live_folder_hooks->check_now(self->browser_,
+-                                                          self->id_);
+-                           break;
+-                         case kStopUpdating:
+-                           g_live_folder_hooks->stop(self->id_);
+-                           self->InvalidateLayout();
+-                           self->SchedulePaint();
+-                           break;
+-                         case kDelete:
+-                           DeleteFolder(self->browser_, self->id_);
+-                           break;
+-                       }
+-                     },
+-                     weak_factory_.GetWeakPtr(), command_id));
++  NOTREACHED();
+ }
+ 
+ BEGIN_METADATA(FolderRowView)
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -133,6 +133,8 @@ class FolderRowView : public views::Butt
+   bool open_ = true;
+   bool known_ = false;
+   bool icon_only_ = false;
++  int colour_ = -1;
++  std::string icon_;
+   std::u16string name_;
+   raw_ptr<views::Label> label_ = nullptr;
+   raw_ptr<views::Textfield> field_ = nullptr;
+@@ -141,6 +143,7 @@ class FolderRowView : public views::Butt
+   gfx::Point press_point_;
+   bool dragging_ = false;
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<ui::SimpleMenuModel> colour_menu_model_;
+   std::unique_ptr<views::MenuRunner> menu_runner_;
+   base::WeakPtrFactory<FolderRowView> weak_factory_{this};
+ };
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -49,6 +49,8 @@ source_set("impl") {
+   sources = [
+     "brow_folder_row.cc",
+     "brow_folder_row.h",
++    "folder_icon_picker.h",
++    "folder_icon_picker.mm",
+     "brow_pin_hint_view.cc",
+     "brow_pin_hint_view.h",
+     "brow_tile_flow.cc",
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/folder_icon_picker.h
+@@ -0,0 +1,27 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_FOLDER_ICON_PICKER_H_
++#define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_FOLDER_ICON_PICKER_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++
++namespace views {
++class View;
++}
++
++namespace brow {
++void ShowFolderAppearanceMenu(
++    views::View* anchor,
++    const std::string& name,
++    const std::string& icon,
++    int colour,
++    bool live,
++    base::RepeatingCallback<void(int)> colour_picked,
++    base::RepeatingCallback<void(std::string)> icon_picked,
++    base::RepeatingCallback<void(int)> action);
++}
++
++#endif
+--- /dev/null
++++ b/chrome/browser/ui/views/tabs/common/folder_icon_picker.mm
+@@ -0,0 +1,45 @@
++// Copyright 2026 The brow Authors
++// Use of this source code is governed by a GPL-3.0 license.
++
++#import "chrome/browser/ui/views/tabs/common/folder_icon_picker.h"
++
++#include "base/strings/sys_string_conversions.h"
++#include "chrome/browser/ui/views/brow/space_drop_down.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
++#include "ui/views/view.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++void ShowFolderAppearanceMenu(
++    views::View* anchor,
++    const std::string& name,
++    const std::string& icon,
++    int colour,
++    bool live,
++    base::RepeatingCallback<void(int)> colour_picked,
++    base::RepeatingCallback<void(std::string)> icon_picked,
++    base::RepeatingCallback<void(int)> action) {
++  if (!anchor || !anchor->GetWidget()) {
++    return;
++  }
++  views::Widget* widget = anchor->GetWidget();
++  BrowShowFolderMenu(
++      widget->GetNativeWindow().GetNativeNSWindow(),
++      gfx::ScreenRectToNSRect(anchor->GetBoundsInScreen()),
++      base::SysUTF8ToNSString(name), base::SysUTF8ToNSString(icon), colour,
++      live,
++      ^(NSInteger picked) {
++        if (colour_picked) colour_picked.Run(static_cast<int>(picked));
++      },
++      ^(NSString* mark) {
++        if (icon_picked) icon_picked.Run(base::SysNSStringToUTF8(mark));
++      },
++      ^(NSInteger selected) {
++        if (action) action.Run(static_cast<int>(selected));
++      },
++      ^{
++      });
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/space_drop_down.h
++++ b/chrome/browser/ui/views/brow/space_drop_down.h
+@@ -42,6 +42,18 @@ void BrowShowSpaceIconDropDown(NSWindow*
+                                void (^done)(NSString* icon),
+                                void (^closed)(void));
+ 
++// Folder appearance and actions, in one compact brow-styled popover.
++void BrowShowFolderMenu(NSWindow* parent,
++                        NSRect anchor,
++                        NSString* folder_name,
++                        NSString* current_icon,
++                        NSInteger colour,
++                        BOOL live,
++                        void (^colour_picked)(NSInteger colour),
++                        void (^icon_picked)(NSString* icon),
++                        void (^action)(NSInteger action),
++                        void (^closed)(void));
++
+ // Pictures to choose from, `names` for VoiceOver and on hover. `done` gets the
+ // index of the one you picked; stays open like the one above.
+ void BrowShowPictureDropDown(NSWindow* parent,
+--- a/chrome/browser/ui/views/brow/space_drop_down.mm
++++ b/chrome/browser/ui/views/brow/space_drop_down.mm
+@@ -25,9 +25,26 @@ constexpr int kPerRow = 8;
+ constexpr CGFloat kGridWidth = kCell * kPerRow;
+ // Six rows, as many as the icons need.
+ constexpr CGFloat kGridHeight = 6 * kCell;
++constexpr CGFloat kCompactCell = 30;
++constexpr int kCompactPerRow = 7;
++constexpr CGFloat kCompactGridWidth = kCompactCell * kCompactPerRow;
++constexpr CGFloat kCompactGridHeight = 6 * kCompactCell;
+ constexpr CGFloat kSwitchHeight = 28;
+ constexpr CGFloat kFieldHeight = 30;
++constexpr CGFloat kCompactSwitchHeight = 28;
++constexpr CGFloat kCompactFieldHeight = 28;
+ constexpr CGFloat kTitleHeight = 26;
++constexpr CGFloat kFolderPickerTop = 76;
++constexpr CGFloat kFolderSeparatorGap = 6;
++constexpr CGFloat kFolderActionGap = 8;
++constexpr CGFloat kFolderActionHeight = 28;
++constexpr CGFloat kFolderActionStep = 30;
++constexpr CGFloat kFolderBottomInset = 10;
++
++CGFloat CompactPickerHeight() {
++  return kPadding + kCompactSwitchHeight + 8 + kCompactFieldHeight + 6 +
++         kCompactGridHeight + kPadding;
++}
+ 
+ // Name, then its emoji, separated by spaces.
+ NSArray<NSArray<NSString*>*>* EmojiSections() {
+@@ -629,6 +646,9 @@ BrowDropDown* __strong g_open = nil;
+ @property(nonatomic, copy) void (^cancelled)(void);
+ @property(nonatomic, copy) void (^openingAll)(void);
+ @property(nonatomic, strong, readonly) NSTextField* search;
++@property(nonatomic) BOOL clearBackground;
++- (instancetype)initWithCurrent:(NSString*)current compact:(BOOL)compact;
++- (NSSize)preferredSize;
+ @end
+ 
+ @implementation BrowEmojiPicker {
+@@ -639,14 +659,31 @@ BrowDropDown* __strong g_open = nil;
+   NSTextField* _nothing;
+   BrowPickSwitch* _kind;
+   NSButton* _all;
++  CGFloat _cell;
++  NSInteger _perRow;
++  CGFloat _gridWidth;
++  CGFloat _gridHeight;
++  CGFloat _switchHeight;
++  CGFloat _fieldHeight;
+ }
+ @synthesize picked = _picked;
+ @synthesize cancelled = _cancelled;
+ @synthesize openingAll = _openingAll;
+ @synthesize search = _search;
++@synthesize clearBackground = _clearBackground;
+ 
+ - (instancetype)initWithCurrent:(NSString*)current {
++  return [self initWithCurrent:current compact:NO];
++}
++
++- (instancetype)initWithCurrent:(NSString*)current compact:(BOOL)compact {
+   if ((self = [super initWithFrame:NSZeroRect])) {
++    _cell = compact ? kCompactCell : kCell;
++    _perRow = compact ? kCompactPerRow : kPerRow;
++    _gridWidth = compact ? kCompactGridWidth : kGridWidth;
++    _gridHeight = compact ? kCompactGridHeight : kGridHeight;
++    _switchHeight = compact ? kCompactSwitchHeight : kSwitchHeight;
++    _fieldHeight = compact ? kCompactFieldHeight : kFieldHeight;
+     __weak BrowEmojiPicker* weakPicker = self;
+     _kind = [[BrowPickSwitch alloc] initWithTitles:@[ @"Icons", @"Emoji" ]];
+     _kind.translatesAutoresizingMaskIntoConstraints = NO;
+@@ -687,7 +724,7 @@ BrowDropDown* __strong g_open = nil;
+     _scroll.scrollerStyle = NSScrollerStyleOverlay;
+     _scroll.translatesAutoresizingMaskIntoConstraints = NO;
+     _list = [[BrowEmojiList alloc]
+-        initWithFrame:NSMakeRect(0, 0, kGridWidth, kGridHeight)];
++        initWithFrame:NSMakeRect(0, 0, _gridWidth, _gridHeight)];
+     _scroll.documentView = _list;
+ 
+     [self addSubview:box];
+@@ -702,13 +739,13 @@ BrowDropDown* __strong g_open = nil;
+                                           constant:kPadding],
+       [_kind.trailingAnchor constraintEqualToAnchor:self.trailingAnchor
+                                            constant:-kPadding],
+-      [_kind.heightAnchor constraintEqualToConstant:kSwitchHeight],
++      [_kind.heightAnchor constraintEqualToConstant:_switchHeight],
+       [box.topAnchor constraintEqualToAnchor:_kind.bottomAnchor constant:8],
+       [box.leadingAnchor constraintEqualToAnchor:self.leadingAnchor
+                                         constant:kPadding],
+       [box.trailingAnchor constraintEqualToAnchor:self.trailingAnchor
+                                          constant:-kPadding],
+-      [box.heightAnchor constraintEqualToConstant:kFieldHeight],
++      [box.heightAnchor constraintEqualToConstant:_fieldHeight],
+       [glass.leadingAnchor constraintEqualToAnchor:box.leadingAnchor
+                                           constant:9],
+       [glass.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+@@ -726,7 +763,7 @@ BrowDropDown* __strong g_open = nil;
+                                             constant:kPadding],
+       [_scroll.trailingAnchor constraintEqualToAnchor:self.trailingAnchor
+                                              constant:-kPadding],
+-      [_scroll.heightAnchor constraintEqualToConstant:kGridHeight + kPadding],
++      [_scroll.heightAnchor constraintEqualToConstant:_gridHeight + kPadding],
+     ]];
+ 
+     _cells = [NSMutableArray array];
+@@ -734,7 +771,7 @@ BrowDropDown* __strong g_open = nil;
+     __weak BrowEmojiPicker* weakSelf = self;
+     for (NSString* key in BrowSpaceIconKeys()) {
+       BrowEmojiCell* const cell =
+-          [[BrowEmojiCell alloc] initWithFrame:NSMakeRect(0, 0, kCell, kCell)];
++          [[BrowEmojiCell alloc] initWithFrame:NSMakeRect(0, 0, _cell, _cell)];
+       cell.emoji = key;
+       cell.name = [NSString stringWithFormat:@"%@ %@", BrowSpaceIconName(key),
+                                              BrowSpaceIconWords(key)]
+@@ -760,7 +797,7 @@ BrowDropDown* __strong g_open = nil;
+       [_list addSubview:title];
+       for (NSString* emoji in [part[1] componentsSeparatedByString:@" "]) {
+         BrowEmojiCell* const cell = [[BrowEmojiCell alloc]
+-            initWithFrame:NSMakeRect(0, 0, kCell, kCell)];
++            initWithFrame:NSMakeRect(0, 0, _cell, _cell)];
+         cell.emoji = emoji;
+         cell.name = NameOf(emoji);
+         cell.toolTip = cell.name;
+@@ -786,8 +823,17 @@ BrowDropDown* __strong g_open = nil;
+   return self;
+ }
+ 
++- (NSSize)preferredSize {
++  return NSMakeSize(_gridWidth + 2 * kPadding,
++                    kPadding + _switchHeight + 8 + _fieldHeight + 6 +
++                        _gridHeight + kPadding);
++}
++
+ // Frost: what lies behind the glass is only a hint of light.
+ - (void)drawRect:(NSRect)dirty {
++  if (self.clearBackground) {
++    return;
++  }
+   [[NSColor.windowBackgroundColor colorWithAlphaComponent:0.8] setFill];
+   NSRectFillUsingOperation(self.bounds, NSCompositingOperationSourceOver);
+ }
+@@ -822,12 +868,12 @@ BrowDropDown* __strong g_open = nil;
+         continue;
+       }
+       cell.hidden = NO;
+-      cell.frameOrigin =
+-          NSMakePoint((shown % kPerRow) * kCell, (shown / kPerRow) * kCell);
++      cell.frameOrigin = NSMakePoint((shown % _perRow) * _cell,
++                                     (shown / _perRow) * _cell);
+       ++shown;
+     }
+     [self showNothing:shown == 0
+-               height:((shown + kPerRow - 1) / kPerRow) * kCell];
++               height:((shown + _perRow - 1) / _perRow) * _cell];
+     return;
+   }
+   CGFloat y = 0;
+@@ -850,17 +896,17 @@ BrowDropDown* __strong g_open = nil;
+       }
+       cell.hidden = searching && !whole && ![cell.name containsString:query];
+       if (!cell.hidden) {
+-        cell.frameOrigin = NSMakePoint((found % kPerRow) * kCell,
+-                                       y + (found / kPerRow) * kCell);
++        cell.frameOrigin = NSMakePoint((found % _perRow) * _cell,
++                                       y + (found / _perRow) * _cell);
+         ++found;
+       }
+     }
+     if (!searching) {
+-      y += ((found + kPerRow - 1) / kPerRow) * kCell;
++      y += ((found + _perRow - 1) / _perRow) * _cell;
+     }
+   }
+   if (searching) {
+-    y += ((found + kPerRow - 1) / kPerRow) * kCell;
++    y += ((found + _perRow - 1) / _perRow) * _cell;
+   }
+   [self showNothing:searching && found == 0 height:y + kPadding];
+ }
+@@ -871,7 +917,7 @@ BrowDropDown* __strong g_open = nil;
+     [_nothing sizeToFit];
+     _nothing.frameOrigin = NSMakePoint(6, 10);
+   }
+-  _list.frameSize = NSMakeSize(kGridWidth, std::max(height, kGridHeight));
++  _list.frameSize = NSMakeSize(_gridWidth, std::max(height, _gridHeight));
+   [_list scrollPoint:NSZeroPoint];
+ }
+ 
+@@ -933,6 +979,255 @@ BrowDropDown* __strong g_open = nil;
+ }
+ @end
+ 
++@interface BrowFolderColorDot : NSControl
++@property(nonatomic) NSInteger index;
++@property(nonatomic) NSInteger chosen;
++@property(nonatomic, copy) void (^picked)(NSInteger index);
++@end
++
++NSArray<NSColor*>* BrowFolderColours() {
++  static NSArray<NSColor*>* colours;
++  if (!colours) {
++    colours = @[
++      [NSColor colorWithSRGBRed:0.949 green:0.788 blue:0.298 alpha:1],
++      [NSColor colorWithSRGBRed:0.961 green:0.627 blue:0.353 alpha:1],
++      [NSColor colorWithSRGBRed:0.941 green:0.478 blue:0.584 alpha:1],
++      [NSColor colorWithSRGBRed:0.651 green:0.482 blue:0.890 alpha:1],
++      [NSColor colorWithSRGBRed:0.349 green:0.690 blue:0.918 alpha:1],
++      [NSColor colorWithSRGBRed:0.361 green:0.769 blue:0.525 alpha:1],
++    ];
++  }
++  return colours;
++}
++
++@implementation BrowFolderColorDot
++@synthesize index = _index;
++@synthesize chosen = _chosen;
++@synthesize picked = _picked;
++- (BOOL)isFlipped { return YES; }
++- (void)mouseUp:(NSEvent*)event {
++  if (NSPointInRect([self convertPoint:event.locationInWindow fromView:nil],
++                    self.bounds) && self.picked) {
++    self.picked(self.chosen == self.index ? -1 : self.index);
++  }
++}
++- (BOOL)isAccessibilityElement { return YES; }
++- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityButtonRole; }
++- (NSString*)accessibilityLabel {
++  return @[ @"Lemon", @"Peach", @"Rose", @"Lilac", @"Sky", @"Mint" ][static_cast<NSUInteger>(self.index)];
++}
++- (void)drawRect:(NSRect)dirty {
++  NSRect dot = NSMakeRect(NSMidX(self.bounds) - 7, NSMidY(self.bounds) - 7, 14, 14);
++  [BrowFolderColours()[static_cast<NSUInteger>(self.index)] setFill];
++  [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
++  if (self.chosen == self.index) {
++    [NSColor.labelColor setStroke];
++    NSBezierPath* ring = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(dot, -3, -3)];
++    ring.lineWidth = 1.5;
++    [ring stroke];
++  }
++}
++@end
++
++@interface BrowFolderMenuContent : NSView
++@property(nonatomic, copy) void (^colourPicked)(NSInteger colour);
++@property(nonatomic, copy) void (^iconPicked)(NSString* icon);
++@property(nonatomic, copy) void (^action)(NSInteger action);
++- (instancetype)initWithName:(NSString*)name icon:(NSString*)icon colour:(NSInteger)colour live:(BOOL)live;
++@end
++
++NSImage* FolderActionImageWithGap(NSImage* symbol_image) {
++  if (!symbol_image) return nil;
++  constexpr CGFloat kActionSymbolSize = 16;
++  constexpr CGFloat kActionIconGap = 9;
++  NSImage* spaced =
++      [NSImage imageWithSize:NSMakeSize(kActionSymbolSize + kActionIconGap,
++                                        kActionSymbolSize)
++                      flipped:NO
++               drawingHandler:^BOOL(NSRect bounds) {
++                 [symbol_image drawInRect:NSMakeRect(0, 0, kActionSymbolSize,
++                                                     kActionSymbolSize)
++                          fromRect:NSZeroRect
++                         operation:NSCompositingOperationSourceOver
++                          fraction:1];
++                 return YES;
++               }];
++  [spaced setTemplate:YES];
++  return spaced;
++}
++
++@implementation BrowFolderMenuContent {
++  NSTextField* _name;
++  NSImageView* _folder;
++  NSImageView* _mark;
++  BrowEmojiPicker* _picker;
++  NSArray<BrowFolderColorDot*>* _dots;
++}
++@synthesize colourPicked = _colourPicked;
++@synthesize iconPicked = _iconPicked;
++@synthesize action = _action;
++- (BOOL)isFlipped { return YES; }
++- (instancetype)initWithName:(NSString*)name icon:(NSString*)icon colour:(NSInteger)colour live:(BOOL)live {
++  constexpr CGFloat width = kCompactGridWidth + 2 * kPadding;
++  const NSInteger action_count = live ? 6 : 4;
++  const CGFloat separator_y =
++      kFolderPickerTop + CompactPickerHeight() + kFolderSeparatorGap;
++  const CGFloat actions_top = separator_y + kFolderActionGap;
++  const CGFloat height = actions_top + (action_count - 1) * kFolderActionStep +
++                         kFolderActionHeight + kFolderBottomInset;
++  if ((self = [super initWithFrame:NSMakeRect(0, 0, width, height)])) {
++    _folder = [NSImageView imageViewWithImage:
++        [NSImage imageWithSystemSymbolName:@"folder.fill" accessibilityDescription:nil]];
++    _folder.contentTintColor = colour >= 0 && colour < 6
++        ? BrowFolderColours()[static_cast<NSUInteger>(colour)]
++        : NSColor.labelColor;
++    _folder.translatesAutoresizingMaskIntoConstraints = NO;
++    [self addSubview:_folder];
++    _mark = [NSImageView imageViewWithImage:BrowSpaceMarkImage(icon, 14)];
++    _mark.contentTintColor = NSColor.whiteColor;
++    _mark.translatesAutoresizingMaskIntoConstraints = NO;
++    [_folder addSubview:_mark];
++    _name = [NSTextField labelWithString:name.length ? name : @"Folder"];
++    _name.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
++    _name.translatesAutoresizingMaskIntoConstraints = NO;
++    [self addSubview:_name];
++    [NSLayoutConstraint activateConstraints:@[
++      [_folder.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:14],
++      [_folder.topAnchor constraintEqualToAnchor:self.topAnchor constant:12],
++      [_folder.widthAnchor constraintEqualToConstant:30],
++      [_folder.heightAnchor constraintEqualToConstant:26],
++      [_mark.centerXAnchor constraintEqualToAnchor:_folder.centerXAnchor],
++      [_mark.centerYAnchor constraintEqualToAnchor:_folder.centerYAnchor constant:3],
++      [_mark.widthAnchor constraintEqualToConstant:13],
++      [_mark.heightAnchor constraintEqualToConstant:13],
++      [_name.leadingAnchor constraintEqualToAnchor:_folder.trailingAnchor constant:9],
++      [_name.centerYAnchor constraintEqualToAnchor:_folder.centerYAnchor],
++      [_name.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
++    ]];
++    NSMutableArray<BrowFolderColorDot*>* dots = [NSMutableArray array];
++    for (NSInteger i = 0; i < 6; ++i) {
++      BrowFolderColorDot* dot = [[BrowFolderColorDot alloc] initWithFrame:NSMakeRect(0, 0, 28, 28)];
++      dot.index = i;
++      dot.chosen = colour;
++      __weak BrowFolderMenuContent* weakSelf = self;
++      dot.picked = ^(NSInteger picked) {
++        BrowFolderMenuContent* strongSelf = weakSelf;
++        if (!strongSelf) return;
++        if (strongSelf.colourPicked) strongSelf.colourPicked(picked);
++        strongSelf->_folder.contentTintColor = picked >= 0
++            ? BrowFolderColours()[static_cast<NSUInteger>(picked)]
++            : NSColor.labelColor;
++        for (BrowFolderColorDot* item in strongSelf->_dots) {
++          item.chosen = picked;
++          item.needsDisplay = YES;
++        }
++      };
++      [dots addObject:dot];
++      [self addSubview:dot];
++    }
++    _dots = dots;
++    _picker = [[BrowEmojiPicker alloc] initWithCurrent:icon compact:YES];
++    const NSSize picker_size = _picker.preferredSize;
++    _picker.clearBackground = YES;
++    _picker.translatesAutoresizingMaskIntoConstraints = NO;
++    __weak BrowFolderMenuContent* weakSelf = self;
++    _picker.picked = ^(NSString* mark) {
++      BrowFolderMenuContent* strongSelf = weakSelf;
++      if (!strongSelf) return;
++      if (strongSelf.iconPicked) strongSelf.iconPicked(mark);
++      strongSelf->_mark.image = BrowSpaceMarkImage(mark, 14);
++    };
++    [self addSubview:_picker];
++    [NSLayoutConstraint activateConstraints:@[
++      [_picker.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
++      [_picker.topAnchor constraintEqualToAnchor:self.topAnchor
++                                         constant:kFolderPickerTop],
++      [_picker.widthAnchor constraintEqualToConstant:width],
++      [_picker.heightAnchor constraintEqualToConstant:picker_size.height],
++    ]];
++    const CGFloat dot_size = 28;
++    const CGFloat dot_start = 12;
++    const CGFloat dot_step = (width - 2 * dot_start - dot_size) / 5;
++    for (NSInteger i = 0; i < 6; ++i) {
++      _dots[i].frame = NSMakeRect(dot_start + i * dot_step, 42,
++                                  dot_size, dot_size);
++    }
++    NSMutableArray<NSDictionary*>* actions = [NSMutableArray arrayWithArray:@[
++      @{ @"title": @"New Folder Inside", @"symbol": @"folder.badge.plus", @"id": @2 },
++      @{ @"title": @"Rename", @"symbol": @"pencil", @"id": @1 },
++      @{ @"title": @"Clear Folder Icon", @"symbol": @"xmark", @"id": @4 },
++    ]];
++    if (live) {
++      [actions addObject:@{ @"title": @"Look for New Tabs Now", @"symbol": @"arrow.clockwise", @"id": @5 }];
++      [actions addObject:@{ @"title": @"Stop Updating", @"symbol": @"stop", @"id": @6 }];
++    }
++    [actions addObject:@{ @"title": @"Delete Folder and Keep Tabs", @"symbol": @"trash", @"id": @3 }];
++    for (NSUInteger i = 0; i < actions.count; ++i) {
++      NSDictionary* item = actions[i];
++      NSButton* button = [NSButton buttonWithTitle:item[@"title"] target:self action:@selector(pressed:)];
++      button.tag = [item[@"id"] integerValue];
++      button.bordered = NO;
++      button.alignment = NSTextAlignmentLeft;
++      button.font = [NSFont systemFontOfSize:13];
++      button.image = FolderActionImageWithGap(
++          [NSImage imageWithSystemSymbolName:item[@"symbol"]
++                       accessibilityDescription:nil]);
++      button.imagePosition = NSImageLeft;
++      button.contentTintColor = button.tag == 3 ? NSColor.systemRedColor : NSColor.labelColor;
++      button.translatesAutoresizingMaskIntoConstraints = NO;
++      [self addSubview:button];
++      [NSLayoutConstraint activateConstraints:@[
++        [button.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:13],
++        [button.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-12],
++        [button.topAnchor constraintEqualToAnchor:self.topAnchor
++                                         constant:actions_top +
++                                                  i * kFolderActionStep],
++        [button.heightAnchor constraintEqualToConstant:kFolderActionHeight],
++      ]];
++    }
++  }
++  return self;
++}
++- (void)pressed:(NSButton*)button {
++  if (self.action) self.action(button.tag);
++}
++- (void)drawRect:(NSRect)dirty {
++  [super drawRect:dirty];
++  [NSColor.separatorColor setFill];
++  NSRectFill(NSMakeRect(10,
++                        kFolderPickerTop + CompactPickerHeight() +
++                            kFolderSeparatorGap,
++                        self.bounds.size.width - 20,
++                        1 / self.window.backingScaleFactor));
++}
++@end
++
++void BrowShowFolderMenu(NSWindow* parent,
++                        NSRect anchor,
++                        NSString* folder_name,
++                        NSString* current_icon,
++                        NSInteger colour,
++                        BOOL live,
++                        void (^colour_picked)(NSInteger),
++                        void (^icon_picked)(NSString*),
++                        void (^action)(NSInteger),
++                        void (^closed)(void)) {
++  BrowFolderMenuContent* content = [[BrowFolderMenuContent alloc]
++      initWithName:folder_name icon:current_icon colour:colour live:live];
++  BrowDropDown* panel = [[BrowDropDown alloc] initWithContent:content
++                                                        size:content.bounds.size
++                                                      radius:14];
++  __weak BrowDropDown* weakPanel = panel;
++  content.colourPicked = colour_picked;
++  content.iconPicked = icon_picked;
++  content.action = ^(NSInteger selected) {
++    [weakPanel dismiss:YES];
++    action(selected);
++  };
++  panel.closed = closed;
++  [panel showFor:parent anchor:anchor];
++}
++
+ void BrowShowSpaceIconDropDown(NSWindow* parent,
+                                NSRect anchor,
+                                NSString* current,

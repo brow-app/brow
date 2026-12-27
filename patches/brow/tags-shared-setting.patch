@@ -1,0 +1,343 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -53,6 +53,9 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterDictionaryPref("brow.folders");
+   // brow: the names you gave the tags (tabs/brow_tags.h).
+   registry->RegisterDictionaryPref("brow.tags.names");
++  // brow: whether tags are shared across all profiles (tab folders stay per
++  // profile). Defaults to false so an update doesn't mix profiles.
++  registry->RegisterBooleanPref("brow.tags.shared", false);
+   // brow: folders that fill themselves (views/brow/live_folders.mm).
+   registry->RegisterDictionaryPref("brow.live_folders");
+   // brow: notes about what only the sidebar has (film_notice.h).
+@@ -158,6 +161,9 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterStringPref("brow.settings.engine_taken", std::string());
+   // brow: files dropped into notes (notes_page.h).
+   registry->RegisterListPref("brow.notes.files");
++  // brow: per-profile tag names (used when brow.tags.shared is false).
++  registry->RegisterDictionaryPref("brow.tags.names");
++  registry->RegisterBooleanPref("brow.tags.names_seeded", false);
+   registry->RegisterDictionaryPref("brow.notes.opened");
+   // brow: the film strip's first-time note was turned off.
+   registry->RegisterBooleanPref("brow.film.notice_hidden", false);
+--- a/chrome/browser/ui/tabs/brow_tags.cc
++++ b/chrome/browser/ui/tabs/brow_tags.cc
+@@ -21,6 +21,9 @@
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "content/public/browser/web_contents.h"
+@@ -56,6 +59,62 @@ PrefService* LocalState() {
+   return g_browser_process ? g_browser_process->local_state() : nullptr;
+ }
+ 
++Profile* ActiveRegularProfile() {
++  Profile* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++            browser->GetProfile()->IsRegularProfile()) {
++          found = browser->GetProfile();
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
++void EnsureProfileTagNamesSeeded(Profile* profile) {
++  if (!profile || profile->IsOffTheRecord()) {
++    return;
++  }
++  PrefService* const prefs = profile->GetPrefs();
++  if (!prefs || prefs->GetBoolean(kTagNamesSeededPref)) {
++    return;
++  }
++  if (PrefService* const local = LocalState()) {
++    prefs->SetDict(kTagNamesPref, local->GetDict(kTagNamesPref).Clone());
++  }
++  prefs->SetBoolean(kTagNamesSeededPref, true);
++}
++
++std::u16string NameFromDict(Marker marker, PrefService* prefs) {
++  if (prefs) {
++    if (const std::string* const name = prefs->GetDict(kTagNamesPref)
++                                            .FindString(base::NumberToString(
++                                                static_cast<int>(marker)))) {
++      return base::UTF8ToUTF16(*name);
++    }
++  }
++  return ShadesOf(marker).name;
++}
++
++void RenameInDict(Marker marker,
++                  const std::u16string& name,
++                  PrefService* prefs) {
++  if (!prefs) {
++    return;
++  }
++  const std::string key = base::NumberToString(static_cast<int>(marker));
++  const std::u16string words(
++      base::TrimWhitespace(name, base::TRIM_ALL).substr(0, 40));
++  ScopedDictPrefUpdate update(prefs, kTagNamesPref);
++  if (words.empty() || words == ShadesOf(marker).name) {
++    update->Remove(key);
++  } else {
++    update->Set(key, base::UTF16ToUTF8(words));
++  }
++}
++
+ std::optional<std::string> Read(const base::FilePath& path) {
+   std::string json;
+   if (!base::PathExists(path)) {
+@@ -151,31 +210,97 @@ TagsStore* StoreOf(content::WebContents*
+ 
+ }  // namespace
+ 
+-std::u16string NameOf(Marker marker) {
+-  if (PrefService* const prefs = LocalState()) {
+-    if (const std::string* const name = prefs->GetDict(kTagNamesPref)
+-                                            .FindString(base::NumberToString(
+-                                                static_cast<int>(marker)))) {
+-      return base::UTF8ToUTF16(*name);
++bool TagsAreShared() {
++  PrefService* const prefs = LocalState();
++  return prefs && prefs->GetBoolean(kTagsSharedPref);
++}
++
++void SetTagsShared(bool shared, Profile* names_from) {
++  PrefService* const local = LocalState();
++  if (!local) {
++    return;
++  }
++  if (shared) {
++    if (names_from && !names_from->IsOffTheRecord()) {
++      EnsureProfileTagNamesSeeded(names_from);
++      local->SetDict(kTagNamesPref,
++                     names_from->GetPrefs()->GetDict(kTagNamesPref).Clone());
++    }
++    local->SetBoolean(kTagsSharedPref, true);
++    return;
++  }
++  // Switching to per-profile: every loaded profile starts with a copy of the
++  // shared names (unloaded ones copy on first use via names_seeded).
++  if (ProfileManager* const manager = g_browser_process->profile_manager()) {
++    const base::DictValue shared_names = local->GetDict(kTagNamesPref).Clone();
++    for (Profile* const profile : manager->GetLoadedProfiles()) {
++      if (profile && profile->IsRegularProfile()) {
++        profile->GetPrefs()->SetDict(kTagNamesPref, shared_names.Clone());
++        profile->GetPrefs()->SetBoolean(kTagNamesSeededPref, true);
++      }
+     }
+   }
+-  return ShadesOf(marker).name;
++  local->SetBoolean(kTagsSharedPref, false);
++}
++
++bool ProfileTagNamesDiffer(const std::vector<Profile*>& profiles) {
++  if (profiles.size() < 2) {
++    return false;
++  }
++  const auto names_of = [](Profile* profile) {
++    EnsureProfileTagNamesSeeded(profile);
++    std::array<std::u16string, kMarkers.size()> names;
++    for (size_t i = 0; i < kMarkers.size(); ++i) {
++      names[i] = NameFromDict(kMarkers[i], profile->GetPrefs());
++    }
++    return names;
++  };
++  const auto first = names_of(profiles[0]);
++  for (size_t i = 1; i < profiles.size(); ++i) {
++    if (names_of(profiles[i]) != first) {
++      return true;
++    }
++  }
++  return false;
++}
++
++std::u16string NameOf(Marker marker) {
++  if (TagsAreShared()) {
++    return NameFromDict(marker, LocalState());
++  }
++  if (Profile* const profile = ActiveRegularProfile()) {
++    return NameOf(marker, profile);
++  }
++  return NameFromDict(marker, LocalState());
++}
++
++std::u16string NameOf(Marker marker, Profile* profile) {
++  if (TagsAreShared() || !profile || profile->IsOffTheRecord()) {
++    return NameFromDict(marker, LocalState());
++  }
++  EnsureProfileTagNamesSeeded(profile);
++  return NameFromDict(marker, profile->GetPrefs());
+ }
+ 
+ void RenameTag(Marker marker, const std::u16string& name) {
+-  PrefService* const prefs = LocalState();
+-  if (!prefs) {
++  if (TagsAreShared()) {
++    RenameInDict(marker, name, LocalState());
+     return;
+   }
+-  const std::string key = base::NumberToString(static_cast<int>(marker));
+-  const std::u16string words(
+-      base::TrimWhitespace(name, base::TRIM_ALL).substr(0, 40));
+-  ScopedDictPrefUpdate update(prefs, kTagNamesPref);
+-  if (words.empty() || words == ShadesOf(marker).name) {
+-    update->Remove(key);
+-  } else {
+-    update->Set(key, base::UTF16ToUTF8(words));
++  if (Profile* const profile = ActiveRegularProfile()) {
++    RenameTag(marker, name, profile);
++    return;
++  }
++  RenameInDict(marker, name, LocalState());
++}
++
++void RenameTag(Marker marker, const std::u16string& name, Profile* profile) {
++  if (TagsAreShared() || !profile || profile->IsOffTheRecord()) {
++    RenameInDict(marker, name, LocalState());
++    return;
+   }
++  EnsureProfileTagNamesSeeded(profile);
++  RenameInDict(marker, name, profile->GetPrefs());
+ }
+ 
+ SkColor DotOf(Marker marker) {
+--- a/chrome/browser/ui/tabs/brow_tags.h
++++ b/chrome/browser/ui/tabs/brow_tags.h
+@@ -41,14 +41,26 @@ inline constexpr std::array<Marker, 6> k
+     Marker::kLilac, Marker::kSky,   Marker::kMint};
+ using TagSet = base::EnumSet<Marker, Marker::kLemon, Marker::kMint>;
+ 
+-// The names you gave the tags, by number. Local State: every profile has the
+-// same ones.
++// The names you gave the tags, by number. Stored in Local State when shared,
++// and in each profile's prefs when each profile has its own.
+ inline constexpr char kTagNamesPref[] = "brow.tags.names";
++inline constexpr char kTagNamesSeededPref[] = "brow.tags.names_seeded";
++// Local State: false = each profile has its own tags (default);
++// true = everything tagged is shared across profiles except tab folders.
++inline constexpr char kTagsSharedPref[] = "brow.tags.shared";
+ 
+-// "Lemon", or the name you gave it.
++bool TagsAreShared();
++// When switching from own -> shared, `names_from` picks whose names to keep.
++void SetTagsShared(bool shared, Profile* names_from = nullptr);
++// True if any two profiles currently have different effective tag names.
++bool ProfileTagNamesDiffer(const std::vector<Profile*>& profiles);
++
++// "Lemon", or the name you gave it (in the active profile when not shared).
+ std::u16string NameOf(Marker marker);
++std::u16string NameOf(Marker marker, Profile* profile);
+ // An empty name brings the color's own back.
+ void RenameTag(Marker marker, const std::u16string& name);
++void RenameTag(Marker marker, const std::u16string& name, Profile* profile);
+ // The dot that stands for it.
+ SkColor DotOf(Marker marker);
+ // Its stroke behind words: pale under dark text, deep under light text.
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -66,6 +66,7 @@
+ #include "chrome/browser/ui/views/brow/peek.h"
+ #include "chrome/browser/ui/views/brow/profile_data.h"
+ #import "chrome/browser/ui/views/brow/settings_kit.h"
++#include "chrome/browser/ui/tabs/brow_tags.h"
+ #include "chrome/browser/ui/views/brow/settings_spaces.h"
+ #include "chrome/browser/ui/views/brow/settings_sync.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+@@ -1149,12 +1150,88 @@ class SettingsWindow : public ProfileObs
+       FillExtensions(form, extensions);
+     }
+ 
++    const bool tags_shared = TagsAreShared();
++    [form beginGroup:@"Tags"];
++    [form addChoice:@"Tags"
++             detail:tags_shared
++                        ? @"Names, tagged files, websites, highlights and "
++                          @"notes are shared. Tab folders stay with their "
++                          @"profile."
++                        : @"Names, tagged files, websites, highlights and "
++                          @"notes stay with each profile."
++              items:@[ @"Each profile has its own", @"Same in all profiles" ]
++           selected:tags_shared ? 1 : 0
++             action:^(NSInteger index) {
++               if (!weak) {
++                 return;
++               }
++               const bool want_shared = index == 1;
++               if (want_shared == TagsAreShared()) {
++                 return;
++               }
++               if (!want_shared) {
++                 SetTagsShared(false);
++                 weak->Reload();
++                 return;
++               }
++               weak->SwitchTagsToShared();
++             }];
++
+     if (!spaces_) {
+       spaces_ = std::make_unique<SettingsSpaces>(shell_.window);
+     }
+     [form addWide:spaces_->view() gap:30];
+   }
+ 
++  void SwitchTagsToShared() {
++    std::vector<Profile*> loaded;
++    if (ProfileManager* const manager = g_browser_process->profile_manager()) {
++      for (Profile* const profile : manager->GetLoadedProfiles()) {
++        if (profile && profile->IsRegularProfile()) {
++          loaded.push_back(profile);
++        }
++      }
++    }
++    if (!ProfileTagNamesDiffer(loaded)) {
++      SetTagsShared(true, nullptr);
++      Reload();
++      return;
++    }
++    NSAlert* const alert = [[NSAlert alloc] init];
++    alert.messageText = @"Whose tag names should brow keep?";
++    alert.informativeText =
++        @"Every tag keeps its colour. Choose which profile\u2019s tag names "
++        @"to use in all profiles.";
++    std::vector<base::FilePath> paths;
++    for (Profile* const profile : loaded) {
++      ProfileAttributesEntry* const entry =
++          Storage().GetProfileAttributesWithPath(profile->GetPath());
++      NSString* const name =
++          entry ? base::SysUTF16ToNSString(entry->GetName()) : @"Profile";
++      [alert addButtonWithTitle:name];
++      paths.push_back(profile->GetPath());
++    }
++    [alert addButtonWithTitle:@"Cancel"];
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    [alert beginSheetModalForWindow:shell_.window
++                  completionHandler:^(NSModalResponse response) {
++                    if (!weak) {
++                      return;
++                    }
++                    const NSInteger index =
++                        response - NSAlertFirstButtonReturn;
++                    if (index >= 0 &&
++                        static_cast<size_t>(index) < paths.size()) {
++                      if (Profile* const picked =
++                              g_browser_process->profile_manager()
++                                  ->GetProfileByPath(paths[index])) {
++                        SetTagsShared(true, picked);
++                      }
++                    }
++                    weak->Reload();
++                  }];
++  }
++
+   // What is typed belongs to one list of one profile.
+   void ClearSearch() {
+     search_.clear();

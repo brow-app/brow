@@ -1,0 +1,439 @@
+--- a/chrome/browser/resources/brow_notes/docx.js
++++ b/chrome/browser/resources/brow_notes/docx.js
+@@ -178,6 +178,7 @@ export async function readDocx(buffer, k
+   const levels = new Map(kids(numberFile, 'abstractNum').map((a) => [
+     val(a, 'abstractNumId'),
+     kids(a, 'lvl').map((l) => ({format: val(kid(l, 'numFmt')),
++                                text: val(kid(l, 'lvlText')),
+                                 start: Number(val(kid(l, 'start')) ?? 1)})),
+   ]));
+   const lists = new Map(kids(numberFile, 'num').map(
+@@ -353,11 +354,15 @@ export async function readDocx(buffer, k
+     const numPr = kid(pPr, 'numPr');
+     const number = numPr && lists.get(val(kid(numPr, 'numId')));
+     const level = Number(val(kid(numPr, 'ilvl')) ?? 0);
++    const marker = number?.[level]?.text;
++    const task = marker === '☐' || marker === '☑';
+     return {blocks, list: number && {
+       level, start: number[level]?.start ?? 1,
+       id: val(kid(numPr, 'numId')),
+-      type: number[level]?.format === 'bullet' ? nodes.bullet_list :
+-                                                 nodes.ordered_list,
++      type: task ? nodes.task_list :
++          number[level]?.format === 'bullet' ? nodes.bullet_list :
++                                               nodes.ordered_list,
++      checked: marker === '☑',
+     }};
+   };
+ 
+@@ -389,8 +394,11 @@ export async function readDocx(buffer, k
+       const {level, type, id, start} = row[i].list;
+       const items = [];
+       while (i < row.length && row[i].list && row[i].list.level >= level &&
+-             (row[i].list.id === id || row[i].list.level > level)) {
+-        const content = row[i++].blocks.map((b) => b.type === nodes.paragraph ?
++             (row[i].list.id === id ||
++              (type === nodes.task_list && row[i].list.type === type) ||
++              row[i].list.level > level)) {
++        const current = row[i++];
++        const content = current.blocks.map((b) => b.type === nodes.paragraph ?
+             nodes.paragraph.create(
+                 {...b.attrs, left: null, first: null}, b.content) : b);
+         const inner = [];
+@@ -400,7 +408,11 @@ export async function readDocx(buffer, k
+         if (content[0]?.type !== nodes.paragraph) {
+           content.unshift(nodes.paragraph.create());
+         }
+-        items.push(nodes.list_item.create(null, [...content, ...gather(inner)]));
++        const itemType = type === nodes.task_list ? nodes.task_item :
++                                                     nodes.list_item;
++        const attrs = itemType === nodes.task_item ?
++            {checked: current.list.checked} : null;
++        items.push(itemType.create(attrs, [...content, ...gather(inner)]));
+       }
+       out.push(type.create(
+           type === nodes.ordered_list ? {order: start} : null, items));
+--- a/chrome/browser/resources/brow_notes/docx_write.js
++++ b/chrome/browser/resources/brow_notes/docx_write.js
+@@ -147,11 +147,14 @@ export async function writeDocx({title,
+   // One numbering for every numbered list, so that each starts on its own.
+   const numbers = new Map();
+   const numberOf = (list) => {
++    if (list.task) {
++      return list.checked ? 3 : 2;
++    }
+     if (!list.ordered) {
+       return 1;
+     }
+     if (!numbers.has(list.id)) {
+-      numbers.set(list.id, {num: numbers.size + 2, ...list});
++      numbers.set(list.id, {num: numbers.size + 4, ...list});
+     }
+     return numbers.get(list.id).num;
+   };
+@@ -357,11 +360,13 @@ export async function writeDocx({title,
+       }"/><w:lvlText w:val="${format(i)[1]}"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="${
+       720 * (i + 1)}" w:hanging="360"/></w:pPr></w:lvl>`).join('');
+   part('numbering', 'numbering', `<w:numbering xmlns:w="${W}"><w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>${
+-      levels((i) => ['bullet', '•◦▪'[i % 3]])}</w:abstractNum>${[...numbers.values()].map((list) => `<w:abstractNum w:abstractNumId="${
++      levels((i) => ['bullet', '•◦▪'[i % 3]])}</w:abstractNum><w:abstractNum w:abstractNumId="1"><w:multiLevelType w:val="hybridMultilevel"/>${
++      levels(() => ['bullet', '☐'])}</w:abstractNum><w:abstractNum w:abstractNumId="2"><w:multiLevelType w:val="hybridMultilevel"/>${
++      levels(() => ['bullet', '☑'])}</w:abstractNum>${[...numbers.values()].map((list) => `<w:abstractNum w:abstractNumId="${
+       list.num}"><w:multiLevelType w:val="hybridMultilevel"/>${levels((i) =>
+       [['decimal', 'lowerLetter', 'lowerRoman'][i % 3], `%${i + 1}.`], list)
+       }</w:abstractNum>`).join('')
+-      }<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>${
++      }<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num><w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num><w:num w:numId="3"><w:abstractNumId w:val="2"/></w:num>${
+       [...numbers.values()].map(({num}) => `<w:num w:numId="${num
+       }"><w:abstractNumId w:val="${num}"/></w:num>`).join('')}</w:numbering>`);
+   files.set('word/_rels/document.xml.rels',
+--- a/chrome/browser/resources/brow_notes/editor.js
++++ b/chrome/browser/resources/brow_notes/editor.js
+@@ -51,7 +51,7 @@ export const setAlign = (align) => chang
+ 
+ export const changeIndent = (by) => (state, dispatch, view) => {
+   if (inList(state)) {
+-    return (by > 0 ? sinkListItem : liftListItem)(nodes.list_item)(
++    return (by > 0 ? sinkListItem : liftListItem)(listItemIn(state))(
+         state, dispatch, view);
+   }
+   return changeParagraphs(
+@@ -62,17 +62,23 @@ export const changeIndent = (by) => (sta
+ export function inList(state) {
+   const {$from} = state.selection;
+   for (let depth = $from.depth; depth > 0; depth--) {
+-    if ($from.node(depth).type === nodes.list_item) {
++    const type = $from.node(depth).type;
++    if (type === nodes.list_item || type === nodes.task_item) {
+       return $from.node(depth - 1).type;
+     }
+   }
+   return null;
+ }
+ 
++function listItemIn(state) {
++  return inList(state) === nodes.task_list ? nodes.task_item : nodes.list_item;
++}
++
+ export const toggleList = (type) => (state, dispatch, view) => {
+   const list = inList(state);
++  const itemType = type === nodes.task_list ? nodes.task_item : nodes.list_item;
+   if (list === type) {
+-    return liftListItem(nodes.list_item)(state, dispatch, view);
++    return liftListItem(itemType)(state, dispatch, view);
+   }
+   if (!list) {
+     // Beside a list of the same kind, it goes on with that one.
+@@ -81,7 +87,16 @@ export const toggleList = (type) => (sta
+   const {$from} = state.selection;
+   for (let depth = $from.depth; depth > 0; depth--) {
+     if ($from.node(depth).type === list) {
+-      dispatch?.(state.tr.setNodeMarkup($from.before(depth), type));
++      const current = $from.node(depth);
++      const items = [];
++      current.forEach((item) => {
++        items.push(item.type === itemType ? item : itemType.create(
++            itemType === nodes.task_item ? {checked: false} : null,
++            item.content, item.marks));
++      });
++      const attrs = type === nodes.ordered_list ? current.attrs : null;
++      dispatch?.(state.tr.replaceWith($from.before(depth),
++          $from.after(depth), type.create(attrs, items)).scrollIntoView());
+       return true;
+     }
+   }
+@@ -264,10 +279,14 @@ const KEYS = {
+   'Mod-Alt-3': setStyle('h3'),
+   'Shift-Mod-7': toggleList(nodes.ordered_list),
+   'Shift-Mod-8': toggleList(nodes.bullet_list),
+-  'Enter': chainCommands(splitListItem(nodes.list_item),
++  'Enter': chainCommands((state, dispatch, view) => {
++    const item = listItemIn(state);
++    return splitListItem(item, item === nodes.task_item ? {checked: false} : null)(
++        state, dispatch, view);
++  },
+       (state, dispatch, view) => Boolean(inList(state)) &&
+           !state.selection.$from.parent.content.size &&
+-          liftListItem(nodes.list_item)(state, dispatch, view),
++          liftListItem(listItemIn(state))(state, dispatch, view),
+       newParagraph),
+   'Shift-Enter': lineBreak,
+   'Backspace': chainCommands(undoInputRule, plainFirst),
+--- a/chrome/browser/resources/brow_notes/export.js
++++ b/chrome/browser/resources/brow_notes/export.js
+@@ -108,12 +108,15 @@ async function outline(doc, strokes, cha
+           out.push({...p(a.style, wordsOf(node), a), ...(list ? {list} : {})});
+           break;
+         case 'bullet_list':
+-        case 'ordered_list': {
++        case 'ordered_list':
++        case 'task_list': {
+           const ordered = node.type.name === 'ordered_list';
++          const task = node.type.name === 'task_list';
+           const level = list ? list.level + 1 : 0;
+           const id = {};
+           for (const [i, item] of node.content.content.entries()) {
+-            const inner = {ordered, level, id, start: a.order ?? 1,
++            const inner = {ordered, task, checked: Boolean(item.attrs.checked),
++                           level, id, start: a.order ?? 1,
+                            number: (a.order ?? 1) + i};
+             const blocks = await blocksOf(item, inner);
+             // Only an item's first paragraph has the number.
+@@ -260,7 +263,9 @@ function text({blocks, notes}) {
+       case 'p': {
+         const {list} = b;
+         const lead = !list ? '' : '  '.repeat(list.level) +
+-            (list.more ? '   ' : list.ordered ? `${list.number}. ` : '•  ');
++            (list.more ? '   ' : list.task ?
++              `${list.checked ? '☑' : '☐'}  ` :
++              list.ordered ? `${list.number}. ` : '•  ');
+         return [lead + plainWords(b.words)];
+       }
+       case 'table':
+@@ -342,6 +347,7 @@ function markdown({blocks, notes, pictur
+               (_, room, sign) => `${room}${sign.slice(0, -1)}\\${sign.at(-1)}`);
+           const lead = b.list ? '    '.repeat(b.list.level) +
+               (b.list.more ? '    ' :
++               b.list.task ? `- [${b.list.checked ? 'x' : ' '}] ` :
+                b.list.ordered ? `${b.list.number}. ` : '- ') :
+               {title: '# ', h1: '# ', h2: '## ', h3: '### ', quote: '> '}[
+                   b.style] ?? '';
+@@ -421,17 +427,22 @@ function html({title, blocks, notes}) {
+     };
+     for (const b of all) {
+       if (b.kind === 'p' && b.list) {
+-        const {level, id, ordered, start, more} = b.list;
++        const {level, id, ordered, start, more, task, checked} = b.list;
+         close(level + 1);
+         if (lists[level] && lists[level].id !== id) {
+           close(level);
+         }
++        const item = (done) => task ?
++            `<li data-task-item data-checked="${Boolean(done)}">` +
++                `<input type="checkbox" disabled${done ? ' checked' : ''}>` :
++            '<li>';
+         if (!lists[level]) {
+           const tag = ordered ? 'ol' : 'ul';
+-          out += `<${tag}${ordered && start !== 1 ? ` start="${start}"` : ''}><li>`;
+-          lists.push({id, tag});
++          out += `<${tag}${task ? ' data-task-list' : ''}${
++              ordered && start !== 1 ? ` start="${start}"` : ''}>${item(checked)}`;
++          lists.push({id, tag, task});
+         } else if (!more) {
+-          out += '</li>\n<li>';
++          out += `</li>\n${item(checked)}`;
+         }
+         out += more ? `<p>${inline(b.words)}</p>` : inline(b.words);
+         continue;
+@@ -508,6 +519,10 @@ td p, th p { margin: 0; }
+ .none td, .none th { border: 0; }
+ mark { color: inherit; }
+ pre { white-space: pre-wrap; }
++ul[data-task-list] { list-style: none; padding-left: 0; }
++li[data-task-item] { list-style: none; }
++li[data-task-item] > input[type=checkbox] { vertical-align: middle; margin-right: .5em; }
++li[data-task-item][data-checked=true] { color: #777; }
+ .break { break-after: page; }
+ .notes { border-top: 1px solid #ccc; font-size: .85em; clear: both; }
+ </style>
+@@ -583,7 +598,8 @@ function rtf({blocks, notes, margins, ti
+       a.first = list.more ? 0 : -18;
+     }
+     const lead = !list || list.more ? '' :
+-        `${list.ordered ? `${list.number}.` : '\\u8226?'}\\tab `;
++        `${list.task ? (list.checked ? '\\u9745?' : '\\u9744?') :
++          list.ordered ? `${list.number}.` : '\\u8226?'}\\tab `;
+     return `\\pard\\plain${cell ? '\\intbl' : ''}\\f0${letters}${
+         {center: '\\qc', right: '\\qr', justify: '\\qj'}[a.align] ?? '\\ql'
+         }\\li${Math.round((a.left ?? 0) * 20)}\\ri${Math.round((a.right ?? 0) * 20)
+--- a/chrome/browser/resources/brow_notes/notes.css
++++ b/chrome/browser/resources/brow_notes/notes.css
+@@ -338,6 +338,21 @@ body[data-mode=word] .round, body[data-m
+ .ProseMirror mark { background: none; color: inherit; }
+ .ProseMirror hr { border: 0; border-top: 1px solid var(--line); margin: 1.6em 0; }
+ .ProseMirror ul, .ProseMirror ol { padding-left: 1.7em; }
++.ProseMirror ul[data-task-list] { padding-left: 0; list-style: none; }
++.ProseMirror li.task-item {
++  display: grid;
++  grid-template-columns: 16px minmax(0, 1fr);
++  align-items: start;
++  column-gap: 8px;
++  list-style: none;
++}
++.ProseMirror li.task-item > input[type=checkbox] {
++  margin-top: .25em;
++  accent-color: var(--accent);
++  cursor: pointer;
++}
++.ProseMirror li.task-item[data-checked=true] > .task-content { color: var(--soft); }
++.ProseMirror li.task-item > .task-content > ul[data-task-list] { padding-left: 1.7em; }
+ .ProseMirror sup, .ProseMirror sub { font-size: .7em; line-height: 0; }
+ .ProseMirror-selectednode { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+ .ProseMirror-gapcursor { position: absolute; display: none; }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -87,6 +87,8 @@ class Page {
+         bibliography: () => this.bibliographyView(),
+         picture: (node, view, getPos) =>
+             pictureView(this, node, view, getPos),
++        task_item: (node, view, getPos) =>
++            this.taskItemView(node, view, getPos),
+         footnote: (...args) => this.footnoteView(...args),
+       },
+       handleDrop: (view, event) => this.drop(event),
+@@ -1033,6 +1035,44 @@ class Page {
+     };
+   }
+ 
++  taskItemView(node, view, getPos) {
++    const dom = el('li', {class: 'task-item'});
++    const checkbox = el('input', {type: 'checkbox'});
++    const content = el('div', {class: 'task-content'});
++    dom.append(checkbox, content);
++    const show = (checked) => {
++      checkbox.checked = Boolean(checked);
++      checkbox.setAttribute('aria-label', checked ? 'Mark task incomplete' :
++                                                    'Mark task complete');
++      dom.dataset.checked = String(Boolean(checked));
++    };
++    show(node.attrs.checked);
++    const stop = (event) => event.stopPropagation();
++    checkbox.addEventListener('mousedown', stop);
++    checkbox.addEventListener('click', stop);
++    checkbox.addEventListener('change', () => {
++      const pos = getPos();
++      const current = typeof pos === 'number' && view.state.doc.nodeAt(pos);
++      if (current?.type === nodes.task_item) {
++        view.dispatch(view.state.tr.setNodeMarkup(pos, null,
++            {...current.attrs, checked: checkbox.checked}).scrollIntoView());
++        view.focus();
++      }
++    });
++    return {
++      dom,
++      contentDOM: content,
++      update: (next) => {
++        if (next.type !== nodes.task_item) {
++          return false;
++        }
++        node = next;
++        show(node.attrs.checked);
++        return true;
++      },
++    };
++  }
++
+   showFootnotes() {
+     const all = [];
+     this.state.doc.descendants((node) => {
+--- a/chrome/browser/resources/brow_notes/read.js
++++ b/chrome/browser/resources/brow_notes/read.js
+@@ -207,6 +207,13 @@ export function fromMarkdown(text) {
+ 
+   const RULE = /^ {0,3}([-*_])[ \t]*(?:\1[ \t]*){2,}$/;
+   const ITEM = /^( *)([-*+]|\d{1,9}[.)])( +|$)(.*)$/;
++  const taskMarker = (item) => {
++    const match = /^\[([ xX])\](?:[ \t]+|$)/.exec(item?.[4] ?? '');
++    return match ? {
++      checked: match[1].toLowerCase() === 'x',
++      text: item[4].slice(match[0].length),
++    } : null;
++  };
+   const cells = (line) => line.trim().replace(/^\||\|$/g, '')
+       .split(/(?<!\\)\|/).map((c) => c.trim().replaceAll('\\|', '|'));
+ 
+@@ -238,16 +245,19 @@ export function fromMarkdown(text) {
+         out += `<blockquote>${blocks(inside)}</blockquote>`;
+       } else if ((m = ITEM.exec(line))) {
+         const ordered = /\d/.test(m[2]);
++        const taskList = !ordered && Boolean(taskMarker(m));
+         const at = m[1].length;
+         const items = [];
+         while (i < lines.length) {
+           const item = ITEM.exec(lines[i].replaceAll('\t', '    '));
++          const task = !ordered && taskMarker(item);
+           if (!item || item[1].length > at + 1 || item[1].length < at ||
+-              /\d/.test(item[2]) !== ordered || RULE.test(lines[i])) {
++              /\d/.test(item[2]) !== ordered || Boolean(task) !== taskList ||
++              RULE.test(lines[i])) {
+             break;
+           }
+           const room = at + item[2].length + (item[3].length || 1);
+-          const inside = [item[4]];
++          const inside = [task ? task.text : item[4]];
+           for (i++; i < lines.length; i++) {
+             const next = lines[i].replaceAll('\t', '    ');
+             const indent = next.search(/\S/);
+@@ -267,7 +277,8 @@ export function fromMarkdown(text) {
+               inside.push(next.trim());
+             }
+           }
+-          items.push(blocks(inside) || '<p></p>');
++          items.push({html: blocks(inside) || '<p></p>',
++                      checked: Boolean(task?.checked)});
+           // Items with room between them are one list all the same.
+           const next = lines.findIndex((l, k) => k >= i && l.trim());
+           if (next > i && ITEM.test(lines[next])) {
+@@ -276,7 +287,10 @@ export function fromMarkdown(text) {
+         }
+         const tag = ordered ? 'ol' : 'ul';
+         const start = ordered ? ` start="${parseInt(m[2])}"` : '';
+-        out += `<${tag}${start}>${items.map((x) => `<li>${x}</li>`).join('')}</${tag}>`;
++        out += `<${tag}${taskList ? ' data-task-list' : ''}${start}>${items.map(
++            ({html, checked}) => taskList ?
++                `<li data-task-item data-checked="${checked}">${html}</li>` :
++                `<li>${html}</li>`).join('')}</${tag}>`;
+       } else if (line.includes('|') &&
+                  /^[ |:-]*-[ |:-]*$/.test(lines[i + 1] ?? '') &&
+                  lines[i + 1].includes('|')) {
+--- a/chrome/browser/resources/brow_notes/schema.js
++++ b/chrome/browser/resources/brow_notes/schema.js
+@@ -158,6 +158,12 @@ export const schema = new Schema({
+       content: 'list_item+',
+       ...simple('ul', [{tag: 'ul'}]),
+     },
++    task_list: {
++      group: 'block',
++      content: 'task_item+',
++      parseDOM: [{tag: 'ul[data-task-list]'}],
++      toDOM: () => ['ul', {'data-task-list': ''}, 0],
++    },
+     ordered_list: {
+       group: 'block',
+       content: 'list_item+',
+@@ -169,6 +175,24 @@ export const schema = new Schema({
+       toDOM: (node) =>
+           ['ol', node.attrs.order === 1 ? {} : {start: node.attrs.order}, 0],
+     },
++    task_item: {
++      content: 'paragraph block*',
++      defining: true,
++      attrs: {checked: {default: false}},
++      parseDOM: [{
++        tag: 'li[data-task-item]',
++        getAttrs: (dom) => ({checked: dom.dataset.checked === 'true'}),
++      }],
++      toDOM: (node) => [
++        'li', {'data-task-item': '', 'data-checked': String(node.attrs.checked)},
++        ['input', {
++          type: 'checkbox', disabled: 'disabled',
++          checked: node.attrs.checked ? 'checked' : null,
++          'aria-label': node.attrs.checked ? 'Completed task' : 'Task',
++        }],
++        ['div', {'class': 'task-content'}, 0],
++      ],
++    },
+     list_item: {
+       content: 'paragraph block*',
+       defining: true,
+--- a/chrome/browser/resources/brow_notes/toolbar.js
++++ b/chrome/browser/resources/brow_notes/toolbar.js
+@@ -379,6 +379,8 @@ export class Toolbar {
+       this.tool('Numbering  ⇧⌘7', 'icon:numbers',
+                 edit.toggleList(nodes.ordered_list),
+                 (s) => edit.inList(s) === nodes.ordered_list),
++      this.tool('Checklist', 'icon:check', edit.toggleList(nodes.task_list),
++                (s) => edit.inList(s) === nodes.task_list),
+     ];
+   }
+   aligns() {

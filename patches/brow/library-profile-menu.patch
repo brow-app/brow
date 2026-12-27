@@ -1,0 +1,1845 @@
+--- a/chrome/browser/ui/views/brow/library_view.h
++++ b/chrome/browser/ui/views/brow/library_view.h
+@@ -15,9 +15,11 @@
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/scoped_multi_source_observation.h"
+ #include "base/task/cancelable_task_tracker.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
++#include "chrome/browser/profiles/profile_observer.h"
+ #include "chrome/browser/ui/views/brow/folder_shelf.h"
+ #include "chrome/browser/ui/views/brow/library_folders.h"
+ #include "chrome/browser/ui/views/brow/library_icons.h"
+@@ -68,6 +70,7 @@ enum class TagKind {
+ 
+ class LibraryView : public views::View,
+                     public FolderShelf::Delegate,
++                    public ProfileObserver,
+                     public views::AnimationDelegateViews,
+                     public views::TextfieldController,
+                     public download::AllDownloadItemNotifier::Observer {
+@@ -114,6 +117,9 @@ class LibraryView : public views::View,
+   void EnterFolder(const LibraryPlace& place) override;
+   void OpenFile(const MacFile& file) override;
+ 
++  // ProfileObserver:
++  void OnProfileWillBeDestroyed(Profile* profile) override;
++
+   // views::TextfieldController:
+   void ContentsChanged(views::Textfield* sender,
+                        const std::u16string& new_contents) override;
+@@ -156,18 +162,37 @@ class LibraryView : public views::View,
+   void ShowTitle();
+   void AddArchive(const std::u16string& query);
+   void AddNotes(const std::u16string& query);
+-  void AddNoteCard(const Note& note);
+-  void AddDocumentCard(const Note& note);
++  struct ProfileSource;
++  bool HasProfileMenu(LibraryPage page) const;
++  bool IsAllProfiles() const;
++  std::vector<Profile*> GetShownProfiles() const;
++  void PickProfile(const base::FilePath& path);
++  void EnsureProfilesLoaded();
++  void OnProfileLoaded(int round, Profile* profile);
++  void ReleaseExtraProfiles();
++  void UpdateProfilePill();
++  void FollowAllTaggedFiles();
++  void OpenInProfile(base::WeakPtr<Profile> profile,
++                     const GURL& url,
++                     const std::string& note_id,
++                     bool reuse_tab);
++  void OpenFileInProfile(base::WeakPtr<Profile> profile, const MacFile& file);
++  void AddNoteCard(Profile* profile, const Note& note, bool show_profile);
++  void AddDocumentCard(Profile* profile, const Note& note, bool show_profile);
+   void AddTags(const std::u16string& query);
+   // A row's tags: dots on it, and in its right-click menu.
+-  void TagFile(LibraryRow* row, const base::FilePath& path);
+-  void TagPage(LibraryRow* row, const GURL& url, const std::u16string& title);
++  void TagFile(LibraryRow* row, Profile* profile, const base::FilePath& path);
++  void TagPage(LibraryRow* row,
++               Profile* profile,
++               const GURL& url,
++               const std::u16string& title);
+   void AddBoosts(const std::u16string& query);
+   // The website's own logo, from this Mac's store, once the row is in sight.
+-  void LoadLogo(LibraryRow* row, const GURL& url);
++  void LoadLogo(Profile* profile, LibraryRow* row, const GURL& url);
+   void OnHistory(history::QueryResults results);
+   void AddHeader(const std::u16string& text);
+-  LibraryRow* AddPageRow(const GURL& url,
++  LibraryRow* AddPageRow(Profile* profile,
++                         const GURL& url,
+                          const std::u16string& title,
+                          base::Time time,
+                          base::RepeatingClosure open);
+@@ -189,6 +214,13 @@ class LibraryView : public views::View,
+   raw_ptr<views::View> body_ = nullptr;
+   raw_ptr<views::View> field_box_ = nullptr;
+   raw_ptr<views::Textfield> search_ = nullptr;
++  raw_ptr<views::View> profile_pill_ = nullptr;
++  // Empty path means All Profiles.
++  base::FilePath chosen_profile_;
++  int profile_round_ = 0;
++  std::vector<std::unique_ptr<ProfileSource>> profile_sources_;
++  base::ScopedMultiSourceObservation<Profile, ProfileObserver>
++      profile_observations_{this};
+   raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::BoxLayoutView> list_ = nullptr;
+   raw_ptr<views::View> empty_ = nullptr;
+@@ -218,7 +250,7 @@ class LibraryView : public views::View,
+   std::optional<Marker> tag_;
+   TagKind tag_kind_ = TagKind::kAll;
+   // Tagged files that aren't there any more.
+-  std::vector<base::FilePath> gone_files_;
++  std::set<base::FilePath> gone_files_;
+   std::vector<raw_ptr<LibraryRow>> tagged_rows_;
+   base::CallbackListSubscription tags_changed_;
+   PrefChangeRegistrar names_changed_;
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -37,20 +37,29 @@
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/platform_util.h"
++#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
++#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
++#include "chrome/browser/profiles/profile_avatar_icon_util.h"
++#include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/brow_nav_icons.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/archive_panel.h"
+ #include "chrome/browser/ui/views/brow/boosts.h"
+ #include "chrome/browser/ui/views/brow/cite.h"
++#include "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/library_spaces.h"
+ #include "chrome/browser/ui/views/brow/notes_page.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
+ #include "chrome/browser/ui/views/brow/rename_field.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/file_card.h"
+ #include "chrome/browser/ui/views/brow/library_drop.h"
+ #include "chrome/browser/ui/views/brow/link_card.h"
+@@ -71,6 +80,7 @@
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/download_manager.h"
+ #include "ui/base/accelerators/accelerator.h"
++#include "ui/base/base_window.h"
+ #include "ui/base/l10n/time_format.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+@@ -91,6 +101,8 @@
+ #include "ui/gfx/text_utils.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/geometry/brow_marker_stroke.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "ui/gfx/geometry/insets_f.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+@@ -119,6 +131,13 @@ namespace {
+ // Sizes in points, from Arc's Library.
+ constexpr int kRailWidth = 104;
+ constexpr int kBodyWidth = 290;
++// Wider when the profile menu sits beside the search field.
++constexpr int kProfileBodyWidth = 360;
++constexpr int kFieldGap = 8;
++constexpr int kProfileIconSize = 16;
++constexpr int kProfilePillHeight = 28;
++constexpr int kBadgeIconSize = 13;
++constexpr int kBadgeGap = 5;
+ constexpr int kTileWidth = 90;
+ constexpr int kTileHeight = 76;
+ constexpr int kTilePitch = 95;
+@@ -499,6 +518,338 @@ void PaintTags(gfx::Canvas* canvas, TagS
+   canvas->Restore();
+ }
+ 
++// Profiles sorted by name, skipping hidden ones.
++std::vector<ProfileAttributesEntry*> GetProfileEntries() {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!manager) {
++    return {};
++  }
++  std::vector<ProfileAttributesEntry*> entries =
++      manager->GetProfileAttributesStorage()
++          .GetAllProfilesAttributesSortedByNameWithCheck();
++  std::erase_if(entries, [](ProfileAttributesEntry* entry) {
++    return entry->IsOmitted();
++  });
++  return entries;
++}
++
++ProfileAttributesEntry* ProfileEntryOf(const base::FilePath& path) {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  return manager && !path.empty()
++             ? manager->GetProfileAttributesStorage()
++                   .GetProfileAttributesWithPath(path)
++             : nullptr;
++}
++
++gfx::Image ProfileAvatarOf(ProfileAttributesEntry* entry, int size) {
++  return entry ? profiles::GetSizedAvatarIcon(entry->GetAvatarIcon(size), size,
++                                              size, profiles::SHAPE_CIRCLE)
++               : gfx::Image();
++}
++
++BrowserWindowInterface* FrontNormalWindow(Profile* profile) {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++            browser->GetProfile()->IsRegularProfile() &&
++            (!profile || browser->GetProfile() == profile)) {
++          found = browser;
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
++// Slides a profile's name open beside its icon when a row is hovered.
++class SlidingProfileName : public views::View {
++  METADATA_HEADER(SlidingProfileName, views::View)
++
++ public:
++  explicit SlidingProfileName(const std::u16string& name)
++      : name_(name),
++        font_(gfx::FontList().Derive(-2,
++                                     gfx::Font::NORMAL,
++                                     gfx::Font::Weight::MEDIUM)),
++        full_width_(std::min(gfx::GetStringWidth(name, font_), 84)),
++        line_height_(std::max(kBadgeIconSize, font_.GetHeight())) {
++    SetCanProcessEventsWithinSubtree(false);
++    SetPreferredSize(gfx::Size(0, line_height_));
++  }
++
++  void SetReveal(double value) {
++    reveal_ = value;
++    const int w = static_cast<int>(
++        std::round(reveal_ * (full_width_ + kBadgeGap)));
++    SetPreferredSize(gfx::Size(w, line_height_));
++    SetVisible(w > 0);
++    SchedulePaint();
++  }
++
++  void OnPaint(gfx::Canvas* canvas) override {
++    if (reveal_ <= 0.01 || name_.empty()) {
++      return;
++    }
++    const int avail = std::max(0, width() - kBadgeGap);
++    if (avail <= 0) {
++      return;
++    }
++    gfx::ScopedCanvas scoped(canvas);
++    canvas->ClipRect(gfx::Rect(0, 0, avail, height()));
++    const int shift = static_cast<int>(std::round((1.0 - reveal_) * 8.0));
++    const SkAlpha alpha = static_cast<SkAlpha>(std::round(reveal_ * 0xB8));
++    canvas->DrawStringRectWithFlags(
++        name_, font_, TextColour(this, alpha),
++        gfx::Rect(shift, 0, full_width_, height()),
++        gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_SUBPIXEL_RENDERING);
++  }
++
++ private:
++  const std::u16string name_;
++  const gfx::FontList font_;
++  const int full_width_;
++  const int line_height_;
++  double reveal_ = 0.0;
++};
++
++BEGIN_METADATA(SlidingProfileName)
++END_METADATA
++
++// Quiet profile icon shown in All Profiles view; the name slides in on hover.
++class ProfileBadge : public views::BoxLayoutView {
++  METADATA_HEADER(ProfileBadge, views::BoxLayoutView)
++
++ public:
++  ProfileBadge(const std::u16string& name, const gfx::Image& icon) {
++    SetOrientation(views::BoxLayout::Orientation::kHorizontal);
++    SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetCanProcessEventsWithinSubtree(false);
++    SetTooltipText(name);
++
++    label_ = AddChildView(std::make_unique<SlidingProfileName>(name));
++    label_->SetVisible(false);
++
++    if (!icon.IsEmpty()) {
++      auto* const image = AddChildView(std::make_unique<views::ImageView>());
++      image->SetImage(ui::ImageModel::FromImage(icon));
++      image->SetImageSize(gfx::Size(kBadgeIconSize, kBadgeIconSize));
++      image->SetPreferredSize(gfx::Size(kBadgeIconSize, kBadgeIconSize));
++    }
++  }
++
++  void SetHovered(bool hovered) {
++    if (hovered == hovered_) {
++      return;
++    }
++    hovered_ = hovered;
++    spring_.AnimateTo(hovered ? 1.0 : 0.0);
++  }
++
++ private:
++  void OnReveal(double value) {
++    label_->SetReveal(std::clamp(value, 0.0, 1.0));
++    InvalidateLayout();
++    if (parent()) {
++      parent()->InvalidateLayout();
++    }
++  }
++
++  raw_ptr<SlidingProfileName> label_ = nullptr;
++  bool hovered_ = false;
++  views::BrowSpringAnimation spring_{
++      this, /*response=*/0.28, /*damping=*/1.0,
++      base::BindRepeating(&ProfileBadge::OnReveal, base::Unretained(this))};
++};
++
++BEGIN_METADATA(ProfileBadge)
++END_METADATA
++
++// Capsule dropdown matching the password manager's profile switcher.
++class ProfilePill : public views::Button, public ui::SimpleMenuModel::Delegate {
++  METADATA_HEADER(ProfilePill, views::Button)
++
++ public:
++  using PickCallback = base::RepeatingCallback<void(const base::FilePath&)>;
++
++  explicit ProfilePill(PickCallback pick)
++      : views::Button(base::BindRepeating(&ProfilePill::ShowMenu,
++                                          base::Unretained(this))),
++        pick_(std::move(pick)) {
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    melt_.SetShow(base::BindRepeating(
++        [](ProfilePill* self, const gfx::Image& image) {
++          self->icon_ = image.AsImageSkia();
++          self->SchedulePaint();
++        },
++        base::Unretained(this)));
++  }
++
++  void SetChoice(const base::FilePath& path) {
++    path_ = path;
++    second_icon_ = gfx::ImageSkia();
++    const std::vector<ProfileAttributesEntry*> entries = GetProfileEntries();
++    if (path.empty()) {
++      label_ = u"All Profiles";
++      if (!entries.empty()) {
++        melt_.ChangeTo(ProfileAvatarOf(entries[0], kProfileIconSize),
++                       GetMeltIcon(entries[0]));
++      }
++      if (entries.size() > 1) {
++        second_icon_ =
++            ProfileAvatarOf(entries[1], kProfileIconSize).AsImageSkia();
++      }
++    } else if (ProfileAttributesEntry* const entry = ProfileEntryOf(path)) {
++      label_ = entry->GetName();
++      melt_.ChangeTo(ProfileAvatarOf(entry, kProfileIconSize),
++                     GetMeltIcon(entry));
++    } else {
++      label_ = u"Profile";
++    }
++    const std::u16string accessible = base::StrCat({u"Profile: ", label_});
++    GetViewAccessibility().SetName(accessible);
++    SetTooltipText(accessible);
++    PreferredSizeChanged();
++    SchedulePaint();
++  }
++
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    const int text_x = !second_icon_.isNull() ? 39 : 31;
++    const int text_w =
++        gfx::GetStringWidth(label_, gfx::FontList().Derive(
++                                        0, gfx::Font::NORMAL,
++                                        gfx::Font::Weight::MEDIUM));
++    return gfx::Size(std::clamp(text_x + text_w + 26, 108, 150),
++                     kProfilePillHeight);
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    SchedulePaint();
++  }
++
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    // Same resting/hover/press opacities and capsule shape as BrowPill.
++    const SkAlpha alpha = GetState() == STATE_PRESSED   ? 0x29
++                          : GetState() == STATE_HOVERED ? 0x1F
++                                                        : 0x12;
++    cc::PaintFlags bg;
++    bg.setAntiAlias(true);
++    bg.setColor(TextColour(this, alpha));
++    canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), height() / 2.0f, bg);
++
++    const float middle = height() / 2.0f;
++    const int top = static_cast<int>(std::round(middle - kProfileIconSize / 2.0f));
++    if (!second_icon_.isNull()) {
++      cc::PaintCanvas* const sk = canvas->sk_canvas();
++      const SkRect layer = SkRect::MakeXYWH(0, 0, 38, height());
++      sk->saveLayer(layer, cc::PaintFlags());
++      if (!icon_.isNull()) {
++        canvas->DrawImageInt(icon_, 7, top);
++      }
++      cc::PaintFlags cut;
++      cut.setAntiAlias(true);
++      cut.setBlendMode(SkBlendMode::kClear);
++      canvas->DrawCircle(gfx::PointF(16 + kProfileIconSize / 2.0f, middle),
++                         kProfileIconSize / 2.0f + 1.5f, cut);
++      sk->restore();
++      canvas->DrawImageInt(second_icon_, 16, top);
++    } else if (!icon_.isNull()) {
++      canvas->DrawImageInt(icon_, 8, top);
++    }
++
++    const int text_x = !second_icon_.isNull() ? 39 : 31;
++    const gfx::FontList font =
++        gfx::FontList().Derive(0, gfx::Font::NORMAL, gfx::Font::Weight::MEDIUM);
++    canvas->DrawStringRect(
++        label_, font, TextColour(this, 0xEC),
++        gfx::Rect(text_x, 0, std::max(0, width() - text_x - 22), height()));
++
++    // Stacked chevron (matches chevron.up.chevron.down).
++    const float cx = width() - 14.0f;
++    cc::PaintFlags stroke;
++    stroke.setAntiAlias(true);
++    stroke.setStyle(cc::PaintFlags::kStroke_Style);
++    stroke.setStrokeWidth(1.4f);
++    stroke.setStrokeCap(cc::PaintFlags::kRound_Cap);
++    stroke.setStrokeJoin(cc::PaintFlags::kRound_Join);
++    stroke.setColor(TextColour(this, 0x99));
++    SkPath path = SkPathBuilder()
++                      .moveTo(cx - 2.8f, middle - 1.8f)
++                      .lineTo(cx, middle - 4.6f)
++                      .lineTo(cx + 2.8f, middle - 1.8f)
++                      .moveTo(cx - 2.8f, middle + 1.8f)
++                      .lineTo(cx, middle + 4.6f)
++                      .lineTo(cx + 2.8f, middle + 1.8f)
++                      .detach();
++    canvas->DrawPath(path, stroke);
++  }
++
++  // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override {
++    if (command_id < 0 ||
++        static_cast<size_t>(command_id) >= menu_paths_.size()) {
++      return false;
++    }
++    return menu_paths_[command_id] == path_;
++  }
++  void ExecuteCommand(int command_id, int event_flags) override {
++    if (command_id < 0 ||
++        static_cast<size_t>(command_id) >= menu_paths_.size()) {
++      return;
++    }
++    const base::FilePath chosen = menu_paths_[command_id];
++    if (chosen != path_) {
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE, base::BindOnce(pick_, chosen));
++    }
++  }
++
++ private:
++  void ShowMenu() {
++    menu_paths_.clear();
++    menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++    menu_model_->AddCheckItem(0, u"All Profiles");
++    menu_paths_.push_back(base::FilePath());
++    menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++    int id = 1;
++    for (ProfileAttributesEntry* entry : GetProfileEntries()) {
++      menu_model_->AddCheckItem(id, entry->GetName());
++      const gfx::Image avatar = ProfileAvatarOf(entry, 16);
++      if (!avatar.IsEmpty()) {
++        menu_model_->SetIcon(menu_model_->GetItemCount() - 1,
++                             ui::ImageModel::FromImage(avatar));
++      }
++      menu_paths_.push_back(entry->GetPath());
++      ++id;
++    }
++    menu_runner_ = std::make_unique<views::MenuRunner>(
++        menu_model_.get(), views::MenuRunner::CONTEXT_MENU);
++    const gfx::Rect at = GetBoundsInScreen();
++    menu_runner_->RunMenuAt(
++        GetWidget(), nullptr,
++        gfx::Rect(gfx::Point(at.x(), at.bottom() + 4), gfx::Size()),
++        views::MenuAnchorPosition::kTopLeft,
++        ui::mojom::MenuSourceType::kMouse);
++  }
++
++  PickCallback pick_;
++  base::FilePath path_;
++  std::u16string label_;
++  IconMelt melt_;
++  gfx::ImageSkia icon_;
++  gfx::ImageSkia second_icon_;
++  std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::vector<base::FilePath> menu_paths_;
++  std::unique_ptr<views::MenuRunner> menu_runner_;
++};
++
++BEGIN_METADATA(ProfilePill)
++END_METADATA
++
+ // The tags at the end of a row.
+ class TagMarks : public views::View {
+   METADATA_HEADER(TagMarks, views::View)
+@@ -545,6 +896,7 @@ class LibraryRow : public views::Button,
+     picture_->SetCanProcessEventsWithinSubtree(false);
+ 
+     auto* texts = AddChildView(std::make_unique<views::BoxLayoutView>());
++    texts_ = texts;
+     texts->SetOrientation(views::BoxLayout::Orientation::kVertical);
+     texts->SetCrossAxisAlignment(
+         views::BoxLayout::CrossAxisAlignment::kStretch);
+@@ -568,6 +920,18 @@ class LibraryRow : public views::Button,
+     GetViewAccessibility().SetName(base::StrCat({title, u", ", detail}));
+   }
+   void SetPicture(const ui::ImageModel& image) { picture_->SetImage(image); }
++  void SetProfileBadge(const std::u16string& name, const gfx::Image& icon) {
++    if (draws_itself_ || name.empty()) {
++      return;
++    }
++    if (badge_) {
++      RemoveChildViewT(std::exchange(badge_, nullptr));
++    }
++    const size_t index =
++        texts_ ? GetIndexOf(texts_).value_or(children().size() - 1) + 1
++               : children().size();
++    badge_ = AddChildViewAt(std::make_unique<ProfileBadge>(name, icon), index);
++  }
+ 
+   // Runs the first time the row scrolls into sight.
+   void SetWhenSeen(base::OnceClosure when_seen) {
+@@ -641,9 +1005,13 @@ class LibraryRow : public views::Button,
+   }
+   void StateChanged(ButtonState old_state) override {
+     views::Button::StateChanged(old_state);
++    const bool hot =
++        GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+     if (action_) {
+-      action_->SetVisible(GetState() == STATE_HOVERED ||
+-                          GetState() == STATE_PRESSED);
++      action_->SetVisible(hot);
++    }
++    if (badge_) {
++      badge_->SetHovered(hot);
+     }
+     SchedulePaint();
+   }
+@@ -728,6 +1096,7 @@ class LibraryRow : public views::Button,
+     action_ = nullptr;
+     draws_itself_ = true;
+   }
++  void SetExternalBadge(ProfileBadge* badge) { badge_ = badge; }
+ 
+  private:
+   void Seen() {
+@@ -737,6 +1106,7 @@ class LibraryRow : public views::Button,
+   }
+ 
+   raw_ptr<views::ImageView> picture_;
++  raw_ptr<views::View> texts_ = nullptr;
+   raw_ptr<views::Label> title_;
+   raw_ptr<views::Label> detail_;
+   raw_ptr<views::ImageButton> action_ = nullptr;
+@@ -748,6 +1118,7 @@ class LibraryRow : public views::Button,
+   base::RepeatingCallback<TagSet()> get_tags_;
+   base::RepeatingCallback<void(Marker)> tag_pressed_;
+   TagSet tags_;
++  raw_ptr<ProfileBadge> badge_ = nullptr;
+   raw_ptr<TagMarks> marks_ = nullptr;
+   bool draws_itself_ = false;
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
+@@ -810,6 +1181,9 @@ class DownloadRow : public LibraryRow {
+     gone_ = true;
+     Update();
+   }
++  void SetOpenOverride(base::RepeatingClosure open) {
++    open_override_ = std::move(open);
++  }
+ 
+   void Update() {
+     if (gone_) {
+@@ -848,6 +1222,10 @@ class DownloadRow : public LibraryRow {
+     if (dragging() || !HasFile()) {
+       return;
+     }
++    if (open_override_) {
++      open_override_.Run();
++      return;
++    }
+     download::DownloadItem* const item = GetItem();
+     MacFile file = file_;
+     file.path = GetPath();
+@@ -978,6 +1356,7 @@ class DownloadRow : public LibraryRow {
+   bool seen_ = false;
+   bool was_done_ = false;
+   bool has_preview_ = false;
++  base::RepeatingClosure open_override_;
+   std::unique_ptr<OpenWithMenu> open_with_;
+   gfx::Image image_;
+   base::WeakPtrFactory<DownloadRow> weak_factory_{this};
+@@ -1503,7 +1882,10 @@ class NoteCard : public LibraryRow {
+   METADATA_HEADER(NoteCard, LibraryRow)
+ 
+  public:
+-  NoteCard(const Note& note, PressedCallback callback)
++  NoteCard(const Note& note,
++           PressedCallback callback,
++           const std::u16string& profile_name = {},
++           const gfx::Image& profile_icon = {})
+       : LibraryRow(std::move(callback), kPictureSize) {
+     HideParts();
+     auto* const layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
+@@ -1556,7 +1938,8 @@ class NoteCard : public LibraryRow {
+     place->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 7)));
+     place->SetVisible(!where.empty());
+     auto* const row = AddPart(std::make_unique<views::BoxLayoutView>());
+-    row->SetInsideBorderInsets(gfx::Insets::TLBR(1, 7, 0, 0));
++    row->SetInsideBorderInsets(gfx::Insets::TLBR(1, 7, 0, 2));
++    row->SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
+     auto* const date = row->AddChildView(std::make_unique<views::Label>(when));
+     date->SetFontList(gfx::FontList().Derive(-2, gfx::Font::NORMAL,
+                                              gfx::Font::Weight::MEDIUM));
+@@ -1564,6 +1947,12 @@ class NoteCard : public LibraryRow {
+     date->SetBorder(views::CreatePaddedBorder(
+         views::CreateRoundedRectBorder(1, 5, ui::kColorSeparator),
+         gfx::Insets::VH(1, 5)));
++    if (!profile_name.empty()) {
++      auto* const spacer = row->AddChildView(std::make_unique<views::View>());
++      row->SetFlexForView(spacer, 1);
++      SetExternalBadge(row->AddChildView(
++          std::make_unique<ProfileBadge>(profile_name, profile_icon)));
++    }
+     GetViewAccessibility().SetName(base::StrCat(
+         {note.page_title, u" ", note.quote, u" ", note.text, u", ", where, u", ", when}));
+   }
+@@ -1657,6 +2046,55 @@ END_METADATA
+ 
+ }  // namespace
+ 
++struct LibraryView::ProfileSource {
++  ProfileSource(Profile* profile, LibraryView* owner, bool keep_alive)
++      : profile(profile), path(profile->GetPath()) {
++    if (keep_alive) {
++      this->keep_alive = std::make_unique<ScopedProfileKeepAlive>(
++          profile, ProfileKeepAliveOrigin::kProfilePickerView);
++    }
++    if (NotesStore* const notes = NotesStore::Get(profile)) {
++      notes_changed = notes->AddChangedCallback(base::BindRepeating(
++          [](LibraryView* self) {
++            if (self->page_ == LibraryPage::kNotes ||
++                self->page_ == LibraryPage::kTags) {
++              self->RebuildSoon();
++            }
++          },
++          base::Unretained(owner)));
++    }
++    if (TagsStore* const tags = TagsStore::Get(profile)) {
++      tags_changed = tags->AddChangedCallback(base::BindRepeating(
++          [](LibraryView* self) {
++            if (self->page_ == LibraryPage::kTags) {
++              self->RebuildSoon();
++              return;
++            }
++            for (LibraryRow* const row : self->tagged_rows_) {
++              row->UpdateTags();
++            }
++          },
++          base::Unretained(owner)));
++    }
++    boosts_changed.Init(profile->GetPrefs());
++    boosts_changed.Add(kBoostsPref,
++                       base::BindRepeating(
++                           [](LibraryView* self) {
++                             if (self->page_ == LibraryPage::kBoosts) {
++                               self->RebuildSoon();
++                             }
++                           },
++                           base::Unretained(owner)));
++  }
++
++  raw_ptr<Profile> profile;
++  const base::FilePath path;
++  std::unique_ptr<ScopedProfileKeepAlive> keep_alive;
++  base::CallbackListSubscription notes_changed;
++  base::CallbackListSubscription tags_changed;
++  PrefChangeRegistrar boosts_changed;
++};
++
+ // static
+ LibraryPage LibraryView::LastPage() {
+   return g_last_page;
+@@ -1711,6 +2149,10 @@ LibraryView::LibraryView(BrowserWindowIn
+   search_->SetBackgroundEnabled(false);
+   search_->SetFontList(gfx::FontList().DeriveWithSizeDelta(1));
+   field_box_ = body_->AddChildView(std::move(box));
++  profile_pill_ = body_->AddChildView(std::make_unique<ProfilePill>(
++      base::BindRepeating(&LibraryView::PickProfile,
++                          base::Unretained(this))));
++  profile_pill_->SetVisible(false);
+ 
+   scroll_ = body_->AddChildView(std::make_unique<views::ScrollView>(
+       views::ScrollView::ScrollWithLayers::kEnabled));
+@@ -1756,6 +2198,7 @@ LibraryView::LibraryView(BrowserWindowIn
+           },
+           base::Unretained(this)));
+   Profile* const profile = browser_->GetProfile();
++  chosen_profile_ = profile->GetPath();
+   if (NotesStore* const notes = NotesStore::Get(profile)) {
+     notes_changed_ = notes->AddChangedCallback(base::BindRepeating(
+         [](LibraryView* self) {
+@@ -1802,6 +2245,7 @@ LibraryView::LibraryView(BrowserWindowIn
+ 
+ LibraryView::~LibraryView() {
+   ticker_.Stop();
++  ReleaseExtraProfiles();
+   // The rows go before what they look things up with.
+   if (spaces_) {
+     body_->RemoveChildViewT(std::exchange(spaces_, nullptr));
+@@ -1847,7 +2291,9 @@ void LibraryView::MoveTo(double target)
+ 
+ void LibraryView::AimWidth() {
+   const int width =
+-      kRailWidth + (spaces_ ? spaces_->GetFullWidth() : kBodyWidth);
++      kRailWidth + (spaces_ ? spaces_->GetFullWidth()
++                            : HasProfileMenu(page_) ? kProfileBodyWidth
++                                                    : kBodyWidth);
+   if (width == width_target_) {
+     return;
+   }
+@@ -1913,6 +2359,7 @@ void LibraryView::Arrive() {
+   body_->layer()->SetOpacity(static_cast<float>(position_));
+   on_moved_.Run();
+   if (position_ == 0) {
++    ReleaseExtraProfiles();
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+         FROM_HERE, base::BindOnce(
+                        [](base::WeakPtr<LibraryView> self) {
+@@ -1959,6 +2406,14 @@ void LibraryView::ShowPage(LibraryPage p
+     RequestFocus();
+   }
+   field_box_->SetVisible(searchable);
++  const bool show_pill = HasProfileMenu(page_);
++  profile_pill_->SetVisible(show_pill);
++  if (show_pill) {
++    UpdateProfilePill();
++    EnsureProfilesLoaded();
++  } else {
++    ReleaseExtraProfiles();
++  }
+ 
+   if (footer_) {
+     body_->RemoveChildViewT(std::exchange(footer_, nullptr));
+@@ -1996,17 +2451,7 @@ void LibraryView::ShowPage(LibraryPage p
+     MacFiles::Get()->Read();
+   }
+   if (page == LibraryPage::kTags) {
+-    FollowTaggedFiles(
+-        browser_->GetProfile(),
+-        base::BindOnce(
+-            [](base::WeakPtr<LibraryView> self,
+-               std::vector<base::FilePath> gone) {
+-              if (self && self->gone_files_ != gone) {
+-                self->gone_files_ = std::move(gone);
+-                self->RebuildSoon();
+-              }
+-            },
+-            weak_factory_.GetWeakPtr()));
++    FollowAllTaggedFiles();
+   }
+   scroll_->ScrollToOffset(gfx::PointF());
+   Rebuild();
+@@ -2247,7 +2692,7 @@ void LibraryView::AddFolders(const std::
+         base::BindRepeating(&LibraryView::OpenFile, base::Unretained(this))));
+     row->SetFlexForView(tile, 1);
+     download_rows_.push_back(tile);
+-    TagFile(tile, file.path);
++    TagFile(tile, browser_->GetProfile(), file.path);
+     ++in_row;
+   }
+   fill_row();
+@@ -2382,7 +2827,7 @@ void LibraryView::AddDownloads(const std
+     }
+     download_rows_.push_back(
+         list_->AddChildView(std::make_unique<DownloadRow>(browser_, file)));
+-    TagFile(download_rows_.back(), file.file.path);
++    TagFile(download_rows_.back(), browser_->GetProfile(), file.file.path);
+   }
+   if (files.empty()) {
+     ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
+@@ -2411,7 +2856,7 @@ void LibraryView::AddArchive(const std::
+     }
+     base::WeakPtr<LibraryView> weak = weak_factory_.GetWeakPtr();
+     LibraryRow* const row =
+-        AddPageRow(tab.url, tab.title, tab.archived_at,
++        AddPageRow(browser_->GetProfile(), tab.url, tab.title, tab.archived_at,
+                    base::BindRepeating(
+                        [](base::WeakPtr<LibraryView> self, ArchivedTab tab) {
+                          if (self) {
+@@ -2465,7 +2910,8 @@ void LibraryView::OnHistory(history::Que
+       }
+       AddHeader(u"History");
+     }
+-    AddPageRow(url, result.title(), result.visit_time(),
++    AddPageRow(browser_->GetProfile(), url, result.title(),
++               result.visit_time(),
+                base::BindRepeating(&LibraryView::OpenPage,
+                                    weak_factory_.GetWeakPtr(), url));
+   }
+@@ -2474,29 +2920,340 @@ void LibraryView::OnHistory(history::Que
+   InvalidateLayout();
+ }
+ 
++bool LibraryView::HasProfileMenu(LibraryPage page) const {
++  if (page != LibraryPage::kTags && page != LibraryPage::kNotes &&
++      page != LibraryPage::kBoosts) {
++    return false;
++  }
++  if (!browser_->GetProfile()->IsRegularProfile()) {
++    return false;
++  }
++  return GetProfileEntries().size() > 1;
++}
++
++bool LibraryView::IsAllProfiles() const {
++  return HasProfileMenu(page_) && chosen_profile_.empty();
++}
++
++std::vector<Profile*> LibraryView::GetShownProfiles() const {
++  Profile* const current = browser_->GetProfile();
++  if (!HasProfileMenu(page_)) {
++    return {current};
++  }
++  if (chosen_profile_.empty()) {
++    std::vector<Profile*> profiles;
++    const std::vector<ProfileAttributesEntry*> entries = GetProfileEntries();
++    for (ProfileAttributesEntry* entry : entries) {
++      const base::FilePath path = entry->GetPath();
++      if (path == current->GetPath()) {
++        profiles.push_back(current);
++        continue;
++      }
++      const auto it =
++          std::ranges::find(profile_sources_, path, &ProfileSource::path);
++      if (it != profile_sources_.end() && (*it)->profile) {
++        profiles.push_back((*it)->profile.get());
++      }
++    }
++    return profiles;
++  }
++  if (chosen_profile_ == current->GetPath()) {
++    return {current};
++  }
++  const auto it = std::ranges::find(profile_sources_, chosen_profile_,
++                                    &ProfileSource::path);
++  if (it != profile_sources_.end() && (*it)->profile) {
++    return {(*it)->profile.get()};
++  }
++  return {};
++}
++
++void LibraryView::PickProfile(const base::FilePath& path) {
++  if (chosen_profile_ == path) {
++    return;
++  }
++  chosen_profile_ = path;
++  UpdateProfilePill();
++  EnsureProfilesLoaded();
++  if (page_ == LibraryPage::kTags) {
++    FollowAllTaggedFiles();
++  }
++  scroll_->ScrollToOffset(gfx::PointF());
++  Rebuild();
++}
++
++void LibraryView::UpdateProfilePill() {
++  if (!profile_pill_) {
++    return;
++  }
++  if (!chosen_profile_.empty() && !ProfileEntryOf(chosen_profile_)) {
++    chosen_profile_ = browser_->GetProfile()->GetPath();
++  }
++  views::AsViewClass<ProfilePill>(profile_pill_)->SetChoice(chosen_profile_);
++  InvalidateLayout();
++}
++
++void LibraryView::EnsureProfilesLoaded() {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!manager || !HasProfileMenu(page_)) {
++    return;
++  }
++  std::vector<base::FilePath> wanted;
++  if (chosen_profile_.empty()) {
++    for (ProfileAttributesEntry* entry : GetProfileEntries()) {
++      wanted.push_back(entry->GetPath());
++    }
++  } else {
++    wanted.push_back(chosen_profile_);
++  }
++  const base::FilePath current_path = browser_->GetProfile()->GetPath();
++  // Drop profiles we no longer need.
++  std::erase_if(profile_sources_, [&](const std::unique_ptr<ProfileSource>& s) {
++    if (std::ranges::contains(wanted, s->path)) {
++      return false;
++    }
++    if (profile_observations_.IsObservingSource(s->profile)) {
++      profile_observations_.RemoveObservation(s->profile);
++    }
++    return true;
++  });
++  ++profile_round_;
++  const int round = profile_round_;
++  for (const base::FilePath& path : wanted) {
++    if (path == current_path) {
++      continue;
++    }
++    if (std::ranges::contains(profile_sources_, path, &ProfileSource::path)) {
++      continue;
++    }
++    manager->LoadProfileByPath(
++        path, /*incognito=*/false,
++        base::BindOnce(&LibraryView::OnProfileLoaded,
++                       weak_factory_.GetWeakPtr(), round));
++  }
++}
++
++void LibraryView::OnProfileLoaded(int round, Profile* profile) {
++  if (round != profile_round_ || !profile || !HasProfileMenu(page_)) {
++    return;
++  }
++  const base::FilePath path = profile->GetPath();
++  if (path == browser_->GetProfile()->GetPath() ||
++      std::ranges::contains(profile_sources_, path, &ProfileSource::path)) {
++    return;
++  }
++  profile_observations_.AddObservation(profile);
++  profile_sources_.push_back(
++      std::make_unique<ProfileSource>(profile, this, /*keep_alive=*/true));
++  if (page_ == LibraryPage::kTags) {
++    FollowAllTaggedFiles();
++  }
++  RebuildSoon();
++}
++
++void LibraryView::ReleaseExtraProfiles() {
++  ++profile_round_;
++  profile_observations_.RemoveAllObservations();
++  profile_sources_.clear();
++}
++
++void LibraryView::OnProfileWillBeDestroyed(Profile* profile) {
++  if (profile_observations_.IsObservingSource(profile)) {
++    profile_observations_.RemoveObservation(profile);
++  }
++  const base::FilePath path = profile->GetPath();
++  std::erase_if(profile_sources_, [&](const std::unique_ptr<ProfileSource>& s) {
++    return s->path == path;
++  });
++  if (chosen_profile_ == path) {
++    chosen_profile_ = browser_->GetProfile()->GetPath();
++    UpdateProfilePill();
++  }
++  RebuildSoon();
++}
++
++void LibraryView::FollowAllTaggedFiles() {
++  gone_files_.clear();
++  for (Profile* const profile : GetShownProfiles()) {
++    FollowTaggedFiles(
++        profile,
++        base::BindOnce(
++            [](base::WeakPtr<LibraryView> self,
++               std::vector<base::FilePath> gone) {
++              if (!self) {
++                return;
++              }
++              bool added = false;
++              for (const base::FilePath& path : gone) {
++                added |= self->gone_files_.insert(path).second;
++              }
++              if (added && self->page_ == LibraryPage::kTags) {
++                self->RebuildSoon();
++              }
++            },
++            weak_factory_.GetWeakPtr()));
++  }
++}
++
++void LibraryView::OpenInProfile(base::WeakPtr<Profile> weak_profile,
++                                const GURL& url,
++                                const std::string& note_id,
++                                bool reuse_tab) {
++  Profile* const profile = weak_profile.get();
++  if (!profile) {
++    return;
++  }
++  if (profile == browser_->GetProfile()) {
++    if (!note_id.empty()) {
++      OpenNote(url, note_id);
++    } else if (reuse_tab) {
++      GoToPage(url);
++    } else {
++      OpenPage(url);
++    }
++    return;
++  }
++  BrowserWindowInterface* target = FrontNormalWindow(profile);
++  if (BrowserWindowInterface* const front = FrontNormalWindow(nullptr);
++      target && front && target != front) {
++    SpacesController* const spaces = SpacesController::Get();
++    if (const std::string space = spaces->GetSpaceOf(target);
++        !space.empty() && !spaces->GetSpaceOf(front).empty()) {
++      spaces->SwitchTo(front, space);
++    }
++  }
++  if (target && reuse_tab) {
++    TabStripModel* const tabs = target->GetTabStripModel();
++    for (int i = 0; i < tabs->count(); ++i) {
++      const GURL open = tabs->GetWebContentsAt(i)->GetLastCommittedURL();
++      if (open == url || open.GetWithoutRef() == url) {
++        tabs->ActivateTabAt(i);
++        target->GetWindow()->Activate();
++        Close(/*animate=*/true);
++        return;
++      }
++    }
++  }
++  if (target) {
++    NavigateParams params(target, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++    params.disposition = WindowOpenDisposition::kNewForegroundTab;
++    Navigate(&params);
++    if (params.navigated_or_inserted_contents && !note_id.empty()) {
++      GoToMark(params.navigated_or_inserted_contents, note_id);
++    }
++    target->GetWindow()->Activate();
++  } else {
++    NavigateParams params(profile, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++    params.disposition = WindowOpenDisposition::kNewForegroundTab;
++    Navigate(&params);
++    if (params.navigated_or_inserted_contents && !note_id.empty()) {
++      GoToMark(params.navigated_or_inserted_contents, note_id);
++    }
++  }
++  Close(/*animate=*/true);
++}
++
++void LibraryView::OpenFileInProfile(base::WeakPtr<Profile> weak_profile,
++                                    const MacFile& file) {
++  Profile* const profile = weak_profile.get();
++  if (!profile || profile == browser_->GetProfile()) {
++    if (OpenLibraryFile(browser_, file)) {
++      Close(/*animate=*/true);
++    }
++    return;
++  }
++  if (OpensInBrow(file) && !file.folder) {
++    // Pictures, videos, and audio open right beside the Library in the mini
++    // player; tabs and Word notes open in the owning profile's window.
++    if (PlayLibraryFile(browser_, file)) {
++      return;
++    }
++    BrowserWindowInterface* target = FrontNormalWindow(profile);
++    if (BrowserWindowInterface* const front = FrontNormalWindow(nullptr);
++        target && front && target != front) {
++      SpacesController* const spaces = SpacesController::Get();
++      if (const std::string space = spaces->GetSpaceOf(target);
++          !space.empty() && !spaces->GetSpaceOf(front).empty()) {
++        spaces->SwitchTo(front, space);
++      }
++    }
++    if (target) {
++      OpenLibraryFile(target, file);
++      target->GetWindow()->Activate();
++    } else {
++      NavigateParams params(profile, GURL("about:blank"),
++                            ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++      params.disposition = WindowOpenDisposition::kNewWindow;
++      Navigate(&params);
++      if (BrowserWindowInterface* const created = FrontNormalWindow(profile)) {
++        OpenLibraryFile(created, file);
++        created->GetWindow()->Activate();
++      }
++    }
++    Close(/*animate=*/true);
++    return;
++  }
++  platform_util::OpenItem(
++      profile, file.path,
++      file.folder ? platform_util::OPEN_FOLDER : platform_util::OPEN_FILE,
++      platform_util::OpenOperationCallback());
++}
++
+ void LibraryView::AddNotes(const std::u16string& query) {
+-  Profile* const profile = browser_->GetProfile();
+-  NotesStore* const store = NotesStore::Get(profile);
+-  if (!store) {
++  if (!browser_->GetProfile()->IsRegularProfile()) {
+     ShowEmpty(u"No notes here", u"This window keeps no notes.");
+     return;
+   }
++  const std::vector<Profile*> profiles = GetShownProfiles();
++  const bool show_profile = IsAllProfiles();
++  Profile* const create_profile =
++      !show_profile && profiles.size() == 1 ? profiles[0]
++                                            : browser_->GetProfile();
+   auto* const make = list_->AddChildView(
+       std::make_unique<WrapRow>(gfx::Insets::TLBR(2, 0, 6, 0)));
+   make->AddChildView(std::make_unique<PartButton>(
+       u"New Note", false,
+       base::BindRepeating(
+-          [](LibraryView* self) { self->OpenPage(GetNewDocumentUrl()); },
+-          base::Unretained(this))));
++          [](base::WeakPtr<LibraryView> self, base::WeakPtr<Profile> target) {
++            if (self && target) {
++              self->OpenInProfile(target, GetNewDocumentUrl(), "",
++                                  /*reuse_tab=*/false);
++            }
++          },
++          weak_factory_.GetWeakPtr(), create_profile->GetWeakPtr())));
+   make->AddChildView(std::make_unique<PartButton>(
+       u"New Canvas", false,
+       base::BindRepeating(
+-          [](LibraryView* self) { self->OpenPage(GetNewCanvasUrl()); },
+-          base::Unretained(this))));
+-  if (store->notes().empty()) {
++          [](base::WeakPtr<LibraryView> self, base::WeakPtr<Profile> target) {
++            if (self && target) {
++              self->OpenInProfile(target, GetNewCanvasUrl(), "",
++                                  /*reuse_tab=*/false);
++            }
++          },
++          weak_factory_.GetWeakPtr(), create_profile->GetWeakPtr())));
++
++  struct Item {
++    raw_ptr<Profile> profile;
++    raw_ptr<const Note> note;
++    base::Time time;
++  };
++  const auto when = [](const Note* note) {
++    return note->document.empty() ? note->created : note->changed;
++  };
++  std::vector<Item> all;
++  for (Profile* const profile : profiles) {
++    if (const NotesStore* const store = NotesStore::Get(profile)) {
++      for (const Note& note : store->notes()) {
++        all.push_back({profile, &note, when(&note)});
++      }
++    }
++  }
++  if (all.empty()) {
+     ShowEmpty(u"No notes yet",
+-              u"Write a note, lay things out on a canvas, or right-click a website and choose "
+-              u"Highlighter Mode, then pick a pen and select words.");
++              u"Write a note, lay things out on a canvas, or right-click a "
++              u"website and choose Highlighter Mode, then pick a pen and "
++              u"select words.");
+     return;
+   }
+   // The colors there are, to pick one, as with the Finder's tags.
+@@ -2505,8 +3262,8 @@ void LibraryView::AddNotes(const std::u1
+   dots->SetInsideBorderInsets(gfx::Insets::TLBR(2, 0, 4, 0));
+   for (const Marker marker : kMarkers) {
+     if (marker != marker_ &&
+-        !std::ranges::any_of(store->notes(), [&](const Note& note) {
+-          return HasTag(profile, note, marker);
++        !std::ranges::any_of(all, [&](const Item& item) {
++          return HasTag(item.profile, *item.note, marker);
+         })) {
+       continue;
+     }
+@@ -2523,20 +3280,12 @@ void LibraryView::AddNotes(const std::u1
+             },
+             base::Unretained(this), marker)));
+   }
++  std::ranges::stable_sort(all, std::ranges::greater(), &Item::time);
+   std::u16string age;
+   bool any = false;
+-  // What you write in is as new as its last change, a highlight as its making.
+-  const auto when = [](const Note* note) {
+-    return note->document.empty() ? note->created : note->changed;
+-  };
+-  std::vector<const Note*> notes;
+-  for (const Note& note : store->notes()) {
+-    notes.push_back(&note);
+-  }
+-  std::ranges::stable_sort(notes, std::ranges::greater(), when);
+-  for (const Note* const it : notes) {
+-    const Note& note = *it;
+-    if ((marker_ && !HasTag(profile, note, *marker_)) ||
++  for (const Item& item : all) {
++    const Note& note = *item.note;
++    if ((marker_ && !HasTag(item.profile, note, *marker_)) ||
+         (!query.empty() &&
+          !Matches(base::i18n::ToLower(
+                       base::StrCat({note.quote, u" ", note.text, u" ",
+@@ -2545,11 +3294,11 @@ void LibraryView::AddNotes(const std::u1
+       continue;
+     }
+     any = true;
+-    if (std::u16string next = AgeOf(when(it)); next != age) {
++    if (std::u16string next = AgeOf(item.time); next != age) {
+       age = std::move(next);
+       AddHeader(age);
+     }
+-    AddNoteCard(note);
++    AddNoteCard(item.profile, note, show_profile);
+   }
+   if (!any) {
+     ShowEmpty(u"No matches", marker_ && query.empty()
+@@ -2558,19 +3307,32 @@ void LibraryView::AddNotes(const std::u1
+   }
+ }
+ 
+-void LibraryView::AddNoteCard(const Note& note) {
++void LibraryView::AddNoteCard(Profile* profile,
++                              const Note& note,
++                              bool show_profile) {
+   if (!note.document.empty()) {
+-    AddDocumentCard(note);
++    AddDocumentCard(profile, note, show_profile);
+     return;
+   }
++  std::u16string profile_name;
++  gfx::Image profile_icon;
++  if (show_profile && profile) {
++    if (ProfileAttributesEntry* const entry =
++            ProfileEntryOf(profile->GetPath())) {
++      profile_name = entry->GetName();
++      profile_icon = ProfileAvatarOf(entry, kBadgeIconSize);
++    }
++  }
+   const base::RepeatingClosure open =
+       note.url.is_valid()
+-          ? base::BindRepeating(&LibraryView::OpenNote,
+-                                weak_factory_.GetWeakPtr(), note.url,
+-                                note.quote.empty() ? "" : note.id)
++          ? base::BindRepeating(&LibraryView::OpenInProfile,
++                                weak_factory_.GetWeakPtr(),
++                                profile->GetWeakPtr(), note.url,
++                                note.quote.empty() ? "" : note.id,
++                                /*reuse_tab=*/false)
+           : base::DoNothing();
+-  auto* const card =
+-      list_->AddChildView(std::make_unique<NoteCard>(note, open));
++  auto* const card = list_->AddChildView(
++      std::make_unique<NoteCard>(note, open, profile_name, profile_icon));
+   card->SetDrag(base::BindRepeating(&DragNote, base::Unretained(card), note));
+   if (note.url.is_valid()) {
+     card->AddMenuItem(u"Open Website", open);
+@@ -2589,11 +3351,13 @@ void LibraryView::AddNoteCard(const Note
+               weak_factory_.GetWeakPtr(), note, style));
+     }
+   }
++  const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
+   card->AddMenuItem(
+       u"Delete Note\u2026",
+       base::BindRepeating(
+-          [](base::WeakPtr<LibraryView> self, const std::string& id) {
+-            if (!self) {
++          [](base::WeakPtr<LibraryView> self, base::WeakPtr<Profile> owner,
++             const std::string& id) {
++            if (!self || !owner) {
+               return;
+             }
+             Notice notice;
+@@ -2603,25 +3367,27 @@ void LibraryView::AddNoteCard(const Note
+             notice.destructive = true;
+             ShowNotice(self->GetWidget()->GetNativeWindow(), notice,
+                        base::BindOnce(
+-                           [](base::WeakPtr<LibraryView> self,
++                           [](base::WeakPtr<Profile> owner,
+                               const std::string& id, int button, bool) {
+-                             if (self && button == 0) {
+-                               NotesStore::Get(self->browser_->GetProfile())
+-                                   ->Remove(id);
++                             if (owner && button == 0) {
++                               if (NotesStore* const store =
++                                       NotesStore::Get(owner.get())) {
++                                 store->Remove(id);
++                               }
+                              }
+                            },
+-                           self, id));
++                           owner, id));
+           },
+-          weak_factory_.GetWeakPtr(), note.id));
++          weak_factory_.GetWeakPtr(), weak_profile, note.id));
+   // Its color is its tag: always one.
+   card->SetTags(
+       base::BindRepeating([](Marker marker) { return TagSet({marker}); },
+                           note.marker),
+       base::BindRepeating(
+-          [](base::WeakPtr<LibraryView> self, const std::string& id,
++          [](base::WeakPtr<Profile> owner, const std::string& id,
+              Marker marker) {
+             NotesStore* const store =
+-                self ? NotesStore::Get(self->browser_->GetProfile()) : nullptr;
++                owner ? NotesStore::Get(owner.get()) : nullptr;
+             const Note* const known = store ? store->Find(id) : nullptr;
+             if (known && known->marker != marker) {
+               Note changed = *known;
+@@ -2629,24 +3395,37 @@ void LibraryView::AddNoteCard(const Note
+               store->Put(std::move(changed));
+             }
+           },
+-          weak_factory_.GetWeakPtr(), note.id),
++          weak_profile, note.id),
+       /*mark=*/false);
+ }
+ 
+ // A document has tags as a file has: any number of them.
+-void LibraryView::AddDocumentCard(const Note& note) {
+-  Profile* const profile = browser_->GetProfile();
++void LibraryView::AddDocumentCard(Profile* profile,
++                                  const Note& note,
++                                  bool show_profile) {
++  std::u16string profile_name;
++  gfx::Image profile_icon;
++  if (show_profile && profile) {
++    if (ProfileAttributesEntry* const entry =
++            ProfileEntryOf(profile->GetPath())) {
++      profile_name = entry->GetName();
++      profile_icon = ProfileAvatarOf(entry, kBadgeIconSize);
++    }
++  }
+   const GURL url = GetDocumentUrl(note.id);
++  const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
+   const base::RepeatingClosure open = base::BindRepeating(
+-      &LibraryView::GoToPage, weak_factory_.GetWeakPtr(), url);
+-  auto* const card =
+-      list_->AddChildView(std::make_unique<NoteCard>(note, open));
++      &LibraryView::OpenInProfile, weak_factory_.GetWeakPtr(), weak_profile,
++      url, "", /*reuse_tab=*/true);
++  auto* const card = list_->AddChildView(
++      std::make_unique<NoteCard>(note, open, profile_name, profile_icon));
+   card->AddMenuItem(u"Open", open);
+   card->AddMenuItem(
+       u"Delete Document\u2026",
+       base::BindRepeating(
+-          [](base::WeakPtr<LibraryView> self, const std::string& id) {
+-            if (!self) {
++          [](base::WeakPtr<LibraryView> self, base::WeakPtr<Profile> owner,
++             const std::string& id) {
++            if (!self || !owner) {
+               return;
+             }
+             Notice notice;
+@@ -2656,26 +3435,32 @@ void LibraryView::AddDocumentCard(const
+             notice.destructive = true;
+             ShowNotice(self->GetWidget()->GetNativeWindow(), notice,
+                        base::BindOnce(
+-                           [](base::WeakPtr<LibraryView> self,
++                           [](base::WeakPtr<Profile> owner,
+                               const std::string& id, int button, bool) {
+-                             if (self && button == 0) {
+-                               DeleteDocument(self->browser_->GetProfile(), id);
++                             if (owner && button == 0) {
++                               DeleteDocument(owner.get(), id);
+                              }
+                            },
+-                           self, id));
++                           owner, id));
+           },
+-          weak_factory_.GetWeakPtr(), note.id));
++          weak_factory_.GetWeakPtr(), weak_profile, note.id));
+   if (TagsStore::Get(profile)) {
+     card->SetTags(
+         base::BindRepeating(
+-            [](Profile* profile, const GURL& url) {
+-              return TagsStore::Get(profile)->TagsOf(url);
++            [](base::WeakPtr<Profile> owner, const GURL& url) {
++              TagsStore* const store =
++                  owner ? TagsStore::Get(owner.get()) : nullptr;
++              return store ? store->TagsOf(url) : TagSet();
+             },
+-            base::Unretained(profile), url),
++            weak_profile, url),
+         base::BindRepeating(
+-            [](Profile* profile, const GURL& url, const std::u16string& title,
+-               Marker marker) {
+-              TagsStore* const store = TagsStore::Get(profile);
++            [](base::WeakPtr<Profile> owner, const GURL& url,
++               const std::u16string& title, Marker marker) {
++              TagsStore* const store =
++                  owner ? TagsStore::Get(owner.get()) : nullptr;
++              if (!store) {
++                return;
++              }
+               TagSet tags = store->TagsOf(url);
+               if (tags.Has(marker)) {
+                 tags.Remove(marker);
+@@ -2684,49 +3469,60 @@ void LibraryView::AddDocumentCard(const
+               }
+               store->SetTags(url, title, tags);
+             },
+-            base::Unretained(profile), url, note.page_title),
++            weak_profile, url, note.page_title),
+         /*mark=*/true);
+     tagged_rows_.push_back(card);
+   }
+ }
+ 
+-void LibraryView::TagFile(LibraryRow* row, const base::FilePath& path) {
+-  Profile* const profile = browser_->GetProfile();
+-  if (!TagsStore::Get(profile)) {
++void LibraryView::TagFile(LibraryRow* row,
++                          Profile* profile,
++                          const base::FilePath& path) {
++  if (!profile || !TagsStore::Get(profile)) {
+     return;
+   }
++  const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
+   row->SetTags(base::BindRepeating(
+-                   [](Profile* profile, const base::FilePath& path) {
+-                     return TagsStore::Get(profile)->TagsOf(path);
++                   [](base::WeakPtr<Profile> owner,
++                      const base::FilePath& path) {
++                     TagsStore* const store =
++                         owner ? TagsStore::Get(owner.get()) : nullptr;
++                     return store ? store->TagsOf(path) : TagSet();
+                    },
+-                   base::Unretained(profile), path),
++                   weak_profile, path),
+                base::BindRepeating(
+-                   [](base::WeakPtr<Profile> profile,
++                   [](base::WeakPtr<Profile> owner,
+                       const base::FilePath& path, Marker tag) {
+-                     ToggleTagOfFile(profile.get(), path,
+-                                     static_cast<int>(tag));
++                     if (owner) {
++                       ToggleTagOfFile(owner.get(), path,
++                                       static_cast<int>(tag));
++                     }
+                    },
+-                   profile->GetWeakPtr(), path),
++                   weak_profile, path),
+                /*mark=*/true);
+   tagged_rows_.push_back(row);
+ }
+ 
+ void LibraryView::TagPage(LibraryRow* row,
++                          Profile* profile,
+                           const GURL& url,
+                           const std::u16string& title) {
+-  Profile* const profile = browser_->GetProfile();
+-  if (!TagsStore::Get(profile) || !TagsStore::CanTag(url)) {
++  if (!profile || !TagsStore::Get(profile) || !TagsStore::CanTag(url)) {
+     return;
+   }
++  const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
+   row->SetTags(base::BindRepeating(
+-                   [](Profile* profile, const GURL& url) {
+-                     return TagsStore::Get(profile)->TagsOf(url);
++                   [](base::WeakPtr<Profile> owner, const GURL& url) {
++                     TagsStore* const store =
++                         owner ? TagsStore::Get(owner.get()) : nullptr;
++                     return store ? store->TagsOf(url) : TagSet();
+                    },
+-                   base::Unretained(profile), url),
++                   weak_profile, url),
+                base::BindRepeating(
+-                   [](base::WeakPtr<Profile> profile, const GURL& url,
++                   [](base::WeakPtr<Profile> owner, const GURL& url,
+                       const std::u16string& title, Marker tag) {
+-                     TagsStore* const store = TagsStore::Get(profile.get());
++                     TagsStore* const store =
++                         owner ? TagsStore::Get(owner.get()) : nullptr;
+                      if (!store) {
+                        return;
+                      }
+@@ -2738,50 +3534,58 @@ void LibraryView::TagPage(LibraryRow* ro
+                      }
+                      store->SetTags(url, title, tags);
+                    },
+-                   profile->GetWeakPtr(), url, title),
++                   weak_profile, url, title),
+                /*mark=*/true);
+   tagged_rows_.push_back(row);
+ }
+ 
+ void LibraryView::AddTags(const std::u16string& query) {
+-  Profile* const profile = browser_->GetProfile();
+-  const TagsStore* const store = TagsStore::Get(profile);
+-  const NotesStore* const notes = NotesStore::Get(profile);
+-  if (!store || !notes) {
++  if (!browser_->GetProfile()->IsRegularProfile()) {
+     ShowEmpty(u"No tags here", u"This window keeps no tags.");
+     return;
+   }
++  const std::vector<Profile*> profiles = GetShownProfiles();
++  const bool show_profile = IsAllProfiles();
+ 
+   // Everything with a tag, newest first.
+   struct Entry {
+     base::Time time;
+     TagKind kind;
+     TagSet tags;
++    raw_ptr<Profile> profile;
+     raw_ptr<const Note> note;
+     raw_ptr<const TaggedThing> thing;
+   };
+   std::vector<Entry> all;
+-  for (const Note& note : notes->notes()) {
+-    if (!note.document.empty()) {
+-      // Its tags are with those of tabs and files.
+-      if (const TagSet tags = store->TagsOf(GetDocumentUrl(note.id));
+-          !tags.empty()) {
+-        all.push_back({note.changed, TagKind::kNotes, tags, &note, nullptr});
+-      }
++  for (Profile* const profile : profiles) {
++    const TagsStore* const store = TagsStore::Get(profile);
++    const NotesStore* const notes = NotesStore::Get(profile);
++    if (!store || !notes) {
+       continue;
+     }
+-    all.push_back({note.created,
+-                   note.quote.empty() ? TagKind::kNotes : TagKind::kHighlights,
+-                   TagSet({note.marker}), &note, nullptr});
+-  }
+-  for (const TaggedThing& thing : store->things()) {
+-    if (IsDocumentUrl(thing.url)) {
+-      continue;
++    for (const Note& note : notes->notes()) {
++      if (!note.document.empty()) {
++        // Its tags are with those of tabs and files.
++        if (const TagSet tags = store->TagsOf(GetDocumentUrl(note.id));
++            !tags.empty()) {
++          all.push_back(
++              {note.changed, TagKind::kNotes, tags, profile, &note, nullptr});
++        }
++        continue;
++      }
++      all.push_back({note.created,
++                     note.quote.empty() ? TagKind::kNotes : TagKind::kHighlights,
++                     TagSet({note.marker}), profile, &note, nullptr});
++    }
++    for (const TaggedThing& thing : store->things()) {
++      if (IsDocumentUrl(thing.url)) {
++        continue;
++      }
++      all.push_back({thing.time,
++                     thing.path.empty() ? TagKind::kLinks
++                                        : TagKindOf(thing.path),
++                     thing.tags, profile, nullptr, &thing});
+     }
+-    all.push_back({thing.time,
+-                   thing.path.empty() ? TagKind::kLinks
+-                                      : TagKindOf(thing.path),
+-                   thing.tags, nullptr, &thing});
+   }
+   std::ranges::stable_sort(all, std::ranges::greater(), &Entry::time);
+ 
+@@ -2887,13 +3691,28 @@ void LibraryView::AddTags(const std::u16
+       age = std::move(next);
+       AddHeader(age);
+     }
++    std::u16string profile_name;
++    gfx::Image profile_icon;
++    if (show_profile && entry.profile) {
++      if (ProfileAttributesEntry* const attr =
++              ProfileEntryOf(entry.profile->GetPath())) {
++        profile_name = attr->GetName();
++        profile_icon = ProfileAvatarOf(attr, kBadgeIconSize);
++      }
++    }
+     if (entry.note) {
+-      AddNoteCard(*entry.note);
++      AddNoteCard(entry.profile, *entry.note, show_profile);
+     } else if (entry.thing->path.empty()) {
+-      AddPageRow(entry.thing->url, entry.thing->title, entry.thing->time,
+-                 base::BindRepeating(&LibraryView::GoToPage,
+-                                     weak_factory_.GetWeakPtr(),
+-                                     entry.thing->url));
++      LibraryRow* const row = AddPageRow(
++          entry.profile, entry.thing->url, entry.thing->title,
++          entry.thing->time,
++          base::BindRepeating(&LibraryView::OpenInProfile,
++                              weak_factory_.GetWeakPtr(),
++                              entry.profile->GetWeakPtr(), entry.thing->url, "",
++                              /*reuse_tab=*/true));
++      if (!profile_name.empty()) {
++        row->SetProfileBadge(profile_name, profile_icon);
++      }
+     } else {
+       const base::FilePath& path = entry.thing->path;
+       LibraryFile file;
+@@ -2905,17 +3724,26 @@ void LibraryView::AddTags(const std::u16
+         file.file.path = path;
+         file.file.time = entry.thing->time;
+       }
+-      const bool gone = std::ranges::contains(gone_files_, path);
+-      if (const auto own = downloads.find(path);
+-          own != downloads.end() && !gone) {
+-        file.guid = own->second;
++      const bool gone = gone_files_.contains(path);
++      if (entry.profile == browser_->GetProfile()) {
++        if (const auto own = downloads.find(path);
++            own != downloads.end() && !gone) {
++          file.guid = own->second;
++        }
+       }
+       auto* const row =
+           list_->AddChildView(std::make_unique<DownloadRow>(browser_, file));
+       if (gone) {
+         row->SetGone();
++      } else if (entry.profile != browser_->GetProfile()) {
++        row->SetOpenOverride(base::BindRepeating(
++            &LibraryView::OpenFileInProfile, weak_factory_.GetWeakPtr(),
++            entry.profile->GetWeakPtr(), file.file));
++      }
++      if (!profile_name.empty()) {
++        row->SetProfileBadge(profile_name, profile_icon);
+       }
+-      TagFile(row, path);
++      TagFile(row, entry.profile, path);
+     }
+   }
+   if (!shown) {
+@@ -2925,58 +3753,78 @@ void LibraryView::AddTags(const std::u16
+ }
+ 
+ void LibraryView::AddBoosts(const std::u16string& query) {
+-  PrefService* const prefs = browser_->GetProfile()->GetPrefs();
++  const std::vector<Profile*> profiles = GetShownProfiles();
++  const bool show_profile = IsAllProfiles();
+   bool any = false;
+-  for (const BoostInfo& boost : ListBoosts(prefs)) {
+-    const std::u16string host = base::UTF8ToUTF16(boost.host);
+-    if (!query.empty() && !Matches(host, query)) {
+-      continue;
++  for (Profile* const profile : profiles) {
++    PrefService* const prefs = profile->GetPrefs();
++    const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
++    std::u16string profile_name;
++    gfx::Image profile_icon;
++    if (show_profile) {
++      if (ProfileAttributesEntry* const attr =
++              ProfileEntryOf(profile->GetPath())) {
++        profile_name = attr->GetName();
++        profile_icon = ProfileAvatarOf(attr, kBadgeIconSize);
++      }
++    }
++    for (const BoostInfo& boost : ListBoosts(prefs)) {
++      const std::u16string host = base::UTF8ToUTF16(boost.host);
++      if (!query.empty() && !Matches(host, query)) {
++        continue;
++      }
++      any = true;
++      const GURL url("https://" + boost.host + "/");
++      const base::RepeatingClosure open = base::BindRepeating(
++          &LibraryView::OpenInProfile, weak_factory_.GetWeakPtr(), weak_profile,
++          url, "", /*reuse_tab=*/false);
++      auto* const row =
++          list_->AddChildView(std::make_unique<LibraryRow>(open, kFaviconSize));
++      row->SetPicture(ui::ImageModel::FromVectorIcon(
++          vector_icons::kGlobeIcon, ui::kColorIcon, kFaviconSize));
++      row->SetTexts(host, boost.what);
++      if (!profile_name.empty()) {
++        row->SetProfileBadge(profile_name, profile_icon);
++      }
++      const base::RepeatingClosure turn = base::BindRepeating(
++          [](base::WeakPtr<Profile> owner, const std::string& host, bool on) {
++            if (owner) {
++              SetBoostOn(owner->GetPrefs(), host, on);
++            }
++          },
++          weak_profile, boost.host, !boost.on);
++      row->SetSwitch(boost.on, turn);
++      row->AddMenuItem(u"Open Website", open);
++      row->AddMenuItem(boost.on ? u"Turn Off" : u"Turn On", turn);
++      row->AddMenuItem(
++          u"Delete Boost\u2026",
++          base::BindRepeating(
++              [](base::WeakPtr<LibraryView> self,
++                 base::WeakPtr<Profile> owner, const std::string& host) {
++                if (!self || !owner) {
++                  return;
++                }
++                Notice notice;
++                notice.title = "Delete the boost for " + host + "?";
++                notice.text = "The website looks like its own again.";
++                notice.buttons = {"Delete", "Cancel"};
++                notice.destructive = true;
++                ShowNotice(self->GetWidget()->GetNativeWindow(), notice,
++                           base::BindOnce(
++                               [](base::WeakPtr<Profile> owner,
++                                  const std::string& host, int button, bool) {
++                                 if (owner && button == 0) {
++                                   DeleteBoost(owner->GetPrefs(), host);
++                                 }
++                               },
++                               owner, host));
++              },
++              weak_factory_.GetWeakPtr(), weak_profile, boost.host));
++      row->SetWhenSeen(base::BindOnce(&LibraryView::LoadLogo,
++                                      base::Unretained(this),
++                                      base::Unretained(profile),
++                                      base::Unretained(row), url));
+     }
+-    any = true;
+-    const GURL url("https://" + boost.host + "/");
+-    const base::RepeatingClosure open = base::BindRepeating(
+-        &LibraryView::OpenPage, weak_factory_.GetWeakPtr(), url);
+-    auto* const row =
+-        list_->AddChildView(std::make_unique<LibraryRow>(open, kFaviconSize));
+-    row->SetPicture(ui::ImageModel::FromVectorIcon(
+-        vector_icons::kGlobeIcon, ui::kColorIcon, kFaviconSize));
+-    row->SetTexts(host, boost.what);
+-    const base::RepeatingClosure turn = base::BindRepeating(
+-        [](PrefService* prefs, const std::string& host, bool on) {
+-          SetBoostOn(prefs, host, on);
+-        },
+-        prefs, boost.host, !boost.on);
+-    row->SetSwitch(boost.on, turn);
+-    row->AddMenuItem(u"Open Website", open);
+-    row->AddMenuItem(boost.on ? u"Turn Off" : u"Turn On", turn);
+-    row->AddMenuItem(
+-        u"Delete Boost\u2026",
+-        base::BindRepeating(
+-            [](base::WeakPtr<LibraryView> self, const std::string& host) {
+-              if (!self) {
+-                return;
+-              }
+-              Notice notice;
+-              notice.title = "Delete the boost for " + host + "?";
+-              notice.text = "The website looks like its own again.";
+-              notice.buttons = {"Delete", "Cancel"};
+-              notice.destructive = true;
+-              ShowNotice(
+-                  self->GetWidget()->GetNativeWindow(), notice,
+-                  base::BindOnce(
+-                      [](base::WeakPtr<LibraryView> self,
+-                         const std::string& host, int button, bool) {
+-                        if (self && button == 0) {
+-                          DeleteBoost(self->browser_->GetProfile()->GetPrefs(),
+-                                      host);
+-                        }
+-                      },
+-                      self, host));
+-            },
+-            weak_factory_.GetWeakPtr(), boost.host));
+-    row->SetWhenSeen(base::BindOnce(&LibraryView::LoadLogo,
+-                                    base::Unretained(this),
+-                                    base::Unretained(row), url));
+   }
+   if (!any) {
+     ShowEmpty(query.empty() ? u"No boosts yet" : u"No matches",
+@@ -2985,9 +3833,10 @@ void LibraryView::AddBoosts(const std::u
+   }
+ }
+ 
+-void LibraryView::LoadLogo(LibraryRow* row, const GURL& url) {
+-  auto* const favicons = FaviconServiceFactory::GetForProfile(
+-      browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
++void LibraryView::LoadLogo(Profile* profile, LibraryRow* row, const GURL& url) {
++  auto* const favicons = profile ? FaviconServiceFactory::GetForProfile(
++                                       profile, ServiceAccessType::EXPLICIT_ACCESS)
++                                 : nullptr;
+   if (!favicons) {
+     return;
+   }
+@@ -2996,7 +3845,8 @@ void LibraryView::LoadLogo(LibraryRow* r
+       url, {favicon_base::IconType::kFavicon}, kFaviconSize * 2,
+       /*fallback_to_host=*/true,
+       base::BindOnce(
+-          [](LibraryView* self, LibraryRow* row, const GURL& url,
++          [](LibraryView* self, Profile* profile, LibraryRow* row,
++             const GURL& url,
+              const favicon_base::FaviconRawBitmapResult& result) {
+             if (result.is_valid()) {
+               row->SetPicture(
+@@ -3006,10 +3856,12 @@ void LibraryView::LoadLogo(LibraryRow* r
+                       views::GetBrowBackdrop(row))));
+             } else if (!url.host().starts_with("www.")) {
+               self->LoadLogo(
+-                  row, GURL(base::StrCat({"https://www.", url.host(), "/"})));
++                  profile, row,
++                  GURL(base::StrCat({"https://www.", url.host(), "/"})));
+             }
+           },
+-          base::Unretained(this), base::Unretained(row), url),
++          base::Unretained(this), base::Unretained(profile),
++          base::Unretained(row), url),
+       &favicon_tracker_);
+ }
+ 
+@@ -3022,7 +3874,8 @@ void LibraryView::AddHeader(const std::u
+   header->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(8, 6, 4, 6)));
+ }
+ 
+-LibraryRow* LibraryView::AddPageRow(const GURL& url,
++LibraryRow* LibraryView::AddPageRow(Profile* profile,
++                                    const GURL& url,
+                                     const std::u16string& title,
+                                     base::Time time,
+                                     base::RepeatingClosure open) {
+@@ -3045,13 +3898,15 @@ LibraryRow* LibraryView::AddPageRow(cons
+   source.accessed = time;
+   row->SetDrag(
+       base::BindRepeating(&DragPage, base::Unretained(row), source));
+-  TagPage(row, url, title);
++  TagPage(row, profile, url, title);
+   shown_urls_.push_back(url);
+   // The logo comes from this Mac's own store, once the row is in sight.
+   row->SetWhenSeen(base::BindOnce(
+-      [](LibraryView* self, LibraryRow* row, GURL url) {
+-        auto* favicons = FaviconServiceFactory::GetForProfile(
+-            self->browser_->GetProfile(), ServiceAccessType::EXPLICIT_ACCESS);
++      [](LibraryView* self, Profile* profile, LibraryRow* row, GURL url) {
++        auto* favicons = profile
++                             ? FaviconServiceFactory::GetForProfile(
++                                   profile, ServiceAccessType::EXPLICIT_ACCESS)
++                             : nullptr;
+         if (!favicons) {
+           return;
+         }
+@@ -3071,7 +3926,8 @@ LibraryRow* LibraryView::AddPageRow(cons
+                 base::Unretained(row)),
+             &self->favicon_tracker_);
+       },
+-      base::Unretained(this), base::Unretained(row), url));
++      base::Unretained(this), base::Unretained(profile), base::Unretained(row),
++      url));
+   return row;
+ }
+ 
+@@ -3139,7 +3995,20 @@ void LibraryView::Layout(PassKey) {
+   if (title_) {
+     title_->SetBounds(kBodyInset, kFieldTop, inner, kTitleHeight);
+   }
+-  field_box_->SetBounds(kBodyInset, kFieldTop + name, inner, kFieldHeight);
++  const bool show_pill = profile_pill_ && profile_pill_->GetVisible();
++  if (show_pill) {
++    const int pill_w =
++        std::min(profile_pill_->GetPreferredSize().width(), inner / 2);
++    field_box_->SetBounds(kBodyInset, kFieldTop + name,
++                          std::max(0, inner - pill_w - kFieldGap),
++                          kFieldHeight);
++    profile_pill_->SetBounds(
++        kBodyInset + inner - pill_w,
++        kFieldTop + name + (kFieldHeight - kProfilePillHeight) / 2, pill_w,
++        kProfilePillHeight);
++  } else {
++    field_box_->SetBounds(kBodyInset, kFieldTop + name, inner, kFieldHeight);
++  }
+   int top = field_box_->GetVisible() ? kListTop + name : 0;
+   if (kinds_) {
+     const int height = kinds_->GetHeightForWidth(inner);

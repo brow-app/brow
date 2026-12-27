@@ -1,0 +1,175 @@
+--- a/chrome/browser/ui/views/brow/library_panel.cc
++++ b/chrome/browser/ui/views/brow/library_panel.cc
+@@ -68,6 +68,7 @@ class LibraryPanel : public views::Bubbl
+       return;
+     }
+     if (active && !watch_) {
++      IsMenuOpen();  // Starts to keep count.
+       // While a card lies on it, only this tells of a click elsewhere.
+       watch_ = WatchOtherWindows(
+           widget->GetNativeWindow(),
+@@ -75,7 +76,9 @@ class LibraryPanel : public views::Bubbl
+     }
+     // A click elsewhere closes it. But a card it opened itself (New Profile,
+     // "Delete this note?", ...) lies on it and would be gone with it.
+-    if (!active && !HasCardOpen(widget->GetNativeWindow())) {
++    // Nor may a right-click menu take it away: it would be gone before you see
++    // it.
++    if (!active && !HasCardOpen(widget->GetNativeWindow()) && !IsMenuOpen()) {
+       Leave();
+     }
+   }
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -3363,50 +3363,56 @@ void LibraryView::AddNoteCard(Profile* p
+     }
+   }
+   const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
+-  card->AddMenuItem(
+-      u"Delete Note\u2026",
++  // Its color is its tag, the only one it has: without it, it goes.
++  card->SetTags(
++      base::BindRepeating([](Marker marker) { return TagSet({marker}); },
++                          note.marker),
+       base::BindRepeating(
+           [](base::WeakPtr<LibraryView> self, base::WeakPtr<Profile> owner,
+-             const std::string& id) {
+-            if (!self || !owner) {
++             const std::string& id, Marker marker) {
++            NotesStore* const store =
++                owner ? NotesStore::Get(owner.get()) : nullptr;
++            const Note* const known = store ? store->Find(id) : nullptr;
++            if (!known) {
++              return;
++            }
++            if (known->marker != marker) {
++              Note changed = *known;
++              changed.marker = marker;
++              store->Put(std::move(changed));
+               return;
+             }
++            if (known->text.empty()) {
++              store->Remove(id);
++              return;
++            }
++            if (!self) {
++              return;
++            }
++            // Your own words don't go without a question (as on the page).
+             Notice notice;
+-            notice.title = "Delete this note?";
+-            notice.text = "This can't be undone.";
++            notice.icon = "bin";
++            notice.title = known->quote.empty() ? "Delete this note?"
++                                                : "Delete this highlight?";
++            notice.text = known->quote.empty() ? "This can't be undone."
++                                               : "Your note goes with it.";
+             notice.buttons = {"Delete", "Cancel"};
+             notice.destructive = true;
+             ShowNotice(self->GetWidget()->GetNativeWindow(), notice,
+                        base::BindOnce(
+                            [](base::WeakPtr<Profile> owner,
+                               const std::string& id, int button, bool) {
+-                             if (owner && button == 0) {
+-                               if (NotesStore* const store =
+-                                       NotesStore::Get(owner.get())) {
+-                                 store->Remove(id);
+-                               }
++                             NotesStore* const store =
++                                 owner && button == 0
++                                     ? NotesStore::Get(owner.get())
++                                     : nullptr;
++                             if (store) {
++                               store->Remove(id);
+                              }
+                            },
+                            owner, id));
+           },
+-          weak_factory_.GetWeakPtr(), weak_profile, note.id));
+-  // Its color is its tag: always one.
+-  card->SetTags(
+-      base::BindRepeating([](Marker marker) { return TagSet({marker}); },
+-                          note.marker),
+-      base::BindRepeating(
+-          [](base::WeakPtr<Profile> owner, const std::string& id,
+-             Marker marker) {
+-            NotesStore* const store =
+-                owner ? NotesStore::Get(owner.get()) : nullptr;
+-            const Note* const known = store ? store->Find(id) : nullptr;
+-            if (known && known->marker != marker) {
+-              Note changed = *known;
+-              changed.marker = marker;
+-              store->Put(std::move(changed));
+-            }
+-          },
+-          weak_profile, note.id),
++          weak_factory_.GetWeakPtr(), weak_profile, note.id),
+       /*mark=*/false);
+ }
+ 
+--- a/chrome/browser/ui/views/brow/notice.h
++++ b/chrome/browser/ui/views/brow/notice.h
+@@ -17,6 +17,8 @@ namespace brow {
+ // Whether a card of brow's (a notice, New Profile, an icon to pick, ...) is
+ // open on `window`.
+ bool HasCardOpen(gfx::NativeWindow window);
++// Whether one of macOS's menus is open. It may take the focus while it is.
++bool IsMenuOpen();
+ // Runs `other` when a window gets the focus that is neither `window` nor a card
+ // on it, until the runner is gone.
+ base::ScopedClosureRunner WatchOtherWindows(gfx::NativeWindow window,
+--- a/chrome/browser/ui/views/brow/notice.mm
++++ b/chrome/browser/ui/views/brow/notice.mm
+@@ -6,10 +6,12 @@
+ 
+ #import <AppKit/AppKit.h>
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
++#include "ui/base/cocoa/menu_utils.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+ 
+ namespace brow {
+@@ -59,6 +61,29 @@ bool HasCardOpen(gfx::NativeWindow windo
+   return false;
+ }
+ 
++bool IsMenuOpen() {
++  // Asked first when a panel opens, long before a menu can.
++  static int open = 0;
++  static bool watching = false;
++  if (!watching) {
++    watching = true;
++    NSNotificationCenter* const center = NSNotificationCenter.defaultCenter;
++    [center addObserverForName:NSMenuDidBeginTrackingNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification*) {
++                      ++open;
++                    }];
++    [center addObserverForName:NSMenuDidEndTrackingNotification
++                        object:nil
++                         queue:nil
++                    usingBlock:^(NSNotification*) {
++                      open = std::max(0, open - 1);
++                    }];
++  }
++  return open > 0 || ui::GetActiveCocoaMenuAnchorLocation().has_value();
++}
++
+ base::ScopedClosureRunner WatchOtherWindows(gfx::NativeWindow window,
+                                             base::RepeatingClosure other) {
+   __weak NSWindow* const own = window.GetNativeNSWindow();
+@@ -67,6 +92,9 @@ base::ScopedClosureRunner WatchOtherWind
+                   object:nil
+                    queue:nil
+               usingBlock:^(NSNotification* notification) {
++                if (IsMenuOpen()) {
++                  return;  // The menu itself.
++                }
+                 for (NSWindow* at = notification.object; at;
+                      at = at.parentWindow) {
+                   if (at == own) {

@@ -1,0 +1,854 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -165,6 +165,9 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterDictionaryPref("brow.tags.names");
+   registry->RegisterBooleanPref("brow.tags.names_seeded", false);
+   registry->RegisterDictionaryPref("brow.notes.opened");
++  registry->RegisterIntegerPref("brow.notes.default_mode", 0);
++  registry->RegisterIntegerPref("brow.notes.picture_mode", 0);
++  registry->RegisterListPref("brow.notes.own_pictures");
+   // brow: the film strip's first-time note was turned off.
+   registry->RegisterBooleanPref("brow.film.notice_hidden", false);
+   // brow: the address bar in the sidebar: brow's own look (false) or
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/notes_media_mac.h
+@@ -0,0 +1,29 @@
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_NOTES_MEDIA_MAC_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_NOTES_MEDIA_MAC_H_
++
++#include <optional>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "ui/gfx/native_ui_types.h"
++
++namespace brow {
++
++struct NotesPictureFile {
++  std::string path;
++  std::string bookmark;
++  std::string bytes;
++  std::string type;
++};
++
++using NotesPictureCallback =
++    base::OnceCallback<void(std::optional<NotesPictureFile>)>;
++
++void ChooseNotesPicture(gfx::NativeWindow window,
++                        NotesPictureCallback callback);
++std::optional<NotesPictureFile> ReadNotesPicture(const std::string& path,
++                                                 const std::string& bookmark);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_NOTES_MEDIA_MAC_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/notes_media_mac.mm
+@@ -0,0 +1,121 @@
++#include "chrome/browser/ui/views/brow/notes_media_mac.h"
++
++#import <AppKit/AppKit.h>
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++
++#include <memory>
++#include <utility>
++
++#include "base/strings/sys_string_conversions.h"
++
++namespace brow {
++namespace {
++
++std::string TypeOf(NSString* extension) {
++  NSString* const suffix = extension.lowercaseString;
++  if ([suffix isEqualToString:@"jpg"] || [suffix isEqualToString:@"jpeg"]) {
++    return "image/jpeg";
++  }
++  if ([suffix isEqualToString:@"gif"]) {
++    return "image/gif";
++  }
++  if ([suffix isEqualToString:@"webp"]) {
++    return "image/webp";
++  }
++  if ([suffix isEqualToString:@"avif"]) {
++    return "image/avif";
++  }
++  return "image/png";
++}
++
++std::optional<NotesPictureFile> ReadURL(NSURL* url,
++                                        NSData* bookmark,
++                                        bool make_bookmark) {
++  if (!url.isFileURL) {
++    return std::nullopt;
++  }
++  const BOOL scoped = [url startAccessingSecurityScopedResource];
++  NSData* const data = [NSData dataWithContentsOfURL:url];
++  NSData* saved_bookmark = bookmark;
++  if (make_bookmark) {
++    saved_bookmark = [url
++        bookmarkDataWithOptions:NSURLBookmarkCreationMinimalBookmark
++        includingResourceValuesForKeys:nil
++        relativeToURL:nil
++        error:nil];
++  }
++  if (!data || !saved_bookmark) {
++    if (scoped) {
++      [url stopAccessingSecurityScopedResource];
++    }
++    return std::nullopt;
++  }
++  NotesPictureFile file;
++  file.path = base::SysNSStringToUTF8(url.path);
++  file.bookmark = base::SysNSStringToUTF8(
++      [saved_bookmark base64EncodedStringWithOptions:0]);
++  file.bytes.assign(static_cast<const char*>(data.bytes), data.length);
++  file.type = TypeOf(url.pathExtension);
++  if (scoped) {
++    [url stopAccessingSecurityScopedResource];
++  }
++  return file;
++}
++
++}  // namespace
++
++void ChooseNotesPicture(gfx::NativeWindow window,
++                        NotesPictureCallback callback) {
++  NSOpenPanel* const panel = [NSOpenPanel openPanel];
++  panel.canChooseFiles = YES;
++  panel.canChooseDirectories = NO;
++  panel.allowsMultipleSelection = NO;
++  panel.allowedContentTypes = @[[UTType typeWithFilenameExtension:@"png"],
++                                [UTType typeWithFilenameExtension:@"jpg"],
++                                [UTType typeWithFilenameExtension:@"jpeg"],
++                                [UTType typeWithFilenameExtension:@"gif"],
++                                [UTType typeWithFilenameExtension:@"webp"],
++                                [UTType typeWithFilenameExtension:@"avif"]];
++  panel.prompt = @"Choose";
++  auto completion =
++      std::make_shared<NotesPictureCallback>(std::move(callback));
++  void (^done)(NSModalResponse) = ^(NSModalResponse response) {
++    std::optional<NotesPictureFile> picked;
++    if (response == NSModalResponseOK && panel.URL) {
++      picked = ReadURL(panel.URL, nil, true);
++    }
++    std::move(*completion).Run(std::move(picked));
++  };
++  NSWindow* const parent = window.GetNativeNSWindow();
++  if (parent) {
++    [panel beginSheetModalForWindow:parent completionHandler:done];
++  } else {
++    [panel beginWithCompletionHandler:done];
++  }
++}
++
++std::optional<NotesPictureFile> ReadNotesPicture(const std::string& path,
++                                                 const std::string& bookmark) {
++  @autoreleasepool {
++    NSData* const data = bookmark.empty()
++        ? nil
++        : [[NSData alloc] initWithBase64EncodedString:
++                           base::SysUTF8ToNSString(bookmark)
++                                              options:0];
++    NSURL* url = nil;
++    if (data) {
++      url = [NSURL URLByResolvingBookmarkData:data
++                                      options:NSURLBookmarkResolutionWithoutUI |
++                                              NSURLBookmarkResolutionWithoutMounting
++                                relativeToURL:nil
++                          bookmarkDataIsStale:nil
++                                        error:nil];
++    }
++    if (!url) {
++      url = [NSURL fileURLWithPath:base::SysUTF8ToNSString(path)];
++    }
++    return ReadURL(url, data, !data);
++  }
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -41,6 +41,7 @@
+ #include "chrome/browser/ui/views/brow/citation.h"
+ #include "chrome/browser/ui/views/brow/file_card.h"
+ #include "chrome/browser/ui/views/brow/library_drop.h"
++#include "chrome/browser/ui/views/brow/notes_media_mac.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/page_marker.h"
+ #include "chrome/grit/browser_resources.h"
+@@ -75,6 +76,9 @@ std::map<std::string, std::pair<std::str
+ }
+ 
+ constexpr char kHost[] = "notes";
++constexpr char kNotesDefaultModePref[] = "brow.notes.default_mode";
++constexpr char kNotesPictureModePref[] = "brow.notes.picture_mode";
++constexpr char kNotesOwnPicturesPref[] = "brow.notes.own_pictures";
+ 
+ // Pictures in documents: brow's own copies, so that they are still there when
+ // the file you took them from is gone.
+@@ -379,6 +383,14 @@ class NotesPageHandler : public content:
+         "notesKeepFile", base::BindRepeating(&NotesPageHandler::OnKeepFile,
+                                              base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
++        "notesChoosePicture",
++        base::BindRepeating(&NotesPageHandler::OnChoosePicture,
++                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
++        "notesReadPicture",
++        base::BindRepeating(&NotesPageHandler::OnReadPicture,
++                            base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
+         "notesDropped", base::BindRepeating(&NotesPageHandler::OnDropped,
+                                             base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
+@@ -441,6 +453,12 @@ class NotesPageHandler : public content:
+     }
+     base::DictValue message;
+     message.Set("tagNames", std::move(names));
++    message.Set("settings",
++                base::DictValue()
++                    .Set("defaultMode", profile()->GetPrefs()->GetInteger(
++                                             kNotesDefaultModePref))
++                    .Set("pictureMode", profile()->GetPrefs()->GetInteger(
++                                              kNotesPictureModePref)));
+     message.Set("material",
+                 GetMaterial(*notes, *TagsStore::Get(profile()),
+                             FindWindowOfPage(web_ui()->GetWebContents())));
+@@ -667,6 +685,61 @@ class NotesPageHandler : public content:
+                         std::move(bytes)));
+   }
+ 
++  void OnChoosePicture(const base::ListValue& args) {
++    if (args.size() != 1 || !args[0].is_string()) {
++      return;
++    }
++    ChooseNotesPicture(
++        web_ui()->GetWebContents()->GetTopLevelNativeWindow(),
++        base::BindOnce(&NotesPageHandler::OnPictureChosen,
++                       weak_factory_.GetWeakPtr(), args[0].GetString()));
++  }
++
++  void OnPictureChosen(const std::string& token,
++                       std::optional<NotesPictureFile> file) {
++    if (!IsJavascriptAllowed()) {
++      return;
++    }
++    base::DictValue picture;
++    picture.Set("token", token);
++    if (file) {
++      ScopedListPrefUpdate approved(profile()->GetPrefs(),
++                                    kNotesOwnPicturesPref);
++      if (!approved->contains(file->bookmark)) {
++        approved->Append(file->bookmark);
++      }
++      picture.Set("path", file->path);
++      picture.Set("bookmark", file->bookmark);
++      picture.Set("type", file->type);
++      picture.Set("data", base::Base64Encode(file->bytes));
++    }
++    Tell(base::DictValue().Set("picture", std::move(picture)));
++  }
++
++  void OnReadPicture(const base::ListValue& args) {
++    if (args.size() != 3 || !std::ranges::all_of(args, &base::Value::is_string)) {
++      return;
++    }
++    const std::string token = args[0].GetString();
++    const std::string& bookmark = args[2].GetString();
++    const std::optional<NotesPictureFile> file =
++        profile()->GetPrefs()->GetList(kNotesOwnPicturesPref).contains(bookmark)
++            ? ReadNotesPicture(args[1].GetString(), bookmark)
++            : std::nullopt;
++    if (!IsJavascriptAllowed()) {
++      return;
++    }
++    base::DictValue picture;
++    picture.Set("token", token);
++    if (file) {
++      picture.Set("path", file->path);
++      picture.Set("bookmark", file->bookmark);
++      picture.Set("type", file->type);
++      picture.Set("data", base::Base64Encode(file->bytes));
++    }
++    Tell(base::DictValue().Set("picture", std::move(picture)));
++  }
++
+   // [token]: what was just dropped on this page, as in "your material".
+   void OnDropped(const base::ListValue& args) {
+     if (args.size() != 1 || !args[0].is_string()) {
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1177,6 +1177,34 @@ class SettingsWindow : public ProfileObs
+                weak->SwitchTagsToShared();
+              }];
+ 
++    [form beginGroup:@"Notes"];
++    [form addChoice:@"New documents"
++             detail:@"Choose the writing mode for new Notes documents."
++              items:@[ @"Markdown", @"Word" ]
++           selected:chosen_->GetPrefs()->GetInteger(
++                        "brow.notes.default_mode") == 1
++                        ? 1
++                        : 0
++             action:^(NSInteger index) {
++               if (weak && weak->chosen_) {
++                 weak->chosen_->GetPrefs()->SetInteger(
++                     "brow.notes.default_mode", index == 1 ? 1 : 0);
++               }
++             }];
++    [form addChoice:@"Pictures"
++             detail:@"Choose where pictures added from your Mac are kept."
++              items:@[ @"Ask each time", @"Copy to brow", @"Use original file" ]
++           selected:std::clamp<NSInteger>(chosen_->GetPrefs()->GetInteger(
++                                              "brow.notes.picture_mode"),
++                                          0, 2)
++             action:^(NSInteger index) {
++               if (weak && weak->chosen_) {
++                 weak->chosen_->GetPrefs()->SetInteger(
++                     "brow.notes.picture_mode",
++                     std::clamp<NSInteger>(index, 0, 2));
++               }
++             }];
++
+     if (!spaces_) {
+       spaces_ = std::make_unique<SettingsSpaces>(shell_.window);
+     }
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -591,6 +591,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/marker_panels.h",
+       "../brow/notes_page.cc",
+       "../brow/notes_page.h",
++      "../brow/notes_media_mac.h",
++      "../brow/notes_media_mac.mm",
+       "../brow/marker_panels.mm",
+       "../brow/library_drop.h",
+       "../brow/library_drop.mm",
+--- a/chrome/browser/resources/brow_notes/export.js
++++ b/chrome/browser/resources/brow_notes/export.js
+@@ -7,6 +7,7 @@ import {plainText, titleOf} from './edit
+ import {TABLE_LOOKS} from './schema.js';
+ import {citationText, entryOf, listedKeys, listTitle} from './sources.js';
+ import {writeDocx} from './docx_write.js';
++import {readOwnPicture} from './pictures.js';
+ 
+ // A document as a file for other programs. First it is laid out as a plain
+ // list of blocks in which nothing has to be worked out any more (citations are
+@@ -147,7 +148,7 @@ async function outline(doc, strokes, cha
+           break;
+         }
+         case 'picture': {
+-          const picture = await pictureOf(a.file);
++          const picture = await pictureOf(a);
+           if (picture) {
+             pictures.push(picture);
+           }
+@@ -221,9 +222,20 @@ const load = (url) => new Promise((done,
+ });
+ 
+ // In a format every program reads: {bytes, type, width, height}.
+-async function pictureOf(file) {
++async function pictureOf(attrs) {
+   try {
+-    const blob = await load(`/media/${file}`);
++    let blob;
++    if (attrs.path) {
++      const picture = await readOwnPicture(attrs.path, attrs.bookmark);
++      if (!picture) {
++        return null;
++      }
++      const bytes = Uint8Array.from(atob(picture.data),
++          (c) => c.charCodeAt(0));
++      blob = new Blob([bytes], {type: picture.type});
++    } else {
++      blob = await load(`/media/${attrs.file}`);
++    }
+     const map = await createImageBitmap(blob);
+     let bytes = new Uint8Array(await blob.arrayBuffer());
+     const at = (...start) => start.every((b, i) => bytes[i] === b);
+--- a/chrome/browser/resources/brow_notes/menus.js
++++ b/chrome/browser/resources/brow_notes/menus.js
+@@ -4,7 +4,7 @@
+ 
+ import {button, closePopover, el, popover} from './dom.js';
+ import * as edit from './editor.js';
+-import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, CellSelection, deleteColumn, deleteRow, deleteTable, isInTable, mergeCells, NodeSelection, Plugin, PluginKey, selectedRect, splitCell, TextSelection, Decoration, DecorationSet} from './prosemirror.js';
++import {addColumnAfter, addColumnBefore, addRowAfter, addRowBefore, CellSelection, deleteColumn, deleteRow, deleteTable, EditorState, isInTable, mergeCells, NodeSelection, Plugin, PluginKey, selectedRect, splitCell, TableMap, TextSelection, Decoration, DecorationSet} from './prosemirror.js';
+ import {schema, STYLES, TABLE_LOOKS} from './schema.js';
+ import {MARKERS} from './toolbar.js';
+ 
+@@ -163,8 +163,15 @@ const sortBy = (down) => (state, dispatc
+   return true;
+ };
+ 
+-export function tableEntries(page) {
++export function tableEntries(page, at) {
+   const {state} = page;
++  const rect = isInTable(state) ? selectedRect(state) : null;
++  const cellOffset = rect && rect.map.map[rect.top * rect.map.width + rect.left];
++  const cell = rect?.table.nodeAt(cellOffset);
++  const canSplit = cell &&
++      (cell.attrs.rowspan > 1 || cell.attrs.colspan > 1) &&
++      (!(state.selection instanceof CellSelection) ||
++       state.selection.$anchorCell.pos === state.selection.$headCell.pos);
+   const does = (name, command) =>
+       ({name, run: () => page.run(command), off: !command(state)});
+   return [
+@@ -172,7 +179,9 @@ export function tableEntries(page) {
+     does('Insert Row Below', addRowAfter),
+     does('Insert Column Left', addColumnBefore),
+     does('Insert Column Right', addColumnAfter), null,
+-    does('Merge Cells', mergeCells), does('Split Cell', splitCell),
++    does('Merge Cells', mergeCells),
++    {name: 'Split Cell…', off: !canSplit,
++     run: () => splitCellDialog(page, at)},
+     {name: 'Sort by This Column', more: [
+       does('Ascending', sortBy(false)), does('Descending', sortBy(true)),
+     ]}, null,
+@@ -185,6 +194,81 @@ export function tableEntries(page) {
+   ];
+ }
+ 
++function splitCellDialog(page, at) {
++  const initial = selectedRect(page.state);
++  const cellOffset = initial.map.map[
++      initial.top * initial.map.width + initial.left];
++  const cell = initial.table.nodeAt(cellOffset);
++  const cellRect = initial.map.findCell(cellOffset);
++  const height = cell.attrs.rowspan || 1;
++  const width = cell.attrs.colspan || 1;
++  const field = (name, value, max) => el('label', {class: 'line-of'},
++      el('span', {}, name),
++      el('input', {type: 'number', class: 'field', min: 1, max, step: 1,
++                   value, 'aria-label': name}));
++  const rows = field('Rows', height, height);
++  const columns = field('Columns', width, width);
++  const done = () => {
++    const wantedRows = Math.max(1, Math.min(height, Number(rows.lastChild.value)));
++    const wantedColumns = Math.max(1,
++        Math.min(width, Number(columns.lastChild.value)));
++    closePopover();
++    page.run((state, dispatch) => {
++      const here = selectedRect(state);
++      const {top, left} = here.map.findCell(
++          here.map.map[here.top * here.map.width + here.left]);
++      // The table's own commands, one after the other on a copy; their steps
++      // then go into the document as one change, so that one undo is enough.
++      const all = state.tr;
++      let copy = EditorState.create({doc: state.doc});
++      const cellAt = (row, column) => {
++        const table = copy.doc.nodeAt(here.tableStart - 1);
++        const map = TableMap.get(table);
++        return here.tableStart + map.map[row * map.width + column];
++      };
++      const does = (command, from, to) => {
++        copy = copy.apply(copy.tr.setSelection(
++            CellSelection.create(copy.doc, from, to)));
++        let next = null;
++        if (!command(copy, (tr) => next = tr)) {
++          return false;
++        }
++        next.steps.forEach((step) => all.step(step));
++        copy = copy.apply(next);
++        return true;
++      };
++      const first = cellAt(top, left);
++      if (!does(splitCell, first, first)) {
++        return false;
++      }
++      const edge = (span, parts, index) => Math.floor(span * index / parts);
++      for (let row = 0; row < wantedRows; row++) {
++        for (let column = 0; column < wantedColumns; column++) {
++          const from = [top + edge(height, wantedRows, row),
++                        left + edge(width, wantedColumns, column)];
++          const to = [top + edge(height, wantedRows, row + 1) - 1,
++                      left + edge(width, wantedColumns, column + 1) - 1];
++          if (from[0] === to[0] && from[1] === to[1]) {
++            continue;
++          }
++          if (!does(mergeCells, cellAt(...from), cellAt(...to))) {
++            return false;
++          }
++        }
++      }
++      dispatch(all.setSelection(TextSelection.near(
++          all.doc.resolve(cellAt(top, left) + 1))));
++      return true;
++    });
++  };
++  popover(at ?? page.view.coordsAtPos(page.state.selection.from),
++      el('div', {class: 'form'},
++          el('strong', {}, 'Split Cell'),
++          el('p', {}, `This cell spans ${height} rows and ${width} columns.`),
++          rows, columns,
++          button('Split', 'Split', done, {class: 'default', title: null})));
++}
++
+ // A table's style, on whatever ProseMirror wraps it in.
+ export const tableLooks = new Plugin({
+   key: new PluginKey('looks'),
+@@ -329,7 +413,7 @@ export class Menus {
+         {name: 'Paste and Match Style', keys: '⌥⇧⌘V', run: native('plain')},
+         null);
+     if (isInTable(state)) {
+-      all.push(...tableEntries(page), null);
++      all.push(...tableEntries(page, at), null);
+     }
+     const style = edit.currentParagraph(state)?.attrs.style;
+     if (word) {
+@@ -356,6 +440,7 @@ export class Menus {
+     if (said.trim()) {
+       const short = said.length > 22 ? `${said.slice(0, 20).trim()}…` : said;
+       all.push({name: `Look Up “${short}”`, run: native('define')});
++      all.push({name: 'Synonyms…', run: native('define')});
+     }
+     return all;
+   }
+--- a/chrome/browser/resources/brow_notes/notes.css
++++ b/chrome/browser/resources/brow_notes/notes.css
+@@ -442,6 +442,14 @@ figure.picture { margin: 1em 0 !importan
+ .picture[data-align=right] { float: right; margin: .35em 0 .5em 1.2em !important; }
+ .frame { position: relative; line-height: 0; }
+ .frame img { width: 100%; height: auto; }
++.picture-missing {
++  min-height: 120px; padding: 18px; display: flex; flex-direction: column;
++  align-items: center; justify-content: center; gap: 10px; text-align: center;
++  line-height: 1.4; border: 1px solid var(--line); border-radius: 10px;
++  color: var(--soft); background: var(--field);
++}
++.picture-missing strong { color: var(--ink); font-weight: 500; }
++.picture-missing .default { min-height: 27px; padding: 0 11px; }
+ [data-mode=markdown] .frame img { border-radius: 10px; }
+ .frame i { display: none; position: absolute; width: 11px; height: 11px; border-radius: 6px; background: #fff; border: 1.5px solid var(--accent); }
+ .chosen .frame { outline: 1.5px solid var(--accent); }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -10,7 +10,7 @@ import {DRAG_TYPE, Material} from './mat
+ import {Pages} from './pages.js';
+ import {Changes, track} from './changes.js';
+ import {Menus, tableLooks} from './menus.js';
+-import {droppedThings, isPicture, keepFile, keepPicture, makePicture, pictureKept, pictureView} from './pictures.js';
++import {choosePicture, droppedThings, isPicture, keepFile, keepPicture, makePicture, pictureAnswered, pictureKept, pictureView, readOwnPicture} from './pictures.js';
+ import {readDocx} from './docx.js';
+ import {OPENS, readFile} from './read.js';
+ import {AllSelection, EditorView, findNext, findPrev, Plugin, replaceAll, replaceNext, SearchQuery, setSearchState, TextSelection} from './prosemirror.js';
+@@ -34,6 +34,8 @@ class Page {
+   constructor() {
+     this.id = location.pathname.replace(/^\/+/, '');
+     this.mode = 'markdown';
++    this.defaultMode = 'markdown';
++    this.pictureMode = 0;
+     this.tagNames = MARKERS.map(([name]) => name);
+     this.redraws = new Set();
+     // How it's shown; the same for every document.
+@@ -159,6 +161,11 @@ class Page {
+     if (message.tagNames) {
+       this.tagNames = message.tagNames;
+     }
++    if (message.settings) {
++      this.defaultMode = message.settings.defaultMode === 1 ? 'word' : 'markdown';
++      this.pictureMode = Math.max(0, Math.min(2,
++          Number(message.settings.pictureMode) || 0));
++    }
+     if (message.material) {
+       this.material.set(message.material);
+       this.board?.draw();
+@@ -169,6 +176,9 @@ class Page {
+     if (message.kept) {
+       pictureKept(message.kept);
+     }
++    if (message.picture) {
++      pictureAnswered(message.picture);
++    }
+     if (message.written) {
+       this.written(message.written);
+     }
+@@ -218,6 +228,7 @@ class Page {
+       }
+     }
+     if (!doc) {
++      this.mode = this.defaultMode;
+       // A Word file opened from another document.
+       const key = `new:${this.id}`;
+       const waiting = localStorage[key];
+@@ -271,6 +282,25 @@ class Page {
+   }
+   // Cut, copy, paste, plain, define: the browser's own, on what's selected.
+   native(what) {
++    if (what === 'define' && this.state.selection.empty) {
++      const $pos = this.state.selection.$from;
++      if ($pos.parent.isTextblock) {
++        const text = $pos.parent.textBetween(0, $pos.parent.content.size);
++        const letter = /[\p{L}\p{N}\p{M}'’-]/u;
++        let [start, end] = [$pos.parentOffset, $pos.parentOffset];
++        while (start > 0 && letter.test(text[start - 1])) {
++          start--;
++        }
++        while (end < text.length && letter.test(text[end])) {
++          end++;
++        }
++        if (start < end) {
++          this.view.dispatch(this.state.tr.setSelection(TextSelection.create(
++              this.state.doc, $pos.pos - $pos.parentOffset + start,
++              $pos.pos - $pos.parentOffset + end)));
++        }
++      }
++    }
+     this.view.focus();
+     send('notesNative', what);
+   }
+@@ -713,6 +743,67 @@ class Page {
+     input.click();
+   }
+ 
++  pickPicture(at) {
++    if (this.pictureMode === 0) {
++      popover(at,
++          item('Copy to brow', () => this.addPicture(1)),
++          item('Use Original File', () => this.addPicture(2)));
++      return;
++    }
++    this.addPicture(this.pictureMode);
++  }
++
++  pickOwnPicture(at, pos) {
++    this.addPicture(2, pos);
++  }
++
++  async addPicture(mode, pos = this.state.selection.from) {
++    const picked = await choosePicture();
++    if (!picked) {
++      return;
++    }
++    const bytes = Uint8Array.from(atob(picked.data),
++        (c) => c.charCodeAt(0));
++    const blob = new Blob([bytes], {type: picked.type});
++    let attrs;
++    if (mode === 2) {
++      attrs = {file: null, path: picked.path, bookmark: picked.bookmark};
++    } else {
++      const file = await keepPicture(blob);
++      if (!file) {
++        return;
++      }
++      attrs = {file, path: null, bookmark: null};
++    }
++    const node = makePicture(attrs.file, attrs);
++    const current = typeof pos === 'number' ? this.state.doc.nodeAt(pos) : null;
++    if (current?.type === nodes.picture) {
++      this.view.dispatch(this.state.tr.setNodeMarkup(pos, null, {
++        ...current.attrs, ...attrs,
++      }));
++      this.view.focus();
++    } else if (typeof pos === 'number') {
++      this.insertBlockAt(node, pos);
++    }
++  }
++
++  async copyOwnPicture(path, bookmark, pos) {
++    const picture = await readOwnPicture(path, bookmark);
++    if (!picture) {
++      return;
++    }
++    const bytes = Uint8Array.from(atob(picture.data),
++        (c) => c.charCodeAt(0));
++    const file = await keepPicture(new Blob([bytes], {type: picture.type}));
++    const current = this.state.doc.nodeAt(pos);
++    if (file && current?.type === nodes.picture) {
++      this.view.dispatch(this.state.tr.setNodeMarkup(pos, null, {
++        ...current.attrs, file, path: null, bookmark: null,
++      }));
++      this.view.focus();
++    }
++  }
++
+   drop(event) {
+     let data = event.dataTransfer?.getData(DRAG_TYPE);
+     if (!data && event.dataTransfer && !this.view.dragging) {
+--- a/chrome/browser/resources/brow_notes/pictures.js
++++ b/chrome/browser/resources/brow_notes/pictures.js
+@@ -35,6 +35,26 @@ export async function keepPicture(blob)
+   }
+   return answer('notesKeepPicture', blob.type, btoa(text));
+ }
++export const choosePicture = () => pictureRequest('notesChoosePicture');
++export const readOwnPicture = (path, bookmark) =>
++    pictureRequest('notesReadPicture', path, bookmark);
++
++function pictureRequest(name, ...args) {
++  return new Promise((resolve) => {
++    const token = String(++last);
++    waiting.set(token, resolve);
++    window.chrome?.send?.(name, [token, ...args]);
++  });
++}
++
++export function pictureAnswered(picture) {
++  const resolve = waiting.get(picture.token);
++  if (!resolve) {
++    return;
++  }
++  waiting.delete(picture.token);
++  resolve(picture.data ? picture : null);
++}
+ // One of the files you tagged.
+ export const keepFile = (url) => answer('notesKeepFile', url);
+ 
+@@ -45,10 +65,17 @@ export const makePicture = (file, more =
+     nodes.picture.create({file, ...more});
+ 
+ export function pictureView(page, node, view, getPos) {
+-  const image = el('img', {src: `/media/${node.attrs.file}`,
+-                           draggable: 'false'});
++  const image = el('img', {draggable: 'false'});
++  let objectUrl = '';
++  let read = 0;
++  const findFile = button('Find File…', 'Find File…', () => {
++    const pos = getPos();
++    page.pickOwnPicture(frame.getBoundingClientRect(), pos);
++  }, {class: 'default'});
++  const missing = el('div', {class: 'picture-missing', hidden: true},
++      el('strong', {}, 'Picture file unavailable'), findFile);
+   const caption = el('figcaption');
+-  const frame = el('div', {class: 'frame'}, image,
++  const frame = el('div', {class: 'frame'}, image, missing,
+       ['nw', 'ne', 'sw', 'se'].map((corner) => el('i', {class: corner})));
+   const dom = el('figure', {class: 'picture'}, frame, caption);
+   image.addEventListener('load', () => page.drawSoon());
+@@ -63,6 +90,41 @@ export function pictureView(page, node,
+     dom.dataset.align = align;
+     dom.style.width = `${width}%`;
+     image.alt = alt || words;
++    frame.classList.toggle('picture-own', Boolean(node.attrs.path));
++    const request = ++read;
++    if (node.attrs.path) {
++      image.hidden = true;
++      missing.hidden = false;
++      missing.querySelector('strong').textContent = node.attrs.path
++          .split('/').at(-1) || 'Picture file unavailable';
++      readOwnPicture(node.attrs.path, node.attrs.bookmark).then((picture) => {
++        if (request !== read) {
++          return;
++        }
++        if (picture) {
++          const bytes = Uint8Array.from(atob(picture.data),
++              (c) => c.charCodeAt(0));
++          const nextUrl = URL.createObjectURL(
++              new Blob([bytes], {type: picture.type}));
++          if (objectUrl) {
++            URL.revokeObjectURL(objectUrl);
++          }
++          objectUrl = nextUrl;
++          image.src = objectUrl;
++          image.hidden = false;
++          missing.hidden = true;
++        }
++        page.drawSoon();
++      });
++    } else {
++      missing.hidden = true;
++      image.hidden = false;
++      image.src = `/media/${node.attrs.file}`;
++      if (objectUrl) {
++        URL.revokeObjectURL(objectUrl);
++        objectUrl = '';
++      }
++    }
+     let number = 1;
+     page.state.doc.nodesBetween(0, getPos() ?? 0, (other) => {
+       number += other.type === nodes.picture && other.attrs.caption ? 1 : 0;
+@@ -96,6 +158,15 @@ export function pictureView(page, node,
+     const places = [['left', 'Text on the Right', 'wrapleft'],
+                     ['center', 'On Its Own', 'wrapnone'],
+                     ['right', 'Text on the Left', 'wrapright']];
++    const actions = node.attrs.path ? [
++      item('Keep a Copy in brow', () => page.copyOwnPicture(
++          node.attrs.path, node.attrs.bookmark, getPos())),
++      item('Choose Another File…', () => page.pickOwnPicture(
++          frame.getBoundingClientRect(), getPos())),
++    ] : [
++      item('Use My Own File…', () => page.pickOwnPicture(
++          frame.getBoundingClientRect(), getPos())),
++    ];
+     popover(frame.getBoundingClientRect(),
+         el('div', {class: 'row places'}, places.map(([id, name, sign]) =>
+             button(name, `icon:${sign}`, () => {
+@@ -108,6 +179,7 @@ export function pictureView(page, node,
+                 'aria-pressed': String(node.attrs.align === id)}))),
+         el('div', {class: 'ask tall'}, words, alt,
+            button('Done', 'Done', done, {class: 'default', title: null})),
++        ...actions,
+         item('Remove Picture', () => view.dispatch(
+             view.state.tr.delete(getPos(), getPos() + 1))));
+   };
+@@ -153,15 +225,21 @@ export function pictureView(page, node,
+   return {
+     dom,
+     update: (next) => {
+-      if (next.type !== nodes.picture || next.attrs.file !== node.attrs.file) {
++      if (next.type !== nodes.picture) {
+         return false;
+       }
+       node = next;
++      show();
+       return true;
+     },
+     selectNode: () => dom.classList.add('chosen'),
+     deselectNode: () => dom.classList.remove('chosen'),
+-    destroy: forget,
++    destroy: () => {
++      forget();
++      if (objectUrl) {
++        URL.revokeObjectURL(objectUrl);
++      }
++    },
+     ignoreMutation: () => true,
+   };
+ }
+--- a/chrome/browser/resources/brow_notes/schema.js
++++ b/chrome/browser/resources/brow_notes/schema.js
+@@ -242,7 +242,9 @@ export const schema = new Schema({
+       atom: true,
+       draggable: true,
+       attrs: {
+-        file: {},
++        file: {default: null},
++        path: {default: null},
++        bookmark: {default: null},
+         width: {default: 60},
+         align: {default: 'center'},
+         caption: {default: ''},
+--- a/chrome/browser/resources/brow_notes/toolbar.js
++++ b/chrome/browser/resources/brow_notes/toolbar.js
+@@ -235,6 +235,9 @@ export class Toolbar {
+       this.group(this.named(spelling, 'Spelling'),
+                  this.named(this.menu('Word Count', 'icon:count',
+                      (at) => this.page.showCount(at)), 'Word Count'),
++                 this.named(button('Synonyms', 'icon:books',
++                     () => this.page.native('define'), {class: 'tool'}),
++                     'Synonyms'),
+                  this.named(speak, 'Read Aloud')),
+       this.group(this.named(this.comment(), 'New Comment'),
+                  this.named(button('Next Comment', 'icon:next',
+@@ -599,7 +602,7 @@ export class Toolbar {
+   table() {
+     return this.menu('Table', 'icon:table', (at) => {
+       if (isInTable(this.page.state)) {
+-        showMenu(at, tableEntries(this.page));
++        showMenu(at, tableEntries(this.page, at));
+         return;
+       }
+       const label = el('small', {}, 'Table');
+@@ -630,8 +633,10 @@ export class Toolbar {
+         (id) => this.page.setCiteStyle(id), (s) => s.doc.attrs.cite, 84);
+   }
+   picture() {
+-    return button('Picture', 'icon:image', () => this.page.pick(
+-        'image/png,image/jpeg,image/gif,image/webp,image/avif'), {class: 'tool'});
++    const node = button('Picture', 'icon:image',
++        () => this.page.pickPicture(node.getBoundingClientRect()),
++        {class: 'tool'});
++    return node;
+   }
+   footnote() {
+     return this.menu('Footnote', el('span', {}, 'a', el('sup', {}, '1')),
