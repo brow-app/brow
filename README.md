@@ -272,6 +272,11 @@ are in [`patches/brow/`](patches/brow). The build takes several hours and
 around 100 GB of disk; see [docs/building.md](docs/building.md) for Helium's
 steps, then `./brow-release.sh` to make a release build and a .dmg.
 
+## Contributing
+
+Bug reports, ideas and pull requests are welcome. Every change is looked at before
+it goes in. [CONTRIBUTING.md](CONTRIBUTING.md) explains how.
+
 ## Credits
 
 brow wouldn't exist without:

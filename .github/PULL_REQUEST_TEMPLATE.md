@@ -1,14 +1,13 @@
-For your pull request to not get closed without review, please confirm that:
+**What changes for someone using brow?**
 
-- [ ] An issue exists where the maintainers agreed that this should be implemented.
-      If such issue did not exist before, I opened one.
-- [ ] I tested that my contribution works locally, and does not break anything,
-      otherwise I have marked my PR as draft.
-- [ ] If my contribution is non-trivial, I did not use AI to write most of it.
-- [x] I understand that I will be permanently banned from interacting with this
-      organization if I lied by checking any of these checkboxes.
-- [ ] The pull request contents are only relevant to the macOS platform, and can in
-      no way be applied to other platforms.
----
 
-[short description of your PR goes here]
+**How did you try it?** (macOS version, sidebar or tabs on top, light or dark)
+
+
+**Screenshot or recording**, if you can see the change:
+
+
+- [ ] I built brow with this change and used it.
+- [ ] It's one change, in a patch of its own (see [CONTRIBUTING.md](https://github.com/brow-app/brow/blob/main/CONTRIBUTING.md)).
+- [ ] If it's a new feature or changes the look, there's an issue where it was agreed on:
+- [ ] Code or artwork from somewhere else is named here, with its license.

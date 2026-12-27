@@ -3,9 +3,8 @@
 ## Reporting a problem
 
 Please don't write the details of a security problem in a public issue. Instead,
-[open an issue](https://github.com/brow-app/brow/issues/new) that only says you
-found one, or write to [@brow_app](https://x.com/brow_app) on X, and we'll find a
-private way to talk.
+[report it privately](https://github.com/brow-app/brow/security/advisories/new) on
+GitHub, or write to [@brow_app](https://x.com/brow_app) on X.
 
 Then tell us what happens, how to make it happen, and which version of brow you use
 (Settings › About). brow is a personal project, so there is no bounty and no
