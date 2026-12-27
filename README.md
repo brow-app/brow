@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow with real websites: the window takes each page's colours, one click moves the tabs from the sidebar to the top, folders open, Spaces slide past, pages sit side by side, a link opens as a Peek, a website is restyled with a boost, the look turns dark from the search, the Library slides in, and profile icons melt into each other">
+  <img src="resources/brow-assets/clips/brow.webp" width="840" alt="A short film of brow in which one line keeps changing: brow is your browser, your research desk, your organizer, your word processor, your trip planner, your library. brow is yours.">
 </p>
 
 ---
@@ -38,12 +38,12 @@ never phones home.
 ## Features
 
 Everything you see brow do here, and in the film above, was recorded in brow itself.
-The clips below show the sidebar layout, with made-up websites.
+Most clips below show the sidebar layout.
 
 ### The sidebar
 
 <p align="center">
-  <img src="resources/brow-assets/clips/colours.webp" width="720" alt="The sidebar takes on the colours of each website as tabs are clicked">
+  <img src="resources/brow-assets/clips/colours.webp" width="720" alt="The window takes the colours of each website as tabs are clicked">
 </p>
 
 - **Liquid Glass**: the sidebar is real macOS glass. Pinned open it shows
@@ -58,6 +58,10 @@ The clips below show the sidebar layout, with made-up websites.
   bar or the search pop-up. Add your own in Settings.
 
 ### Tabs on top
+
+<p align="center">
+  <img src="resources/brow-assets/clips/layout.webp" width="720" alt="One click moves the tabs from the sidebar into one row at the top">
+</p>
 
 Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearance.
 
@@ -137,7 +141,7 @@ Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearanc
 ### Search pop-up
 
 <p align="center">
-  <img src="resources/brow-assets/clips/search.webp" width="720" alt="Typing dark in the search pop-up and picking Switch to Dark Mode turns brow dark">
+  <img src="resources/brow-assets/clips/search.webp" width="720" alt="Typing dark in the search pop-up and picking Switch to Dark Mode turns brow and Wikipedia dark">
 </p>
 
 - ⌘T opens a glass search pop-up instead of an empty tab: type to search,
@@ -152,7 +156,7 @@ Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearanc
 ### Split view
 
 <p align="center">
-  <img src="resources/brow-assets/clips/split.webp" width="720" alt="A tab is dropped onto another and both pages sit side by side; a third joins them and the strip glides along">
+  <img src="resources/brow-assets/clips/split.webp" width="720" alt="Tabs are dropped onto each other and their pages sit side by side; with a third one the strip glides along">
 </p>
 
 - **Drop a tab onto another tab** to view them side by side.
@@ -170,7 +174,7 @@ Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearanc
 ### Websites, your way
 
 <p align="center">
-  <img src="resources/brow-assets/clips/boost.webp" width="720" alt="A boost gives a website new colours and another font">
+  <img src="resources/brow-assets/clips/boost.webp" width="720" alt="A boost gives Wikipedia new colours and another font">
 </p>
 
 - **About This Page**, behind the website's logo in the address bar, has everything for the page
@@ -187,10 +191,7 @@ Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearanc
 ### The Library
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="resources/brow-assets/clips/library-dark.webp">
-    <img src="resources/brow-assets/clips/library-light.webp" width="720" alt="Recent downloads rise out of their box, then the Library slides in with downloads, pictures and all Spaces">
-  </picture>
+  <img src="resources/brow-assets/clips/library.webp" width="720" alt="The Library slides in with downloads, pictures and all Spaces side by side">
 </p>
 
 - Click the box at the bottom of the sidebar and the Library slides in:
@@ -203,13 +204,27 @@ Prefer your tabs at the top? Pick it in the welcome or in Settings › Appearanc
 
 ### Highlights, notes and canvases
 
+<p align="center">
+  <img src="resources/brow-assets/clips/highlights.webp" width="720" alt="A sentence on Wikipedia is marked with a pen, and a note is written on it">
+</p>
+
 - **Highlighter Mode**: right-click a page and pick a pen. The words you select
   stay marked, and a click on them opens a note.
+
+<p align="center">
+  <img src="resources/brow-assets/clips/notes.webp" width="720" alt="A highlight is dragged from Your Material into an essay and brings its citation along">
+</p>
+
 - **Notes** are written in Markdown or on Word-like pages with styles, tables,
   footnotes, comments and tracked changes. Word files open, and notes export to
   Word, Markdown, web pages and more.
 - **Your Material** keeps your highlights, links and pictures next to the text.
   Drag in a quote, and its citation and bibliography entry come along.
+
+<p align="center">
+  <img src="resources/brow-assets/clips/canvas.webp" width="720" alt="A canvas for a trip to Istanbul: a route is drawn on the map and a note is written">
+</p>
+
 - **Canvases** are free boards for pictures, notes, links and drawings.
 - **Cite This Page** in MLA, Chicago or APA, made on your Mac. What a page
   doesn't say is marked as unknown, so check it before you use it.
@@ -296,6 +311,14 @@ brow wouldn't exist without:
   tick when a link is copied, the fill that runs between pinned tabs and the
   way a tab's speaker comes up are ported from it,
 - and [Arc](https://arc.net), whose ideas inspired it.
+
+In the film and clips: photos of Istanbul by
+[Homakes](https://commons.wikimedia.org/wiki/File:Ayasofya_Meydan%C4%B1_2025.jpg)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0), made smaller), Hunanuk and
+İbrahim Mücahit Yıldız, text from [Wikipedia](https://en.wikipedia.org/wiki/Istanbul)
+([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)), map ©
+[OpenStreetMap contributors](https://www.openstreetmap.org/copyright). The websites
+belong to their owners, who have nothing to do with brow.
 
 brow is an independent project and is not made by or connected to The Browser
 Company, Helium or Google.
