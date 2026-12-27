@@ -1,0 +1,209 @@
+--- a/chrome/browser/resources/brow_notes/editor.js
++++ b/chrome/browser/resources/brow_notes/editor.js
+@@ -354,7 +354,7 @@ const rules = {
+ const remember = history();
+ const shared = [
+   keymap(KEYS), keymap(baseKeymap), remember, search(),
+-  dropCursor({color: 'var(--accent)', width: 2}), gapCursor(),
++  dropCursor({color: 'var(--accent)', width: 2, class: 'drop-line'}), gapCursor(),
+   columnResizing(), tableEditing(),
+ ];
+ 
+--- a/chrome/browser/resources/brow_notes/material.js
++++ b/chrome/browser/resources/brow_notes/material.js
+@@ -18,6 +18,165 @@ const KINDS = [
+   ['folder', 'Folders'],
+ ];
+ 
++// macOS draws a dragged thing as a still picture. This is the card itself: it
++// lifts, tilts, follows the pointer, and lands or goes back to its place.
++let lifted = null;
++
++class LiftedCard {
++  constructor(row, e) {
++    this.row = row;
++    this.calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
++    const box = row.getBoundingClientRect();
++    this.dx = e.clientX - box.left;
++    this.dy = e.clientY - box.top;
++    this.x = this.toX = e.clientX;
++    this.y = this.toY = e.clientY;
++    this.lift = this.toLift = 0;
++    this.shrink = this.toShrink = 0;
++    this.shown = this.toShown = 1;
++    this.dom = row.cloneNode(true);
++    this.dom.classList.add('lifted');
++    this.dom.removeAttribute('draggable');
++    this.dom.setAttribute('aria-hidden', 'true');
++    this.dom.style.width = `${box.width}px`;
++    this.dom.style.transformOrigin = `${this.dx}px ${this.dy}px`;
++    this.empty = el('div', {class: 'no-picture'});
++    document.body.append(this.empty, this.dom);
++    e.dataTransfer.setDragImage(this.empty, 0, 0);
++    row.classList.add('away');
++    this.toLift = 1;
++    this.put();
++    this.wake();
++  }
++
++  put() {
++    const k = this.calm ? 1 : 1 - .12 * this.lift - .25 * this.shrink;
++    const turn = this.calm ? 0 : -2.2 * this.lift;
++    this.dom.style.transform = `translate(${this.x - this.dx}px, ${
++        this.y - this.dy}px) rotate(${turn}deg) scale(${k})`;
++    this.dom.style.opacity = this.shown;
++    this.dom.style.setProperty('--lift', this.lift);
++  }
++
++  // Draws only while something is still on its way.
++  wake() {
++    if (this.frame) {
++      return;
++    }
++    let last = performance.now();
++    const step = (now) => {
++      const dt = Math.min(.05, Math.max(0, now - last) / 1000);
++      last = now;
++      let moving = false;
++      const go = (name, to, speed, near) => {
++        const gap = this[to] - this[name];
++        if (Math.abs(gap) < near) {
++          this[name] = this[to];
++          return;
++        }
++        moving = true;
++        this[name] += gap * (1 - Math.exp(-speed * dt));
++      };
++      const follow = this.calm ? 1000 : this.going ? 16 : 48;
++      go('x', 'toX', follow, .1);
++      go('y', 'toY', follow, .1);
++      go('lift', 'toLift', 15, .004);
++      go('shrink', 'toShrink', 18, .004);
++      go('shown', 'toShown', 20, .01);
++      this.put();
++      this.frame = moving ? requestAnimationFrame(step) : 0;
++      if (!moving && this.going) {
++        this.remove();
++      }
++    };
++    this.frame = requestAnimationFrame(step);
++  }
++
++  over(e) {
++    if (!this.going) {
++      e.dataTransfer.dropEffect = 'copy';
++      this.toX = e.clientX;
++      this.toY = e.clientY;
++      this.toShown = 1;
++      this.wake();
++    }
++  }
++
++  // The pointer is over another page or app.
++  leave() {
++    if (!this.going) {
++      this.toShown = 0;
++      this.wake();
++    }
++  }
++
++  land() {
++    this.going = true;
++    this.row.classList.remove('away');
++    this.toShrink = 1;
++    this.toShown = 0;
++    this.wake();
++  }
++
++  goHome() {
++    if (this.going) {
++      return;
++    }
++    const box = this.row.getBoundingClientRect();
++    if (this.calm || !this.row.isConnected || !box.width ||
++        this.shown < .5) {
++      this.land();
++      return;
++    }
++    this.going = true;
++    this.toX = box.left + this.dx;
++    this.toY = box.top + this.dy;
++    this.toLift = 0;
++    this.wake();
++  }
++
++  remove() {
++    cancelAnimationFrame(this.frame);
++    this.row.classList.remove('away');
++    this.dom.remove();
++    this.empty.remove();
++    if (lifted === this) {
++      lifted = null;
++    }
++  }
++}
++
++document.addEventListener('dragover', (e) => lifted?.over(e), true);
++document.addEventListener('dragover', (e) => {
++  if (!lifted || lifted.going) {
++    return;
++  }
++  // Nothing takes it here: accepted all the same, else macOS would hold the
++  // card for a moment before it lets it go back.
++  lifted.nowhere = !e.defaultPrevented;
++  if (lifted.nowhere) {
++    e.preventDefault();
++    e.dataTransfer.dropEffect = 'move';
++  }
++});
++document.addEventListener('dragleave', (e) => {
++  if (!e.relatedTarget) {
++    lifted?.leave();
++  }
++}, true);
++document.addEventListener('drop', (e) => {
++  if (!lifted) {
++    return;
++  }
++  if (lifted.nowhere) {
++    e.preventDefault();
++    e.stopPropagation();
++    lifted.goHome();
++  } else {
++    lifted.land();
++  }
++}, true);
++
+ const idOf = (t) => t.folder || t.note || t.source?.key || t.url;
+ 
+ export class Material {
+@@ -168,10 +327,13 @@ export class Material {
+             () => this.page.toggleListed(thing.source), {class: 'chip'}) :
+             cited ? el('small', {class: 'cited'}, 'Cited') : null);
+     row.addEventListener('dragstart', (e) => {
+-      e.dataTransfer.effectAllowed = 'copy';
++      e.dataTransfer.effectAllowed = 'copyMove';
+       e.dataTransfer.setData(DRAG_TYPE, JSON.stringify(thing));
+       e.dataTransfer.setData('text/plain', thing.text || thing.title);
++      lifted?.remove();
++      lifted = new LiftedCard(row, e);
+     });
++    row.addEventListener('dragend', () => lifted?.goHome());
+     return row;
+   }
+ }
+--- a/chrome/browser/resources/brow_notes/notes.css
++++ b/chrome/browser/resources/brow_notes/notes.css
+@@ -309,6 +309,12 @@ body[data-mode=word] .round, body[data-m
+ .cites { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 7px 0 0 4px; border-top: 1px solid var(--line); }
+ .part { display: block; margin: 7px 4px 3px; }
+ .thing { background: var(--field); border: .5px solid var(--line); border-radius: 12px; padding: 8px 10px; margin-top: 6px; cursor: grab; }
++.thing.away { opacity: .45; }
++.lifted { position: fixed; left: 0; top: 0; z-index: 90; margin: 0; pointer-events: none; will-change: transform, opacity; background: #fff; box-shadow: 0 12px 34px rgba(0, 0, 0, calc(.26 * var(--lift, 0))); }
++@media (prefers-color-scheme: dark) { .lifted { background: #333338; } }
++.no-picture { position: fixed; left: 0; top: 0; width: 1px; height: 1px; pointer-events: none; }
++.drop-line { border-radius: 1px; transition: left .11s ease-out, top .11s ease-out, width .11s ease-out, height .11s ease-out; }
++@media (prefers-reduced-motion: reduce) { .drop-line { transition: none; } }
+ .thing b { font-weight: 550; display: block; overflow-wrap: anywhere; }
+ .thing small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+ .thing q { quotes: none; border-left: 3px solid var(--c); padding-left: 8px; display: block; margin-bottom: 3px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
