@@ -1,0 +1,157 @@
+--- a/chrome/browser/resources/brow_notes/menus.js
++++ b/chrome/browser/resources/brow_notes/menus.js
+@@ -348,9 +348,7 @@ export class Menus {
+             does(name, edit.setStyle(id), id === style))}, null,
+         {name: 'Highlight', off: none, more: [
+           ...MARKERS.map(([, colour], i) => ({
+-            ...does(page.tagNames[i], edit.setMark('marker',
+-                                                   {colour: i, note: null})),
+-            dot: colour,
++            name: page.tagNames[i], run: () => page.mark(i), dot: colour,
+           })), null, does('No Highlight', edit.setMark('marker', null))]},
+         {name: 'Cite…', run: () => page.askCite(at)},
+         {name: 'Link…', keys: '⌘K', run: () => page.toolbar.showLink(at)},
+--- a/chrome/browser/resources/brow_notes/notes.css
++++ b/chrome/browser/resources/brow_notes/notes.css
+@@ -576,6 +576,10 @@ body[data-mode=canvas] .material { botto
+   .no-strokes .strokes { display: none; }
+ }
+ 
++@media screen {
++  .plain .strokes { display: none; }
++}
++
+ @media (min-width: 900px) {
+   .with-material[data-mode=markdown] .paper { margin-right: max(300px, calc(50% - 350px)); }
+ }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -38,6 +38,8 @@ class Page {
+     this.redraws = new Set();
+     // How it's shown; the same for every document.
+     this.look = {ruler: true, marks: false, spelling: true, zoom: null};
++    this.highlightsOff = Boolean(sessionStorage.highlightsOff);
++    document.body.classList.toggle('plain', this.highlightsOff);
+     try {
+       Object.assign(this.look, JSON.parse(localStorage.look || '{}'));
+     } catch {
+@@ -151,6 +153,9 @@ class Page {
+     if (message.written) {
+       this.written(message.written);
+     }
++    if (message.toggleHighlights) {
++      this.showHighlights(Boolean(this.highlightsOff));
++    }
+     if (message.versions) {
+       this.versions.fill(message.versions);
+     }
+@@ -484,7 +489,8 @@ class Page {
+             return false;
+           }
+           const mark = event.target.closest?.('mark[data-note]');
+-          if (mark && !event.metaKey && this.state.selection.empty) {
++          if (mark && !event.metaKey && !this.highlightsOff &&
++              this.state.selection.empty) {
+             this.showHighlight(mark);
+           }
+           return false;
+@@ -987,6 +993,22 @@ class Page {
+     this.footnotes.hidden = !all.length;
+   }
+ 
++  // Highlighter Mode's shortcut, here: the strokes go, the words and what they
++  // are linked to stay. For this tab, until it's closed.
++  showHighlights(on) {
++    this.highlightsOff = !on;
++    sessionStorage.highlightsOff = on ? '' : '1';
++    document.body.classList.toggle('plain', !on);
++    if (!this.board) {
++      this.toolbar.update(this.state);
++    }
++  }
++  // Whoever marks something wants to see it.
++  mark(colour) {
++    this.showHighlights(true);
++    this.run(edit.setMark('marker', {colour, note: null}));
++  }
++
+   // --- Copy Formatting, sharing ---
+ 
+   pickFormat() {
+--- a/chrome/browser/resources/brow_notes/toolbar.js
++++ b/chrome/browser/resources/brow_notes/toolbar.js
+@@ -279,6 +279,11 @@ export class Toolbar {
+           'aria-pressed', String(this.page.look[key])));
+       return this.named(node, label);
+     };
++    const strokes = button('Highlights', 'icon:pen',
++        () => this.page.showHighlights(Boolean(this.page.highlightsOff)),
++        {class: 'tool'});
++    this.watch.push(() => strokes.setAttribute(
++        'aria-pressed', String(!this.page.highlightsOff)));
+     return [
+       this.group(
+           this.named(button('Zoom Out', 'icon:zoomout',
+@@ -288,7 +293,8 @@ export class Toolbar {
+           this.named(button('Page Width', 'icon:width',
+               () => this.page.setZoom('width'), {class: 'tool'}), 'Page Width')),
+       this.group(flip('Ruler', 'icon:ruler', 'ruler'),
+-                 flip('Formatting Marks', 'icon:paragraph', 'marks')),
++                 flip('Formatting Marks', 'icon:paragraph', 'marks'),
++                 this.named(strokes, 'Highlights')),
+       this.group(this.named(button('Your Material', 'icon:material',
+           () => this.page.openMaterial(), {class: 'tool'}), 'Your Material')),
+     ];
+@@ -398,7 +404,7 @@ export class Toolbar {
+         el('div', {class: 'dots'}, MARKERS.map(([, colour], i) =>
+             button(this.page.tagNames[i], '', () => {
+               closePopover();
+-              this.page.run(edit.setMark('marker', {colour: i, note: null}));
++              this.page.mark(i);
+             }, {class: 'dot', style: `background:${colour}`})),
+             button('No Highlight', 'icon:close', () => {
+               closePopover();
+@@ -528,7 +534,11 @@ export class Toolbar {
+     const dots = MARKERS.map(([, colour], i) => {
+       const dot = button(this.page.tagNames[i], '', () => {
+         const on = edit.markAt(this.page.state, 'marker')?.attrs.colour === i;
+-        this.page.run(edit.setMark('marker', on ? null : {colour: i, note: null}));
++        if (on) {
++          this.page.run(edit.setMark('marker', null));
++        } else {
++          this.page.mark(i);
++        }
+       }, {class: 'dot', style: `background:${colour}`});
+       this.watch.push((s) => dot.setAttribute('aria-pressed',
+           String(edit.markAt(s, 'marker')?.attrs.colour === i)));
+--- a/chrome/browser/ui/views/brow/page_marker.mm
++++ b/chrome/browser/ui/views/brow/page_marker.mm
+@@ -35,6 +35,7 @@
+ #import "chrome/browser/ui/views/brow/marker_panels.h"
+ #include "chrome/browser/ui/views/brow/citation.h"
+ #include "chrome/browser/ui/views/brow/cite.h"
++#include "chrome/browser/ui/views/brow/notes_page.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
+ #include "chrome/common/chrome_isolated_world_ids.h"
+@@ -44,6 +45,7 @@
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_ui.h"
+ #include "content/public/browser/web_contents_observer.h"
+ #include "content/public/browser/web_contents_user_data.h"
+ #include "ui/gfx/color_utils.h"
+@@ -1225,6 +1227,12 @@ std::u16string DayOf(base::Time time) {
+ 
+ void ToggleHighlights(BrowserWindowInterface* browser) {
+   content::WebContents* const page = GetPageInFront(browser);
++  // In a note, its strokes go away and come back.
++  if (page && page->GetWebUI() && IsDocumentUrl(page->GetLastCommittedURL())) {
++    page->GetWebUI()->CallJavascriptFunctionUnsafe(
++        "notes.receive", base::DictValue().Set("toggleHighlights", true));
++    return;
++  }
+   PageMarker* const marker =
+       page ? PageMarker::FromWebContents(page) : nullptr;
+   if (marker && (marker->IsOn() || marker->CanTurnOn())) {

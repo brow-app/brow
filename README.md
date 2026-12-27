@@ -22,7 +22,7 @@
 ---
 
 > [!WARNING]
-> **Early release.** brow is at version 0.3.4 and is a personal project.
+> **Early release.** brow is at version 0.3.5 and is a personal project.
 > Many features are new and not fully tested yet, so expect bugs, odd
 > glitches and the occasional crash. There are no automatic updates: check
 > [Releases](../../releases) for new versions. Found a problem? Please
