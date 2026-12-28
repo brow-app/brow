@@ -1,0 +1,690 @@
+--- a/chrome/browser/ui/tabs/brow_tags.cc
++++ b/chrome/browser/ui/tabs/brow_tags.cc
+@@ -9,7 +9,9 @@
+ #include <utility>
+ 
+ #include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/json/values_util.h"
+@@ -21,6 +23,8 @@
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_attributes_entry.h"
++#include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -160,6 +164,9 @@ std::optional<TaggedThing> FromDict(cons
+   if (const std::string* const bookmark = dict.FindString("bookmark")) {
+     thing.bookmark = *bookmark;
+   }
++  if (const std::string* const profile = dict.FindString("profile")) {
++    thing.profile_dir = *profile;
++  }
+   if (const base::ListValue* const tags = dict.FindList("tags")) {
+     for (const base::Value& tag : *tags) {
+       if (tag.is_int() && tag.GetInt() >= 0 &&
+@@ -190,9 +197,163 @@ base::DictValue ToDict(const TaggedThing
+     dict.Set("path", thing.path.AsUTF8Unsafe());
+     dict.Set("bookmark", thing.bookmark);
+   }
++  if (!thing.profile_dir.empty()) {
++    dict.Set("profile", thing.profile_dir);
++  }
+   return dict;
+ }
+ 
++std::string ProfileDirOf(Profile* profile) {
++  return profile ? profile->GetPath().BaseName().AsUTF8Unsafe() : std::string();
++}
++
++base::FilePath SharedTagsPath() {
++  if (ProfileManager* const manager =
++          g_browser_process ? g_browser_process->profile_manager() : nullptr) {
++    return manager->user_data_dir().Append(kFileName);
++  }
++  return {};
++}
++
++std::vector<TaggedThing> ThingsFromJson(const std::optional<std::string>& json) {
++  std::vector<TaggedThing> things;
++  const std::optional<base::DictValue> dict =
++      json ? base::JSONReader::ReadDict(*json, base::JSON_PARSE_RFC)
++           : std::nullopt;
++  if (!dict) {
++    return things;
++  }
++  if (const base::ListValue* const list = dict->FindList("things")) {
++    for (const base::Value& value : *list) {
++      std::optional<TaggedThing> thing =
++          value.is_dict() ? FromDict(value.GetDict()) : std::nullopt;
++      if (thing) {
++        things.push_back(std::move(*thing));
++      }
++    }
++  }
++  return things;
++}
++
++void AbsorbThing(std::vector<TaggedThing>& into, TaggedThing thing) {
++  const auto found = std::ranges::find_if(into, [&](const TaggedThing& known) {
++    return thing.path.empty() ? known.path.empty() && known.url == thing.url
++                              : known.path == thing.path;
++  });
++  if (found == into.end()) {
++    into.push_back(std::move(thing));
++    return;
++  }
++  found->tags.PutAll(thing.tags);
++  if (found->title.empty()) {
++    found->title = thing.title;
++  }
++  if (found->bookmark.empty()) {
++    found->bookmark = thing.bookmark;
++  }
++  if (found->profile_dir.empty()) {
++    found->profile_dir = thing.profile_dir;
++  }
++  if (thing.time < found->time || found->time.is_null()) {
++    found->time = thing.time;
++  }
++}
++
++std::optional<std::string> JsonOf(const std::vector<TaggedThing>& things) {
++  base::ListValue list;
++  for (const TaggedThing& thing : things) {
++    list.Append(ToDict(thing));
++  }
++  return base::WriteJson(
++      base::DictValue().Set("version", 1).Set("things", std::move(list)));
++}
++
++void WriteThingsFile(const base::FilePath& path,
++                     const std::vector<TaggedThing>& things) {
++  if (path.empty()) {
++    return;
++  }
++  if (std::optional<std::string> json = JsonOf(things)) {
++    base::ImportantFileWriter::WriteFileAtomically(path, *json);
++  }
++}
++
++std::vector<base::FilePath> AllRegularProfilePaths() {
++  std::vector<base::FilePath> paths;
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!manager) {
++    return paths;
++  }
++  for (ProfileAttributesEntry* const entry :
++       manager->GetProfileAttributesStorage()
++           .GetAllProfilesAttributesSortedByNameWithCheck()) {
++    paths.push_back(entry->GetPath());
++  }
++  return paths;
++}
++
++struct ProfileTagSnapshot {
++  std::string dir;
++  std::vector<TaggedThing> things;
++  base::FilePath unread_path;
++};
++
++// Unions every profile's tags. Loaded profiles hand over what they have in
++// memory; the others are read from disk. The shared file is not read: after
++// tags are split again it would be out of date.
++std::vector<TaggedThing> MergeProfileTagSnapshots(
++    std::vector<ProfileTagSnapshot> snapshots) {
++  std::vector<TaggedThing> merged;
++  for (ProfileTagSnapshot& snapshot : snapshots) {
++    std::vector<TaggedThing> things = std::move(snapshot.things);
++    if (!snapshot.unread_path.empty()) {
++      things = ThingsFromJson(Read(snapshot.unread_path));
++    }
++    for (TaggedThing& thing : things) {
++      if (thing.profile_dir.empty()) {
++        thing.profile_dir = snapshot.dir;
++      }
++      AbsorbThing(merged, std::move(thing));
++    }
++  }
++  return merged;
++}
++
++std::vector<ProfileTagSnapshot> SnapshotProfileTags() {
++  std::vector<ProfileTagSnapshot> snapshots;
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  for (const base::FilePath& profile_path : AllRegularProfilePaths()) {
++    ProfileTagSnapshot snapshot;
++    snapshot.dir = profile_path.BaseName().AsUTF8Unsafe();
++    Profile* const profile =
++        manager ? manager->GetProfileByPath(profile_path) : nullptr;
++    TagsStore* const store =
++        profile ? static_cast<TagsStore*>(profile->GetUserData(kStoreKey))
++                : nullptr;
++    if (store && !store->things().empty()) {
++      snapshot.things = store->things();
++    } else {
++      snapshot.unread_path = profile_path.Append(kFileName);
++    }
++    snapshots.push_back(std::move(snapshot));
++  }
++  return snapshots;
++}
++
++TagsStore* SharedStore() {
++  static base::NoDestructor<std::unique_ptr<TagsStore>> store;
++  if (!*store) {
++    const base::FilePath path = SharedTagsPath();
++    if (path.empty()) {
++      return nullptr;
++    }
++    *store = std::make_unique<TagsStore>(path);
++  }
++  return store->get();
++}
++
+ std::vector<const TagDots*>& AllDots() {
+   static base::NoDestructor<std::vector<const TagDots*>> all;
+   return *all;
+@@ -215,22 +376,39 @@ bool TagsAreShared() {
+   return prefs && prefs->GetBoolean(kTagsSharedPref);
+ }
+ 
+-void SetTagsShared(bool shared, Profile* names_from) {
++void FinishShare(Profile* names_from,
++                 base::OnceClosure done,
++                 std::vector<TaggedThing> merged) {
+   PrefService* const local = LocalState();
+   if (!local) {
++    if (done) {
++      std::move(done).Run();
++    }
+     return;
+   }
+-  if (shared) {
+-    if (names_from && !names_from->IsOffTheRecord()) {
+-      EnsureProfileTagNamesSeeded(names_from);
+-      local->SetDict(kTagNamesPref,
+-                     names_from->GetPrefs()->GetDict(kTagNamesPref).Clone());
++  if (names_from && !names_from->IsOffTheRecord()) {
++    EnsureProfileTagNamesSeeded(names_from);
++    local->SetDict(kTagNamesPref,
++                   names_from->GetPrefs()->GetDict(kTagNamesPref).Clone());
++  }
++  if (TagsStore* const store = SharedStore()) {
++    store->ReplaceThings(std::move(merged));
++  }
++  local->SetBoolean(kTagsSharedPref, true);
++  if (done) {
++    std::move(done).Run();
++  }
++}
++
++void FinishUnshare(base::OnceClosure done,
++                   std::vector<TaggedThing> shared) {
++  PrefService* const local = LocalState();
++  if (!local) {
++    if (done) {
++      std::move(done).Run();
+     }
+-    local->SetBoolean(kTagsSharedPref, true);
+     return;
+   }
+-  // Switching to per-profile: every loaded profile starts with a copy of the
+-  // shared names (unloaded ones copy on first use via names_seeded).
+   if (ProfileManager* const manager = g_browser_process->profile_manager()) {
+     const base::DictValue shared_names = local->GetDict(kTagNamesPref).Clone();
+     for (Profile* const profile : manager->GetLoadedProfiles()) {
+@@ -240,7 +418,78 @@ void SetTagsShared(bool shared, Profile*
+       }
+     }
+   }
+-  local->SetBoolean(kTagsSharedPref, false);
++  const std::vector<base::FilePath> paths = AllRegularProfilePaths();
++  base::ThreadPool::PostTaskAndReply(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(
++          [](std::vector<base::FilePath> paths,
++             std::vector<TaggedThing> shared) {
++            for (const base::FilePath& profile_path : paths) {
++              WriteThingsFile(profile_path.Append(kFileName), shared);
++            }
++          },
++          paths, shared),
++      base::BindOnce(
++          [](std::vector<TaggedThing> shared, base::OnceClosure done) {
++            if (ProfileManager* const manager =
++                    g_browser_process ? g_browser_process->profile_manager()
++                                      : nullptr) {
++              for (const base::FilePath& profile_path :
++                   AllRegularProfilePaths()) {
++                if (Profile* const profile =
++                        manager->GetProfileByPath(profile_path)) {
++                  if (TagsStore* const store = static_cast<TagsStore*>(
++                          profile->GetUserData(kStoreKey))) {
++                    store->ReplaceThings(shared);
++                  }
++                }
++              }
++            }
++            if (PrefService* const prefs = LocalState()) {
++              prefs->SetBoolean(kTagsSharedPref, false);
++            }
++            if (done) {
++              std::move(done).Run();
++            }
++          },
++          std::move(shared), std::move(done)));
++}
++
++void SetTagsShared(bool shared, Profile* names_from, base::OnceClosure done) {
++  PrefService* const local = LocalState();
++  if (!local) {
++    if (done) {
++      std::move(done).Run();
++    }
++    return;
++  }
++  if (shared == TagsAreShared()) {
++    if (done) {
++      std::move(done).Run();
++    }
++    return;
++  }
++  if (shared) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(&MergeProfileTagSnapshots, SnapshotProfileTags()),
++        base::BindOnce(&FinishShare, names_from, std::move(done)));
++    return;
++  }
++  // Copy the shared set back so nothing loses its tags.
++  std::vector<TaggedThing> snapshot;
++  if (TagsStore* const store = SharedStore()) {
++    snapshot = store->things();
++  }
++  if (snapshot.empty()) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++        base::BindOnce(
++            []() { return ThingsFromJson(Read(SharedTagsPath())); }),
++        base::BindOnce(&FinishUnshare, std::move(done)));
++    return;
++  }
++  FinishUnshare(std::move(done), std::move(snapshot));
+ }
+ 
+ bool ProfileTagNamesDiffer(const std::vector<Profile*>& profiles) {
+@@ -323,6 +572,9 @@ TagsStore* TagsStore::Get(Profile* profi
+   if (!profile || profile->IsOffTheRecord()) {
+     return nullptr;
+   }
++  if (TagsAreShared()) {
++    return SharedStore();
++  }
+   if (!profile->GetUserData(kStoreKey)) {
+     profile->SetUserData(kStoreKey, std::make_unique<TagsStore>(
+                                         profile->GetPath().Append(kFileName)));
+@@ -330,6 +582,20 @@ TagsStore* TagsStore::Get(Profile* profi
+   return static_cast<TagsStore*>(profile->GetUserData(kStoreKey));
+ }
+ 
++Profile* ProfileOfTaggedThing(const TaggedThing& thing, Profile* fallback) {
++  if (thing.profile_dir.empty() || !g_browser_process ||
++      !g_browser_process->profile_manager()) {
++    return fallback;
++  }
++  ProfileManager* const manager = g_browser_process->profile_manager();
++  const base::FilePath path =
++      manager->user_data_dir().AppendASCII(thing.profile_dir);
++  if (Profile* const found = manager->GetProfileByPath(path)) {
++    return found;
++  }
++  return fallback;
++}
++
+ TagsStore::TagsStore(const base::FilePath& path)
+     : files_(base::ThreadPool::CreateSequencedTaskRunner(
+           {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
+@@ -431,6 +697,9 @@ TaggedThing* TagsStore::Find(const GURL&
+ }
+ 
+ void TagsStore::Set(TaggedThing thing) {
++  if (TagsAreShared() && thing.profile_dir.empty()) {
++    thing.profile_dir = ProfileDirOf(ActiveRegularProfile());
++  }
+   if (TaggedThing* const known = Find(thing.url, thing.path)) {
+     if (known->tags == thing.tags) {
+       return;
+@@ -454,6 +723,13 @@ void TagsStore::Set(TaggedThing thing) {
+   Write();
+   changed_.Notify();
+ }
++
++void TagsStore::ReplaceThings(std::vector<TaggedThing> things) {
++  things_ = std::move(things);
++  read_ = true;
++  Write();
++  changed_.Notify();
++}
+ 
+ void TagsStore::OnRead(std::optional<std::string> json) {
+   read_ = true;
+--- a/chrome/browser/ui/tabs/brow_tags.h
++++ b/chrome/browser/ui/tabs/brow_tags.h
+@@ -51,7 +51,11 @@ inline constexpr char kTagsSharedPref[]
+ 
+ bool TagsAreShared();
+ // When switching from own -> shared, `names_from` picks whose names to keep.
+-void SetTagsShared(bool shared, Profile* names_from = nullptr);
++// `done` runs on the UI thread after the tagged files, websites and notes
++// have been merged or copied back.
++void SetTagsShared(bool shared,
++                   Profile* names_from = nullptr,
++                   base::OnceClosure done = {});
+ // True if any two profiles currently have different effective tag names.
+ bool ProfileTagNamesDiffer(const std::vector<Profile*>& profiles);
+ 
+@@ -84,8 +88,15 @@ struct TaggedThing {
+   base::Time time;
+   // Finds the file again after it was moved or renamed (macOS's own, base64).
+   std::string bookmark;
++  // The profile folder that tagged it ("Default", "Profile 1", …). Used when
++  // tags are shared, so a click opens it in that profile.
++  std::string profile_dir;
+ };
+ 
++// The profile a shared tagged thing came from, or `fallback` if that profile
++// is gone or not loaded yet.
++Profile* ProfileOfTaggedThing(const TaggedThing& thing, Profile* fallback);
++
+ // brow: what you tagged, in a file of its own in the profile's folder. It
+ // never leaves the Mac. A tab is tagged by its page's address: the tag is still
+ // there when the tab is long closed. Highlights are not in here: their color
+@@ -117,6 +128,10 @@ class TagsStore : public base::SupportsU
+   base::CallbackListSubscription AddChangedCallback(
+       base::RepeatingClosure callback);
+ 
++  // Replaces everything in memory and on disk. Used when tags are shared or
++  // split again.
++  void ReplaceThings(std::vector<TaggedThing> things);
++
+  private:
+   TaggedThing* Find(const GURL& url, const base::FilePath& path);
+   void Set(TaggedThing thing);
+--- a/chrome/browser/ui/views/brow/library_view.h
++++ b/chrome/browser/ui/views/brow/library_view.h
+@@ -168,6 +168,9 @@ class LibraryView : public views::View,
+   bool HasProfileMenu(LibraryPage page) const;
+   bool IsAllProfiles() const;
+   std::vector<Profile*> GetShownProfiles() const;
++  // Notes and highlights on the Tags page: every profile when tags are shared.
++  std::vector<Profile*> GetTagProfiles() const;
++  void BindTagsStore();
+   void PickProfile(const base::FilePath& path);
+   void EnsureProfilesLoaded();
+   void OnProfileLoaded(int round, Profile* profile);
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -2213,20 +2213,19 @@ LibraryView::LibraryView(BrowserWindowIn
+         },
+         base::Unretained(this)));
+   }
+-  if (TagsStore* const tags = TagsStore::Get(profile)) {
+-    tags_changed_ = tags->AddChangedCallback(base::BindRepeating(
+-        [](LibraryView* self) {
+-          if (self->page_ == LibraryPage::kTags) {
+-            self->RebuildSoon();
+-            return;
+-          }
+-          for (LibraryRow* const row : self->tagged_rows_) {
+-            row->UpdateTags();
+-          }
+-        },
+-        base::Unretained(this)));
+-  }
++  BindTagsStore();
+   names_changed_.Init(g_browser_process->local_state());
++  names_changed_.Add(kTagsSharedPref,
++                     base::BindRepeating(
++                         [](LibraryView* self) {
++                           self->BindTagsStore();
++                           if (self->page_ == LibraryPage::kTags) {
++                             self->EnsureProfilesLoaded();
++                             self->FollowAllTaggedFiles();
++                             self->RebuildSoon();
++                           }
++                         },
++                         base::Unretained(this)));
+   names_changed_.Add(kTagNamesPref,
+                      base::BindRepeating(
+                          [](LibraryView* self) {
+@@ -2419,8 +2418,13 @@ void LibraryView::ShowPage(LibraryPage p
+   field_box_->SetVisible(searchable);
+   const bool show_pill = HasProfileMenu(page_);
+   profile_pill_->SetVisible(show_pill);
+-  if (show_pill) {
+-    UpdateProfilePill();
++  const bool load_others =
++      show_pill || (page_ == LibraryPage::kTags && TagsAreShared() &&
++                    GetProfileEntries().size() > 1);
++  if (load_others) {
++    if (show_pill) {
++      UpdateProfilePill();
++    }
+     EnsureProfilesLoaded();
+   } else {
+     ReleaseExtraProfiles();
+@@ -2946,6 +2950,23 @@ bool LibraryView::IsAllProfiles() const
+   return HasProfileMenu(page_) && chosen_profile_.empty();
+ }
+ 
++void LibraryView::BindTagsStore() {
++  tags_changed_ = {};
++  if (TagsStore* const tags = TagsStore::Get(browser_->GetProfile())) {
++    tags_changed_ = tags->AddChangedCallback(base::BindRepeating(
++        [](LibraryView* self) {
++          if (self->page_ == LibraryPage::kTags) {
++            self->RebuildSoon();
++            return;
++          }
++          for (LibraryRow* const row : self->tagged_rows_) {
++            row->UpdateTags();
++          }
++        },
++        base::Unretained(this)));
++  }
++}
++
+ std::vector<Profile*> LibraryView::GetShownProfiles() const {
+   Profile* const current = browser_->GetProfile();
+   if (!HasProfileMenu(page_)) {
+@@ -2979,6 +3000,30 @@ std::vector<Profile*> LibraryView::GetSh
+   return {};
+ }
+ 
++std::vector<Profile*> LibraryView::GetTagProfiles() const {
++  if (!TagsAreShared() || page_ != LibraryPage::kTags) {
++    return GetShownProfiles();
++  }
++  Profile* const current = browser_->GetProfile();
++  std::vector<Profile*> profiles;
++  for (ProfileAttributesEntry* entry : GetProfileEntries()) {
++    const base::FilePath path = entry->GetPath();
++    if (path == current->GetPath()) {
++      profiles.push_back(current);
++      continue;
++    }
++    const auto it =
++        std::ranges::find(profile_sources_, path, &ProfileSource::path);
++    if (it != profile_sources_.end() && (*it)->profile) {
++      profiles.push_back((*it)->profile.get());
++    }
++  }
++  if (profiles.empty()) {
++    profiles.push_back(current);
++  }
++  return profiles;
++}
++
+ void LibraryView::PickProfile(const base::FilePath& path) {
+   if (chosen_profile_ == path) {
+     return;
+@@ -3007,11 +3052,13 @@ void LibraryView::UpdateProfilePill() {
+ void LibraryView::EnsureProfilesLoaded() {
+   ProfileManager* const manager =
+       g_browser_process ? g_browser_process->profile_manager() : nullptr;
+-  if (!manager || !HasProfileMenu(page_)) {
++  const bool shared_tags =
++      page_ == LibraryPage::kTags && TagsAreShared();
++  if (!manager || (!HasProfileMenu(page_) && !shared_tags)) {
+     return;
+   }
+   std::vector<base::FilePath> wanted;
+-  if (chosen_profile_.empty()) {
++  if (chosen_profile_.empty() || shared_tags) {
+     for (ProfileAttributesEntry* entry : GetProfileEntries()) {
+       wanted.push_back(entry->GetPath());
+     }
+@@ -3046,7 +3093,9 @@ void LibraryView::EnsureProfilesLoaded()
+ }
+ 
+ void LibraryView::OnProfileLoaded(int round, Profile* profile) {
+-  if (round != profile_round_ || !profile || !HasProfileMenu(page_)) {
++  if (round != profile_round_ || !profile ||
++      (!HasProfileMenu(page_) &&
++       !(page_ == LibraryPage::kTags && TagsAreShared()))) {
+     return;
+   }
+   const base::FilePath path = profile->GetPath();
+@@ -3562,7 +3611,9 @@ void LibraryView::AddTags(const std::u16
+     return;
+   }
+   const std::vector<Profile*> profiles = GetShownProfiles();
++  const std::vector<Profile*> tag_profiles = GetTagProfiles();
+   const bool show_profile = IsAllProfiles();
++  const bool shared_tags = TagsAreShared();
+ 
+   // Everything with a tag, newest first.
+   struct Entry {
+@@ -3595,7 +3646,7 @@ void LibraryView::AddTags(const std::u16
+                      nullptr, nullptr, std::move(folder), space.id});
+     }
+   }
+-  for (Profile* const profile : profiles) {
++  for (Profile* const profile : tag_profiles) {
+     const TagsStore* const store = TagsStore::Get(profile);
+     const NotesStore* const notes = NotesStore::Get(profile);
+     if (!store || !notes) {
+@@ -3615,6 +3666,10 @@ void LibraryView::AddTags(const std::u16
+                      note.quote.empty() ? TagKind::kNotes : TagKind::kHighlights,
+                      TagSet({note.marker}), profile, &note, nullptr});
+     }
++    if (shared_tags) {
++      // One shared list of files and websites, not one per profile.
++      continue;
++    }
+     for (const TaggedThing& thing : store->things()) {
+       if (IsDocumentUrl(thing.url)) {
+         continue;
+@@ -3625,6 +3680,21 @@ void LibraryView::AddTags(const std::u16
+                      thing.tags, profile, nullptr, &thing});
+     }
+   }
++  if (shared_tags) {
++    Profile* const current = browser_->GetProfile();
++    if (const TagsStore* const store = TagsStore::Get(current)) {
++      for (const TaggedThing& thing : store->things()) {
++        if (IsDocumentUrl(thing.url)) {
++          continue;
++        }
++        Profile* const owner = ProfileOfTaggedThing(thing, current);
++        all.push_back({thing.time,
++                       thing.path.empty() ? TagKind::kLinks
++                                          : TagKindOf(thing.path),
++                       thing.tags, owner, nullptr, &thing});
++      }
++    }
++  }
+   std::ranges::stable_sort(all, std::ranges::greater(), &Entry::time);
+ 
+   // The tags, whatever has them, to pick one and to rename them.
+@@ -3735,7 +3805,11 @@ void LibraryView::AddTags(const std::u16
+     }
+     std::u16string profile_name;
+     gfx::Image profile_icon;
+-    if (show_profile && entry.profile) {
++    const bool badge_profile =
++        entry.profile &&
++        (show_profile ||
++         (shared_tags && entry.profile != browser_->GetProfile()));
++    if (badge_profile) {
+       if (ProfileAttributesEntry* const attr =
+               ProfileEntryOf(entry.profile->GetPath())) {
+         profile_name = attr->GetName();
+@@ -3748,7 +3822,7 @@ void LibraryView::AddTags(const std::u16
+         row->SetProfileBadge(profile_name, profile_icon);
+       }
+     } else if (entry.note) {
+-      AddNoteCard(entry.profile, *entry.note, show_profile);
++      AddNoteCard(entry.profile, *entry.note, badge_profile);
+     } else if (entry.thing->path.empty()) {
+       LibraryRow* const row = AddPageRow(
+           entry.profile, entry.thing->url, entry.thing->title,
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1170,8 +1170,15 @@ class SettingsWindow : public ProfileObs
+                  return;
+                }
+                if (!want_shared) {
+-                 SetTagsShared(false);
+-                 weak->Reload();
++                 SetTagsShared(
++                     false, nullptr,
++                     base::BindOnce(
++                         [](base::WeakPtr<SettingsWindow> self) {
++                           if (self) {
++                             self->Reload();
++                           }
++                         },
++                         weak->weak_factory_.GetWeakPtr()));
+                  return;
+                }
+                weak->SwitchTagsToShared();
+@@ -1221,8 +1228,9 @@ class SettingsWindow : public ProfileObs
+       }
+     }
+     if (!ProfileTagNamesDiffer(loaded)) {
+-      SetTagsShared(true, nullptr);
+-      Reload();
++      SetTagsShared(true, nullptr,
++                    base::BindOnce(&SettingsWindow::Reload,
++                                   weak_factory_.GetWeakPtr()));
+       return;
+     }
+     NSAlert* const alert = [[NSAlert alloc] init];
+@@ -1253,7 +1261,16 @@ class SettingsWindow : public ProfileObs
+                       if (Profile* const picked =
+                               g_browser_process->profile_manager()
+                                   ->GetProfileByPath(paths[index])) {
+-                        SetTagsShared(true, picked);
++                        SetTagsShared(
++                            true, picked,
++                            base::BindOnce(
++                                [](base::WeakPtr<SettingsWindow> self) {
++                                  if (self) {
++                                    self->Reload();
++                                  }
++                                },
++                                weak));
++                        return;
+                       }
+                     }
+                     weak->Reload();

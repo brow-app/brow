@@ -1,0 +1,2249 @@
+--- a/chrome/browser/resources/brow_notes/dom.js
++++ b/chrome/browser/resources/brow_notes/dom.js
+@@ -98,6 +98,7 @@ export function popover(at, ...children)
+   } else {
+     top = Math.max(margin, innerHeight - box.height - margin);
+   }
++  top = Math.max(margin, Math.min(innerHeight - box.height - margin, top));
+   open.style.left = `${Math.round(left)}px`;
+   open.style.top = `${Math.round(top)}px`;
+ 
+--- a/chrome/browser/resources/brow_notes/editor.js
++++ b/chrome/browser/resources/brow_notes/editor.js
+@@ -232,6 +232,65 @@ const plainFirst = (state, dispatch) =>
+   return style !== 'body' && setStyle('body')(state, dispatch);
+ };
+ 
++const liftEmptyListItem = (state, dispatch, view) => {
++  const {$from, empty} = state.selection;
++  if (!empty || $from.parentOffset || $from.parent.type !== nodes.paragraph ||
++      $from.parent.content.size || !inList(state)) {
++    return false;
++  }
++  return liftListItem(listItemIn(state))(state, dispatch, view);
++};
++
++const unwrapSpecialBlock = (state, dispatch) => {
++  const {$from, empty} = state.selection;
++  if (!empty || $from.parentOffset) {
++    return false;
++  }
++  const parent = $from.parent;
++  if (parent.type === nodes.code_block && !parent.content.size) {
++    const pos = $from.before();
++    if (dispatch) {
++      const tr = state.tr.replaceWith(pos, pos + parent.nodeSize,
++          nodes.paragraph.create());
++      tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
++      dispatch(tr.scrollIntoView());
++    }
++    return true;
++  }
++  if (parent.type === nodes.toggle_summary && $from.depth >= 2 &&
++      $from.node(-1).type === nodes.toggle) {
++    const tPos = $from.before(-1);
++    const tNode = $from.node(-1);
++    if (dispatch) {
++      const out = [nodes.paragraph.create(null, parent.content)];
++      for (let i = 1; i < tNode.childCount; i++) {
++        const child = tNode.child(i);
++        if (child.textContent.length || child.type !== nodes.paragraph) {
++          out.push(child);
++        }
++      }
++      const tr = state.tr.replaceWith(tPos, tPos + tNode.nodeSize, out);
++      tr.setSelection(TextSelection.near(tr.doc.resolve(tPos + 1)));
++      dispatch(tr.scrollIntoView());
++    }
++    return true;
++  }
++  if (parent.type === nodes.paragraph && !parent.content.size &&
++      $from.depth >= 2 && $from.node(-1).type === nodes.callout &&
++      $from.index(-1) === 0 && $from.node(-1).childCount === 1) {
++    const cPos = $from.before(-1);
++    const cNode = $from.node(-1);
++    if (dispatch) {
++      const tr = state.tr.replaceWith(cPos, cPos + cNode.nodeSize,
++          nodes.paragraph.create());
++      tr.setSelection(TextSelection.near(tr.doc.resolve(cPos + 1)));
++      dispatch(tr.scrollIntoView());
++    }
++    return true;
++  }
++  return false;
++};
++
+ const lineBreak = chainCommands(exitCode, (state, dispatch) => {
+   dispatch?.(state.tr.replaceSelectionWith(nodes.line_break.create())
+       .scrollIntoView());
+@@ -252,7 +311,8 @@ const tab = (by) => chainCommands(
+       if (inList(state) || !empty || by < 0) {
+         return changeIndent(by)(state, dispatch, view);
+       }
+-      if ($from.parent.attrs.style === 'code') {
++      if ($from.parent.type === nodes.code_block ||
++          $from.parent.attrs.style === 'code') {
+         dispatch?.(state.tr.insertText('  '));
+         return true;
+       }
+@@ -289,7 +349,7 @@ const KEYS = {
+           liftListItem(listItemIn(state))(state, dispatch, view),
+       newParagraph),
+   'Shift-Enter': lineBreak,
+-  'Backspace': chainCommands(undoInputRule, plainFirst),
++  'Backspace': chainCommands(undoInputRule, liftEmptyListItem, unwrapSpecialBlock, plainFirst),
+   'Tab': tab(1),
+   'Shift-Tab': tab(-1),
+ };
+@@ -299,6 +359,88 @@ const WORD_KEYS = {
+   'Mod-Enter': insertBlock(nodes.page_break.create()),
+ };
+ 
++export const CODE_LANGUAGES = [
++  ['plain', 'Plain Text'],
++  ['javascript', 'JavaScript'],
++  ['typescript', 'TypeScript'],
++  ['python', 'Python'],
++  ['cpp', 'C++'],
++  ['swift', 'Swift'],
++  ['html', 'HTML'],
++  ['css', 'CSS'],
++  ['json', 'JSON'],
++  ['bash', 'Bash'],
++  ['sql', 'SQL'],
++  ['markdown', 'Markdown'],
++];
++
++const LANG_ALIASES = {
++  js: 'javascript', jsx: 'javascript', mjs: 'javascript',
++  ts: 'typescript', tsx: 'typescript',
++  py: 'python',
++  'c++': 'cpp', cc: 'cpp', cxx: 'cpp', hpp: 'cpp', c: 'cpp',
++  sh: 'bash', shell: 'bash', zsh: 'bash',
++  md: 'markdown',
++  text: 'plain', txt: 'plain', '': 'plain',
++};
++
++export function normalizeCodeLang(raw) {
++  const key = String(raw || '').trim().toLowerCase();
++  const mapped = LANG_ALIASES[key] || key;
++  return CODE_LANGUAGES.some(([id]) => id === mapped) ? mapped : 'plain';
++}
++
++const exitCodeBlock = (state, dispatch) => {
++  const {$from} = state.selection;
++  if ($from.parent.type !== nodes.code_block) {
++    return false;
++  }
++  const after = $from.after();
++  if (dispatch) {
++    const tr = state.tr.insert(after, nodes.paragraph.create());
++    tr.setSelection(TextSelection.near(tr.doc.resolve(after + 1)));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++const markdownEnter = (state, dispatch) => {
++  const {$from, empty} = state.selection;
++  if (!empty || $from.parent.type !== nodes.paragraph) {
++    return false;
++  }
++  const text = $from.parent.textContent;
++  const pos = $from.before();
++  const end = $from.after();
++  if (text === '---') {
++    if (dispatch) {
++      const tr = state.tr.replaceWith(pos, end,
++          [nodes.rule.create(), nodes.paragraph.create()]);
++      tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2)));
++      dispatch(tr.scrollIntoView());
++    }
++    return true;
++  }
++  const codeMatch = /^```([a-zA-Z0-9+#-]*)$/.exec(text);
++  if (codeMatch) {
++    if (dispatch) {
++      const lang = normalizeCodeLang(codeMatch[1]);
++      const tr = state.tr.replaceWith(pos, end,
++          nodes.code_block.create({language: lang}));
++      tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
++      dispatch(tr.scrollIntoView());
++    }
++    return true;
++  }
++  return false;
++};
++
++const MARKDOWN_KEYS = {
++  'Mod-e': toggle('code'),
++  'Mod-Enter': exitCodeBlock,
++  'Enter': markdownEnter,
++};
++
+ function inlineRule(pattern, type, attrs) {
+   return new InputRule(pattern, (state, match, start, end) => {
+     const words = match[2];
+@@ -331,9 +473,53 @@ const MARKDOWN = [
+   textblockTypeInputRule(/^##\s$/, nodes.paragraph, paragraphStyle('h2')),
+   textblockTypeInputRule(/^###\s$/, nodes.paragraph, paragraphStyle('h3')),
+   textblockTypeInputRule(/^>\s$/, nodes.paragraph, paragraphStyle('quote')),
+-  textblockTypeInputRule(/^```$/, nodes.paragraph, paragraphStyle('code')),
+-  new InputRule(/^---$/, (state, match, start, end) =>
+-      state.tr.replaceRangeWith(start - 1, end + 1, nodes.rule.create())),
++  new InputRule(/^>>\s$/, (state, _match, start) => {
++    const $from = state.doc.resolve(start);
++    if ($from.parent.type !== nodes.paragraph) {
++      return null;
++    }
++    const pos = $from.before();
++    const after = $from.after();
++    const node = nodes.toggle.create({open: true},
++        [nodes.toggle_summary.create(), nodes.paragraph.create()]);
++    const tr = state.tr.replaceWith(pos, after, node);
++    return tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2)));
++  }),
++  new InputRule(/^\s*\[\s?\]\s$/, (state, _match, start) => {
++    const $from = state.doc.resolve(start);
++    if ($from.parent.type !== nodes.paragraph || inList(state)) {
++      return null;
++    }
++    const pos = $from.before();
++    const after = $from.after();
++    const list = nodes.task_list.create(null,
++        [nodes.task_item.create({checked: false}, [nodes.paragraph.create()])]);
++    const tr = state.tr.replaceWith(pos, after, list);
++    return tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 3)));
++  }),
++  new InputRule(/^```([a-zA-Z0-9+#-]*)\s$/, (state, match, start) => {
++    const $from = state.doc.resolve(start);
++    if ($from.parent.type !== nodes.paragraph) {
++      return null;
++    }
++    const pos = $from.before();
++    const after = $from.after();
++    const lang = normalizeCodeLang(match[1]);
++    const tr = state.tr.replaceWith(pos, after,
++        nodes.code_block.create({language: lang}));
++    return tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
++  }),
++  new InputRule(/^---\s$/, (state, _match, start) => {
++    const $from = state.doc.resolve(start);
++    if ($from.parent.type !== nodes.paragraph) {
++      return null;
++    }
++    const pos = $from.before();
++    const after = $from.after();
++    const tr = state.tr.replaceWith(pos, after,
++        [nodes.rule.create(), nodes.paragraph.create()]);
++    return tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2)));
++  }),
+   inlineRule(/(^|[^*])\*\*([^*\s](?:[^*]*[^*\s])?)\*\*$/, marks.strong),
+   inlineRule(/(^|[^*\w])\*([^*\s](?:[^*]*[^*\s])?)\*$/, marks.em),
+   inlineRule(/(^|[^_\w])_([^_\s](?:[^_]*[^_\s])?)_$/, marks.em),
+@@ -370,7 +556,9 @@ const hint = new Plugin({
+ });
+ 
+ export const pluginsFor = (mode, extra) => [
+-  rules[mode], ...(mode === 'word' ? [keymap(WORD_KEYS)] : []), ...extra,
++  rules[mode],
++  ...(mode === 'word' ? [keymap(WORD_KEYS)] : [keymap(MARKDOWN_KEYS)]),
++  ...extra,
+   ...shared, hint,
+ ];
+ 
+@@ -884,3 +1072,276 @@ export function wordDiff(oldText, newTex
+   while (j < n) push('ins', b[j++]);
+   return ops;
+ }
++
++// --- Notion-style Markdown block commands ---
++
++export const BLOCK_TINTS = [
++  ['none', 'Default', null],
++  ['neutral', 'Gray', 'rgba(128, 128, 136, 0.11)'],
++  ['blue', 'Blue', 'rgba(0, 122, 255, 0.10)'],
++  ['green', 'Green', 'rgba(52, 199, 89, 0.11)'],
++  ['yellow', 'Yellow', 'rgba(255, 204, 0, 0.15)'],
++  ['red', 'Red', 'rgba(255, 59, 48, 0.10)'],
++  ['purple', 'Purple', 'rgba(175, 82, 222, 0.10)'],
++];
++
++export function topLevelBlockAt(doc, pos) {
++  let offset = 0;
++  for (let i = 0; i < doc.childCount; i++) {
++    const child = doc.child(i);
++    const end = offset + child.nodeSize;
++    if (pos >= offset && pos <= end) {
++      return {node: child, pos: offset, index: i};
++    }
++    offset = end;
++  }
++  return null;
++}
++
++export const insertToggle = () => (state, dispatch) => {
++  const {$from} = state.selection;
++  const replace = $from.parent.type === nodes.paragraph &&
++      !$from.parent.content.size && $from.depth === 1;
++  const node = nodes.toggle.create({open: true},
++      [nodes.toggle_summary.create(), nodes.paragraph.create()]);
++  if (dispatch) {
++    const pos = replace ? $from.before() : $from.after(1);
++    const tr = replace ?
++        state.tr.replaceWith(pos, $from.after(), node) :
++        state.tr.insert(pos, node);
++    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2)));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++export const insertCallout = (icon = '💡', tint = 'neutral') =>
++    (state, dispatch) => {
++      const {$from} = state.selection;
++      const replace = $from.parent.type === nodes.paragraph &&
++          !$from.parent.content.size && $from.depth === 1;
++      const node = nodes.callout.create({icon, tint}, [nodes.paragraph.create()]);
++      if (dispatch) {
++        const pos = replace ? $from.before() : $from.after(1);
++        const tr = replace ?
++            state.tr.replaceWith(pos, $from.after(), node) :
++            state.tr.insert(pos, node);
++        tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2)));
++        dispatch(tr.scrollIntoView());
++      }
++      return true;
++    };
++
++export const insertCodeBlock = (language = 'plain') => (state, dispatch) => {
++  const {$from} = state.selection;
++  const replace = $from.parent.type === nodes.paragraph &&
++      !$from.parent.content.size && $from.depth === 1;
++  const node = nodes.code_block.create({language: normalizeCodeLang(language)});
++  if (dispatch) {
++    const pos = replace ? $from.before() : $from.after(1);
++    const tr = replace ?
++        state.tr.replaceWith(pos, $from.after(), node) :
++        state.tr.insert(pos, node);
++    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 1)));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++export const insertDivider = () => (state, dispatch) => {
++  const {$from} = state.selection;
++  const replace = $from.parent.type === nodes.paragraph &&
++      !$from.parent.content.size && $from.depth === 1;
++  if (dispatch) {
++    const pos = replace ? $from.before() : $from.after(1);
++    const tr = replace ?
++        state.tr.replaceWith(pos, $from.after(),
++            [nodes.rule.create(), nodes.paragraph.create()]) :
++        state.tr.insert(pos, [nodes.rule.create(), nodes.paragraph.create()]);
++    tr.setSelection(TextSelection.near(tr.doc.resolve(pos + 2)));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++function extractInlineContent(node) {
++  if (node.type === nodes.paragraph || node.type === nodes.toggle_summary) {
++    return node.content;
++  }
++  if (node.type === nodes.code_block) {
++    return node.textContent ? schema.text(node.textContent) : null;
++  }
++  if (node.type === nodes.toggle && node.firstChild) {
++    return node.firstChild.content;
++  }
++  if (node.type === nodes.callout && node.firstChild?.type === nodes.paragraph) {
++    return node.firstChild.content;
++  }
++  if (node.type === nodes.bullet_list || node.type === nodes.ordered_list ||
++      node.type === nodes.task_list) {
++    const first = node.firstChild?.firstChild;
++    if (first?.type === nodes.paragraph) {
++      return first.content;
++    }
++  }
++  return node.textContent ? schema.text(node.textContent) : null;
++}
++
++export const turnBlockInto = (kind, atPos = null) => (state, dispatch) => {
++  const target = topLevelBlockAt(state.doc,
++      typeof atPos === 'number' ? atPos : state.selection.from);
++  if (!target) {
++    return false;
++  }
++  const {node, pos} = target;
++  const end = pos + node.nodeSize;
++  const inline = extractInlineContent(node);
++  const plain = node.textContent;
++  let next;
++  let cursorOffset = 1;
++  if (['body', 'h1', 'h2', 'h3', 'quote'].includes(kind)) {
++    next = nodes.paragraph.create({...PARAGRAPH, style: kind}, inline);
++    cursorOffset = 1;
++  } else if (kind === 'bullet_list') {
++    next = nodes.bullet_list.create(null,
++        [nodes.list_item.create(null, [nodes.paragraph.create(null, inline)])]);
++    cursorOffset = 3;
++  } else if (kind === 'ordered_list') {
++    next = nodes.ordered_list.create(null,
++        [nodes.list_item.create(null, [nodes.paragraph.create(null, inline)])]);
++    cursorOffset = 3;
++  } else if (kind === 'task_list') {
++    next = nodes.task_list.create(null,
++        [nodes.task_item.create({checked: false},
++            [nodes.paragraph.create(null, inline)])]);
++    cursorOffset = 3;
++  } else if (kind === 'toggle') {
++    next = nodes.toggle.create({open: true},
++        [nodes.toggle_summary.create(null, inline), nodes.paragraph.create()]);
++    cursorOffset = 2;
++  } else if (kind === 'callout') {
++    next = nodes.callout.create({icon: '💡', tint: 'neutral'},
++        [nodes.paragraph.create(null, inline)]);
++    cursorOffset = 2;
++  } else if (kind === 'code_block') {
++    next = nodes.code_block.create({language: 'plain'},
++        plain ? schema.text(plain) : null);
++    cursorOffset = 1;
++  } else {
++    return false;
++  }
++  if (dispatch) {
++    const tr = state.tr.replaceWith(pos, end, next);
++    tr.setSelection(TextSelection.near(
++        tr.doc.resolve(Math.min(pos + cursorOffset, tr.doc.content.size))));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++export const duplicateTopBlock = (pos) => (state, dispatch) => {
++  const target = topLevelBlockAt(state.doc, pos);
++  if (!target) {
++    return false;
++  }
++  const after = target.pos + target.node.nodeSize;
++  if (dispatch) {
++    const copy = target.node.type.create(
++        target.node.attrs, target.node.content, target.node.marks);
++    const tr = state.tr.insert(after, copy);
++    tr.setSelection(TextSelection.near(tr.doc.resolve(after + 1)));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++export const moveTopBlock = (pos, dir) => (state, dispatch) => {
++  const target = topLevelBlockAt(state.doc, pos);
++  if (!target) {
++    return false;
++  }
++  const nextIndex = target.index + (dir < 0 ? -1 : 1);
++  if (nextIndex < 0 || nextIndex >= state.doc.childCount) {
++    return false;
++  }
++  return reorderTopBlock(target.index, dir < 0 ? nextIndex : nextIndex + 1)(
++      state, dispatch);
++};
++
++export const reorderTopBlock = (fromIndex, toGapIndex) => (state, dispatch) => {
++  const {doc} = state;
++  if (fromIndex < 0 || fromIndex >= doc.childCount) {
++    return false;
++  }
++  const clamped = Math.max(0, Math.min(doc.childCount, toGapIndex));
++  if (clamped === fromIndex || clamped === fromIndex + 1) {
++    return false;
++  }
++  const positions = [];
++  let offset = 0;
++  for (let i = 0; i < doc.childCount; i++) {
++    positions.push(offset);
++    offset += doc.child(i).nodeSize;
++  }
++  positions.push(offset);
++  const moving = doc.child(fromIndex);
++  const fromPos = positions[fromIndex];
++  const fromEnd = positions[fromIndex + 1];
++  const rawInsertPos = positions[clamped];
++  if (dispatch) {
++    const tr = state.tr.delete(fromPos, fromEnd);
++    const insertPos = rawInsertPos > fromPos ?
++        rawInsertPos - moving.nodeSize : rawInsertPos;
++    tr.insert(insertPos, moving);
++    tr.setSelection(TextSelection.near(
++        tr.doc.resolve(Math.min(insertPos + 1, tr.doc.content.size))));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++export const deleteTopBlock = (pos) => (state, dispatch) => {
++  const target = topLevelBlockAt(state.doc, pos);
++  if (!target) {
++    return false;
++  }
++  if (dispatch) {
++    let tr;
++    if (state.doc.childCount === 1) {
++      tr = state.tr.replaceWith(0, state.doc.content.size,
++          nodes.paragraph.create());
++    } else {
++      tr = state.tr.delete(target.pos, target.pos + target.node.nodeSize);
++    }
++    tr.setSelection(TextSelection.near(
++        tr.doc.resolve(Math.min(target.pos, tr.doc.content.size))));
++    dispatch(tr.scrollIntoView());
++  }
++  return true;
++};
++
++export const setBlockTint = (pos, tintId) => (state, dispatch) => {
++  const target = topLevelBlockAt(state.doc, pos);
++  if (!target) {
++    return false;
++  }
++  const entry = BLOCK_TINTS.find(([id]) => id === tintId) || BLOCK_TINTS[0];
++  const {node} = target;
++  if (dispatch) {
++    const tr = state.tr;
++    if (node.type === nodes.callout) {
++      tr.setNodeMarkup(target.pos, null,
++          {...node.attrs, tint: entry[0] === 'none' ? 'neutral' : entry[0]});
++    } else if (node.type === nodes.toggle) {
++      tr.setNodeMarkup(target.pos, null,
++          {...node.attrs, tint: entry[0] === 'none' ? null : entry[0]});
++    } else if (node.type === nodes.paragraph) {
++      tr.setNodeMarkup(target.pos, null,
++          {...node.attrs, shading: entry[2]});
++    } else {
++      return false;
++    }
++    dispatch(tr);
++  }
++  return true;
++};
+--- a/chrome/browser/resources/brow_notes/export.js
++++ b/chrome/browser/resources/brow_notes/export.js
+@@ -217,6 +217,24 @@ async function outline(doc, strokes, cha
+         case 'tof':
+           out.push({kind: 'tof', attrs: a});
+           break;
++        case 'code_block':
++          out.push({kind: 'code_block', language: a.language || 'plain', text: node.textContent});
++          break;
++        case 'callout':
++          out.push({kind: 'callout', icon: a.icon || '💡', tint: a.tint || 'neutral',
++                    blocks: await blocksOf(node)});
++          break;
++        case 'toggle': {
++          const summary = node.firstChild ? wordsOf(node.firstChild) : [];
++          const bodyNodes = [];
++          for (let i = 1; i < node.childCount; i++) {
++            bodyNodes.push(node.child(i));
++          }
++          const body = await blocksOf({content: {content: bodyNodes}});
++          out.push({kind: 'toggle', open: Boolean(a.open), tint: a.tint || null,
++                    summary, blocks: body});
++          break;
++        }
+       }
+     }
+     return out;
+@@ -319,6 +337,17 @@ function text({blocks, notes}) {
+         return b.caption ? [b.caption] : [];
+       case 'rule':
+         return ['————————'];
++      case 'code_block':
++        return b.text.split('\n');
++      case 'callout': {
++        const inner = lines(b.blocks);
++        if (inner.length) {
++          inner[0] = `${b.icon} ${inner[0]}`;
++        }
++        return inner;
++      }
++      case 'toggle':
++        return [`▸ ${plainWords(b.summary)}`, ...lines(b.blocks).map((l) => `  ${l}`)];
+       default:
+         return [''];
+     }
+@@ -417,6 +446,23 @@ function markdown({blocks, notes, pictur
+         case 'break':
+           out += '---';
+           break;
++        case 'code_block': {
++          const lang = b.language && b.language !== 'plain' ? b.language : '';
++          out += `\`\`\`${lang}\n${b.text}\n\`\`\``;
++          break;
++        }
++        case 'callout': {
++          const body = lines(b.blocks).split('\n')
++              .map((l, idx) => idx === 0 ? `> ${b.icon} ${l}` : `> ${l}`).join('\n');
++          out += body;
++          break;
++        }
++        case 'toggle': {
++          const sum = inline(b.summary);
++          const body = lines(b.blocks);
++          out += `<details${b.open ? ' open' : ''}><summary>${sum}</summary>\n\n${body}\n\n</details>`;
++          break;
++        }
+       }
+     }
+     return last?.style === 'code' ? `${out}\n\`\`\`` : out;
+@@ -530,6 +576,15 @@ function html({title, blocks, notes}) {
+         case 'rule':
+           out += '<hr>\n';
+           break;
++        case 'code_block':
++          out += `<pre data-code-block data-language="${esc(b.language || 'plain')}"><code>${esc(b.text)}</code></pre>\n`;
++          break;
++        case 'callout':
++          out += `<div data-callout data-icon="${esc(b.icon)}" data-tint="${esc(b.tint)}" class="callout"><span class="callout-icon">${esc(b.icon)}</span><div>${lines(b.blocks)}</div></div>\n`;
++          break;
++        case 'toggle':
++          out += `<details data-toggle${b.open ? ' open' : ''}><summary>${inline(b.summary)}</summary>${lines(b.blocks)}</details>\n`;
++          break;
+         case 'break':
+           out += '<div class="break"></div>\n';
+           break;
+@@ -562,7 +617,11 @@ td p, th p { margin: 0; }
+ .lines td, .lines th { border-width: 1px 0; }
+ .none td, .none th { border: 0; }
+ mark { color: inherit; }
+-pre { white-space: pre-wrap; }
++pre { white-space: pre-wrap; background: #f4f4f6; padding: .9em 1.1em; border-radius: 10px; font: 14px/1.55 ui-monospace, Menlo, monospace; }
++.callout { display: flex; gap: .75em; padding: .85em 1em; border-radius: 12px; background: #f4f4f6; margin: 1em 0; }
++.callout p { margin: 0; }
++details { margin: .8em 0; }
++summary { cursor: pointer; font-weight: 500; }
+ ul[data-task-list] { list-style: none; padding-left: 0; }
+ li[data-task-item] { list-style: none; }
+ li[data-task-item] > input[type=checkbox] { vertical-align: middle; margin-right: .5em; }
+--- a/chrome/browser/resources/brow_notes/icons.js
++++ b/chrome/browser/resources/brow_notes/icons.js
+@@ -126,6 +126,16 @@ const PATHS = {
+   open_out: '<path d="M8 16 16.500 7.500M9.500 7h7.500v7.500"/>',
+   open: '<path d="M12 4.500v10M8.500 11 12 14.500 15.500 11M5 15v4h14v-4"/>',
+   page: '<path d="M7 3.800h7l4 4v12.400H7zM14 3.800v4h4"/>',
++  grip: '<circle cx="9" cy="6.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="6.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="9" cy="17.5" r="1.2" fill="currentColor" stroke="none"/><circle cx="15" cy="17.5" r="1.2" fill="currentColor" stroke="none"/>',
++  toggle: '<path d="M9 6.5 16 12l-7 5.5z" fill="currentColor" stroke="none"/>',
++  callout: '<rect x="4" y="5" width="16" height="14" rx="3"/><path d="M12 9v3.5M12 15.5h.01"/>',
++  code: '<path d="m8.5 8-4 4 4 4M15.5 8l4 4-4 4M13.5 6.5l-3 11"/>',
++  divider: '<path d="M4 12h16"/>',
++  duplicate: '<rect x="8.5" y="8.5" width="10.5" height="10.5" rx="2.2"/><path d="M15.5 8.5V6.8A1.8 1.8 0 0 0 13.7 5H6.8A1.8 1.8 0 0 0 5 6.8v6.9a1.8 1.8 0 0 0 1.8 1.8h1.7"/>',
++  trash: '<path d="M5 7h14M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7M7.5 7l.7 11.5a1.5 1.5 0 0 0 1.5 1.5h4.6a1.5 1.5 0 0 0 1.5-1.5L16.5 7"/>',
++  smile: '<circle cx="12" cy="12" r="8"/><path d="M9 14.2c.8 1.1 1.9 1.6 3 1.6s2.2-.5 3-1.6"/><circle cx="9.2" cy="10" r=".9" fill="currentColor" stroke="none"/><circle cx="14.8" cy="10" r=".9" fill="currentColor" stroke="none"/>',
++  cover: '<rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="m4.5 16 4.5-4 3 2.5 3-3.5 4.5 4.5"/>',
++  toc: '<path d="M5 6h14M5 11h10M8 16h11"/>',
+ };
+ 
+ // Trusted Types: only the shapes above ever go through here.
+--- a/chrome/browser/resources/brow_notes/menus.js
++++ b/chrome/browser/resources/brow_notes/menus.js
+@@ -306,7 +306,7 @@ export class Menus {
+     dom.addEventListener('contextmenu', (e) => this.menu(e));
+     dom.addEventListener('mousedown', () => this.hide());
+     addEventListener('mouseup', (e) => {
+-      if (e.button === 0 && !this.bar.contains(e.target)) {
++      if (e.button === 0 && !(e.target instanceof Node && this.bar.contains(e.target))) {
+         // After the selection has settled.
+         setTimeout(() => this.look(), 10);
+       }
+@@ -321,6 +321,10 @@ export class Menus {
+ 
+   look() {
+     const {page} = this;
++    if (page.mode === 'markdown') {
++      this.hide();
++      return;
++    }
+     const {selection} = page.state;
+     if (!(selection instanceof TextSelection) || selection.empty ||
+         !page.view.hasFocus() || document.querySelector('.popover') ||
+--- a/chrome/browser/resources/brow_notes/notes.css
++++ b/chrome/browser/resources/brow_notes/notes.css
+@@ -1499,6 +1499,11 @@ body.hide-revisions .ProseMirror del {
+   border: 1px solid var(--line);
+   background: var(--field);
+   color: inherit;
++  border-radius: 12px;
++  padding: 2px 9px;
++  font-size: 12px;
++}
++.syn-chip:hover { background: var(--hover); }
+ 
+ /* Font picker pill & preview menu */
+ .font-pick {
+@@ -1536,3 +1541,489 @@ body.hide-revisions .ProseMirror del {
+ .font-menu .item {
+   font-size: 13.5px;
+ }
++
++/* --- Notion-style Markdown view --- */
++
++[data-mode=markdown] .paper {
++  max-width: 760px;
++  padding: 84px 56px 140px;
++}
++[data-mode=markdown] .ProseMirror li.task-item[data-checked=true] > .task-content > p:first-child {
++  text-decoration: line-through;
++  opacity: .72;
++}
++[data-mode=markdown] .ProseMirror [data-empty=true] > :first-child::before {
++  content: 'Write, or press / for commands…';
++}
++
++/* Page header: subtle icon & cover (Markdown only) */
++.page-header {
++  margin-bottom: 14px;
++  user-select: none;
++}
++.page-cover {
++  position: relative;
++  height: 156px;
++  margin: -18px -28px 14px;
++  border-radius: 16px;
++  overflow: hidden;
++  border: .5px solid var(--line);
++  background: var(--hover);
++}
++.page-cover[data-tint=mist] { background: #e8e9ee; }
++.page-cover[data-tint=sky] { background: #d9e8fb; }
++.page-cover[data-tint=sage] { background: #daeee1; }
++.page-cover[data-tint=sand] { background: #f2ead8; }
++.page-cover[data-tint=rose] { background: #f4dde2; }
++.page-cover[data-tint=lavender] { background: #e7dff6; }
++@media (prefers-color-scheme: dark) {
++  .page-cover[data-tint=mist] { background: #2c2c32; }
++  .page-cover[data-tint=sky] { background: #1e2d40; }
++  .page-cover[data-tint=sage] { background: #1e3126; }
++  .page-cover[data-tint=sand] { background: #332c1f; }
++  .page-cover[data-tint=rose] { background: #362228; }
++  .page-cover[data-tint=lavender] { background: #2b2439; }
++}
++.page-cover-img {
++  width: 100%;
++  height: 100%;
++  object-fit: cover;
++  display: block;
++}
++.page-cover-actions {
++  position: absolute;
++  right: 12px;
++  bottom: 10px;
++  display: flex;
++  gap: 6px;
++  opacity: 0;
++  transition: opacity .15s;
++}
++.page-cover:hover .page-cover-actions,
++.page-cover:focus-within .page-cover-actions {
++  opacity: 1;
++}
++.cover-pill {
++  height: 25px;
++  padding: 0 10px;
++  border-radius: 9px;
++  font-size: 11.5px;
++  font-weight: 500;
++}
++.cover-pill:hover { background: var(--press); }
++
++.page-head-wrap {
++  display: flex;
++  flex-direction: column;
++  align-items: flex-start;
++  gap: 6px;
++  min-height: 24px;
++}
++.page-icon-btn {
++  font-size: 40px;
++  line-height: 1;
++  width: 52px;
++  height: 52px;
++  border-radius: 12px;
++  transition: background .12s;
++}
++.page-icon-btn:hover { background: var(--hover); }
++.page-head-actions {
++  display: flex;
++  align-items: center;
++  gap: 4px;
++  opacity: 0;
++  transition: opacity .15s;
++}
++.page-header:hover .page-head-actions,
++.page-header:focus-within .page-head-actions {
++  opacity: 1;
++}
++.head-micro-btn {
++  height: 24px;
++  padding: 0 8px;
++  border-radius: 7px;
++  gap: 5px;
++  font-size: 12px;
++  color: var(--soft);
++  transition: background .12s, color .12s;
++}
++.head-micro-btn:hover {
++  background: var(--hover);
++  color: var(--ink);
++}
++
++/* Toggle block */
++.notion-toggle {
++  display: grid;
++  grid-template-columns: 24px minmax(0, 1fr);
++  align-items: start;
++  column-gap: 4px;
++  border-radius: 10px;
++  padding: 3px 4px;
++}
++.toggle-arrow {
++  width: 22px;
++  height: 26px;
++  border-radius: 6px;
++  color: var(--soft);
++  transition: transform .14s ease, background .1s, color .1s;
++}
++.toggle-arrow:hover {
++  background: var(--hover);
++  color: var(--ink);
++}
++.notion-toggle[data-open=true] > .toggle-arrow svg {
++  transform: rotate(90deg);
++}
++.toggle-inner {
++  min-width: 0;
++}
++.toggle-summary {
++  display: block;
++  list-style: none;
++  font-weight: 500;
++  min-height: 1.65em;
++}
++.toggle-summary::-webkit-details-marker { display: none; }
++.toggle-inner > :not(:first-child) {
++  margin-top: .45em;
++}
++.notion-toggle[data-open=false] > .toggle-inner > :not(:first-child) {
++  display: none;
++}
++
++/* Callout block */
++.notion-callout {
++  display: grid;
++  grid-template-columns: 28px minmax(0, 1fr);
++  align-items: start;
++  column-gap: 10px;
++  padding: 12px 14px;
++  border-radius: 12px;
++  border: .5px solid var(--line);
++  background: rgba(128, 128, 136, .08);
++}
++.notion-callout[data-tint=blue], .notion-toggle[data-tint=blue] { background: rgba(0, 122, 255, .09); }
++.notion-callout[data-tint=green], .notion-toggle[data-tint=green] { background: rgba(52, 199, 89, .10); }
++.notion-callout[data-tint=yellow], .notion-toggle[data-tint=yellow] { background: rgba(255, 204, 0, .14); }
++.notion-callout[data-tint=red], .notion-toggle[data-tint=red] { background: rgba(255, 59, 48, .09); }
++.notion-callout[data-tint=purple], .notion-toggle[data-tint=purple] { background: rgba(175, 82, 222, .09); }
++.notion-toggle[data-tint=neutral] { background: rgba(128, 128, 136, .09); }
++.callout-icon-btn {
++  width: 28px;
++  height: 28px;
++  border-radius: 8px;
++  font-size: 17px;
++  line-height: 1;
++}
++.callout-icon-btn:hover { background: var(--hover); }
++.callout-body { min-width: 0; }
++.callout-body > * + * { margin-top: .5em; }
++
++/* Code block */
++.notion-code-wrap {
++  border-radius: 12px;
++  border: .5px solid var(--line);
++  background: rgba(128, 128, 136, .08);
++  overflow: hidden;
++}
++@media (prefers-color-scheme: dark) {
++  .notion-code-wrap { background: rgba(255, 255, 255, .055); }
++}
++.code-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  padding: 5px 10px;
++  border-bottom: .5px solid var(--line);
++  font-family: system-ui, -apple-system, sans-serif;
++  font-size: 11.5px;
++  color: var(--soft);
++  user-select: none;
++}
++.code-lang {
++  border: 0;
++  background: transparent;
++  color: var(--soft);
++  font-size: 11.5px;
++  font-weight: 500;
++  padding: 2px 4px;
++  border-radius: 6px;
++  cursor: pointer;
++}
++.code-lang:hover { background: var(--hover); color: var(--ink); }
++.code-copy {
++  height: 22px;
++  padding: 0 8px;
++  border-radius: 6px;
++  font-size: 11.5px;
++  font-weight: 500;
++  color: var(--soft);
++}
++.code-copy:hover { background: var(--hover); color: var(--ink); }
++.code-copy[data-copied=true] { color: var(--accent); }
++.code-pre {
++  margin: 0 !important;
++  padding: 12px 14px !important;
++  overflow-x: auto;
++  background: none !important;
++  border-radius: 0 !important;
++  font: 13.5px/1.55 ui-monospace, 'SF Mono', Menlo, monospace;
++}
++.code-body {
++  display: block;
++  background: none !important;
++  padding: 0 !important;
++  border-radius: 0 !important;
++  font: inherit;
++  white-space: pre;
++}
++
++/* Slash (/) command palette */
++.slash-menu {
++  position: fixed;
++  z-index: 40;
++  width: min(272px, calc(100vw - 16px));
++  max-height: 340px;
++  overflow-y: auto;
++  border-radius: 15px;
++  padding: 6px;
++  display: flex;
++  flex-direction: column;
++  gap: 1px;
++}
++.slash-group {
++  font-size: 10.5px;
++  font-weight: 600;
++  letter-spacing: .03em;
++  text-transform: uppercase;
++  color: var(--soft);
++  padding: 7px 8px 3px;
++}
++.slash-item {
++  width: 100%;
++  justify-content: flex-start;
++  gap: 9px;
++  padding: 6px 8px;
++  border-radius: 9px;
++  text-align: left;
++  transition: background .08s;
++}
++.slash-item.active, .slash-item:hover {
++  background: var(--hover);
++}
++.slash-item.active {
++  background: var(--press);
++}
++.slash-ico {
++  width: 28px;
++  height: 28px;
++  border-radius: 7px;
++  border: .5px solid var(--line);
++  background: var(--field);
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  flex: none;
++  color: var(--ink);
++}
++.slash-text {
++  display: flex;
++  flex-direction: column;
++  min-width: 0;
++}
++.slash-text strong {
++  font-size: 12.5px;
++  font-weight: 550;
++  line-height: 16px;
++}
++.slash-text small {
++  font-size: 11px;
++  line-height: 14px;
++  color: var(--soft);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++/* Hover block gutter (+ and ⋮⋮) */
++.block-gutter {
++  position: absolute;
++  left: 6px;
++  z-index: 6;
++  display: flex;
++  align-items: center;
++  gap: 1px;
++  opacity: .72;
++  transition: opacity .12s, top .08s ease-out;
++}
++.block-gutter:hover { opacity: 1; }
++.gutter-btn {
++  width: 22px;
++  height: 24px;
++  border-radius: 6px;
++  color: var(--soft);
++}
++.gutter-btn:hover {
++  background: var(--hover);
++  color: var(--ink);
++}
++.gutter-drag { cursor: grab; }
++body.block-dragging, body.block-dragging * { cursor: grabbing !important; user-select: none; }
++.notion-drop-line {
++  position: absolute;
++  left: 56px;
++  right: 56px;
++  height: 2.5px;
++  border-radius: 2px;
++  background: var(--accent);
++  pointer-events: none;
++  z-index: 12;
++}
++
++/* Block & picker popovers */
++.block-menu, .turn-into-list {
++  display: flex;
++  flex-direction: column;
++  min-width: 176px;
++  max-height: 320px;
++  overflow-y: auto;
++}
++.block-tints {
++  padding: 4px 6px 6px;
++  display: flex;
++  flex-direction: column;
++  gap: 5px;
++}
++.callout-picker {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  padding: 4px;
++  min-width: 196px;
++}
++.emoji-grid {
++  display: grid;
++  grid-template-columns: repeat(4, 34px);
++  gap: 4px;
++}
++.emoji-btn {
++  width: 34px;
++  height: 34px;
++  border-radius: 8px;
++  font-size: 18px;
++}
++.emoji-btn:hover, .emoji-btn[aria-pressed=true] { background: var(--hover); }
++.cover-grid {
++  display: grid;
++  grid-template-columns: repeat(3, 1fr);
++  gap: 6px;
++}
++.cover-swatch {
++  height: 28px;
++  border-radius: 8px;
++  border: .5px solid var(--line);
++}
++.cover-swatch:hover { filter: brightness(.95); }
++
++/* Floating selection bubble toolbar */
++.bubble-bar {
++  position: fixed;
++  z-index: 38;
++  display: flex;
++  align-items: center;
++  gap: 2px;
++  padding: 4px 6px;
++  border-radius: 13px;
++}
++.bubble-turn {
++  padding: 0 7px;
++  gap: 4px;
++  font-size: 12px;
++  font-weight: 500;
++}
++.bubble-sep {
++  width: 1px;
++  height: 16px;
++  background: var(--line);
++  margin: 0 3px;
++}
++
++/* Right-edge heading outline rail */
++.md-outline {
++  position: fixed;
++  right: 18px;
++  top: 50%;
++  transform: translateY(-50%);
++  z-index: 7;
++  display: flex;
++  align-items: center;
++  padding: 12px 0 12px 16px;
++}
++.md-outline-dashes {
++  display: flex;
++  flex-direction: column;
++  align-items: flex-end;
++  gap: 7px;
++  padding: 6px 4px;
++}
++.md-outline-dash {
++  display: block;
++  height: 2px;
++  border-radius: 2px;
++  background: var(--soft);
++  opacity: .42;
++  transition: opacity .15s, background .15s;
++}
++.md-outline-dash[data-level='1'] { width: 18px; }
++.md-outline-dash[data-level='2'] { width: 12px; }
++.md-outline-dash[data-level='3'] { width: 7px; }
++.md-outline:hover .md-outline-dash { opacity: .8; }
++.md-outline-pop {
++  position: absolute;
++  right: 0;
++  top: 50%;
++  transform: translateY(-50%);
++  width: 220px;
++  max-height: 60vh;
++  overflow-y: auto;
++  border-radius: 14px;
++  padding: 8px;
++  display: flex;
++  flex-direction: column;
++  gap: 1px;
++  opacity: 0;
++  pointer-events: none;
++  transition: opacity .14s ease;
++}
++.md-outline:hover .md-outline-pop,
++.md-outline:focus-within .md-outline-pop {
++  opacity: 1;
++  pointer-events: auto;
++}
++.md-outline-title {
++  font-size: 10.5px;
++  font-weight: 600;
++  letter-spacing: .03em;
++  text-transform: uppercase;
++  color: var(--soft);
++  padding: 2px 8px 5px;
++}
++.md-outline-item {
++  width: 100%;
++  justify-content: flex-start;
++  text-align: left;
++  padding: 5px 8px;
++  border-radius: 8px;
++  font-size: 12px;
++  line-height: 16px;
++  color: var(--ink);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++  display: block;
++}
++.md-outline-item[data-level='2'] { padding-left: 18px; color: var(--soft); }
++.md-outline-item[data-level='3'] { padding-left: 28px; font-size: 11.5px; color: var(--soft); }
++.md-outline-item:hover { background: var(--hover); color: var(--ink); }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -4,6 +4,7 @@
+ 
+ import {Canvas} from './canvas.js';
+ import {button, closePopover, el, item, popover} from './dom.js';
++import {icon} from './icons.js';
+ import * as edit from './editor.js';
+ import {drawMarks} from './marker.js';
+ import {DRAG_TYPE, Material} from './material.js';
+@@ -119,6 +120,10 @@ class Page {
+             pictureView(this, node, view, getPos),
+         task_item: (node, view, getPos) =>
+             this.taskItemView(node, view, getPos),
++        toggle: (node, view, getPos) => this.toggleView(node, view, getPos),
++        callout: (node, view, getPos) => this.calloutView(node, view, getPos),
++        code_block: (node, view, getPos) =>
++            this.codeBlockView(node, view, getPos),
+         footnote: (...args) => this.footnoteView(...args),
+         endnote: (...args) => this.endnoteView(...args),
+         toc: (...args) => this.tocView(...args),
+@@ -153,6 +158,7 @@ class Page {
+         {class: 'glass focus-exit', title: null});
+     document.body.append(this.toast, this.focusExit);
+     this.menus = new Menus(this);
++    this.initNotionMarkdown();
+     new ResizeObserver(() => this.drawSoon()).observe(this.paper);
+     new ResizeObserver(() => this.fitPaper()).observe(this.scroller);
+     this.view.dom.addEventListener('mouseup', () => setTimeout(() => {
+@@ -508,6 +514,8 @@ class Page {
+     } else {
+       this.toolbar.update(this.state);
+       this.ruler.update();
++      this.syncSlashMenu();
++      this.updateBubbleBar();
+     }
+   }
+ 
+@@ -522,6 +530,10 @@ class Page {
+     this.updateNavPane();
+     this.updateStylesPane();
+     this.updateReviewPane();
++    this.updatePageHeader();
++    this.updateMdOutline();
++    this.syncSlashMenu();
++    this.updateBubbleBar();
+     if (this.look.view === 'outline') {
+       this.applyOutline();
+     }
+@@ -586,6 +598,11 @@ class Page {
+     this.toolbar.build();
+     this.showLook();
+     this.redraws.forEach((redraw) => redraw());
++    this.closeSlashMenu();
++    this.hideBubbleBar();
++    this.hideBlockGutter();
++    this.updatePageHeader();
++    this.updateMdOutline();
+     this.drawSoon();
+   }
+ 
+@@ -609,6 +626,13 @@ class Page {
+     return new Plugin({
+       props: {
+         handleKeyDown: (view, e) => {
++          if (this.handleSlashKey(e)) {
++            return true;
++          }
++          if (e.key === 'Escape' && this.bubbleBar && !this.bubbleBar.hidden) {
++            this.hideBubbleBar();
++            return true;
++          }
+           if (!e.metaKey || e.ctrlKey || e.altKey) {
+             return false;
+           }
+@@ -2404,6 +2428,9 @@ class Page {
+         bibliography: () => this.bibliographyView(),
+         picture: (node, view, getPos) => pictureView(this, node, view, getPos),
+         task_item: (node, view, getPos) => this.taskItemView(node, view, getPos),
++        toggle: (node, view, getPos) => this.toggleView(node, view, getPos),
++        callout: (node, view, getPos) => this.calloutView(node, view, getPos),
++        code_block: (node, view, getPos) => this.codeBlockView(node, view, getPos),
+         footnote: (...args) => this.footnoteView(...args),
+         shape: (...args) => this.shapeView(...args),
+         equation: (...args) => this.equationView(...args),
+@@ -3298,6 +3325,860 @@ class Page {
+     this.showLook();
+   }
+ 
++
++  // --- Notion-style Markdown view (NodeViews, slash menu, gutter, bubble bar, header, outline) ---
++
++  toggleView(node, view, getPos) {
++    const dom = el('div', {class: 'notion-toggle'});
++    const arrow = button('Toggle', 'icon:toggle', () => {
++      const pos = getPos();
++      const cur = typeof pos === 'number' && view.state.doc.nodeAt(pos);
++      if (cur?.type === nodes.toggle) {
++        view.dispatch(view.state.tr.setNodeMarkup(pos, null,
++            {...cur.attrs, open: !cur.attrs.open}));
++        view.focus();
++      }
++    }, {class: 'toggle-arrow', contenteditable: 'false'});
++    const inner = el('div', {class: 'toggle-inner'});
++    dom.append(arrow, inner);
++    const show = (n) => {
++      dom.dataset.open = String(Boolean(n.attrs.open));
++      arrow.setAttribute('aria-expanded', String(Boolean(n.attrs.open)));
++      if (n.attrs.tint) {
++        dom.dataset.tint = n.attrs.tint;
++      } else {
++        delete dom.dataset.tint;
++      }
++    };
++    show(node);
++    return {
++      dom,
++      contentDOM: inner,
++      update: (next) => {
++        if (next.type !== nodes.toggle) {
++          return false;
++        }
++        node = next;
++        show(node);
++        return true;
++      },
++    };
++  }
++
++  calloutView(node, view, getPos) {
++    const dom = el('div', {class: 'notion-callout'});
++    const iconBtn = button('Change Callout Icon', node.attrs.icon || '💡', () => {
++      const pos = getPos();
++      const cur = typeof pos === 'number' && view.state.doc.nodeAt(pos);
++      if (cur?.type !== nodes.callout) {
++        return;
++      }
++      const icons = ['💡', '📌', '⚠️', '✅', '📝', '💬', '🔍', '⭐'];
++      const tints = [
++        ['neutral', 'Gray', 'rgba(128,128,136,.24)'],
++        ['blue', 'Blue', 'rgba(0,122,255,.32)'],
++        ['green', 'Green', 'rgba(52,199,89,.35)'],
++        ['yellow', 'Yellow', 'rgba(255,204,0,.45)'],
++        ['red', 'Red', 'rgba(255,59,48,.32)'],
++        ['purple', 'Purple', 'rgba(175,82,222,.32)'],
++      ];
++      popover(iconBtn.getBoundingClientRect(),
++          el('div', {class: 'callout-picker'},
++              el('small', {}, 'Symbol'),
++              el('div', {class: 'emoji-grid'}, icons.map((sym) =>
++                  button(sym, sym, () => {
++                    closePopover();
++                    const p = getPos();
++                    const c = typeof p === 'number' && view.state.doc.nodeAt(p);
++                    if (c?.type === nodes.callout) {
++                      view.dispatch(view.state.tr.setNodeMarkup(p, null,
++                          {...c.attrs, icon: sym}));
++                      view.focus();
++                    }
++                  }, {class: 'emoji-btn', 'aria-pressed': String(cur.attrs.icon === sym)}))),
++              el('small', {}, 'Tint'),
++              el('div', {class: 'dots'}, tints.map(([id, label, color]) =>
++                  button(label, '', () => {
++                    closePopover();
++                    const p = getPos();
++                    const c = typeof p === 'number' && view.state.doc.nodeAt(p);
++                    if (c?.type === nodes.callout) {
++                      view.dispatch(view.state.tr.setNodeMarkup(p, null,
++                          {...c.attrs, tint: id}));
++                      view.focus();
++                    }
++                  }, {class: 'dot', style: `background:${color}`,
++                      'aria-pressed': String((cur.attrs.tint || 'neutral') === id)})))));
++    }, {class: 'callout-icon-btn', contenteditable: 'false'});
++    const body = el('div', {class: 'callout-body'});
++    dom.append(iconBtn, body);
++    const show = (n) => {
++      iconBtn.textContent = n.attrs.icon || '💡';
++      dom.dataset.tint = n.attrs.tint || 'neutral';
++    };
++    show(node);
++    return {
++      dom,
++      contentDOM: body,
++      update: (next) => {
++        if (next.type !== nodes.callout) {
++          return false;
++        }
++        node = next;
++        show(node);
++        return true;
++      },
++    };
++  }
++
++  codeBlockView(node, view, getPos) {
++    const dom = el('div', {class: 'notion-code-wrap'});
++    const langSelect = el('select', {
++      class: 'code-lang',
++      'aria-label': 'Code Language',
++      onchange: () => {
++        const pos = getPos();
++        const cur = typeof pos === 'number' && view.state.doc.nodeAt(pos);
++        if (cur?.type === nodes.code_block) {
++          view.dispatch(view.state.tr.setNodeMarkup(pos, null,
++              {...cur.attrs, language: langSelect.value}));
++          view.focus();
++        }
++      },
++    }, edit.CODE_LANGUAGES.map(([id, label]) => el('option', {value: id}, label)));
++    let copyTimer = null;
++    const copyBtn = button('Copy Code', 'Copy', () => {
++      navigator.clipboard?.writeText?.(node.textContent)?.catch?.(() => {});
++      copyBtn.textContent = 'Copied';
++      copyBtn.dataset.copied = 'true';
++      clearTimeout(copyTimer);
++      copyTimer = setTimeout(() => {
++        copyBtn.textContent = 'Copy';
++        delete copyBtn.dataset.copied;
++      }, 1500);
++    }, {class: 'code-copy'});
++    const head = el('div', {class: 'code-head', contenteditable: 'false'},
++        langSelect, copyBtn);
++    const code = el('code', {class: 'code-body'});
++    const pre = el('pre', {class: 'code-pre'}, code);
++    dom.append(head, pre);
++    const show = (n) => {
++      const lang = n.attrs.language || 'plain';
++      langSelect.value = lang;
++      dom.dataset.language = lang;
++    };
++    show(node);
++    return {
++      dom,
++      contentDOM: code,
++      update: (next) => {
++        if (next.type !== nodes.code_block) {
++          return false;
++        }
++        node = next;
++        show(node);
++        return true;
++      },
++      destroy: () => clearTimeout(copyTimer),
++    };
++  }
++
++  initNotionMarkdown() {
++    this.initPageHeader();
++    this.initSlashMenu();
++    this.initBlockGutter();
++    this.initBubbleBar();
++    this.initMdOutline();
++    this.updatePageHeader();
++    this.updateMdOutline();
++  }
++
++  // --- 1. Subtle Notion-style page header (icon & cover) ---
++
++  initPageHeader() {
++    this.pageCoverBar = el('div', {class: 'page-cover', hidden: true});
++    this.pageCoverImg = el('img', {class: 'page-cover-img', alt: '', hidden: true});
++    this.pageCoverActions = el('div', {class: 'page-cover-actions'},
++        button('Change cover', 'Change cover', (e) =>
++            this.openCoverPicker(e.currentTarget.getBoundingClientRect()),
++            {class: 'glass cover-pill', title: null}),
++        button('Remove cover', 'Remove', () =>
++            this.run(edit.setDocAttrs({pageCover: null})),
++            {class: 'glass cover-pill', title: null}));
++    this.pageCoverBar.append(this.pageCoverImg, this.pageCoverActions);
++
++    this.pageIconBtn = button('Change icon', '', (e) =>
++        this.openIconPicker(e.currentTarget.getBoundingClientRect()),
++        {class: 'page-icon-btn', hidden: true});
++    this.addIconBtn = button('Add icon', [icon('smile', 14), el('span', {}, 'Add icon')],
++        (e) => this.openIconPicker(e.currentTarget.getBoundingClientRect()),
++        {class: 'head-micro-btn', title: null});
++    this.addCoverBtn = button('Add cover', [icon('cover', 14), el('span', {}, 'Add cover')],
++        (e) => this.openCoverPicker(e.currentTarget.getBoundingClientRect()),
++        {class: 'head-micro-btn', title: null});
++    this.pageHeadActions = el('div', {class: 'page-head-actions'},
++        this.addIconBtn, this.addCoverBtn);
++    this.pageHeader = el('div', {class: 'page-header', contenteditable: 'false'},
++        this.pageCoverBar,
++        el('div', {class: 'page-head-wrap'}, this.pageIconBtn, this.pageHeadActions));
++    this.paper.insertBefore(this.pageHeader, this.view.dom);
++  }
++
++  updatePageHeader() {
++    if (!this.pageHeader) {
++      return;
++    }
++    const isMd = this.mode === 'markdown' && !this.board;
++    this.pageHeader.hidden = !isMd;
++    if (!isMd) {
++      return;
++    }
++    const {pageIcon, pageCover} = this.state.doc.attrs;
++    this.pageIconBtn.hidden = !pageIcon;
++    this.pageIconBtn.textContent = pageIcon || '';
++    this.addIconBtn.hidden = Boolean(pageIcon);
++
++    const hasCover = Boolean(pageCover);
++    this.pageCoverBar.hidden = !hasCover;
++    this.addCoverBtn.hidden = hasCover;
++    if (hasCover) {
++      if (pageCover.startsWith('tint:')) {
++        this.pageCoverBar.dataset.tint = pageCover.slice(5);
++        this.pageCoverImg.hidden = true;
++        this.pageCoverImg.removeAttribute('src');
++      } else {
++        delete this.pageCoverBar.dataset.tint;
++        this.pageCoverImg.src = pageCover;
++        this.pageCoverImg.hidden = false;
++      }
++    } else {
++      delete this.pageCoverBar.dataset.tint;
++      this.pageCoverImg.hidden = true;
++    }
++    this.pageHeader.dataset.hasCover = String(hasCover);
++    this.pageHeader.dataset.hasIcon = String(Boolean(pageIcon));
++    if (!this.blockDragging) {
++      this.hideBlockGutter();
++    }
++  }
++
++  openIconPicker(at) {
++    const icons = [
++      '📄', '📝', '💡', '📌', '📚', '🧭', '🌿', '⚡',
++      '🎯', '🔬', '🎨', '🧩', '💬', '⭐', '🗂️', '🛠️',
++    ];
++    popover(at, el('div', {class: 'callout-picker'},
++        el('small', {}, 'Page Icon'),
++        el('div', {class: 'emoji-grid'}, icons.map((sym) =>
++            button(sym, sym, () => {
++              closePopover();
++              this.run(edit.setDocAttrs({pageIcon: sym}));
++            }, {class: 'emoji-btn'}))),
++        this.state.doc.attrs.pageIcon ?
++            item('Remove Icon', () => this.run(edit.setDocAttrs({pageIcon: null})), 'trash') :
++            null));
++  }
++
++  openCoverPicker(at) {
++    const tints = [
++      ['mist', 'Mist', '#e7e8ec'],
++      ['sky', 'Sky', '#d7e7fb'],
++      ['sage', 'Sage', '#d9eedf'],
++      ['sand', 'Sand', '#f3ead6'],
++      ['rose', 'Rose', '#f5dde2'],
++      ['lavender', 'Lavender', '#e7dff7'],
++    ];
++    const fileInput = el('input', {
++      type: 'file',
++      accept: 'image/*',
++      hidden: true,
++      onchange: () => {
++        const file = fileInput.files?.[0];
++        if (!file) {
++          return;
++        }
++        const reader = new FileReader();
++        reader.onload = () => {
++          if (typeof reader.result === 'string') {
++            this.run(edit.setDocAttrs({pageCover: reader.result}));
++          }
++        };
++        reader.readAsDataURL(file);
++      },
++    });
++    popover(at, el('div', {class: 'callout-picker'},
++        el('small', {}, 'Cover Tint'),
++        el('div', {class: 'cover-grid'}, tints.map(([id, label, color]) =>
++            button(label, '', () => {
++              closePopover();
++              this.run(edit.setDocAttrs({pageCover: `tint:${id}`}));
++            }, {class: 'cover-swatch', style: `background:${color}`, title: label}))),
++        fileInput,
++        item('Choose Image…', () => fileInput.click(), 'image'),
++        this.state.doc.attrs.pageCover ?
++            item('Remove Cover', () => this.run(edit.setDocAttrs({pageCover: null})), 'trash') :
++            null));
++  }
++
++  // --- 2. Slash (/) command menu ---
++
++  initSlashMenu() {
++    this.slashState = null;
++    this.slashDismissedAt = null;
++    this.slashMenu = el('div', {class: 'glass slash-menu', hidden: true, role: 'listbox'});
++    document.body.append(this.slashMenu);
++    document.addEventListener('mousedown', (e) => {
++      if (this.slashState && !this.slashMenu.contains(e.target)) {
++        this.closeSlashMenu();
++      }
++    }, true);
++  }
++
++  slashCatalog() {
++    return [
++      {group: 'Basic blocks', id: 'body', label: 'Text', desc: 'Plain paragraph', icon: 'text',
++       keys: 'text paragraph plain body p', run: () => this.run(edit.setStyle('body'))},
++      {group: 'Basic blocks', id: 'h1', label: 'Heading 1', desc: 'Large section heading', icon: 'stylesPane',
++       keys: 'h1 heading 1 title large', run: () => this.run(edit.setStyle('h1'))},
++      {group: 'Basic blocks', id: 'h2', label: 'Heading 2', desc: 'Medium section heading', icon: 'stylesPane',
++       keys: 'h2 heading 2 medium', run: () => this.run(edit.setStyle('h2'))},
++      {group: 'Basic blocks', id: 'h3', label: 'Heading 3', desc: 'Small section heading', icon: 'stylesPane',
++       keys: 'h3 heading 3 small', run: () => this.run(edit.setStyle('h3'))},
++      {group: 'Basic blocks', id: 'task_list', label: 'To-do list', desc: 'Track tasks with checkboxes', icon: 'check',
++       keys: 'todo to-do task checkbox checklist []', run: () => this.run(edit.toggleList(nodes.task_list))},
++      {group: 'Basic blocks', id: 'bullet_list', label: 'Bulleted list', desc: 'Simple bulleted list', icon: 'list',
++       keys: 'bullet list ul -', run: () => this.run(edit.toggleList(nodes.bullet_list))},
++      {group: 'Basic blocks', id: 'ordered_list', label: 'Numbered list', desc: 'Ordered numbered list', icon: 'numbers',
++       keys: 'number ordered list ol 1.', run: () => this.run(edit.toggleList(nodes.ordered_list))},
++      {group: 'Basic blocks', id: 'toggle', label: 'Toggle list', desc: 'Collapsible section', icon: 'toggle',
++       keys: 'toggle collapse details >>', run: () => this.run(edit.insertToggle())},
++      {group: 'Basic blocks', id: 'quote', label: 'Quote', desc: 'Capture a quotation', icon: 'quote',
++       keys: 'quote blockquote >', run: () => this.run(edit.setStyle('quote'))},
++      {group: 'Basic blocks', id: 'callout', label: 'Callout', desc: 'Stand-out tinted card', icon: 'callout',
++       keys: 'callout note tip info card', run: () => this.run(edit.insertCallout())},
++      {group: 'Basic blocks', id: 'divider', label: 'Divider', desc: 'Subtle horizontal rule', icon: 'divider',
++       keys: 'divider rule hr line ---', run: () => this.run(edit.insertDivider())},
++      {group: 'Basic blocks', id: 'code_block', label: 'Code block', desc: 'Monospace code snippet', icon: 'code',
++       keys: 'code snippet pre block ```', run: () => this.run(edit.insertCodeBlock('plain'))},
++      {group: 'Media & advanced', id: 'table', label: 'Table', desc: 'Insert a 3 × 3 table', icon: 'table',
++       keys: 'table grid spreadsheet', run: () => this.run(edit.insertTable(3, 3))},
++      {group: 'Media & advanced', id: 'picture', label: 'Picture', desc: 'Add an image from file', icon: 'image',
++       keys: 'picture image photo img', run: () => this.pickPicture(this.caret())},
++      {group: 'Media & advanced', id: 'equation', label: 'Equation', desc: 'Math formula in TeX', icon: 'equation',
++       keys: 'equation math formula tex latex eq', run: () => this.askEquation(this.caret())},
++      {group: 'Media & advanced', id: 'toc', label: 'Table of Contents', desc: 'Auto-updated heading list', icon: 'toc',
++       keys: 'toc table of contents outline headings', run: () => this.insertToc('auto1', 'Contents', 3)},
++    ];
++  }
++
++  syncSlashMenu() {
++    if (!this.slashMenu) {
++      return;
++    }
++    if (this.mode !== 'markdown' || this.board) {
++      this.closeSlashMenu();
++      return;
++    }
++    const {selection} = this.state;
++    if (!selection.empty || !(selection instanceof TextSelection)) {
++      this.closeSlashMenu();
++      return;
++    }
++    const {$from} = selection;
++    if ($from.parent.type !== nodes.paragraph || edit.markAt(this.state, 'code')) {
++      this.closeSlashMenu();
++      return;
++    }
++    const textBefore = $from.parent.textBetween(0, $from.parentOffset, '\n', '\ufffc');
++    const m = /(^|\s)\/([^\s/]*)$/.exec(textBefore);
++    if (!m) {
++      this.slashDismissedAt = null;
++      this.closeSlashMenu();
++      return;
++    }
++    const slashOffset = $from.parentOffset - m[2].length - 1;
++    const slashFrom = $from.start() + slashOffset;
++    if (this.slashDismissedAt === slashFrom) {
++      return;
++    }
++    const query = m[2].toLowerCase();
++    const all = this.slashCatalog();
++    const items = query ? all.filter((entry) =>
++        entry.label.toLowerCase().includes(query) ||
++        entry.keys.includes(query)) : all;
++    if (!items.length) {
++      this.closeSlashMenu();
++      return;
++    }
++    const prevIndex = this.slashState?.from === slashFrom ? this.slashState.index : 0;
++    const index = Math.min(prevIndex, items.length - 1);
++    this.slashState = {from: slashFrom, to: selection.to, query, items, index};
++    this.renderSlashMenu();
++  }
++
++  renderSlashMenu() {
++    if (!this.slashState) {
++      return;
++    }
++    const {items, index, from} = this.slashState;
++    const children = [];
++    let lastGroup = null;
++    items.forEach((entry, i) => {
++      if (entry.group !== lastGroup) {
++        lastGroup = entry.group;
++        children.push(el('div', {class: 'slash-group'}, entry.group));
++      }
++      const row = button(entry.label, [
++        el('span', {class: 'slash-ico'}, icon(entry.icon, 16)),
++        el('span', {class: 'slash-text'},
++            el('strong', {}, entry.label),
++            el('small', {}, entry.desc)),
++      ], () => this.executeSlashItem(entry), {
++        class: `slash-item${i === index ? ' active' : ''}`,
++        role: 'option',
++        'aria-selected': String(i === index),
++        title: null,
++        onmouseenter: () => {
++          if (this.slashState) {
++            this.slashState.index = i;
++            this.highlightSlashItem();
++          }
++        },
++      });
++      children.push(row);
++    });
++    this.slashMenu.replaceChildren(...children);
++    this.slashMenu.hidden = false;
++
++    const coords = this.view.coordsAtPos(from);
++    const margin = 8;
++    const box = this.slashMenu.getBoundingClientRect();
++    const left = Math.max(margin, Math.min(innerWidth - box.width - margin, coords.left));
++    const below = coords.bottom + 6;
++    const above = coords.top - box.height - 6;
++    const top = below + box.height <= innerHeight - margin ? below :
++        above >= margin ? above : Math.max(margin, innerHeight - box.height - margin);
++    this.slashMenu.style.left = `${Math.round(left)}px`;
++    this.slashMenu.style.top = `${Math.round(top)}px`;
++    this.highlightSlashItem();
++  }
++
++  highlightSlashItem() {
++    if (!this.slashState) {
++      return;
++    }
++    const rows = this.slashMenu.querySelectorAll('.slash-item');
++    rows.forEach((row, i) => {
++      const on = i === this.slashState.index;
++      row.classList.toggle('active', on);
++      row.setAttribute('aria-selected', String(on));
++      if (on) {
++        row.scrollIntoView({block: 'nearest'});
++      }
++    });
++  }
++
++  executeSlashItem(entry) {
++    if (!this.slashState) {
++      return;
++    }
++    const {from, to} = this.slashState;
++    this.closeSlashMenu();
++    this.view.dispatch(this.state.tr.delete(from, to));
++    entry.run();
++    this.view.focus();
++  }
++
++  handleSlashKey(e) {
++    if (!this.slashState) {
++      return false;
++    }
++    if (e.key === 'ArrowDown') {
++      e.preventDefault();
++      this.slashState.index = (this.slashState.index + 1) % this.slashState.items.length;
++      this.highlightSlashItem();
++      return true;
++    }
++    if (e.key === 'ArrowUp') {
++      e.preventDefault();
++      const len = this.slashState.items.length;
++      this.slashState.index = (this.slashState.index - 1 + len) % len;
++      this.highlightSlashItem();
++      return true;
++    }
++    if (e.key === 'Enter') {
++      e.preventDefault();
++      const entry = this.slashState.items[this.slashState.index];
++      if (entry) {
++        this.executeSlashItem(entry);
++      }
++      return true;
++    }
++    if (e.key === 'Escape') {
++      e.preventDefault();
++      this.slashDismissedAt = this.slashState.from;
++      this.closeSlashMenu();
++      return true;
++    }
++    return false;
++  }
++
++  closeSlashMenu() {
++    this.slashState = null;
++    if (this.slashMenu) {
++      this.slashMenu.hidden = true;
++    }
++  }
++
++  // --- 3. Hover block gutter (+ and ⋮⋮ drag handle) ---
++
++  initBlockGutter() {
++    this.hoveredBlock = null;
++    this.blockDragging = null;
++    this.gutterAdd = button('Add block below', 'icon:add', () => {
++      if (!this.hoveredBlock) {
++        return;
++      }
++      const {pos, node} = this.hoveredBlock;
++      const after = pos + node.nodeSize;
++      const tr = this.state.tr.insert(after, nodes.paragraph.create());
++      tr.setSelection(TextSelection.near(tr.doc.resolve(after + 1)));
++      this.view.dispatch(tr.scrollIntoView());
++      this.view.dispatch(this.state.tr.insertText('/'));
++      this.view.focus();
++      this.syncSlashMenu();
++    }, {class: 'gutter-btn gutter-add'});
++
++    this.gutterDrag = el('button', {
++      type: 'button',
++      class: 'gutter-btn gutter-drag',
++      title: 'Drag to move, click for options',
++      'aria-label': 'Block options or drag to reorder',
++    }, icon('grip', 15));
++
++    this.blockGutter = el('div', {
++      class: 'block-gutter',
++      hidden: true,
++      contenteditable: 'false',
++    }, this.gutterAdd, this.gutterDrag);
++
++    this.dropLine = el('div', {
++      class: 'notion-drop-line',
++      hidden: true,
++      contenteditable: 'false',
++    });
++
++    this.paper.append(this.blockGutter, this.dropLine);
++
++    this.paper.addEventListener('mousemove', (e) => {
++      if (this.mode !== 'markdown' || this.board || this.blockDragging) {
++        return;
++      }
++      this.updateBlockGutterAt(e.clientY);
++    });
++    this.paper.addEventListener('mouseleave', () => {
++      if (!this.blockDragging) {
++        this.hideBlockGutter();
++      }
++    });
++
++    this.gutterDrag.addEventListener('mousedown', (e) => {
++      if (e.button !== 0 || !this.hoveredBlock) {
++        return;
++      }
++      e.preventDefault();
++      e.stopPropagation();
++      const startX = e.clientX;
++      const startY = e.clientY;
++      const origin = {...this.hoveredBlock};
++      let moved = false;
++      let targetGap = origin.index;
++      this.blockDragging = {origin, targetGap};
++
++      const computeGap = (clientY) => {
++        const pmChildren = [...this.view.dom.children];
++        const paperRect = this.paper.getBoundingClientRect();
++        let bestGap = pmChildren.length;
++        let lineY = paperRect.bottom;
++        for (let i = 0; i < pmChildren.length; i++) {
++          const r = pmChildren[i].getBoundingClientRect();
++          const mid = (r.top + r.bottom) / 2;
++          if (clientY < mid) {
++            bestGap = i;
++            lineY = r.top - 2;
++            break;
++          }
++          lineY = r.bottom + 2;
++        }
++        return {gap: bestGap, top: lineY - paperRect.top};
++      };
++
++      const onMove = (ev) => {
++        if (!moved && Math.hypot(ev.clientX - startX, ev.clientY - startY) > 4) {
++          moved = true;
++          document.body.classList.add('block-dragging');
++        }
++        if (moved) {
++          const {gap, top} = computeGap(ev.clientY);
++          targetGap = gap;
++          this.dropLine.style.top = `${Math.round(top)}px`;
++          this.dropLine.hidden = false;
++        }
++      };
++
++      const onUp = () => {
++        removeEventListener('mousemove', onMove);
++        removeEventListener('mouseup', onUp);
++        document.body.classList.remove('block-dragging');
++        this.dropLine.hidden = true;
++        this.blockDragging = null;
++        if (moved) {
++          this.run(edit.reorderTopBlock(origin.index, targetGap));
++        } else {
++          this.showBlockMenu(this.gutterDrag.getBoundingClientRect(), origin.pos);
++        }
++      };
++      addEventListener('mousemove', onMove);
++      addEventListener('mouseup', onUp);
++    });
++  }
++
++  updateBlockGutterAt(clientY) {
++    const pmChildren = [...this.view.dom.children];
++    if (!pmChildren.length) {
++      this.hideBlockGutter();
++      return;
++    }
++    let idx = -1;
++    let rect = null;
++    for (let i = 0; i < pmChildren.length; i++) {
++      const r = pmChildren[i].getBoundingClientRect();
++      if (clientY >= r.top - 6 && clientY <= r.bottom + 6) {
++        idx = i;
++        rect = r;
++        break;
++      }
++    }
++    if (idx < 0 || idx >= this.state.doc.childCount) {
++      return;
++    }
++    let pos = 0;
++    for (let i = 0; i < idx; i++) {
++      pos += this.state.doc.child(i).nodeSize;
++    }
++    const node = this.state.doc.child(idx);
++    this.hoveredBlock = {index: idx, pos, node};
++    const paperRect = this.paper.getBoundingClientRect();
++    const top = rect.top - paperRect.top + 2;
++    this.blockGutter.style.top = `${Math.round(top)}px`;
++    this.blockGutter.hidden = false;
++  }
++
++  hideBlockGutter() {
++    this.hoveredBlock = null;
++    if (this.blockGutter) {
++      this.blockGutter.hidden = true;
++    }
++  }
++
++  turnIntoItems(atPos = null) {
++    const kinds = [
++      ['body', 'Text', 'text'],
++      ['h1', 'Heading 1', 'stylesPane'],
++      ['h2', 'Heading 2', 'stylesPane'],
++      ['h3', 'Heading 3', 'stylesPane'],
++      ['task_list', 'To-do list', 'check'],
++      ['bullet_list', 'Bulleted list', 'list'],
++      ['ordered_list', 'Numbered list', 'numbers'],
++      ['toggle', 'Toggle list', 'toggle'],
++      ['quote', 'Quote', 'quote'],
++      ['callout', 'Callout', 'callout'],
++      ['code_block', 'Code block', 'code'],
++    ];
++    return kinds.map(([id, label, ico]) =>
++        item(label, () => this.run(edit.turnBlockInto(id, atPos)), ico));
++  }
++
++  showBlockMenu(at, pos) {
++    const target = edit.topLevelBlockAt(this.state.doc, pos);
++    if (!target) {
++      return;
++    }
++    const canTint = [nodes.paragraph, nodes.callout, nodes.toggle].includes(
++        target.node.type);
++    const tintDots = canTint ? el('div', {class: 'block-tints'},
++        el('small', {}, 'Tint'),
++        el('div', {class: 'dots'}, edit.BLOCK_TINTS.map(([id, label, rgba]) =>
++            button(label, id === 'none' ? 'icon:close' : '', () => {
++              closePopover();
++              this.run(edit.setBlockTint(pos, id));
++            }, {class: `dot${id === 'none' ? ' none' : ''}`,
++                style: rgba ? `background:${rgba}` : null})))) : null;
++
++    popover(at,
++        el('div', {class: 'block-menu'},
++            item('Turn into…', () => popover(at,
++                el('div', {class: 'turn-into-list'}, ...this.turnIntoItems(pos))), 'stylesPane'),
++            item('Duplicate', () => this.run(edit.duplicateTopBlock(pos)), 'duplicate'),
++            item('Move Up', () => this.run(edit.moveTopBlock(pos, -1)), 'up'),
++            item('Move Down', () => this.run(edit.moveTopBlock(pos, 1)), 'down'),
++            tintDots ? el('hr') : null,
++            tintDots,
++            el('hr'),
++            item('Delete', () => this.run(edit.deleteTopBlock(pos)), 'trash')));
++  }
++
++  // --- 4. Floating selection toolbar (bubble menu) ---
++
++  initBubbleBar() {
++    this.bubbleWatch = [];
++    const mkBtn = (label, content, run, isOn) => {
++      const b = button(label, content, run, {class: 'tool bubble-btn'});
++      if (isOn) {
++        this.bubbleWatch.push((s) => b.setAttribute('aria-pressed', String(Boolean(isOn(s)))));
++      }
++      return b;
++    };
++    const turnBtn = button('Turn into', [el('span', {}, 'Turn into'), icon('chevron', 12)],
++        (e) => {
++          const rect = e.currentTarget.getBoundingClientRect();
++          popover(rect, el('div', {class: 'turn-into-list'}, ...this.turnIntoItems(null)));
++        }, {class: 'tool bubble-turn'});
++    const colorBtn = button('Highlight & Color', 'icon:pen', (e) => {
++      const rect = e.currentTarget.getBoundingClientRect();
++      const colors = [null, '#1d1d1f', '#007aff', '#34c759', '#ff9500', '#ff3b30', '#af52de'];
++      popover(rect, el('div', {class: 'callout-picker'},
++          el('small', {}, 'Highlight'),
++          el('div', {class: 'dots'},
++              MARKERS.map(([, colour], i) => button(this.tagNames[i] || 'Highlight', '', () => {
++                closePopover();
++                this.mark(i);
++              }, {class: 'dot', style: `background:${colour}`})),
++              button('No Highlight', 'icon:close', () => {
++                closePopover();
++                this.run(edit.setMark('marker', null));
++              }, {class: 'dot none'})),
++          el('small', {}, 'Text Color'),
++          el('div', {class: 'dots'}, colors.map((value) =>
++              button(value ? 'Color' : 'Default', '', () => {
++                closePopover();
++                this.run(edit.setMark('colour', value && {value}));
++              }, {class: 'dot', style: `background:${value ?? 'var(--ink)'}`})))));
++    }, {class: 'tool bubble-btn'});
++
++    this.bubbleBar = el('div', {class: 'glass bubble-bar', hidden: true, role: 'toolbar',
++        'aria-label': 'Selection formatting'},
++        turnBtn,
++        el('span', {class: 'bubble-sep'}),
++        mkBtn('Bold', 'icon:bold', () => this.run(edit.toggle('strong')),
++            (s) => edit.markAt(s, 'strong')),
++        mkBtn('Italic', 'icon:italic', () => this.run(edit.toggle('em')),
++            (s) => edit.markAt(s, 'em')),
++        mkBtn('Underline', 'icon:underline', () => this.run(edit.toggle('underline')),
++            (s) => edit.markAt(s, 'underline')),
++        mkBtn('Strikethrough', 'icon:strike', () => this.run(edit.toggle('strike')),
++            (s) => edit.markAt(s, 'strike')),
++        mkBtn('Inline Code', 'icon:code', () => this.run(edit.toggle('code')),
++            (s) => edit.markAt(s, 'code')),
++        el('span', {class: 'bubble-sep'}),
++        mkBtn('Link', 'icon:link', (e) => this.toolbar.showLink?.(e.currentTarget.getBoundingClientRect()),
++            (s) => edit.markAt(s, 'link')),
++        colorBtn,
++        mkBtn('Citation', 'icon:cite', (e) => this.askCite(e.currentTarget.getBoundingClientRect())));
++    document.body.append(this.bubbleBar);
++    this.scroller.addEventListener('scroll', () => {
++      if (!this.bubbleBar.hidden) {
++        this.updateBubbleBar();
++      }
++    }, {passive: true});
++  }
++
++  updateBubbleBar() {
++    if (!this.bubbleBar) {
++      return;
++    }
++    if (this.mode !== 'markdown' || this.board || this.blockDragging || this.slashState) {
++      this.hideBubbleBar();
++      return;
++    }
++    const {selection} = this.state;
++    if (selection.empty || !(selection instanceof TextSelection) ||
++        selection.$from.parent.type === nodes.code_block) {
++      this.hideBubbleBar();
++      return;
++    }
++    this.bubbleWatch.forEach((fn) => fn(this.state));
++    this.bubbleBar.hidden = false;
++    const fromCoords = this.view.coordsAtPos(selection.from);
++    const toCoords = this.view.coordsAtPos(selection.to);
++    const midX = (fromCoords.left + toCoords.right) / 2;
++    const topY = Math.min(fromCoords.top, toCoords.top);
++    const botY = Math.max(fromCoords.bottom, toCoords.bottom);
++    const margin = 8;
++    const box = this.bubbleBar.getBoundingClientRect();
++    const left = Math.max(margin, Math.min(innerWidth - box.width - margin, midX - box.width / 2));
++    const above = topY - box.height - 8;
++    const top = above >= 58 ? above : Math.min(innerHeight - box.height - margin, botY + 8);
++    this.bubbleBar.style.left = `${Math.round(left)}px`;
++    this.bubbleBar.style.top = `${Math.round(top)}px`;
++  }
++
++  hideBubbleBar() {
++    if (this.bubbleBar) {
++      this.bubbleBar.hidden = true;
++    }
++  }
++
++  // --- 5. Right-edge heading outline rail ---
++
++  initMdOutline() {
++    this.mdOutlineDashes = el('div', {class: 'md-outline-dashes'});
++    this.mdOutlinePop = el('div', {class: 'glass md-outline-pop'});
++    this.mdOutline = el('aside', {
++      class: 'md-outline',
++      hidden: true,
++      'aria-label': 'Document outline',
++    }, this.mdOutlineDashes, this.mdOutlinePop);
++    document.body.append(this.mdOutline);
++  }
++
++  updateMdOutline() {
++    if (!this.mdOutline) {
++      return;
++    }
++    if (this.mode !== 'markdown' || this.board) {
++      this.mdOutline.hidden = true;
++      return;
++    }
++    const headings = [];
++    this.state.doc.descendants((node, pos) => {
++      if (node.type === nodes.paragraph &&
++          ['h1', 'h2', 'h3'].includes(node.attrs.style)) {
++        const text = node.textContent.trim();
++        if (text) {
++          headings.push({level: Number(node.attrs.style[1]), text, pos});
++        }
++      }
++      return !node.isTextblock;
++    });
++    if (!headings.length) {
++      this.mdOutline.hidden = true;
++      return;
++    }
++    this.mdOutline.hidden = false;
++    this.mdOutlineDashes.replaceChildren(...headings.map((h) =>
++        el('span', {class: 'md-outline-dash', 'data-level': String(h.level)})));
++    this.mdOutlinePop.replaceChildren(
++        el('div', {class: 'md-outline-title'}, 'Outline'),
++        ...headings.map((h) => button(h.text, h.text, () => {
++          const domAt = this.view.domAtPos(h.pos + 1).node;
++          const target = domAt.nodeType === 1 ? domAt : domAt.parentElement;
++          target?.scrollIntoView({behavior: 'smooth', block: 'center'});
++          this.view.dispatch(this.state.tr.setSelection(
++              TextSelection.near(this.state.doc.resolve(h.pos + 1))));
++          this.view.focus();
++        }, {class: 'md-outline-item', 'data-level': String(h.level), title: null})));
++  }
+ }
+ 
+ window.notes = new Page();
+--- a/chrome/browser/resources/brow_notes/pictures.js
++++ b/chrome/browser/resources/brow_notes/pictures.js
+@@ -229,6 +229,7 @@ export function pictureView(page, node,
+   caption.addEventListener('click', menu);
+   dom.addEventListener('contextmenu', (e) => {
+     e.preventDefault();
++    e.stopPropagation();
+     menu();
+   });
+ 
+--- a/chrome/browser/resources/brow_notes/read.js
++++ b/chrome/browser/resources/brow_notes/read.js
+@@ -224,16 +224,32 @@ export function fromMarkdown(text) {
+       let m;
+       if (!line.trim()) {
+         i++;
+-      } else if ((m = /^ {0,3}(`{3,}|~{3,})/.exec(line))) {
++      } else if ((m = /^ {0,3}(`{3,}|~{3,})([a-zA-Z0-9+#-]*)/.exec(line))) {
++        const lang = (m[2] || 'plain').toLowerCase();
+         const code = [];
+         for (i++; i < lines.length && !lines[i].trim().startsWith(m[1]); i++) {
+           code.push(lines[i]);
+         }
+         i++;
+-        out += `<pre>${esc(code.join('\n'))}</pre>`;
++        out += `<pre data-code-block data-language="${esc(lang)}"><code>${esc(code.join('\n'))}</code></pre>`;
+       } else if ((m = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/.exec(line))) {
+         out += `<h${m[1].length}>${inline(m[2] ?? '')}</h${m[1].length}>`;
+         i++;
++      } else if (/^ {0,3}<details\b/i.test(line)) {
++        const openAttr = /\bopen\b/i.test(line) ? ' open' : '';
++        const sumMatch = /<summary>([^]*?)<\/summary>/i.exec(line);
++        let summary = sumMatch ? sumMatch[1] : '';
++        const inside = [];
++        for (i++; i < lines.length && !/^ {0,3}<\/details>/i.test(lines[i]); i++) {
++          const sm = !summary && /<summary>([^]*?)<\/summary>/i.exec(lines[i]);
++          if (sm) {
++            summary = sm[1];
++          } else {
++            inside.push(lines[i]);
++          }
++        }
++        i++;
++        out += `<details data-toggle${openAttr}><summary>${inline(summary)}</summary>${blocks(inside) || '<p></p>'}</details>`;
+       } else if (RULE.test(line)) {
+         out += '<hr>';
+         i++;
+--- a/chrome/browser/resources/brow_notes/schema.js
++++ b/chrome/browser/resources/brow_notes/schema.js
+@@ -212,6 +212,9 @@ export const schema = new Schema({
+         // Changes are written down (changes.js).
+         tracking: {default: false},
+         trackingLocked: {default: false},
++        // Notion-style Markdown page header.
++        pageIcon: {default: null},
++        pageCover: {default: null},
+       },
+     },
+     paragraph: {
+@@ -317,6 +320,69 @@ export const schema = new Schema({
+       defining: true,
+       ...simple('li', [{tag: 'li'}]),
+     },
++    toggle: {
++      group: 'block',
++      content: 'toggle_summary block+',
++      defining: true,
++      attrs: {open: {default: true}, tint: {default: null}},
++      parseDOM: [{
++        tag: 'details',
++        getAttrs: (dom) => ({
++          open: dom.hasAttribute('open') || dom.dataset.open === 'true',
++          tint: dom.dataset.tint || null,
++        }),
++      }],
++      toDOM: (node) => ['details', {
++        'data-toggle': '',
++        'open': node.attrs.open ? '' : null,
++        'data-open': String(Boolean(node.attrs.open)),
++        'data-tint': node.attrs.tint || null,
++        'class': 'notion-toggle',
++      }, 0],
++    },
++    toggle_summary: {
++      content: 'inline*',
++      defining: true,
++      parseDOM: [{tag: 'summary'}],
++      toDOM: () => ['summary', {'class': 'toggle-summary'}, 0],
++    },
++    callout: {
++      group: 'block',
++      content: 'block+',
++      defining: true,
++      attrs: {icon: {default: '💡'}, tint: {default: 'neutral'}},
++      parseDOM: [{
++        tag: 'div[data-callout]',
++        getAttrs: (dom) => ({
++          icon: dom.dataset.icon || '💡',
++          tint: dom.dataset.tint || 'neutral',
++        }),
++      }],
++      toDOM: (node) => ['div', {
++        'data-callout': '',
++        'data-icon': node.attrs.icon || '💡',
++        'data-tint': node.attrs.tint || 'neutral',
++        'class': 'notion-callout',
++      }, 0],
++    },
++    code_block: {
++      group: 'block',
++      content: 'text*',
++      marks: '',
++      code: true,
++      defining: true,
++      attrs: {language: {default: 'plain'}},
++      parseDOM: [{
++        tag: 'pre[data-code-block]',
++        preserveWhitespace: 'full',
++        getAttrs: (dom) => ({language: dom.dataset.language || 'plain'}),
++      }],
++      toDOM: (node) => ['pre', {
++        'data-code-block': '',
++        'data-language': node.attrs.language || 'plain',
++        'class': 'notion-code',
++      }, ['code', 0]],
++    },
+     text_box: {
+       group: 'block',
+       content: 'block+',

@@ -1,0 +1,903 @@
+--- a/chrome/browser/resources/brow_notes/docx.js
++++ b/chrome/browser/resources/brow_notes/docx.js
+@@ -13,7 +13,14 @@ const {nodes, marks} = schema;
+ const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+ const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+ 
++const kMostFile = 50 * 1024 * 1024;
++const kMostUnpacked = 80 * 1024 * 1024;
++const kMostEntries = 4096;
++
+ async function unzip(buffer) {
++  if (buffer.byteLength > kMostFile) {
++    throw new Error('too large');
++  }
+   const view = new DataView(buffer);
+   let end = buffer.byteLength - 22;
+   while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) {
+@@ -24,18 +31,41 @@ async function unzip(buffer) {
+   }
+   const files = new Map();
+   let at = view.getUint32(end + 16, true);
+-  for (let n = view.getUint16(end + 10, true); n > 0; n--) {
++  const entries = view.getUint16(end + 10, true);
++  if (entries > kMostEntries) {
++    throw new Error('too large');
++  }
++  let unpacked = 0;
++  for (let n = entries; n > 0; n--) {
++    if (at + 46 > buffer.byteLength) {
++      throw new Error('not a zip');
++    }
+     const method = view.getUint16(at + 10, true);
+     const size = view.getUint32(at + 20, true);
+     const long = view.getUint16(at + 28, true);
++    if (at + 46 + long > buffer.byteLength) {
++      throw new Error('not a zip');
++    }
+     const name = new TextDecoder().decode(new Uint8Array(buffer, at + 46, long));
+     const local = view.getUint32(at + 42, true);
+     files.set(name, async () => {
++      if (local + 30 > buffer.byteLength) {
++        throw new Error('not a zip');
++      }
+       const start = local + 30 + view.getUint16(local + 26, true) +
+           view.getUint16(local + 28, true);
++      if (start + size > buffer.byteLength) {
++        throw new Error('not a zip');
++      }
+       const packed = new Blob([new Uint8Array(buffer, start, size)]);
+-      return method === 0 ? packed : new Response(packed.stream().pipeThrough(
+-          new DecompressionStream('deflate-raw'))).blob();
++      const blob = method === 0 ? packed : await new Response(
++          packed.stream().pipeThrough(
++              new DecompressionStream('deflate-raw'))).blob();
++      unpacked += blob.size;
++      if (blob.size > kMostUnpacked || unpacked > kMostUnpacked) {
++        throw new Error('too large');
++      }
++      return blob;
+     });
+     at += 46 + long + view.getUint16(at + 30, true) +
+         view.getUint16(at + 32, true);
+--- a/chrome/browser/resources/brow_notes/editor.js
++++ b/chrome/browser/resources/brow_notes/editor.js
+@@ -3,7 +3,7 @@
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+ import {addRowAfter, isInTable, autoJoin, baseKeymap, chainCommands, columnResizing, dropCursor, ellipsis, emDash, EditorState, exitCode, gapCursor, goToNextCell, history, inputRules, InputRule, keymap, liftListItem, Plugin, redo, search, sinkListItem, smartQuotes, splitBlock, splitListItem, tableEditing, TextSelection, textblockTypeInputRule, toggleMark, undo, undoInputRule, wrapInList, wrappingInputRule} from './prosemirror.js';
+-import {PARAGRAPH, schema} from './schema.js';
++import {isCover, isLink, PARAGRAPH, schema} from './schema.js';
+ 
+ // What typing does: the commands behind the toolbar and the keys, and the
+ // habits of the two ways to write.
+@@ -566,7 +566,25 @@ export function newState(doc, mode, extr
+   return EditorState.create({doc, schema, plugins: pluginsFor(mode, extra)});
+ }
+ 
++const cleanSaved = (node) => {
++  if (!node || typeof node !== 'object') {
++    return;
++  }
++  if (node.attrs && 'pageCover' in node.attrs &&
++      node.attrs.pageCover !== null && !isCover(node.attrs.pageCover)) {
++    node.attrs.pageCover = null;
++  }
++  if (Array.isArray(node.marks)) {
++    node.marks = node.marks.filter(
++        (mark) => mark?.type !== 'link' || isLink(mark.attrs?.href));
++  }
++  if (Array.isArray(node.content)) {
++    node.content.forEach(cleanSaved);
++  }
++};
++
+ export function readDocument(json) {
++  cleanSaved(json);
+   const doc = schema.nodeFromJSON(json);
+   doc.check();
+   return doc;
+--- a/chrome/browser/resources/brow_notes/icons.js
++++ b/chrome/browser/resources/brow_notes/icons.js
+@@ -177,7 +177,9 @@ export function documentIcon(kind) {
+       'A2.200 2.200 0 0 1 3.200 1.500Z';
+   const flap = 'M25.700 1.600V13.200A2.200 2.200 0 0 0 27.900 15.400H39.400C39.300 14.700 39.100 14 ' +
+       '38.600 13.500L27.500 2.400C27 1.900 26.400 1.600 25.700 1.600Z';
+-  const svg = `<svg viewBox="0 0 40.500 56" width="40.500" height="56">
++  const label = String(kind).replace(/[^A-Za-z0-9]/g, '').slice(0, 8)
++      .toUpperCase();
++  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40.500 56" width="40.500" height="56">
+ <defs><linearGradient id="d-page" x1="0" y1="0" x2=".35" y2="1">
+ <stop stop-color="#fff"/><stop offset="1" stop-color="#ececee"/></linearGradient>
+ <linearGradient id="d-flap" x1=".25" y1=".85" x2=".62" y2=".35">
+@@ -190,7 +192,9 @@ export function documentIcon(kind) {
+ <g clip-path="url(#d-edge)"><path d="${flap}" transform="translate(-1.200 1.800)"
+  fill="#000" opacity=".3" filter="url(#d-under)"/></g>
+ <path d="${flap}" fill="url(#d-flap)"/>
+-<text x="20.250" y="47" text-anchor="middle">${kind.toUpperCase()}</text></svg>`;
+-  box.innerHTML = policy ? policy.createHTML(svg) : svg;
++<text x="20.250" y="47" text-anchor="middle">${label}</text></svg>`;
++  const parsed = new DOMParser().parseFromString(
++      policy ? policy.createHTML(svg) : svg, 'image/svg+xml');
++  box.append(parsed.documentElement);
+   return box;
+ }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -13,10 +13,10 @@ import {Changes, track} from './changes.
+ import {Menus, tableLooks} from './menus.js';
+ import {choosePicture, droppedThings, isPicture, keepFile, keepPicture, makePicture, pictureAnswered, pictureKept, pictureView, readOwnPicture} from './pictures.js';
+ import {readDocx} from './docx.js';
+-import {OPENS, readFile} from './read.js';
++import {kMostFile, OPENS, readFile} from './read.js';
+ import {AllSelection, EditorView, findNext, findPrev, isInTable, NodeSelection, Plugin, replaceAll, replaceNext, SearchQuery, setSearchState, TextSelection} from './prosemirror.js';
+ import {Ruler} from './ruler.js';
+-import {PAGE_SIZES, paperMetrics, schema, STYLES} from './schema.js';
++import {isCover, isLink, PAGE_SIZES, paperMetrics, schema, STYLES} from './schema.js';
+ import {CITE_STYLES, citationText, entryDom, listedKeys, listTitle, sheetText} from './sources.js';
+ import {MARKERS, Toolbar} from './toolbar.js';
+ import {Versions} from './versions.js';
+@@ -612,6 +612,8 @@ class Page {
+       const tr = state.tr;
+       if (!href) {
+         dispatch(tr.removeMark(from, to, marks.link));
++      } else if (!isLink(href)) {
++        return false;
+       } else if (empty) {
+         dispatch(tr.replaceSelectionWith(
+             schema.text(href, [marks.link.create({href})]), false));
+@@ -833,6 +835,10 @@ class Page {
+   // In this document if nothing is written yet, else in a new one.
+   async openFile(file) {
+     this.saved.textContent = 'Opening…';
++    if (file.size > kMostFile) {
++      this.saved.textContent = 'This file can’t be read.';
++      return;
++    }
+     try {
+       const {mode, doc} = OPENS.test(file.name) ?
+           await readFile(file, keepPicture) :
+@@ -3278,6 +3284,9 @@ class Page {
+       const file = await this.pick('.docx,.md,.txt,text/plain');
+       if (!file) return;
+       let otherText = '';
++      if (file.size > kMostFile) {
++        return;
++      }
+       if (/\.docx$/i.test(file.name)) {
+         const doc = await readDocx(await file.arrayBuffer());
+         otherText = edit.plainText(doc);
+@@ -3533,7 +3542,9 @@ class Page {
+     if (!isMd) {
+       return;
+     }
+-    const {pageIcon, pageCover} = this.state.doc.attrs;
++    const pageIcon = this.state.doc.attrs.pageIcon;
++    const pageCover = isCover(this.state.doc.attrs.pageCover) ?
++        this.state.doc.attrs.pageCover : null;
+     this.pageIconBtn.hidden = !pageIcon;
+     this.pageIconBtn.textContent = pageIcon || '';
+     this.addIconBtn.hidden = Boolean(pageIcon);
+@@ -3594,12 +3605,12 @@ class Page {
+       hidden: true,
+       onchange: () => {
+         const file = fileInput.files?.[0];
+-        if (!file) {
++        if (!file || file.size > 25 * 1024 * 1024) {
+           return;
+         }
+         const reader = new FileReader();
+         reader.onload = () => {
+-          if (typeof reader.result === 'string') {
++          if (typeof reader.result === 'string' && isCover(reader.result)) {
+             this.run(edit.setDocAttrs({pageCover: reader.result}));
+           }
+         };
+--- a/chrome/browser/resources/brow_notes/pictures.js
++++ b/chrome/browser/resources/brow_notes/pictures.js
+@@ -27,7 +27,12 @@ const answer = (name, ...args) => new Pr
+   window.chrome?.send?.(name, [token, ...args]);
+ });
+ 
++const kMostPicture = 25 * 1024 * 1024;
++
+ export async function keepPicture(blob) {
++  if (!blob || blob.size > kMostPicture) {
++    return null;
++  }
+   const bytes = new Uint8Array(await blob.arrayBuffer());
+   let text = '';
+   for (let i = 0; i < bytes.length; i += 0x8000) {
+--- a/chrome/browser/resources/brow_notes/read.js
++++ b/chrome/browser/resources/brow_notes/read.js
+@@ -5,7 +5,7 @@
+ import {FILLS} from './export.js';
+ import {parseHtml} from './icons.js';
+ import {DOMParser} from './prosemirror.js';
+-import {schema} from './schema.js';
++import {isLink, schema} from './schema.js';
+ 
+ // Opens what export.js writes, whoever wrote it: Markdown, web pages, rich
+ // text and plain text. All of them become a web page that is never shown, and
+@@ -13,11 +13,23 @@ import {schema} from './schema.js';
+ 
+ export const OPENS = /\.(md|markdown|html?|rtf|txt|text)$/i;
+ 
++// Same cap as opening a file from the Library.
++export const kMostFile = 50 * 1024 * 1024;
++const kMostPicture = 25 * 1024 * 1024;
++
+ const esc = (t) => String(t).replace(/[&<>"]/g,
+     (c) => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;'})[c]);
+ 
++const safeHref = (url) => {
++  const value = String(url ?? '').trim();
++  return isLink(value) ? value : '';
++};
++
+ // Resolves to {mode, doc}.
+ export async function readFile(file, keepPicture) {
++  if (file.size > kMostFile) {
++    throw new Error('too large');
++  }
+   const bytes = new Uint8Array(await file.arrayBuffer());
+   const kind = /\.(\w+)$/.exec(file.name)[1].toLowerCase();
+   const rich = kind === 'rtf';
+@@ -122,8 +134,9 @@ async function tidy(page, web, keepPictu
+         .exec(image.getAttribute('src') ?? '') ?? [];
+     const figure = image.closest('figure');
+     const caption = figure?.querySelector('figcaption');
+-    const kept = data && await keepPicture(new Blob(
+-        [Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], {type}));
++    const kept = data && data.length <= (kMostPicture * 4 / 3 + 8) &&
++        await keepPicture(new Blob(
++            [Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], {type}));
+     if (!kept) {
+       image.remove();
+       continue;
+@@ -171,8 +184,11 @@ export function fromMarkdown(text) {
+         .replace(/(`+)([^]*?[^`])\1(?!`)/g,
+             (_, __, code) => keep(`<code>${esc(code.trim())}</code>`))
+         .replace(/\\([!-/:-@[-`{-~])/g, (_, c) => keep(esc(c)))
+-        .replace(/<(https?:\/\/[^\s>]+)>/g,
+-            (_, url) => keep(`<a href="${esc(url)}">${esc(url)}</a>`))
++        .replace(/<(https?:\/\/[^\s>]+)>/g, (_, url) => {
++          const href = safeHref(url);
++          return href ? keep(`<a href="${esc(href)}">${esc(href)}</a>`) :
++                        esc(url);
++        })
+         .replace(/<\/?(?:sup|sub|u|mark|kbd)>|<br ?\/?>/gi, (tag) => keep(tag));
+     t = esc(t)
+         .replace(/\[\^([^\]]+)\]/g, (all, id) => id in notes ?
+@@ -180,16 +196,24 @@ export function fromMarkdown(text) {
+                 esc(notes[id].replace(/\\([!-/:-@[-`{-~])/g, '$1'))}"></span>`) :
+             all)
+         .replace(/!\[([^\]]*)\](?:\(([^)\s]+)[^)]*\)|\[([^\]]*)\])/g,
+-            (_, alt, url, id) => keep(`<img alt="${alt}" src="${
+-                url ?? esc(refs[(id || alt).toLowerCase()] ?? '')}">`))
++            (_, alt, url, id) => {
++              const src = url ?? refs[(id || alt).toLowerCase()] ?? '';
++              return /^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(src) ?
++                  keep(`<img alt="${esc(alt)}" src="${esc(src)}">`) :
++                  esc(alt);
++            })
+         .replace(/\[((?:[^[\]]|\[[^\]]*\])+)\](?:\(([^)\s]*)[^)]*\)|\[([^\]]*)\])/g,
+             (all, words, url, id) => {
+-              const to = url ?? refs[(id || words).toLowerCase()];
+-              return to === undefined ? all :
+-                  `${keep(`<a href="${url ?? esc(to)}">`)}${words}${keep('</a>')}`;
++              const to = safeHref(url ?? refs[(id || words).toLowerCase()]);
++              return !to ? all :
++                  `${keep(`<a href="${esc(to)}">`)}${words}${keep('</a>')}`;
+             })
+         .replace(/(^|[\s(])(https?:\/\/[^\s<\ue000]*[^\s<.,;:!?)\ue000])/g,
+-            (_, lead, url) => `${lead}${keep(`<a href="${url}">${url}</a>`)}`)
++            (_, lead, url) => {
++              const href = safeHref(url);
++              return href ? `${lead}${keep(`<a href="${esc(href)}">${esc(href)}</a>`)}` :
++                            `${lead}${url}`;
++            })
+         .replace(/\*\*\*(\S(?:[^]*?\S)?)\*\*\*/g,
+                  '<strong><em>$1</em></strong>')
+         .replace(/\*\*(\S(?:[^]*?\S)?)\*\*(?!\*)/g, '<strong>$1</strong>')
+--- a/chrome/browser/resources/brow_notes/schema.js
++++ b/chrome/browser/resources/brow_notes/schema.js
+@@ -148,7 +148,17 @@ const styled = (name, css, read) => ({
+ });
+ 
+ // Only what can't reach out of the document.
+-export const isLink = (href) => /^(https?|mailto):/i.test(href);
++export const isLink = (href) =>
++    typeof href === 'string' && href.length > 0 && href.length <= 4000 &&
++    !/[\u0000-\u001f\u007f\s"'<>]/.test(href) &&
++    /^(https?:\/\/|mailto:)/i.test(href);
++
++// A Markdown cover is a tint, or a picture kept as a data URL.
++export const isCover = (cover) =>
++    typeof cover === 'string' &&
++    (/^tint:[a-z]+$/.test(cover) ||
++     (cover.length <= 36 * 1024 * 1024 &&
++      /^data:image\/[a-z0-9.+-]+;base64,/i.test(cover)));
+ 
+ const tables = tableNodes({
+   tableGroup: 'block',
+@@ -699,9 +709,12 @@ export const schema = new Schema({
+       parseDOM: [{
+         tag: 'a[href]',
+         getAttrs: (dom) =>
+-            isLink(dom.getAttribute('href')) && {href: dom.href},
++            isLink(dom.getAttribute('href')) && isLink(dom.href) &&
++            {href: dom.href},
+       }],
+-      toDOM: (mark) => ['a', {href: mark.attrs.href, title: mark.attrs.href}, 0],
++      toDOM: (mark) => isLink(mark.attrs.href) ?
++          ['a', {href: mark.attrs.href, title: mark.attrs.href}, 0] :
++          ['span', 0],
+     },
+     // The marker. `note` is the highlight it came with, if any.
+     marker: {
+--- a/chrome/browser/ui/views/brow/citation.cc
++++ b/chrome/browser/ui/views/brow/citation.cc
+@@ -35,13 +35,13 @@ namespace {
+ // structured data for search engines, then those for sharing.
+ constexpr char kSourceScript[] = R"JS(
+ (() => {
+-  const metas = [...document.querySelectorAll('meta[content]')];
++  const metas = [...document.querySelectorAll('meta[content]')].slice(0, 200);
+   const all = (...names) => {
+     for (const name of names) {
+       const found = metas.filter(
+           m => (m.getAttribute('name') || m.getAttribute('property') ||
+                 m.getAttribute('itemprop') || '').toLowerCase() === name)
+-          .map(m => m.content.trim()).filter(Boolean);
++          .map(m => m.content.trim().slice(0, 1000)).filter(Boolean);
+       if (found.length) return found;
+     }
+     return [];
+@@ -51,8 +51,12 @@ constexpr char kSourceScript[] = R"JS(
+   const byId = new Map();
+   const seen = new WeakSet();
+   const walk = (value, depth) => {
+-    if (!value || typeof value !== 'object' || depth > 6) return;
+-    if (Array.isArray(value)) return value.forEach(v => walk(v, depth + 1));
++    if (!value || typeof value !== 'object' || depth > 6 ||
++        things.length >= 200) return;
++    if (Array.isArray(value)) {
++      for (let i = 0; i < value.length && i < 50; ++i) walk(value[i], depth + 1);
++      return;
++    }
+     if (seen.has(value)) return;
+     seen.add(value);
+     things.push(value);
+@@ -66,9 +70,13 @@ constexpr char kSourceScript[] = R"JS(
+     walk(value.mainEntity, depth + 1);
+     walk(value.about, depth + 1);
+   };
++  let scripts = 0;
+   for (const s of document.querySelectorAll(
+            'script[type="application/ld+json"]')) {
+-    try { walk(JSON.parse(s.textContent), 0); } catch (e) {}
++    if (++scripts > 20) break;
++    const text = s.textContent || '';
++    if (!text || text.length > 256 * 1024) continue;
++    try { walk(JSON.parse(text), 0); } catch (e) {}
+   }
+   const resolve = v => {
+     if (typeof v === 'string' && byId.has(v)) return byId.get(v);
+@@ -218,7 +226,8 @@ constexpr char kSourceScript[] = R"JS(
+                'dc.title', 'dcterms.title', 'prism.title', 'og:title',
+                'twitter:title') ||
+         str(about.headline) || str(about.name) ||
+-        (heading && heading.innerText.trim()) || document.title,
++        (heading && heading.innerText.trim().slice(0, 1000)) ||
++            document.title.slice(0, 1000),
+     site: one('og:site_name', 'application-name') || ldSite ||
+         name(about.publisher),
+     publisher: one('citation_publisher', 'bepress_citation_publisher',
+@@ -1084,7 +1093,10 @@ Source ReadPdfDocument(CGPDFDocumentRef
+       CGPDFDataFormat format = CGPDFDataFormatRaw;
+       if (CFDataRef data = CGPDFStreamCopyData(stream, &format)) {
+         const CFIndex len = CFDataGetLength(data);
+-        if (len > 0) {
++        // CoreGraphics already unpacked the stream; only a bounded prefix is
++        // parsed, and a huge one is ignored rather than copied further.
++        constexpr CFIndex kMostXmp = 2 * 1024 * 1024;
++        if (len > 0 && len <= kMostXmp) {
+           ParseXmpInto(
+               std::string_view(
+                   reinterpret_cast<const char*>(CFDataGetBytePtr(data)),
+--- a/chrome/browser/ui/views/brow/cite.cc
++++ b/chrome/browser/ui/views/brow/cite.cc
+@@ -144,8 +144,10 @@ void CitePdf(content::WebContents* conte
+   request->load_flags =
+       net::LOAD_ONLY_FROM_CACHE | net::LOAD_SKIP_CACHE_VALIDATION;
+   request->trusted_params = network::ResourceRequest::TrustedParams();
++  content::RenderFrameHost* const frame = contents->GetPrimaryMainFrame();
+   const net::IsolationInfo isolation =
+-      contents->GetPrimaryMainFrame()->GetIsolationInfoForSubresources();
++      frame ? frame->GetIsolationInfoForSubresources()
++            : net::IsolationInfo();
+   request->trusted_params->isolation_info =
+       !isolation.IsEmpty()
+           ? isolation
+--- a/chrome/browser/ui/views/brow/library_drop.mm
++++ b/chrome/browser/ui/views/brow/library_drop.mm
+@@ -66,6 +66,7 @@ struct Dragged {
+   Source source;
+   std::u16string quote;
+   base::TimeTicks when;
++  bool pdf_read = false;
+ };
+ std::optional<Dragged>& LastDragged() {
+   static base::NoDestructor<std::optional<Dragged>> dragged;
+@@ -202,6 +203,29 @@ std::optional<std::string> ReadPicture(c
+ }
+ 
+ void OnPicked(Dragged dragged, bool plain, content::DropData data, Done done) {
++  if (!dragged.pdf_read && !dragged.path.empty() &&
++      base::EqualsCaseInsensitiveASCII(dragged.path.Extension(), ".pdf")) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(
++            [](base::FilePath path) {
++              return ReadPdfSource(path, GURL(), base::Time());
++            },
++            dragged.path),
++        base::BindOnce(
++            [](Dragged dragged, bool plain, content::DropData data, Done done,
++               Source source) {
++              if (!source.title.empty() || !source.authors.empty() ||
++                  !source.doi.empty()) {
++                dragged.source = std::move(source);
++              }
++              dragged.pdf_read = true;
++              OnPicked(std::move(dragged), plain, std::move(data),
++                       std::move(done));
++            },
++            std::move(dragged), plain, std::move(data), std::move(done)));
++    return;
++  }
+   const NSInteger picked = Ask(dragged, plain);
+   if (!picked) {
+     std::move(done).Run(std::nullopt);
+@@ -285,7 +309,7 @@ bool OnDrop(content::WebContents* conten
+   }
+   content::RenderFrameHost* const frame = contents->GetPrimaryMainFrame();
+   const gfx::Rect box = contents->GetContainerBounds();
+-  if (!frame->IsRenderFrameLive() || box.IsEmpty() ||
++  if (!frame || !frame->IsRenderFrameLive() || box.IsEmpty() ||
+       !frame->GetLastCommittedURL().SchemeIsHTTPOrHTTPS() ||
+       (!last->path.empty() && !IsSource(last->path))) {
+     return false;
+@@ -356,12 +380,9 @@ std::vector<base::FilePath> TakeDroppedF
+ void SetDraggedFile(const base::FilePath& path) {
+   Dragged dragged;
+   dragged.path = path;
+-  if (base::EqualsCaseInsensitiveASCII(path.Extension(), ".pdf")) {
+-    dragged.source = ReadPdfSource(path, GURL(), base::Time());
+-  } else {
+-    // Nothing more is known about a file, and nothing is guessed.
+-    dragged.source.title = path.BaseName().RemoveExtension().LossyDisplayName();
+-  }
++  // The PDF is read when it is dropped, off the main thread, so starting the
++  // drag never waits on a large file.
++  dragged.source.title = path.BaseName().RemoveExtension().LossyDisplayName();
+   dragged.when = base::TimeTicks::Now();
+   LastDragged() = std::move(dragged);
+ }
+--- a/chrome/browser/ui/views/brow/note_versions.cc
++++ b/chrome/browser/ui/views/brow/note_versions.cc
+@@ -27,6 +27,7 @@ namespace brow {
+ namespace {
+ 
+ constexpr base::TimeDelta kBetween = base::Minutes(10);
++constexpr size_t kMaxVersionBytes = 64 * 1024 * 1024;
+ constexpr base::FilePath::CharType kExtension[] = FILE_PATH_LITERAL("json");
+ 
+ base::FilePath PathOf(const base::FilePath& folder, base::Time time) {
+@@ -85,7 +86,7 @@ NoteVersion ReadOne(base::Time time, con
+   NoteVersion version;
+   version.time = time;
+   std::string json;
+-  if (!base::ReadFileToString(path, &json)) {
++  if (!base::ReadFileToStringWithMaxSize(path, &json, kMaxVersionBytes)) {
+     return version;
+   }
+   std::optional<base::DictValue> dict =
+--- a/chrome/browser/ui/views/brow/notes_media_mac.mm
++++ b/chrome/browser/ui/views/brow/notes_media_mac.mm
+@@ -44,7 +44,8 @@ std::optional<NotesPictureFile> ReadURL(
+         relativeToURL:nil
+         error:nil];
+   }
+-  if (!data || !saved_bookmark) {
++  constexpr NSUInteger kMaxPictureBytes = 25 * 1024 * 1024;
++  if (!data || data.length > kMaxPictureBytes || !saved_bookmark) {
+     if (scoped) {
+       [url stopAccessingSecurityScopedResource];
+     }
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -8,8 +8,10 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <string>
+ #include <string_view>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/base64.h"
+ #include "base/containers/span.h"
+@@ -100,32 +102,62 @@ bool IsMediaName(std::string_view name)
+          (name.ends_with(".jpg") || name.ends_with(".png"));
+ }
+ 
++constexpr size_t kMaxPictureBytes = 25 * 1024 * 1024;
++constexpr size_t kMaxNoteDocumentBytes = 64 * 1024 * 1024;
++
+ // These run where files may be read and written. The name of the copy, empty if
+ // there is none.
+ std::string WriteMedia(const base::FilePath& folder,
+                        const std::string& name,
+                        const std::string& bytes) {
++  if (bytes.size() > kMaxPictureBytes) {
++    return std::string();
++  }
+   return base::CreateDirectory(folder) &&
+                  base::WriteFile(folder.AppendASCII(name), bytes)
+              ? name
+              : std::string();
+ }
++
+ std::string CopyMedia(const base::FilePath& folder,
+                       const std::string& name,
+                       const base::FilePath& from) {
++  base::File::Info info;
++  if (!base::GetFileInfo(from, &info) ||
++      info.size > static_cast<int64_t>(kMaxPictureBytes)) {
++    return std::string();
++  }
+   return base::CreateDirectory(folder) &&
+                  base::CopyFile(from, folder.AppendASCII(name))
+              ? name
+              : std::string();
+ }
++
+ scoped_refptr<base::RefCountedMemory> ReadMedia(const base::FilePath& path) {
+   std::string bytes;
+-  if (!base::ReadFileToString(path, &bytes)) {
++  if (!base::ReadFileToStringWithMaxSize(path, &bytes, kMaxPictureBytes)) {
+     return nullptr;
+   }
+   return base::MakeRefCounted<base::RefCountedString>(std::move(bytes));
+ }
+ 
++std::map<std::string, Source>& PdfSources() {
++  static base::NoDestructor<std::map<std::string, Source>> sources;
++  return *sources;
++}
++
++std::vector<std::pair<std::string, Source>> ReadPdfSources(
++    std::vector<base::FilePath> paths) {
++  std::vector<std::pair<std::string, Source>> out;
++  out.reserve(paths.size());
++  for (const base::FilePath& path : paths) {
++    out.emplace_back(path.value(),
++                     ReadPdfSource(path, net::FilePathToFileURL(path),
++                                   base::Time()));
++  }
++  return out;
++}
++
+ std::string_view KindOf(const base::FilePath& path) {
+   const std::string end = base::ToLowerASCII(path.Extension());
+   constexpr std::string_view kImages[] = {".png",  ".jpg",  ".jpeg", ".gif",
+@@ -194,7 +226,8 @@ base::ListValue NumbersOf(TagSet tags) {
+ // (Documents and canvases too, and the window's folders: they lie on canvases.)
+ base::ListValue GetMaterial(const NotesStore& notes,
+                             const TagsStore& tags,
+-                            BrowserWindowInterface* window) {
++                            BrowserWindowInterface* window,
++                            std::vector<base::FilePath>* missing_pdfs) {
+   struct Thing {
+     base::Time time;
+     base::DictValue dict;
+@@ -289,7 +322,19 @@ base::ListValue GetMaterial(const NotesS
+                : title;
+       Source source;
+       if (file && kind == "pdf") {
+-        source = ReadPdfSource(thing.path, url, base::Time());
++        if (const auto known_pdf = PdfSources().find(thing.path.value());
++            known_pdf != PdfSources().end()) {
++          source = known_pdf->second;
++        } else {
++          // Filename now; the PDF is read off the main thread, then the list
++          // is sent again with what the file says about itself.
++          source.title = fallback_title;
++          source.site = site;
++          source.url = url;
++          if (missing_pdfs) {
++            missing_pdfs->push_back(thing.path);
++          }
++        }
+       } else {
+         // Nothing more is known about it, and nothing is guessed: the citation
+         // says so.
+@@ -472,9 +517,19 @@ class NotesPageHandler : public content:
+                                              kNotesDefaultModePref))
+                     .Set("pictureMode", profile()->GetPrefs()->GetInteger(
+                                               kNotesPictureModePref)));
++    std::vector<base::FilePath> missing_pdfs;
+     message.Set("material",
+                 GetMaterial(*notes, *TagsStore::Get(profile()),
+-                            FindWindowOfPage(web_ui()->GetWebContents())));
++                            FindWindowOfPage(web_ui()->GetWebContents()),
++                            &missing_pdfs));
++    if (!missing_pdfs.empty() && !reading_pdfs_) {
++      reading_pdfs_ = true;
++      base::ThreadPool::PostTaskAndReplyWithResult(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++          base::BindOnce(&ReadPdfSources, std::move(missing_pdfs)),
++          base::BindOnce(&NotesPageHandler::OnPdfSources,
++                         weak_factory_.GetWeakPtr()));
++    }
+     const Note* const note = notes->Find(id_);
+     const std::string document = note ? note->document : std::string();
+     if (!shown_ || *shown_ != document) {
+@@ -489,6 +544,16 @@ class NotesPageHandler : public content:
+     Tell(std::move(message));
+   }
+ 
++  void OnPdfSources(std::vector<std::pair<std::string, Source>> sources) {
++    reading_pdfs_ = false;
++    for (auto& [path, source] : sources) {
++      PdfSources()[path] = std::move(source);
++    }
++    if (IsJavascriptAllowed()) {
++      Update();
++    }
++  }
++
+   void Tell(base::DictValue message) {
+     CallJavascriptFunction("notes.receive", message);
+   }
+@@ -512,7 +577,8 @@ class NotesPageHandler : public content:
+     note.document = args[1].GetString();
+     note.page_title = base::UTF8ToUTF16(args[2].GetString());
+     note.text = base::UTF8ToUTF16(args[3].GetString());
+-    if (note.document.empty()) {
++    if (note.document.empty() ||
++        note.document.size() > kMaxNoteDocumentBytes) {
+       return;
+     }
+     // Already on the page: it isn't told again.
+@@ -713,7 +779,12 @@ class NotesPageHandler : public content:
+     std::string bytes;
+     if (args.size() != 3 || !std::ranges::all_of(args, &base::Value::is_string) ||
+         !NotesStore::Get(profile()) ||
+-        !base::Base64Decode(args[2].GetString(), &bytes)) {
++        args[2].GetString().size() > (kMaxPictureBytes * 4 / 3 + 8) ||
++        !base::Base64Decode(args[2].GetString(), &bytes) ||
++        bytes.size() > kMaxPictureBytes) {
++      if (args.size() == 3 && args[0].is_string()) {
++        OnKept(args[0].GetString(), std::string());
++      }
+       return;
+     }
+     Keep(args[0].GetString(),
+@@ -918,6 +989,7 @@ class NotesPageHandler : public content:
+   std::string id_;
+   // The document as the page has it; none before it was told.
+   std::optional<std::string> shown_;
++  bool reading_pdfs_ = false;
+   base::CallbackListSubscription notes_changed_;
+   base::CallbackListSubscription tags_changed_;
+   base::CallbackListSubscription folders_changed_;
+--- a/chrome/browser/ui/views/brow/notes_store.cc
++++ b/chrome/browser/ui/views/brow/notes_store.cc
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/files/file.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+@@ -29,6 +30,8 @@ constexpr base::FilePath::CharType kFile
+     FILE_PATH_LITERAL("brow Notes");
+ constexpr base::FilePath::CharType kVersionsName[] =
+     FILE_PATH_LITERAL("brow Notes Versions");
++// All notes of one profile. Larger than any real notes file.
++constexpr size_t kMaxNotesBytes = 512 * 1024 * 1024;
+ 
+ // A copy of the whole file, made once a day.
+ base::FilePath BackupOf(const base::FilePath& path) {
+@@ -37,31 +40,47 @@ base::FilePath BackupOf(const base::File
+ 
+ std::optional<std::string> ReadWhole(const base::FilePath& path) {
+   std::string json;
+-  if (!base::ReadFileToString(path, &json) ||
++  if (!base::ReadFileToStringWithMaxSize(path, &json, kMaxNotesBytes) ||
+       !base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC)) {
+     return std::nullopt;
+   }
+   return json;
+ }
+ 
+-std::optional<std::string> Read(const base::FilePath& path) {
++bool TooLarge(const base::FilePath& path) {
++  base::File::Info info;
++  return base::GetFileInfo(path, &info) &&
++         info.size > static_cast<int64_t>(kMaxNotesBytes);
++}
++
++std::pair<std::optional<std::string>, bool> Read(const base::FilePath& path) {
+   const base::FilePath backup = BackupOf(path);
+   if (!base::PathExists(path)) {
+-    return ReadWhole(backup);
++    if (TooLarge(backup)) {
++      return {std::nullopt, true};
++    }
++    return {ReadWhole(backup), false};
++  }
++  if (TooLarge(path)) {
++    // Leave the file where it is: never move or write over it.
++    return {std::nullopt, true};
+   }
+   std::optional<std::string> json = ReadWhole(path);
+   if (!json) {
+     // Can't be read: kept beside the new one, never written over.
+     base::Move(path, base::GetUniquePath(
+                          path.AddExtension(FILE_PATH_LITERAL("damaged"))));
+-    return ReadWhole(backup);
++    if (TooLarge(backup)) {
++      return {std::nullopt, true};
++    }
++    return {ReadWhole(backup), false};
+   }
+   base::File::Info info;
+   if (!base::GetFileInfo(backup, &info) ||
+       base::Time::Now() - info.last_modified > base::Days(1)) {
+     base::ImportantFileWriter::WriteFileAtomically(backup, *json);
+   }
+-  return json;
++  return {std::move(json), false};
+ }
+ 
+ // What was deleted isn't kept in the copy either.
+@@ -157,7 +176,14 @@ NotesStore::NotesStore(const base::FileP
+       versions_(path.DirName().Append(kVersionsName), files_) {
+   files_->PostTaskAndReplyWithResult(
+       FROM_HERE, base::BindOnce(&Read, path),
+-      base::BindOnce(&NotesStore::OnRead, weak_factory_.GetWeakPtr()));
++      base::BindOnce(
++          [](base::WeakPtr<NotesStore> store,
++             std::pair<std::optional<std::string>, bool> loaded) {
++            if (store) {
++              store->OnRead(std::move(loaded.first), loaded.second);
++            }
++          },
++          weak_factory_.GetWeakPtr()));
+ }
+ 
+ NotesStore::~NotesStore() = default;
+@@ -203,8 +229,9 @@ base::CallbackListSubscription NotesStor
+   return changed_.Add(std::move(callback));
+ }
+ 
+-void NotesStore::OnRead(std::optional<std::string> json) {
++void NotesStore::OnRead(std::optional<std::string> json, bool blocked) {
+   read_ = true;
++  blocked_ = blocked;
+   // Notes made while the file was being read stay in front.
+   const bool made = !notes_.empty();
+   if (const std::optional<base::DictValue> dict =
+@@ -220,7 +247,7 @@ void NotesStore::OnRead(std::optional<st
+       }
+     }
+   }
+-  if (made) {
++  if (made && !blocked_) {
+     Write();
+   }
+   changed_.Notify();
+@@ -232,6 +259,12 @@ void NotesStore::Write(base::OnceCallbac
+     // What is in the file isn't known yet: OnRead() writes them all.
+     return;
+   }
++  if (blocked_) {
++    if (written) {
++      std::move(written).Run(false);
++    }
++    return;
++  }
+   base::ListValue list;
+   for (const Note& note : notes_) {
+     list.Append(ToDict(note));
+--- a/chrome/browser/ui/views/brow/notes_store.h
++++ b/chrome/browser/ui/views/brow/notes_store.h
+@@ -84,12 +84,14 @@ class NotesStore : public base::Supports
+       base::RepeatingClosure callback);
+ 
+  private:
+-  void OnRead(std::optional<std::string> json);
++  void OnRead(std::optional<std::string> json, bool blocked);
+   void Write(base::OnceCallback<void(bool)> written = {});
+ 
+   const base::FilePath path_;
+   std::vector<Note> notes_;
+   bool read_ = false;
++  // The file is too large to read safely: leave it, and never write over it.
++  bool blocked_ = false;
+   scoped_refptr<base::SequencedTaskRunner> files_;
+   base::ImportantFileWriter writer_;
+   NoteVersions versions_;
+--- a/chrome/browser/ui/views/brow/small_player.mm
++++ b/chrome/browser/ui/views/brow/small_player.mm
+@@ -618,6 +618,7 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+   id _progress;
+   BrowSoundControls* _controls;
+   id _watch;
++  BOOL _watchingRate;
+ }
+ 
+ - (instancetype)initWithPlayer:(AVPlayer*)player
+@@ -815,6 +816,30 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+                                      owner:self
+                                   userInfo:nil]];
+   [self pointerMoved];
++  [_player addObserver:self forKeyPath:@"rate" options:0 context:nil];
++  _watchingRate = YES;
++}
++
++- (void)observeValueForKeyPath:(NSString*)keyPath
++                      ofObject:(id)object
++                        change:(NSDictionary*)change
++                       context:(void*)context {
++  if (object == _player && [keyPath isEqualToString:@"rate"] && _film) {
++    if (_player.rate > 0) {
++      [self pointerMoved];
++    } else {
++      [NSObject cancelPreviousPerformRequestsWithTarget:self
++                                               selector:@selector(lookAtPointer)
++                                                 object:nil];
++      _waiting = NO;
++      [self rest:NO];
++    }
++    return;
++  }
++  [super observeValueForKeyPath:keyPath
++                       ofObject:object
++                         change:change
++                        context:context];
+ }
+ 
+ // --- What lies over a film goes while the pointer rests ---
+@@ -909,9 +934,12 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+     [self waitFor:left];
+     return;
+   }
+-  // A paused film keeps them.
+-  if (_fullScreen || _player.rate <= 0 || NSEvent.pressedMouseButtons ||
+-      self.childWindows.count) {
++  // A paused film keeps them, and does not keep checking.
++  if (_player.rate <= 0) {
++    [self rest:NO];
++    return;
++  }
++  if (_fullScreen || NSEvent.pressedMouseButtons || self.childWindows.count) {
+     [self waitFor:kRest];
+     return;
+   }
+@@ -1043,6 +1071,10 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+ 
+ - (void)finish {
+   [NSNotificationCenter.defaultCenter removeObserver:self];
++  if (_watchingRate && _player) {
++    [_player removeObserver:self forKeyPath:@"rate"];
++    _watchingRate = NO;
++  }
+   [NSObject cancelPreviousPerformRequestsWithTarget:self];
+   [_volume stop];
+   _volume = nil;
