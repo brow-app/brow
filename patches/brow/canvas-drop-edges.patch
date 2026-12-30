@@ -1,0 +1,276 @@
+--- a/chrome/browser/ui/views/brow/canvas_drop.cc
++++ b/chrome/browser/ui/views/brow/canvas_drop.cc
+@@ -39,6 +39,10 @@ namespace {
+ // page; everywhere else the canvas is for cards.
+ constexpr int kSplitEdge = 56;
+ 
++// How far around the pages a tab is held on its way to them. With tabs on top
++// this is the empty end of the row, below the tabs.
++constexpr int kOnTheWay = 12;
++
+ // The tabs you see together with `tab` that are canvases.
+ bool ShowsCanvas(const TabStripModel& model, tabs::TabInterface* tab) {
+   return std::ranges::any_of(
+@@ -46,6 +50,15 @@ bool ShowsCanvas(const TabStripModel& mo
+       [](tabs::TabInterface* one) { return IsCanvasPage(one->GetContents()); });
+ }
+ 
++// The zones that make a split view, or null where there are none (some pages,
++// and when they are turned off). Asking for them there is a crash.
++MultiContentsViewDropTargetController* GetZones(BrowserView* window) {
++  MultiContentsView* const pages = window->multi_contents_view();
++  return pages && pages->IsDragAndDropEnabled()
++             ? &pages->drop_target_controller()
++             : nullptr;
++}
++
+ }  // namespace
+ 
+ // static
+@@ -96,6 +109,7 @@ CanvasDrop::CanvasDrop(BrowserView* wind
+ 
+ CanvasDrop::~CanvasDrop() {
+   HideCard();
++  HoldTab(false);
+ }
+ 
+ bool CanvasDrop::IsOverPages(const gfx::Point& in_screen) const {
+@@ -140,6 +154,29 @@ bool CanvasDrop::Reaches(const std::vect
+   });
+ }
+ 
++bool CanvasDrop::IsOnTheWay(const std::vector<content::WebContents*>& tabs,
++                            const gfx::Rect& list,
++                            const gfx::Point& in_screen) const {
++  const tabs::TabInterface* const board = board_.Get();
++  if (!board || !window_ || !window_->GetWidget() ||
++      std::ranges::contains(tabs, board->GetContents())) {
++    return false;
++  }
++  const views::View* const pages = window_->multi_contents_view();
++  if (!pages) {
++    return false;
++  }
++  gfx::Rect around = pages->GetBoundsInScreen();
++  if (around.Contains(in_screen)) {
++    return false;
++  }
++  around.Outset(kOnTheWay);
++  return around.Contains(in_screen) && !list.Contains(in_screen) &&
++         std::ranges::any_of(tabs, [](content::WebContents* tab) {
++           return DescribeTab(tab).has_value();
++         });
++}
++
+ bool CanvasDrop::MoveTabs(const std::vector<content::WebContents*>& tabs,
+                           TabDragTarget::DragController& controller,
+                           const gfx::Point& in_screen) {
+@@ -179,27 +216,33 @@ bool CanvasDrop::MoveOverEdge(size_t tab
+                               TabDragTarget::DragController& controller,
+                               const gfx::Point& in_screen) {
+   MultiContentsView* const pages = window_->multi_contents_view();
+-  MultiContentsViewDropTargetController& zones =
+-      pages->drop_target_controller();
++  MultiContentsViewDropTargetController* const zones = GetZones(window_.get());
+   tabs::TabInterface* const board = board_.Get();
+   const gfx::Rect box = pages->GetBoundsInScreen();
+   const int from_edge =
+       std::min({in_screen.x() - box.x(), box.right() - in_screen.x(),
+                 box.bottom() - in_screen.y()});
+-  if (tabs != 1 || !pages->IsDragAndDropEnabled() || !board ||
++  if (tabs != 1 || !zones || !board ||
+       GetSplitUnit(*window_->browser()->GetTabStripModel(), board).size() > 1 ||
+-      (!zones.GetBrowSide() && from_edge > kSplitEdge)) {
+-    if (std::exchange(over_edge_, false)) {
+-      zones.OnTabDragExited(in_screen);
++      (!zones->GetBrowSide() && from_edge > kSplitEdge)) {
++    if (std::exchange(over_edge_, false) && zones) {
++      zones->OnTabDragExited(in_screen);
+     }
+     return false;
+   }
+   over_edge_ = true;
+-  zones.OnTabDragUpdated(controller, in_screen);
+-  return zones.GetBrowSide().has_value();
++  zones->OnTabDragUpdated(controller, in_screen);
++  return zones->GetBrowSide().has_value();
++}
++
++void CanvasDrop::HoldTab(bool held) {
++  if (window_ && window_->multi_contents_view()) {
++    window_->multi_contents_view()->SetBrowTabHeld(held);
++  }
+ }
+ 
+ void CanvasDrop::ShowBoard() {
++  HoldTab(true);
+   TabStripModel* const model = window_->browser()->GetTabStripModel();
+   chosen_.clear();
+   for (const int index : model->selection_model().GetListSelectionModel()
+@@ -227,10 +270,12 @@ void CanvasDrop::Leave(const gfx::Point&
+   if (!window_) {
+     return;
+   }
+-  if (std::exchange(over_edge_, false)) {
+-    window_->multi_contents_view()->drop_target_controller().OnTabDragExited(
+-        in_screen);
++  if (MultiContentsViewDropTargetController* const zones =
++          GetZones(window_.get());
++      std::exchange(over_edge_, false) && zones) {
++    zones->OnTabDragExited(in_screen);
+   }
++  HoldTab(false);
+   TabStripModel* const model = window_->browser()->GetTabStripModel();
+   ui::ListSelectionModel selection;
+   for (const tabs::TabHandle handle : chosen_) {
+@@ -311,14 +356,15 @@ void CanvasDrop::FinishFolder(std::uniqu
+ }
+ 
+ void CanvasDrop::LetGo(bool drop) {
+-  if (window_ && std::exchange(over_edge_, false)) {
+-    MultiContentsViewDropTargetController& zones =
+-        window_->multi_contents_view()->drop_target_controller();
++  if (MultiContentsViewDropTargetController* const zones =
++          window_ ? GetZones(window_.get()) : nullptr;
++      std::exchange(over_edge_, false) && zones) {
+     if (drop) {
+-      split_ = zones.GetBrowSide();
++      split_ = zones->GetBrowSide();
+     }
+-    zones.OnTabDragEnded();
++    zones->OnTabDragEnded();
+   }
++  HoldTab(false);
+   if (!window_ || !drop || split_) {
+     HideCard();
+     return;
+--- a/chrome/browser/ui/views/brow/canvas_drop.h
++++ b/chrome/browser/ui/views/brow/canvas_drop.h
+@@ -49,6 +49,12 @@ class CanvasDrop {
+   // on a canvas.
+   bool Reaches(const std::vector<content::WebContents*>& tabs,
+                const gfx::Point& in_screen) const;
++  // Whether the pointer is in the narrow strip between `list` (where tabs can
++  // be moved around, in the screen) and the pages. It belongs to neither, and a
++  // tab let through there becomes a window.
++  bool IsOnTheWay(const std::vector<content::WebContents*>& tabs,
++                  const gfx::Rect& list,
++                  const gfx::Point& in_screen) const;
+   // Whether the drag belongs to the canvas now: then nothing else happens to
+   // the tabs.
+   bool MoveTabs(const std::vector<content::WebContents*>& tabs,
+@@ -74,6 +80,8 @@ class CanvasDrop {
+   bool MoveOverEdge(size_t tabs,
+                     TabDragTarget::DragController& controller,
+                     const gfx::Point& in_screen);
++  // While a tab is over the canvas those zones work there.
++  void HoldTab(bool held);
+   void ShowBoard();
+   // Back over the list: the dragged tabs are the chosen ones again.
+   void Leave(const gfx::Point& in_screen);
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -1416,6 +1416,12 @@ bool MultiContentsView::IsDragAndDropEna
+     return true;
+   }
+ 
++  // brow: (A zone that is still closing needs its place too.)
++  if (brow_tab_held_ ||
++      (drop_target_view_ && drop_target_view_->GetVisible())) {
++    return true;
++  }
++
+   const auto* web_contents = active_contents_view->web_contents();
+   return !web_contents ||
+          web_contents->GetLastCommittedURL() ==
+@@ -1426,6 +1432,13 @@ bool MultiContentsView::IsDragAndDropEna
+              content::kChromeUIScheme);
+ }
+ 
++void MultiContentsView::SetBrowTabHeld(bool held) {
++  if (brow_tab_held_ != held) {
++    brow_tab_held_ = held;
++    InvalidateLayout();
++  }
++}
++
+ void MultiContentsView::OnDragAndDropPrefStateChange() {
+   is_drag_drop_pref_enabled_ =
+       browser_view_->GetProfile()->GetPrefs()->GetBoolean(
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -272,6 +272,9 @@ class MultiContentsView
+   MultiContentsViewDropTargetController& drop_target_controller() const;
+ 
+   bool IsDragAndDropEnabled() const;
++  // brow: a tab is held over a canvas. Then the zones that make a split view
++  // work there too, although it is one of brow's own pages.
++  void SetBrowTabHeld(bool held);
+   bool ShouldUseRoundedFrame() const;
+   void OnDragAndDropPrefStateChange();
+   void OnRoundedFramePrefStateChange();
+@@ -576,6 +579,7 @@ class MultiContentsView
+   // Tracks and handles drag and drop settings change.
+   PrefChangeRegistrar pref_change_registrar_;
+   bool is_drag_drop_pref_enabled_ = false;
++  bool brow_tab_held_ = false;
+   bool is_rounded_frame_pref_enabled_ = false;
+   int brow_page_margin_ = 8;
+   bool top_edge_attached_to_infobar_ = false;
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -20,6 +20,7 @@
+ 
+ #include <cstdlib>
+ 
++#include "base/auto_reset.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/check_deref.h"
+ #include "base/functional/bind.h"
+@@ -281,6 +282,12 @@ bool TabDragHandler::BrowMoveOverCanvas(
+       dragged.push_back(data.contents);
+     }
+   }
++  if (brow_canvas_->IsOnTheWay(
++          dragged, get_draggable_bounds_callback_.Run(), screen_location)) {
++    // (Takes the card away if it comes from there.)
++    brow_canvas_->MoveTabs(dragged, *drag_controller_, screen_location);
++    return true;
++  }
+   if (!drag_controller_->started_drag()) {
+     if (!brow_canvas_->Reaches(dragged, screen_location)) {
+       return false;
+@@ -1280,6 +1287,18 @@ void TabDragHandler::DraggedTabsDetached
+ }
+ 
+ void TabDragHandler::StoppedDragging() {
++#if BUILDFLAG(IS_MAC)
++  // Escape ends it without coming past EndDrag(): the card goes, and the tabs
++  // are put back as if they had never been over the canvas.
++  base::AutoReset<bool> nothing_moved(&brow_nothing_moved_,
++                                      brow_nothing_moved_);
++  if (!brow_nothing_moved_ && brow_canvas_ && brow_canvas_->over()) {
++    std::unique_ptr<brow::CanvasDrop> canvas = std::move(brow_canvas_);
++    canvas->LetGo(/*drop=*/false);
++    brow_nothing_moved_ = true;
++    brow::CanvasDrop::PutTabsBack(std::move(canvas));
++  }
++#endif
+   BrowEndPinHintDrag(tab_strip_region_view_->GetTabStripView());
+   expand_on_hover_lock_.reset();
+   scroll_synchronizers_.clear();
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -1377,7 +1377,11 @@ bool IsCanvasPage(content::WebContents*
+ }
+ 
+ std::optional<base::DictValue> DescribeTab(content::WebContents* tab) {
+-  const GURL url = tab ? tab->GetLastCommittedURL() : GURL();
++  GURL url = tab ? tab->GetLastCommittedURL() : GURL();
++  if (tab && (url.is_empty() || url.IsAboutBlank())) {
++    // Its website hasn't answered yet: the address the tab shows.
++    url = tab->GetVisibleURL();
++  }
+   base::DictValue thing =
+       base::DictValue().Set("text", "").Set("tags", base::ListValue());
+   if (IsDocumentUrl(url)) {
