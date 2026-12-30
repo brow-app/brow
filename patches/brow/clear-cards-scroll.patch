@@ -1,0 +1,1352 @@
+--- a/chrome/browser/ui/views/brow/brow_tip.mm
++++ b/chrome/browser/ui/views/brow/brow_tip.mm
+@@ -24,6 +24,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/ui/views/brow/clear_cards.h"
+ #include "chrome/browser/ui/views/brow/shortcuts_page.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+@@ -629,6 +630,10 @@ class TipController {
+         !NSPointInRect(mouse, NSInsetRect(place, -1, -1))) {
+       return;
+     }
++    // Clear's cards are out: they lie over what is below them.
++    if (brow::AreClearCardsOpen()) {
++      return;
++    }
+     // A menu or a card hangs under the button already.
+     NSWindow* const key = NSApp.keyWindow;
+     if (key && key != window && [window.childWindows containsObject:key]) {
+--- a/chrome/browser/ui/views/brow/clear_cards.h
++++ b/chrome/browser/ui/views/brow/clear_cards.h
+@@ -45,6 +45,9 @@ class ClearCardsTrigger {
+   base::CallbackListSubscription state_changed_;
+ };
+ 
++// While they are, nothing of the page below may pop up over them.
++bool AreClearCardsOpen();
++
+ // Clear itself: a capsule with a broom, always there, in the sidebar and in the
+ // row on top. It draws only the broom where it has no room for the word.
+ class ClearButton : public views::Button {
+--- a/chrome/browser/ui/views/brow/clear_cards.mm
++++ b/chrome/browser/ui/views/brow/clear_cards.mm
+@@ -22,7 +22,9 @@
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
++#include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+@@ -31,13 +33,11 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "chrome/browser/ui/thumbnails/thumbnail_image.h"
+-#include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/views/brow/search_commands.h"
+ #include "chrome/browser/ui/views/brow/sidebar_control_glass.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/tab_hover_card_bubble_view.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/web_contents.h"
+-#include "cc/paint/paint_flags.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+@@ -73,8 +73,15 @@ constexpr CGFloat kKeepsFrom = 20;
+ // Room for shadows and ticks.
+ constexpr CGFloat kMargin = 26;
+ constexpr CGFloat kMostButton = 210;
+-// More cards than this, and the last one only says how many more there are.
++// More cards than this, and they go round in a circle: five in full, the rest
++// tucked in behind the outer ones. Scrolling turns it, without an end.
+ constexpr size_t kMostCards = 6;
++constexpr int kMostInFull = 5;
++// How far a tucked card looks out.
++constexpr CGFloat kTuck = 14;
++// How quickly the circle comes to rest, and how far a flick carries it.
++constexpr double kTurnSpeed = 15;
++constexpr double kFlick = 0.18;
+ 
+ // Clear at rest. (Broom, room around it, room before the word.)
+ constexpr int kSidebarHeight = 19;
+@@ -108,7 +115,8 @@ void Spring(CALayer* layer,
+     [layer removeAnimationForKey:key];
+     return;
+   }
+-  CASpringAnimation* const spring = [CASpringAnimation animationWithKeyPath:key];
++  CASpringAnimation* const spring =
++      [CASpringAnimation animationWithKeyPath:key];
+   const double speed = 2 * std::numbers::pi / response;
+   spring.mass = 1;
+   spring.stiffness = speed * speed;
+@@ -176,16 +184,17 @@ void DrawSymbol(NSString* name,
+   NSImageSymbolConfiguration* const look = [[NSImageSymbolConfiguration
+       configurationWithPointSize:size
+                           weight:weight]
+-      configurationByApplyingConfiguration:
+-          [NSImageSymbolConfiguration
+-              configurationWithPaletteColors:@[ colour ]]];
++      configurationByApplyingConfiguration:[NSImageSymbolConfiguration
++                                               configurationWithPaletteColors:@[
++                                                 colour
++                                               ]]];
+   NSImage* const image = [[NSImage imageWithSystemSymbolName:name
+                                     accessibilityDescription:nil]
+       imageWithSymbolConfiguration:look];
+   const NSSize box = image.size;
+-  [image drawInRect:NSMakeRect(middle.x - box.width / 2,
+-                               middle.y - box.height / 2, box.width,
+-                               box.height)];
++  [image
++      drawInRect:NSMakeRect(middle.x - box.width / 2, middle.y - box.height / 2,
++                            box.width, box.height)];
+ }
+ 
+ NSDictionary* Words(CGFloat size, NSFontWeight weight, NSColor* colour) {
+@@ -257,8 +266,7 @@ NSString* CountOf(size_t count, NSString
+       part = NSInsetRect(part, 0, 3);
+     }
+     const CGFloat radius = part.size.height / 2;
+-    [[NSBezierPath bezierPathWithRoundedRect:part
+-                                     xRadius:radius
++    [[NSBezierPath bezierPathWithRoundedRect:part xRadius:radius
+                                      yRadius:radius] fill];
+   }
+   const CGFloat height = [_words sizeWithAttributes:self.look].height;
+@@ -268,11 +276,11 @@ NSString* CountOf(size_t count, NSString
+   if (!_undo) {
+     NSColor* const ink =
+         [NSColor.labelColor colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+-    const SkColor colour = SkColorSetARGB(
+-        static_cast<int>(std::round(ink.alphaComponent * 255)),
+-        static_cast<int>(std::round(ink.redComponent * 255)),
+-        static_cast<int>(std::round(ink.greenComponent * 255)),
+-        static_cast<int>(std::round(ink.blueComponent * 255)));
++    const SkColor colour =
++        SkColorSetARGB(static_cast<int>(std::round(ink.alphaComponent * 255)),
++                       static_cast<int>(std::round(ink.redComponent * 255)),
++                       static_cast<int>(std::round(ink.greenComponent * 255)),
++                       static_cast<int>(std::round(ink.blueComponent * 255)));
+     constexpr int kBroom = 18;
+     [gfx::Image(gfx::CreateVectorIcon(brow::GetSymbolIcon("brow.broom"), kBroom,
+                                       colour))
+@@ -303,6 +311,9 @@ NSString* CountOf(size_t count, NSString
+ @property(nonatomic, copy) void (^pressed)(NSPoint point);
+ @property(nonatomic, copy) void (^dragged)(NSPoint point);
+ @property(nonatomic, copy) void (^released)(NSPoint point);
++@property(nonatomic, copy) void (^scrolled)(NSEvent* event);
++@property(nonatomic, copy) void (^ticked)(double seconds);
++- (void)onFrame:(CADisplayLink*)link API_AVAILABLE(macos(14.0));
+ @end
+ 
+ @implementation BrowClearStage
+@@ -310,6 +321,19 @@ NSString* CountOf(size_t count, NSString
+ @synthesize pressed = _pressed;
+ @synthesize dragged = _dragged;
+ @synthesize released = _released;
++@synthesize scrolled = _scrolled;
++@synthesize ticked = _ticked;
++
++- (void)onFrame:(CADisplayLink*)link API_AVAILABLE(macos(14.0)) {
++  if (_ticked) {
++    _ticked(link.targetTimestamp - link.timestamp);
++  }
++}
++- (void)scrollWheel:(NSEvent*)event {
++  if (_scrolled) {
++    _scrolled(event);
++  }
++}
+ 
+ - (void)updateTrackingAreas {
+   [super updateTrackingAreas];
+@@ -397,6 +421,7 @@ class ClearCards : public TabStripModelO
+   ClearCards& operator=(const ClearCards&) = delete;
+   ~ClearCards() override {
+     pictures_.clear();
++    StopTurning();
+     ShowAnchor(true);
+     if (monitor_) {
+       [NSEvent removeMonitor:monitor_];
+@@ -412,6 +437,8 @@ class ClearCards : public TabStripModelO
+       stage_.pressed = nil;
+       stage_.dragged = nil;
+       stage_.released = nil;
++      stage_.scrolled = nil;
++      stage_.ticked = nil;
+       [panel_.parentWindow removeChildWindow:panel_];
+       [panel_ orderOut:nil];
+     }
+@@ -446,50 +473,47 @@ class ClearCards : public TabStripModelO
+     for (tabs::TabInterface* tab : GetClearableTabs(*model)) {
+       tabs_.push_back(tab->GetHandle());
+     }
+-    const size_t most = ShownCount() + (tabs_.size() > kMostCards ? 1 : 0);
+-    const CGFloat room = home.size.width - 16;
+-    step_ = kStep;
+-    if (most > 1) {
+-      step_ = std::clamp((room - kCardWidth - 12) / (most - 1), 24.0, kStep);
++    room_ = home.size.width - 16;
++    SetUp(tabs_.size());
++    // (Room for the plain fan too: closing tabs may lead back to it.)
++    fan_ = FanWidth();
++    if (loop_) {
++      fan_ = std::max(
++          fan_, std::min(room_, (kMostCards - 1) * kStep + kCardWidth + 12));
+     }
+-    const CGFloat fan = (most - 1) * step_ + kCardWidth + 12;
++    const CGFloat fan = fan_;
+ 
+     // Everything in screen coordinates first.
+     words_ = [[BrowClearWords alloc] initWithFrame:NSZeroRect];
+     words_.words = CountOf(tabs_.size(), @"Close ", @"");
+     const CGFloat width = words_.wantedWidth;
+-    CGFloat button_x =
+-        to_the_left_ ? NSMaxX(clear) - width : NSMinX(clear);
+-    button_x = std::clamp(
+-        button_x, NSMinX(home) + 8,
+-        std::max(NSMinX(home) + 8, NSMaxX(home) - 8 - width));
+-    const CGFloat middle =
+-        std::clamp(button_x + width / 2, NSMinX(home) + 8 + fan / 2,
+-                   std::max(NSMinX(home) + 8 + fan / 2,
+-                            NSMaxX(home) - 8 - fan / 2));
+-    const CGFloat left =
+-        std::floor(std::min(middle - fan / 2,
+-                            to_the_left_ ? NSMaxX(clear) - kMostButton
+-                                         : button_x) -
+-                   kMargin);
+-    const CGFloat right =
+-        std::ceil(std::max(middle + fan / 2,
+-                           to_the_left_ ? button_x + width
+-                                        : button_x + kMostButton) +
+-                  kMargin);
++    CGFloat button_x = to_the_left_ ? NSMaxX(clear) - width : NSMinX(clear);
++    button_x = std::clamp(button_x, NSMinX(home) + 8,
++                          std::max(NSMinX(home) + 8, NSMaxX(home) - 8 - width));
++    const CGFloat middle = std::clamp(
++        button_x + width / 2, NSMinX(home) + 8 + fan / 2,
++        std::max(NSMinX(home) + 8 + fan / 2, NSMaxX(home) - 8 - fan / 2));
++    const CGFloat left = std::floor(
++        std::min(middle - fan / 2,
++                 to_the_left_ ? NSMaxX(clear) - kMostButton : button_x) -
++        kMargin);
++    const CGFloat right = std::ceil(
++        std::max(middle + fan / 2,
++                 to_the_left_ ? button_x + width : button_x + kMostButton) +
++        kMargin);
+     const CGFloat height = 2 * kMargin + high_ / 2 + reach + 8;
+-    const CGFloat bottom = std::round(
+-        away_ > 0 ? NSMidY(clear) - high_ / 2 - kMargin
+-                  : NSMidY(clear) + high_ / 2 + kMargin - height);
++    const CGFloat bottom =
++        std::round(away_ > 0 ? NSMidY(clear) - high_ / 2 - kMargin
++                             : NSMidY(clear) + high_ / 2 + kMargin - height);
+     const NSRect frame = NSMakeRect(left, bottom, right - left, height);
+ 
+     // From here on in the panel's.
+     clear_ = NSOffsetRect(clear, -left, -bottom);
+     fan_middle_ = middle - left;
+-    button_ = NSMakeRect(button_x - left, NSMidY(clear_) - high_ / 2,
+-                         width, high_);
+-    cards_middle_ = NSMidY(button_) +
+-                    away_ * (high_ / 2 + kGap + kCardHeight / 2);
++    button_ =
++        NSMakeRect(button_x - left, NSMidY(clear_) - high_ / 2, width, high_);
++    cards_middle_ =
++        NSMidY(button_) + away_ * (high_ / 2 + kGap + kCardHeight / 2);
+ 
+     panel_ = [[BrowClearPanel alloc]
+         initWithContentRect:frame
+@@ -508,6 +532,7 @@ class ClearCards : public TabStripModelO
+         initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+     stage_.wantsLayer = YES;
+     panel_.contentView = stage_;
++    MakeGround();
+     MakeButton();
+     MakeHint();
+     ListenToMouse();
+@@ -552,11 +577,14 @@ class ClearCards : public TabStripModelO
+     phase_ = Phase::kClosing;
+     panel_.ignoresMouseEvents = YES;
+     pictures_.clear();
++    StopTurning();
+     leave_.Stop();
+     done_.Stop();
+     if (fanned) {
+       for (Card& card : cards_) {
+-        FlyHome(card, 0, 0.24);
++        if (IsInSight(card)) {
++          FlyHome(card, 0, 0.24);
++        }
+       }
+     }
+     Fade(hint_, 0, 0, 0.1);
+@@ -618,21 +646,98 @@ class ClearCards : public TabStripModelO
+ 
+   struct Card {
+     tabs::TabHandle tab;
++    // (Only while it is in sight, or nearly.)
+     CALayer* __strong root = nil;
+     CALayer* __strong picture = nil;
+     CALayer* __strong cross = nil;
+     CALayer* __strong ring = nil;
+     CALayer* __strong tick = nil;
++    // How many cards away from the middle it is.
++    double place = 0;
+     NSPoint rest = NSZeroPoint;
+     CGFloat turn = 0;
++    CGFloat size = 1;
+     // How far it is pulled away from the button.
+     CGFloat pull = 0;
+     bool kept = false;
+   };
+ 
+-  size_t ShownCount() const {
+-    return tabs_.size() > kMostCards ? kMostCards - 1 : tabs_.size();
++  // Where a card lies that is `place` cards away from the middle.
++  struct Spot {
++    CGFloat x = 0;
++    CGFloat y = 0;
++    CGFloat turn = 0;
++    CGFloat size = 1;
++    bool hidden = false;
++  };
++
++  // A plain fan, or a circle to scroll through, for this many cards.
++  void SetUp(size_t count) {
++    loop_ = false;
++    half_ = 0;
++    step_ = kStep;
++    const int cards = static_cast<int>(count);
++    if (count <= kMostCards && (cards - 1) * kStep + kCardWidth + 12 <= room_) {
++      return;
++    }
++    for (int full = kMostInFull; full >= 1; full -= 2) {
++      if (cards >= full + 2 &&
++          (full - 1) * kStep + kCardWidth + 2 * kTuck + 12 <= room_) {
++        loop_ = true;
++        half_ = (full - 1) / 2;
++        return;
++      }
++    }
++    if (cards > 1) {
++      step_ = std::clamp((room_ - kCardWidth - 12) / (cards - 1), 24.0, kStep);
++    }
+   }
++  CGFloat FanWidth() const {
++    return loop_ ? 2 * half_ * step_ + kCardWidth + 2 * kTuck + 12
++                 : (tabs_.size() - 1.0) * step_ + kCardWidth + 12;
++  }
++  double PlaceOf(size_t index) const {
++    const double count = tabs_.size();
++    if (!loop_) {
++      return index - (count - 1) / 2;
++    }
++    const double away = index - scroll_;
++    return away - count * std::round(away / count);
++  }
++  Spot SpotAt(double place) const {
++    const double from = std::abs(place);
++    const double side = place < 0 ? -1 : 1;
++    Spot spot;
++    if (!loop_ || from <= half_) {
++      spot.x = place * step_;
++      spot.y = -away_ * 1.6 * place * place;
++      spot.turn = -away_ * place * 0.035;
++      return spot;
++    }
++    // It slips in behind the outermost card, and there it changes sides.
++    double bend = half_ + 0.3;
++    if (from <= half_ + 1) {
++      const double way = from - half_;
++      bend = half_ + 0.3 * way;
++      spot.x = side * (half_ * step_ + kTuck * way);
++      spot.size = 1 - 0.09 * way;
++    } else {
++      const double way = std::min(1.0, (from - half_ - 1) * 2);
++      spot.x = side * (half_ * step_ + kTuck - (kTuck - 2) * way);
++      spot.size = 0.91 - 0.06 * way;
++      spot.hidden = way >= 1;
++    }
++    spot.y = -away_ * 1.6 * bend * bend;
++    spot.turn = -away_ * side * bend * 0.035;
++    return spot;
++  }
++  bool IsTucked(const Card& card) const {
++    return loop_ && std::abs(card.place) > half_ + 0.5;
++  }
++  bool IsInSight(const Card& card) const {
++    return card.root && !card.root.hidden;
++  }
++
+   size_t KeptCount() const {
+     return static_cast<size_t>(std::ranges::count(cards_, true, &Card::kept));
+   }
+@@ -747,11 +852,25 @@ class ClearCards : public TabStripModelO
+     MoveButton(frame, 0.24);
+   }
+ 
++  // All but invisible, and only there so that macOS gives what the mouse does
++  // between the cards to them, not to the page below.
++  void MakeGround() {
++    CALayer* const ground = [CALayer layer];
++    const CGFloat reach = kGap + kCardHeight + kKeptPull;
++    ground.bounds = CGRectMake(0, 0, fan_, reach);
++    ground.position = CGPointMake(
++        fan_middle_, NSMidY(button_) + away_ * (high_ / 2 + reach / 2));
++    ground.backgroundColor = [NSColor colorWithWhite:0.5 alpha:0.02].CGColor;
++    ground.zPosition = -3;
++    [stage_.layer addSublayer:ground];
++  }
++
+   void MakeHint() {
+-    NSString* const words =
+-        away_ > 0 ? @"Pull up to keep" : @"Pull down to keep";
++    NSString* const words = [NSString
++        stringWithFormat:@"%@%@", loop_ ? @"Scroll for more, pull " : @"Pull ",
++                         away_ > 0 ? @"up to keep" : @"down to keep"];
+     hint_ = [CALayer layer];
+-    const NSSize size = NSMakeSize(150, 20);
++    const NSSize size = NSMakeSize(240, 20);
+     const bool dark = IsDark(look_);
+     hint_.contents = Drawn(size, scale_, look_, ^{
+       NSMutableDictionary* const look =
+@@ -770,8 +889,8 @@ class ClearCards : public TabStripModelO
+     });
+     hint_.contentsScale = scale_;
+     hint_.bounds = CGRectMake(0, 0, size.width, size.height);
+-    hint_.position =
+-        CGPointMake(fan_middle_, cards_middle_ + away_ * (kCardHeight / 2 + 18));
++    hint_.position = CGPointMake(
++        fan_middle_, cards_middle_ + away_ * (kCardHeight / 2 + 18));
+     hint_.opacity = 0;
+     [stage_.layer addSublayer:hint_];
+     Fade(hint_, 1, 0.22, 0.2);
+@@ -780,23 +899,21 @@ class ClearCards : public TabStripModelO
+   CALayer* MakeCardLayer() {
+     CALayer* const root = [CALayer layer];
+     root.bounds = CGRectMake(0, 0, kCardWidth, kCardHeight);
+-    root.backgroundColor = (IsDark(look_)
+-                                ? [NSColor colorWithWhite:0.2 alpha:1]
+-                                : NSColor.whiteColor)
++    root.backgroundColor = (IsDark(look_) ? [NSColor colorWithWhite:0.2 alpha:1]
++                                          : NSColor.whiteColor)
+                                .CGColor;
+     root.cornerRadius = kCardRadius;
+     root.cornerCurve = kCACornerCurveContinuous;
+     root.borderWidth = 0.5;
+-    root.borderColor = (IsDark(look_)
+-                            ? [NSColor colorWithWhite:1 alpha:0.16]
+-                            : [NSColor colorWithWhite:0 alpha:0.1])
++    root.borderColor = (IsDark(look_) ? [NSColor colorWithWhite:1 alpha:0.16]
++                                      : [NSColor colorWithWhite:0 alpha:0.1])
+                            .CGColor;
+     root.shadowColor = NSColor.blackColor.CGColor;
+     root.shadowOpacity = IsDark(look_) ? 0.4 : 0.2;
+     root.shadowRadius = 7;
+     root.shadowOffset = CGSizeMake(0, -3);
+-    CGPathRef const path = CGPathCreateWithRoundedRect(
+-        root.bounds, kCardRadius, kCardRadius, nullptr);
++    CGPathRef const path = CGPathCreateWithRoundedRect(root.bounds, kCardRadius,
++                                                       kCardRadius, nullptr);
+     root.shadowPath = path;
+     CGPathRelease(path);
+     // It comes out of the button.
+@@ -807,14 +924,14 @@ class ClearCards : public TabStripModelO
+       [root setValue:@(0.25) forKeyPath:@"transform.scale"];
+     }
+     root.opacity = 0;
+-    // Behind the button.
+-    [stage_.layer insertSublayer:root atIndex:0];
+     return root;
+   }
+ 
+-  Card MakeCard(tabs::TabInterface* tab) {
+-    Card card;
+-    card.tab = tab->GetHandle();
++  bool MakeLayers(Card& card) {
++    tabs::TabInterface* const tab = card.tab.Get();
++    if (!tab) {
++      return false;
++    }
+     card.root = MakeCardLayer();
+     NSString* title = @"";
+     NSImage* logo = nil;
+@@ -824,9 +941,8 @@ class ClearCards : public TabStripModelO
+           helper->GetFavicon().Rasterize(anchor_->GetColorProvider());
+       logo = icon.isNull() ? nil : gfx::Image(icon).ToNSImage();
+     }
+-    const NSRect picture =
+-        NSMakeRect(kEdge, kEdge, kCardWidth - 2 * kEdge,
+-                   kCardHeight - kHeader - kEdge);
++    const NSRect picture = NSMakeRect(kEdge, kEdge, kCardWidth - 2 * kEdge,
++                                      kCardHeight - kHeader - kEdge);
+     const bool dark = IsDark(look_);
+     const auto draw_logo = [](NSImage* image, NSRect box) {
+       if (image) {
+@@ -859,28 +975,29 @@ class ClearCards : public TabStripModelO
+     card.picture.cornerCurve = kCACornerCurveContinuous;
+     card.picture.masksToBounds = YES;
+     card.picture.contentsScale = scale_;
+-    card.picture.backgroundColor =
+-        (dark ? [NSColor colorWithWhite:0.14 alpha:1]
+-              : [NSColor colorWithWhite:0.95 alpha:1])
+-            .CGColor;
++    card.picture.backgroundColor = (dark ? [NSColor colorWithWhite:0.14 alpha:1]
++                                         : [NSColor colorWithWhite:0.95
++                                                             alpha:1])
++                                       .CGColor;
+     // Until there's a picture, or for good if the tab is asleep.
+     card.picture.contents = Drawn(picture.size, scale_, look_, ^{
+       constexpr CGFloat kLogo = 26;
+-      draw_logo(logo, NSMakeRect((picture.size.width - kLogo) / 2,
+-                                 (picture.size.height - kLogo) / 2, kLogo,
+-                                 kLogo));
++      draw_logo(logo,
++                NSMakeRect((picture.size.width - kLogo) / 2,
++                           (picture.size.height - kLogo) / 2, kLogo, kLogo));
+     });
+     [card.root addSublayer:card.picture];
+ 
+     card.cross = [CALayer layer];
+     card.cross.frame =
+-        CGRectMake(kCardWidth - 18, kCardHeight - kHeader / 2 - 7.5, 14, 14);
++        CGRectMake(kCardWidth - 19, kCardHeight - kHeader / 2 - 8.5, 16, 16);
++    card.cross.cornerRadius = 8;
+     card.cross.contentsScale = scale_;
+-    card.cross.contents = Drawn(NSMakeSize(14, 14), scale_, look_, ^{
+-      DrawSymbol(@"xmark", NSMakePoint(7, 7), 7.5, NSFontWeightSemibold,
++    card.cross.contents = Drawn(NSMakeSize(16, 16), scale_, look_, ^{
++      DrawSymbol(@"xmark", NSMakePoint(8, 8), 7.5, NSFontWeightSemibold,
+                  NSColor.labelColor);
+     });
+-    card.cross.opacity = 0.45;
++    card.cross.opacity = card.kept ? 0 : 0.45;
+     [card.root addSublayer:card.cross];
+ 
+     __block NSColor* accent = nil;
+@@ -894,7 +1011,7 @@ class ClearCards : public TabStripModelO
+     card.ring.cornerCurve = kCACornerCurveContinuous;
+     card.ring.borderWidth = 2;
+     card.ring.borderColor = accent.CGColor;
+-    card.ring.opacity = 0;
++    card.ring.opacity = card.kept ? 1 : 0;
+     [card.root addSublayer:card.ring];
+ 
+     card.tick = [CALayer layer];
+@@ -913,40 +1030,21 @@ class ClearCards : public TabStripModelO
+       DrawSymbol(@"checkmark", NSMakePoint(10, 10), 8.5, NSFontWeightBold,
+                  light > 0.7 ? NSColor.blackColor : NSColor.whiteColor);
+     });
+-    card.tick.opacity = 0;
+-    [card.tick setValue:@(0.4) forKeyPath:@"transform.scale"];
++    card.tick.opacity = card.kept ? 1 : 0;
++    [card.tick setValue:@(card.kept ? 1 : 0.4) forKeyPath:@"transform.scale"];
+     [card.root addSublayer:card.tick];
+-    return card;
++    // Behind the button, and only now that all of it is there.
++    [stage_.layer insertSublayer:card.root atIndex:0];
++    return true;
+   }
+ 
+-  // "+ 12 more", as the last card.
+-  void MakeMore(size_t count) {
+-    if (more_count_ == count) {
+-      return;
+-    }
+-    more_count_ = count;
+-    if (!count) {
+-      [more_ removeFromSuperlayer];
+-      more_ = nil;
+-      return;
+-    }
+-    if (!more_) {
+-      more_ = MakeCardLayer();
+-      CALayer* const words = [CALayer layer];
+-      words.frame = more_.bounds;
+-      words.contentsScale = scale_;
+-      [more_ addSublayer:words];
+-    }
+-    more_.sublayers.firstObject.contents =
+-        Drawn(NSMakeSize(kCardWidth, kCardHeight), scale_, look_, ^{
+-          NSString* const text = [NSString stringWithFormat:@"+ %zu more", count];
+-          NSDictionary* const look =
+-              Words(12, NSFontWeightMedium, NSColor.secondaryLabelColor);
+-          const NSSize room = [text sizeWithAttributes:look];
+-          [text drawAtPoint:NSMakePoint((kCardWidth - room.width) / 2,
+-                                        (kCardHeight - room.height) / 2)
+-              withAttributes:look];
+-        });
++  void DropLayers(Card& card) {
++    [card.root removeFromSuperlayer];
++    card.root = nil;
++    card.picture = nil;
++    card.cross = nil;
++    card.ring = nil;
++    card.tick = nil;
+   }
+ 
+   // The tabs as they are now. Cards that are there already stay.
+@@ -966,67 +1064,332 @@ class ClearCards : public TabStripModelO
+     }
+     std::vector<Card> before = std::exchange(cards_, {});
+     held_ = -1;
+-    const size_t shown = ShownCount();
+-    for (size_t i = 0; i < tabs_.size(); ++i) {
+-      const auto it = std::ranges::find(before, tabs_[i], &Card::tab);
+-      if (it != before.end() && (i < shown || it->kept)) {
+-        // (One you kept stays in sight, whatever comes before it.)
++    hot_ = -1;
++    StopTurning();
++    // The first card in full stays where it is, or the one after it takes its
++    // place: what you see doesn't jump.
++    std::vector<tabs::TabHandle> order;
++    if (loop_ && !before.empty()) {
++      const int count = static_cast<int>(before.size());
++      const int first =
++          ((static_cast<int>(std::lround(scroll_)) - half_) % count + count) %
++          count;
++      for (int i = 0; i < count; ++i) {
++        order.push_back(before[(first + i) % count].tab);
++      }
++    }
++    for (const tabs::TabHandle tab : tabs_) {
++      const auto it = std::ranges::find(before, tab, &Card::tab);
++      if (it != before.end()) {
+         cards_.push_back(std::move(*it));
+         before.erase(it);
+-      } else if (i < shown) {
+-        cards_.push_back(MakeCard(tabs_[i].Get()));
++      } else {
++        Card card;
++        card.tab = tab;
++        cards_.push_back(std::move(card));
++      }
++    }
++    SetUp(tabs_.size());
++    scroll_ = half_;
++    for (const tabs::TabHandle tab : order) {
++      const auto it = std::ranges::find(tabs_, tab);
++      if (it != tabs_.end()) {
++        scroll_ += it - tabs_.begin();
++        break;
+       }
+     }
++    target_ = scroll_;
+     for (Card& gone : before) {
+       CALayer* const root = gone.root;
++      if (!root) {
++        continue;
++      }
+       Spring(root, @"transform.scale", @(0.7));
+       Fade(root, 0);
+-      dispatch_after(
+-          dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4),
+-          dispatch_get_main_queue(), ^{
+-            [root removeFromSuperlayer];
+-          });
++      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4),
++                     dispatch_get_main_queue(), ^{
++                       [root removeFromSuperlayer];
++                     });
+     }
+-    MakeMore(tabs_.size() - cards_.size());
+-    PlaceCards();
++    PlaceCards(/*gently=*/true);
++    opening_ = false;
+     Count();
+     WatchPictures();
++    if (pointer_inside_) {
++      OnMoved(pointer_, true);
++    }
+   }
+ 
+-  void PlaceCards() {
+-    const size_t all = cards_.size() + (more_ ? 1 : 0);
+-    for (size_t i = 0; i < all; ++i) {
+-      const CGFloat from_middle = i - (all - 1) / 2.0;
+-      const NSPoint rest =
+-          NSMakePoint(fan_middle_ + from_middle * step_,
+-                      cards_middle_ - away_ * 1.6 * from_middle * from_middle);
+-      const CGFloat turn = -away_ * from_middle * 0.035;
+-      CALayer* const root = i < cards_.size() ? cards_[i].root : more_;
+-      root.zPosition = -1.0 - 0.01 * std::abs(from_middle);
+-      const double delay =
+-          root.opacity == 0 && !LessMotion() ? 0.018 * i : 0;
+-      if (i < cards_.size()) {
+-        cards_[i].rest = rest;
+-        cards_[i].turn = turn;
+-        PlaceCard(cards_[i], delay);
++  // Everything to where it belongs: with a spring, or at once while you scroll.
++  void PlaceCards(bool gently) {
++    int nth = 0;
++    for (size_t i = 0; i < cards_.size(); ++i) {
++      Card& card = cards_[i];
++      const double before = std::exchange(card.place, PlaceOf(i));
++      const double from = std::abs(card.place);
++      if (loop_ && from > half_ + 2.5) {
++        if (from > half_ + 4) {
++          DropLayers(card);
++        } else if (card.root) {
++          SetHidden(card, true);
++        }
++        continue;
++      }
++      const bool fresh = !card.root;
++      if (fresh && !MakeLayers(card)) {
++        continue;
++      }
++      const Spot spot = SpotAt(card.place);
++      const bool was_hidden = !fresh && card.root.hidden;
++      const bool other_side =
++          loop_ && std::abs(card.place - before) > half_ + 1;
++      SetHidden(card, spot.hidden);
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      card.root.zPosition = -1.0 - 0.01 * from;
++      [CATransaction commit];
++      if (fresh && opening_) {
++        // It comes out of the button.
++        SetSpot(card, spot);
++        const double delay = LessMotion() ? 0 : 0.018 * nth++;
++        PlaceCard(card, delay);
++        Fade(card.root, 1, delay);
++        continue;
++      }
++      if (gently && !spot.hidden && (fresh || was_hidden || other_side)) {
++        // From behind the outermost card on its side.
++        SetSpot(card, loop_ ? SpotAt((card.place < 0 ? -1 : 1) * (half_ + 1.5))
++                            : spot);
++        PutCard(card);
++      }
++      SetSpot(card, spot);
++      if (gently) {
++        PlaceCard(card);
+       } else {
+-        Spring(root, @"position", At(rest.x, rest.y), delay);
+-        Spring(root, @"transform.rotation.z", @(turn), delay);
+-        Spring(root, @"transform.scale", @(1), delay);
++        PutCard(card);
++      }
++      if (fresh) {
++        if (loop_) {
++          [CATransaction begin];
++          [CATransaction setDisableActions:YES];
++          card.root.opacity = 1;
++          [CATransaction commit];
++        } else {
++          Fade(card.root, 1);
++        }
+       }
+-      Fade(root, 1, delay);
+     }
+   }
+ 
+-  // To where it belongs: pulled out, under the pointer or just in the fan.
++  void SetHidden(Card& card, bool hidden) {
++    if (card.root.hidden != hidden) {
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      card.root.hidden = hidden;
++      [CATransaction commit];
++    }
++  }
++  void SetSpot(Card& card, const Spot& spot) {
++    card.rest = NSMakePoint(fan_middle_ + spot.x, cards_middle_ + spot.y);
++    card.turn = spot.turn;
++    card.size = spot.size;
++  }
++
++  // How a card lies right now: pulled out, under the pointer or just in the
++  // fan. Under the pointer it only grows a little, so that its cross stays
++  // where you are aiming.
++  bool IsHot(const Card& card) const {
++    return &card - cards_.data() == hot_ && !card.kept;
++  }
++  NSPoint MiddleOf(const Card& card) const {
++    const double share =
++        loop_ ? std::clamp(half_ + 1.5 - std::abs(card.place), 0.0, 1.0) : 1;
++    return NSMakePoint(card.rest.x, card.rest.y + away_ * card.pull * share);
++  }
++  CGFloat TurnOf(const Card& card) const {
++    return !IsTucked(card) && (card.kept || IsHot(card)) ? 0 : card.turn;
++  }
++  CGFloat SizeOf(const Card& card) const {
++    return card.size * (IsHot(card) && !IsTucked(card) ? 1.04 : 1);
++  }
++
+   void PlaceCard(Card& card, double delay = 0) {
+-    const bool hot = &card - cards_.data() == hot_ && !card.kept;
+-    const CGFloat out = card.pull + (hot ? 5 : 0);
+-    Spring(card.root, @"position", At(card.rest.x, card.rest.y + away_ * out),
+-           delay);
+-    Spring(card.root, @"transform.rotation.z",
+-           @(card.kept || hot ? 0 : card.turn), delay);
+-    Spring(card.root, @"transform.scale", @(1), delay);
++    if (!card.root) {
++      return;
++    }
++    const NSPoint middle = MiddleOf(card);
++    Spring(card.root, @"position", At(middle.x, middle.y), delay);
++    Spring(card.root, @"transform.rotation.z", @(TurnOf(card)), delay);
++    Spring(card.root, @"transform.scale", @(SizeOf(card)), delay);
++  }
++  // The same, at once.
++  void PutCard(Card& card) {
++    const NSPoint middle = MiddleOf(card);
++    const CGFloat size = SizeOf(card);
++    [CATransaction begin];
++    [CATransaction setDisableActions:YES];
++    for (NSString* key in
++         @[ @"position", @"transform.rotation.z", @"transform.scale" ]) {
++      [card.root removeAnimationForKey:key];
++    }
++    card.root.position = CGPointMake(middle.x, middle.y);
++    card.root.transform = CATransform3DScale(
++        CATransform3DMakeRotation(TurnOf(card), 0, 0, 1), size, size, 1);
++    [CATransaction commit];
++  }
++
++  // Two fingers turn the circle along with them, a flick carries it on, and it
++  // always comes to rest on a card. A wheel goes card by card.
++  void OnScroll(NSEvent* event) {
++    if (phase_ != Phase::kFan || !loop_ || held_ >= 0 ||
++        event.momentumPhase != NSEventPhaseNone) {
++      return;
++    }
++    const double across = event.scrollingDeltaX;
++    const double down = event.scrollingDeltaY;
++    if (!event.hasPreciseScrollingDeltas) {
++      const double way = std::abs(down) >= std::abs(across) ? down : across;
++      if (way != 0) {
++        StepBy(way < 0 ? 1 : -1);
++      }
++      return;
++    }
++    if (event.phase & (NSEventPhaseMayBegin | NSEventPhaseBegan)) {
++      StopTurning();
++      speed_ = 0;
++      axis_ = 0;
++      scrolled_at_ = event.timestamp;
++    }
++    if (axis_ == 0 && (across != 0 || down != 0)) {
++      axis_ = std::abs(across) > std::abs(down) ? 1 : 2;
++      SetHot(-1);
++    }
++    const double way = -(axis_ == 1 ? across : down) / step_;
++    if (way != 0) {
++      StopTurning();
++      const double seconds =
++          std::clamp(event.timestamp - scrolled_at_, 0.004, 0.1);
++      speed_ = 0.6 * speed_ + 0.4 * way / seconds;
++      scrolled_at_ = event.timestamp;
++      const double before = std::exchange(scroll_, scroll_ + way);
++      PlaceCards(/*gently=*/false);
++      if (std::lround(before) != std::lround(scroll_)) {
++        [NSHapticFeedbackManager.defaultPerformer
++            performFeedbackPattern:NSHapticFeedbackPatternAlignment
++                   performanceTime:NSHapticFeedbackPerformanceTimeNow];
++        WatchPictures();
++      }
++    }
++    if (event.phase & (NSEventPhaseEnded | NSEventPhaseCancelled)) {
++      if (event.timestamp - scrolled_at_ > 0.08) {
++        speed_ = 0;
++      }
++      TurnTo(std::round(scroll_ + speed_ * kFlick));
++    } else if (event.phase == NSEventPhaseNone) {
++      // (A mouse that never says when it's done.)
++      rest_.Start(FROM_HERE, base::Milliseconds(140),
++                  base::BindOnce(
++                      [](ClearCards* self) {
++                        self->speed_ = 0;
++                        self->TurnTo(std::round(self->scroll_));
++                      },
++                      base::Unretained(this)));
++    }
++  }
++
++  void StepBy(int cards) {
++    SetHot(-1);
++    const double from = turning_ ? target_ : std::round(scroll_);
++    if (!turning_) {
++      speed_ = 0;
++    }
++    TurnTo(from + cards);
++  }
++
++  void TurnTo(double target) {
++    rest_.Stop();
++    target_ = target;
++    if (!LessMotion()) {
++      if (@available(macOS 14, *)) {
++        if (!turning_) {
++          turning_ = [stage_ displayLinkWithTarget:stage_
++                                          selector:@selector(onFrame:)];
++          [static_cast<CADisplayLink*>(turning_)
++              addToRunLoop:NSRunLoop.mainRunLoop
++                   forMode:NSRunLoopCommonModes];
++        }
++        return;
++      }
++    }
++    scroll_ = target_;
++    PlaceCards(/*gently=*/false);
++    ComeToRest();
++  }
++
++  void StopTurning() {
++    rest_.Stop();
++    if (@available(macOS 14, *)) {
++      [static_cast<CADisplayLink*>(turning_) invalidate];
++    }
++    turning_ = nil;
++  }
++
++  void OnTick(double seconds) {
++    seconds = std::clamp(seconds, 0.001, 0.05);
++    const double off = scroll_ - target_;
++    const double part = (speed_ + kTurnSpeed * off) * seconds;
++    const double less = std::exp(-kTurnSpeed * seconds);
++    speed_ = (speed_ - kTurnSpeed * part) * less;
++    const double before = std::exchange(scroll_, target_ + (off + part) * less);
++    const bool done =
++        std::abs(scroll_ - target_) < 0.002 && std::abs(speed_) < 0.03;
++    if (done) {
++      scroll_ = target_;
++    }
++    PlaceCards(/*gently=*/false);
++    if (done) {
++      ComeToRest();
++    } else if (std::lround(before) != std::lround(scroll_)) {
++      WatchPictures();
++    }
++  }
++
++  void ComeToRest() {
++    StopTurning();
++    speed_ = 0;
++    const double count = tabs_.size();
++    scroll_ -= count * std::floor(scroll_ / count);
++    target_ = scroll_;
++    WatchPictures();
++    if (pointer_inside_) {
++      OnMoved(pointer_, true);
++    }
++  }
++
++  // The card under the pointer, or -1.
++  void SetHot(int hot) {
++    if (hot == hot_) {
++      return;
++    }
++    const int before = std::exchange(hot_, hot);
++    on_cross_now_ = false;
++    for (int index : {before, hot}) {
++      if (index >= 0 && index < static_cast<int>(cards_.size())) {
++        PlaceCard(cards_[index]);
++        ShowCross(cards_[index], index == hot ? 0.85 : 0.45, 0);
++      }
++    }
++  }
++  // The cross, and the round light behind it that says it's a button.
++  void ShowCross(Card& card, float shown, CGFloat light) {
++    if (!card.root) {
++      return;
++    }
++    Fade(card.cross, card.kept ? 0 : shown);
++    card.cross.backgroundColor =
++        [(IsDark(look_) ? NSColor.whiteColor
++                        : NSColor.blackColor) colorWithAlphaComponent:light]
++            .CGColor;
+   }
+ 
+   void Count() {
+@@ -1060,6 +1423,9 @@ class ClearCards : public TabStripModelO
+   void WatchPictures() {
+     std::vector<Picture> before = std::exchange(pictures_, {});
+     for (const Card& card : cards_) {
++      if (!IsInSight(card)) {
++        continue;
++      }
+       const auto it = std::ranges::find(before, card.tab, &Picture::tab);
+       if (it != before.end()) {
+         pictures_.push_back(std::move(*it));
+@@ -1087,7 +1453,7 @@ class ClearCards : public TabStripModelO
+ 
+   void OnPicture(tabs::TabHandle tab, gfx::ImageSkia picture) {
+     const auto card = std::ranges::find(cards_, tab, &Card::tab);
+-    if (card == cards_.end() || picture.isNull()) {
++    if (card == cards_.end() || !card->root || picture.isNull()) {
+       return;
+     }
+     NSImage* const image = gfx::Image(picture).ToNSImage();
+@@ -1133,31 +1499,57 @@ class ClearCards : public TabStripModelO
+         weak->OnReleased(point);
+       }
+     };
++    stage_.scrolled = ^(NSEvent* event) {
++      if (weak) {
++        weak->OnScroll(event);
++      }
++    };
++    stage_.ticked = ^(double seconds) {
++      if (weak) {
++        weak->OnTick(seconds);
++      }
++    };
+   }
+ 
+-  // The card at `point`, or -1.
++  // `point` as seen from the middle of the card, which may be turned.
++  NSPoint OnCard(const Card& card, NSPoint point) const {
++    const NSPoint middle = MiddleOf(card);
++    const CGFloat x = point.x - middle.x;
++    const CGFloat y = point.y - middle.y;
++    const CGFloat turn = -TurnOf(card);
++    const CGFloat size = SizeOf(card);
++    return NSMakePoint((x * std::cos(turn) - y * std::sin(turn)) / size,
++                       (x * std::sin(turn) + y * std::cos(turn)) / size);
++  }
++
++  // The card at `point`, the topmost one if they overlap, or -1.
+   int CardAt(NSPoint point) const {
+     int found = -1;
+-    CGFloat nearest = 0;
++    double nearest = 0;
+     for (size_t i = 0; i < cards_.size(); ++i) {
+       const Card& card = cards_[i];
+-      const CGFloat across = std::abs(point.x - card.rest.x);
+-      const CGFloat up =
+-          std::abs(point.y - (card.rest.y + away_ * card.pull));
+-      if (across <= kCardWidth / 2 + 2 && up <= kCardHeight / 2 + 4 &&
+-          (found < 0 || across < nearest)) {
++      if (!IsInSight(card)) {
++        continue;
++      }
++      const NSPoint on = OnCard(card, point);
++      const double from = std::abs(card.place);
++      if (std::abs(on.x) <= kCardWidth / 2 + 2 &&
++          std::abs(on.y) <= kCardHeight / 2 + 4 &&
++          (found < 0 || from < nearest)) {
+         found = static_cast<int>(i);
+-        nearest = across;
++        nearest = from;
+       }
+     }
+     return found;
+   }
+ 
+-  bool IsOnCross(const Card& card, NSPoint point) const {
+-    return !card.kept &&
+-           point.x >= card.rest.x + kCardWidth / 2 - 21 &&
+-           point.y >= card.rest.y + away_ * card.pull + kCardHeight / 2 -
+-                          kHeader;
++  bool IsOnCross(const Card& card, NSPoint point, CGFloat more = 0) const {
++    const NSPoint on = OnCard(card, point);
++    return !card.kept && !IsTucked(card) &&
++           on.x >= kCardWidth / 2 - 23 - more &&
++           on.x <= kCardWidth / 2 + 2 + more &&
++           on.y >= kCardHeight / 2 - kHeader - 2 - more &&
++           on.y <= kCardHeight / 2 + 4 + more;
+   }
+ 
+   // The cards, the button, and the way between them.
+@@ -1168,14 +1560,15 @@ class ClearCards : public TabStripModelO
+     if (phase_ != Phase::kFan) {
+       return false;
+     }
+-    const CGFloat all = cards_.size() + (more_ ? 1 : 0);
+-    const CGFloat half = (all - 1) * step_ / 2 + kCardWidth / 2 + 12;
++    const CGFloat half = std::max(FanWidth() / 2 + 6, fan_ / 2);
+     const CGFloat from = away_ * (point.y - NSMidY(button_));
+     return std::abs(point.x - fan_middle_) <= half && from >= -14 &&
+            from <= high_ / 2 + kGap + kCardHeight + kKeptPull + 14;
+   }
+ 
+   void OnMoved(NSPoint point, bool inside) {
++    pointer_ = point;
++    pointer_inside_ = inside;
+     if (phase_ == Phase::kClosing || held_ >= 0) {
+       return;
+     }
+@@ -1185,9 +1578,8 @@ class ClearCards : public TabStripModelO
+       WatchPointer();
+     }
+     const bool on_button = inside && NSPointInRect(point, button_);
+-    const bool lit =
+-        on_button && (!words_.undo ||
+-                      point.x - button_.origin.x >= words_.undoStart);
++    const bool lit = on_button && (!words_.undo || point.x - button_.origin.x >=
++                                                       words_.undoStart);
+     if (words_.lit != lit) {
+       words_.lit = lit;
+       words_.needsDisplay = YES;
+@@ -1206,39 +1598,50 @@ class ClearCards : public TabStripModelO
+       }
+       return;
+     }
+-    const int hot = inside && !on_button ? CardAt(point) : -1;
+-    if (hot != hot_) {
+-      const int before = std::exchange(hot_, hot);
+-      for (int index : {before, hot}) {
+-        if (index >= 0 && index < static_cast<int>(cards_.size())) {
+-          PlaceCard(cards_[index]);
+-          Fade(cards_[index].cross,
+-               cards_[index].kept ? 0 : (index == hot ? 0.85 : 0.45));
+-        }
++    if (turning_) {
++      return;
++    }
++    SetHot(inside && !on_button ? CardAt(point) : -1);
++    const bool cross = hot_ >= 0 && IsOnCross(cards_[hot_], point);
++    if (cross != on_cross_now_) {
++      on_cross_now_ = cross;
++      if (hot_ >= 0) {
++        ShowCross(cards_[hot_], cross ? 1 : 0.85, cross ? 0.12 : 0);
+       }
+     }
+   }
+ 
+   // The pointer has left, or may never have come: look once more, then close.
+   void WatchPointer() {
+-    leave_.Start(FROM_HERE, kLeave, base::BindOnce([](ClearCards* self) {
+-                   const NSPoint point = [self->stage_
+-                       convertPoint:[self->panel_ convertPointFromScreen:
+-                                                      NSEvent.mouseLocation]
+-                           fromView:nil];
+-                   if (self->held_ < 0 && !self->IsNear(point)) {
+-                     self->Close();
+-                   }
+-                 }, base::Unretained(this)));
++    leave_.Start(
++        FROM_HERE, kLeave,
++        base::BindOnce(
++            [](ClearCards* self) {
++              const NSPoint point = [self->stage_
++                  convertPoint:[self->panel_
++                                   convertPointFromScreen:NSEvent.mouseLocation]
++                      fromView:nil];
++              if (self->held_ < 0 && !self->IsNear(point)) {
++                self->Close();
++              }
++            },
++            base::Unretained(this)));
+   }
+ 
+   void OnPressed(NSPoint point) {
++    if (turning_ && phase_ == Phase::kFan) {
++      // A press stops it, and counts for the card that lies there then.
++      StopTurning();
++      scroll_ = std::round(scroll_);
++      PlaceCards(/*gently=*/false);
++      ComeToRest();
++    }
+     pressed_at_ = point;
+     moved_ = false;
+     held_ = -1;
+     if (NSPointInRect(point, button_)) {
+-      words_.pressed = !words_.undo ||
+-                       point.x - button_.origin.x >= words_.undoStart;
++      words_.pressed =
++          !words_.undo || point.x - button_.origin.x >= words_.undoStart;
+       words_.needsDisplay = YES;
+       return;
+     }
+@@ -1249,6 +1652,9 @@ class ClearCards : public TabStripModelO
+     if (held_ >= 0) {
+       held_pull_ = cards_[held_].pull;
+       on_cross_ = IsOnCross(cards_[held_], point);
++      if (on_cross_) {
++        ShowCross(cards_[held_], 1, 0.24);
++      }
+     } else if (!IsNear(point)) {
+       Close();
+     }
+@@ -1256,11 +1662,12 @@ class ClearCards : public TabStripModelO
+ 
+   void OnDragged(NSPoint point) {
+     if (held_ < 0 || held_ >= static_cast<int>(cards_.size()) ||
+-        phase_ != Phase::kFan) {
++        phase_ != Phase::kFan || on_cross_ || IsTucked(cards_[held_])) {
++      // (A press on the cross stays one, however much the hand moves.)
+       return;
+     }
+-    if (!moved_ && std::hypot(point.x - pressed_at_.x,
+-                              point.y - pressed_at_.y) < 4) {
++    if (!moved_ &&
++        std::hypot(point.x - pressed_at_.x, point.y - pressed_at_.y) < 4) {
+       return;
+     }
+     moved_ = true;
+@@ -1302,11 +1709,22 @@ class ClearCards : public TabStripModelO
+       return;
+     }
+     Card& card = cards_[index];
+-    if (!moved_) {
+-      if (on_cross_ && IsOnCross(card, point)) {
++    if (std::exchange(on_cross_, false)) {
++      if (IsOnCross(card, point, 8)) {
++        ShowCross(card, 1, 0.12);
+         CloseOne(card.tab);
+-        return;
++      } else {
++        ShowCross(card, 0.45, 0);
++        OnMoved(point, true);
+       }
++      return;
++    }
++    if (IsTucked(card)) {
++      // One that only looks out comes in first.
++      StepBy(card.place < 0 ? -1 : 1);
++      return;
++    }
++    if (!moved_) {
+       // A click does the same as pulling it.
+       SetKept(card, !card.kept);
+     }
+@@ -1336,9 +1754,9 @@ class ClearCards : public TabStripModelO
+     const int index = tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
+     if (index != TabStripModel::kNoTab) {
+       // (Its card goes once the tab is gone: the page may ask first.)
+-      model->CloseWebContentsAt(
+-          index, TabCloseTypes::CLOSE_USER_GESTURE |
+-                     TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
++      model->CloseWebContentsAt(index,
++                                TabCloseTypes::CLOSE_USER_GESTURE |
++                                    TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
+     }
+   }
+ 
+@@ -1369,6 +1787,7 @@ class ClearCards : public TabStripModelO
+       return;
+     }
+     phase_ = Phase::kDone;
++    StopTurning();
+     leave_.Stop();
+     pictures_.clear();
+     if (!hint_done_) {
+@@ -1377,18 +1796,19 @@ class ClearCards : public TabStripModelO
+     }
+     // One after the other into the button, then those you kept.
+     double delay = 0;
+-    for (const bool kept : {false, true}) {
+-      for (Card& card : cards_) {
+-        if (card.kept == kept) {
+-          FlyHome(card, delay);
+-          delay += kNextCard;
+-        }
+-      }
+-      if (!kept && more_) {
+-        FlyHome(more_, delay, kFlight);
+-        delay += kNextCard;
++    std::vector<Card*> shown;
++    for (Card& card : cards_) {
++      if (IsInSight(card)) {
++        shown.push_back(&card);
+       }
+     }
++    std::ranges::sort(shown, {}, [](const Card* card) {
++      return std::make_pair(card->kept, card->place);
++    });
++    for (Card* card : shown) {
++      FlyHome(*card, delay);
++      delay += kNextCard;
++    }
+     done_.Start(FROM_HERE,
+                 LessMotion() ? base::Milliseconds(120)
+                              : base::Seconds(delay + kFlight * 0.6),
+@@ -1425,8 +1845,6 @@ class ClearCards : public TabStripModelO
+   // All that Clear would close.
+   std::vector<tabs::TabHandle> tabs_;
+   std::vector<Card> cards_;
+-  CALayer* __strong more_ = nil;
+-  size_t more_count_ = 0;
+   std::vector<Picture> pictures_;
+   size_t kept_ = 0;
+   size_t closed_ = 0;
+@@ -1436,6 +1854,23 @@ class ClearCards : public TabStripModelO
+   // 1: the cards are above the button, -1: below.
+   CGFloat away_ = 1;
+   CGFloat step_ = kStep;
++  // The window's width, and the fan's.
++  CGFloat room_ = 0;
++  CGFloat fan_ = 0;
++
++  // The circle: whether there is one, how many cards lie in full on either side
++  // of the middle, and which card (in between: which two) is in the middle.
++  bool loop_ = false;
++  int half_ = 0;
++  double scroll_ = 0;
++  double target_ = 0;
++  // Cards per second.
++  double speed_ = 0;
++  // 1: this scroll goes sideways, 2: up and down, 0: not known yet.
++  int axis_ = 0;
++  double scrolled_at_ = 0;
++  // The CADisplayLink, there only while it turns by itself.
++  id __strong turning_ = nil;
+   CGFloat scale_ = 2;
+   CGFloat fan_middle_ = 0;
+   CGFloat cards_middle_ = 0;
+@@ -1446,6 +1881,10 @@ class ClearCards : public TabStripModelO
+   int held_ = -1;
+   CGFloat held_pull_ = 0;
+   bool on_cross_ = false;
++  bool on_cross_now_ = false;
++  NSPoint pointer_ = NSZeroPoint;
++  bool pointer_inside_ = false;
++  bool opening_ = true;
+   bool moved_ = false;
+   NSPoint pressed_at_ = NSZeroPoint;
+ 
+@@ -1465,6 +1904,7 @@ class ClearCards : public TabStripModelO
+   id __strong monitor_ = nil;
+   id __strong resized_ = nil;
+   base::OneShotTimer leave_;
++  base::OneShotTimer rest_;
+   base::OneShotTimer done_;
+   base::OneShotTimer gone_;
+   base::WeakPtrFactory<ClearCards> weak_factory_{this};
+@@ -1472,6 +1912,10 @@ class ClearCards : public TabStripModelO
+ 
+ }  // namespace
+ 
++bool AreClearCardsOpen() {
++  return !!ClearCards::Current();
++}
++
+ ClearCardsTrigger::ClearCardsTrigger(views::Button* button,
+                                      BrowserWindowInterface* browser,
+                                      bool to_the_left)
+@@ -1513,10 +1957,10 @@ ClearButton::ClearButton(PressedCallback
+                          bool in_sidebar)
+     : views::Button(std::move(callback)),
+       in_sidebar_(in_sidebar),
+-      font_(views::Label::GetDefaultFontList().Derive(
+-          in_sidebar ? -2 : -1,
+-          gfx::Font::NORMAL,
+-          gfx::Font::Weight::MEDIUM)),
++      font_(
++          views::Label::GetDefaultFontList().Derive(in_sidebar ? -2 : -1,
++                                                    gfx::Font::NORMAL,
++                                                    gfx::Font::Weight::MEDIUM)),
+       cards_(this, browser, /*to_the_left=*/in_sidebar) {
+   // (No tip: resting here shows the tabs it closes.)
+   GetViewAccessibility().SetName(u"Close the tabs after the line");
+@@ -1561,8 +2005,8 @@ void ClearButton::PaintButtonContents(gf
+   const int side = in_sidebar_ ? 5 : 8;
+   const bool word = width() >= GetPreferredSize().width();
+   canvas->Save();
+-  canvas->Translate(
+-      gfx::Vector2d(word ? side : (width() - broom) / 2, (height() - broom) / 2));
++  canvas->Translate(gfx::Vector2d(word ? side : (width() - broom) / 2,
++                                  (height() - broom) / 2));
+   gfx::PaintVectorIcon(canvas, GetSymbolIcon("brow.broom"), broom, colour);
+   canvas->Restore();
+   if (word) {

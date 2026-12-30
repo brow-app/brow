@@ -1,0 +1,2176 @@
+--- a/chrome/browser/resources/brow_notes/material.js
++++ b/chrome/browser/resources/brow_notes/material.js
+@@ -344,6 +344,9 @@ export class Material {
+                                                'Insert as Media',
+                 run: () => page.insertMedia(source, here())});
+     }
++    if (page.doiOf(source.key)) {
++      all.push({name: 'Look Up Details', run: () => page.lookUp(source)});
++    }
+     if (!cited) {
+       all.push(null, {
+         name: listed ? 'Take Out of Bibliography' : 'Add to Bibliography',
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -263,6 +263,9 @@ class Page {
+     if (message.written) {
+       this.written(message.written);
+     }
++    if (message.lookedUp) {
++      this.lookedUp(message.lookedUp);
++    }
+     if (message.toggleHighlights) {
+       this.showHighlights(Boolean(this.highlightsOff));
+     }
+@@ -758,6 +761,33 @@ class Page {
+             'sources', {...tr.doc.attrs.sources, [source.key]: source});
+   }
+ 
++  // A paper's number, as long as there may be more to find out with it.
++  // (Documents from before 0.3.5 don't know it, "Your material" does.)
++  doiOf(key) {
++    const known = this.state.doc.attrs.sources[key];
++    if (known?.lookedUp) {
++      return '';
++    }
++    return known?.doi || this.material.things.find(
++        (thing) => thing.source?.key === key)?.source.doi || '';
++  }
++
++  // Asks who wrote it and where it came out. Only on a click.
++  lookUp(source) {
++    const known = this.state.doc.attrs.sources[source.key] ?? source;
++    send('notesLookUp', known.key, this.doiOf(known.key), known.title ?? '',
++         known.kind ?? 'link', known.site ?? '', known.url ?? source.url ?? '');
++  }
++
++  // Every citation of it and its line in the list change along.
++  lookedUp(source) {
++    if (this.broken || this.versions.showing) {
++      return;
++    }
++    this.view.dispatch(this.state.tr.setDocAttribute('sources',
++        {...this.state.doc.attrs.sources, [source.key]: source}));
++  }
++
+   // The list appears by itself with the first source.
+   withBibliography(tr) {
+     let there = false;
+@@ -1603,6 +1633,8 @@ class Page {
+              button('OK', 'OK', done, {class: 'default', title: null})),
+           source?.url ?
+               item('Go to Source', () => this.openUrl(source.url)) : '',
++          this.doiOf(node.attrs.key) ?
++              item('Look Up Details', () => this.lookUp(source)) : '',
+           item('Remove Citation', () => this.view.dispatch(
+               this.state.tr.delete(getPos(), getPos() + 1))));
+     });
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -173,6 +173,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterStringPref("brow.settings.engine_taken", std::string());
+   // brow: files dropped into notes (notes_page.h).
+   registry->RegisterListPref("brow.notes.files");
++  // brow: whether you know whom Look Up Details asks (look_up.h).
++  registry->RegisterBooleanPref("brow.cite.look_up_told", false);
+   // brow: per-profile tag names (used when brow.tags.shared is false).
+   registry->RegisterDictionaryPref("brow.tags.names");
+   registry->RegisterBooleanPref("brow.tags.names_seeded", false);
+--- a/chrome/browser/ui/views/brow/citation.cc
++++ b/chrome/browser/ui/views/brow/citation.cc
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <initializer_list>
+ #include <string_view>
+ #include <utility>
+ 
+@@ -20,6 +21,8 @@
+ #include "base/strings/utf_string_conversion_utils.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "build/build_config.h"
++#include "chrome/browser/ui/views/brow/paper.h"
++#include "chrome/browser/ui/views/brow/pdf_words.h"
+ 
+ #if BUILDFLAG(IS_APPLE)
+ #include <CoreFoundation/CoreFoundation.h>
+@@ -180,7 +183,7 @@ constexpr char kSourceScript[] = R"JS(
+   }
+   // Walk JSON-LD isPartOf chain for journal / volume / issue / site.
+   let ldJournal = '', ldVolume = str(about.volumeNumber),
+-      ldIssue = str(about.issueNumber), ldSite = '';
++      ldIssue = str(about.issueNumber), ldSite = '', ldBook = false;
+   let part = resolve([].concat(about.isPartOf || [])[0]);
+   for (let i = 0; i < 5 && part && typeof part === 'object'; ++i) {
+     const pt = type(part);
+@@ -192,10 +195,11 @@ constexpr char kSourceScript[] = R"JS(
+         /Periodical|Journal|PublicationVolume|PublicationIssue|Newspaper|Magazine|Book/
+             .test(pt)) {
+       ldJournal = pn;
++      ldBook = /Book/.test(pt);
+     }
+     part = resolve([].concat(part.isPartOf || [])[0]);
+   }
+-  // Extract DOI from JSON-LD identifier when present.
++  // An identifier may be anything, an ISSN too.
+   const findDoi = val => {
+     for (const item of [].concat(val || [])) {
+       const s = typeof item === 'string'
+@@ -217,6 +221,12 @@ constexpr char kSourceScript[] = R"JS(
+       if (!last && parts[1]) last = parts[1].trim();
+     }
+   }
++  const inJournal = one('citation_journal_title',
++                        'bepress_citation_journal_title');
++  const inBook = one('citation_conference_title', 'citation_book_title',
++                     'citation_inbook_title',
++                     'bepress_citation_conference_title');
++  const inOther = one('eprints.publication', 'prism.publicationname');
+   const time = document.querySelector('time[itemprop="datePublished"], ' +
+                                       'time[pubdate]');
+   const heading = document.querySelector('h1');
+@@ -244,19 +254,17 @@ constexpr char kSourceScript[] = R"JS(
+                about.datePublished ||
+                (time && time.getAttribute('datetime'))),
+     modified: date(about.dateModified || one('article:modified_time')),
+-    journal: one('citation_journal_title', 'citation_conference_title',
+-                 'citation_book_title', 'bepress_citation_journal_title',
+-                 'bepress_citation_conference_title', 'eprints.publication',
+-                 'prism.publicationname') || ldJournal,
++    journal: inJournal || inBook || inOther || ldJournal,
++    inbook: !inJournal && (!!inBook || (!inOther && ldBook)),
+     volume: one('citation_volume', 'bepress_citation_volume', 'prism.volume') ||
+         ldVolume,
+     issue: one('citation_issue', 'bepress_citation_issue', 'prism.number') ||
+         ldIssue,
+     first,
+     last,
+-    doi: one('citation_doi', 'bepress_citation_doi', 'prism.doi',
+-             'dc.identifier', 'dcterms.identifier') ||
+-        findDoi(about.identifier),
++    doi: one('citation_doi', 'bepress_citation_doi', 'prism.doi') ||
++        findDoi(all('dc.identifier')) || findDoi(all('dcterms.identifier')) ||
++        findDoi(about.identifier) || findDoi(about.sameAs),
+   });
+ })()
+ )JS";
+@@ -634,28 +642,6 @@ Source::Author ReadAuthor(std::u16string
+   return author;
+ }
+ 
+-std::string CleanDoi(std::string_view raw) {
+-  std::string doi(base::TrimWhitespaceASCII(raw, base::TRIM_ALL));
+-  for (const std::string_view start :
+-       {"https://doi.org/", "http://doi.org/", "https://dx.doi.org/",
+-        "http://dx.doi.org/", "doi.org/", "dx.doi.org/", "info:doi/", "doi:"}) {
+-    if (base::StartsWith(doi, start, base::CompareCase::INSENSITIVE_ASCII)) {
+-      doi = std::string(
+-          base::TrimWhitespaceASCII(doi.substr(start.size()), base::TRIM_ALL));
+-      break;
+-    }
+-  }
+-  while (!doi.empty() &&
+-         std::string_view(".,;)]>").find(doi.back()) !=
+-             std::string_view::npos) {
+-    doi.pop_back();
+-  }
+-  if (doi.starts_with("10.") && doi.find('/') != std::string::npos) {
+-    return doi;
+-  }
+-  return {};
+-}
+-
+ // ---- Bounded XMP XML parser for PDF metadata streams.
+ 
+ std::string UnescapeXml(std::string_view input) {
+@@ -914,12 +900,13 @@ struct PdfMetadata {
+   std::string xmp_end_page;
+   std::string xmp_page_range;
+   std::string xmp_doi;
++  std::string xmp_cover_date;
+   // From /Info dictionary.
++  std::string info_doi;
+   std::string info_title;
+   std::string info_author;
+   std::string info_creator;
+   std::string info_creation_date;
+-  std::string info_mod_date;
+ };
+ 
+ void ParseXmpInto(std::string_view raw_xml, PdfMetadata* meta) {
+@@ -943,8 +930,18 @@ void ParseXmpInto(std::string_view raw_x
+   meta->xmp_end_page = XmpScalar(xml, "prism:endingPage");
+   meta->xmp_page_range = XmpScalar(xml, "prism:pageRange");
+   meta->xmp_doi = XmpScalar(xml, "prism:doi");
+-  if (meta->xmp_doi.empty()) {
+-    meta->xmp_doi = XmpScalar(xml, "pdfx:doi");
++  meta->xmp_cover_date = XmpScalar(xml, "prism:coverDate");
++  if (meta->xmp_cover_date.empty()) {
++    meta->xmp_cover_date = XmpScalar(xml, "prism:publicationDate");
++  }
++  for (const std::string_view tag :
++       {"pdfx:doi", "pdfx:DOI", "pdfx:WPS-ARTICLEDOI", "crossmark:DOI",
++        "prism:url", "xmpRights:WebStatement"}) {
++    if (!CleanDoi(meta->xmp_doi).empty()) {
++      break;
++    }
++    // (The last two hold an address, which may be another one.)
++    meta->xmp_doi = CleanDoi(XmpScalar(xml, tag));
+   }
+   if (meta->xmp_doi.empty()) {
+     for (const std::string& id : XmpList(xml, "dc:identifier")) {
+@@ -1012,16 +1009,24 @@ Source BuildPdfSource(const PdfMetadata&
+     }
+   }
+ 
+-  // Date: XMP dc:date -> XMP xmp:CreateDate -> /Info CreationDate -> ModDate.
+-  for (const std::string_view candidate :
+-       {std::string_view(meta.xmp_date),
+-        std::string_view(meta.xmp_create_date),
+-        std::string_view(meta.info_creation_date),
+-        std::string_view(meta.info_mod_date)}) {
+-    if (Source::Date d = ParsePdfDate(candidate); d.year) {
+-      source.published = d;
+-      break;
++  // When the file was made isn't when the paper came out: a scan of a book from
++  // 1899 was made last year.
++  const auto first_date = [](std::initializer_list<std::string_view> dates) {
++    for (const std::string_view text : dates) {
++      if (const Source::Date date = ParsePdfDate(text); date.year) {
++        return date;
++      }
+     }
++    return Source::Date();
++  };
++  source.made = first_date({meta.xmp_create_date, meta.info_creation_date});
++  source.published = first_date({meta.xmp_cover_date, meta.xmp_date});
++  if (meta.xmp_cover_date.empty() && source.published.year &&
++      source.published.year == source.made.year &&
++      source.published.month == source.made.month &&
++      source.published.day == source.made.day) {
++    // (Many programs write the day they made the file in there, too.)
++    source.published = {};
+   }
+ 
+   source.journal = to_u16(meta.xmp_journal);
+@@ -1038,6 +1043,12 @@ Source BuildPdfSource(const PdfMetadata&
+     source.pages = std::move(range);
+   }
+   source.doi = CleanDoi(meta.xmp_doi);
++  if (source.doi.empty()) {
++    source.doi = CleanDoi(meta.info_doi);
++  }
++  if (source.doi.empty()) {
++    source.doi = DoiOfUrl(url);
++  }
+   return source;
+ }
+ 
+@@ -1085,7 +1096,15 @@ Source ReadPdfDocument(CGPDFDocumentRef
+     meta.info_author = CopyPdfInfoString(info, "Author");
+     meta.info_creator = CopyPdfInfoString(info, "Creator");
+     meta.info_creation_date = CopyPdfInfoString(info, "CreationDate");
+-    meta.info_mod_date = CopyPdfInfoString(info, "ModDate");
++    for (const char* const key : {"doi", "DOI", "Doi", "WPS-ARTICLEDOI"}) {
++      if (CleanDoi(meta.info_doi).empty()) {
++        meta.info_doi = CopyPdfInfoString(info, key);
++      }
++    }
++    if (CleanDoi(meta.info_doi).empty()) {
++      // "Nature, doi:10.1038/s41586-020-2649-2"
++      meta.info_doi = FindDoi(CopyPdfInfoString(info, "Subject"));
++    }
+   }
+   if (CGPDFDictionaryRef catalog = CGPDFDocumentGetCatalog(doc)) {
+     CGPDFStreamRef stream = nullptr;
+@@ -1279,8 +1298,36 @@ std::u16string TitleOf(const Source& sou
+   return source.title.empty() ? kUnknownTitle : source.title;
+ }
+ 
++// Whoever put a book together stands in the author's place when it has none.
++bool IsEdited(const Source& source) {
++  return source.kind == Source::Kind::kWhole && source.authors.empty() &&
++         !source.editors.empty();
++}
++
++const std::vector<Source::Author>& PeopleOf(const Source& source) {
++  return IsEdited(source) ? source.editors : source.authors;
++}
++
++// "edited by Jane Doe and John Smith"; empty if nobody is named.
++std::u16string EditedBy(const Source& source, size_t most) {
++  const auto& editors = source.editors;
++  if (editors.empty()) {
++    return {};
++  }
++  std::u16string text = u"edited by " + Straight(editors[0]);
++  if (editors.size() > most) {
++    return text + u" et al.";
++  }
++  for (size_t i = 1; i < editors.size(); ++i) {
++    const bool last = i + 1 == editors.size();
++    base::StrAppend(&text, {!last ? u", " : i > 1 ? u", and " : u" and ",
++                            Straight(editors[i])});
++  }
++  return text;
++}
++
+ std::u16string MlaAuthors(const Source& source) {
+-  const auto& authors = source.authors;
++  const auto& authors = PeopleOf(source);
+   if (authors.empty()) {
+     return kUnknownAuthor;
+   }
+@@ -1294,7 +1341,7 @@ std::u16string MlaAuthors(const Source&
+ }
+ 
+ std::u16string ChicagoAuthors(const Source& source) {
+-  const auto& authors = source.authors;
++  const auto& authors = PeopleOf(source);
+   if (authors.empty()) {
+     return kUnknownAuthor;
+   }
+@@ -1310,7 +1357,7 @@ std::u16string ChicagoAuthors(const Sour
+ }
+ 
+ std::u16string ApaAuthors(const Source& source) {
+-  const auto& authors = source.authors;
++  const auto& authors = PeopleOf(source);
+   std::vector<std::u16string> names;
+   for (const Source::Author& author : authors) {
+     names.push_back(author.first.empty()
+@@ -1335,6 +1382,140 @@ std::u16string ApaAuthors(const Source&
+   return base::StrCat({base::JoinString(names, u", "), u", & ", last});
+ }
+ 
++// Books, and what stands in one.
++std::vector<CitationPart> CiteBookMla(const Source& source) {
++  std::vector<CitationPart> parts;
++  std::u16string people = MlaAuthors(source);
++  if (IsEdited(source)) {
++    people += source.editors.size() > 1 ? u", editors" : u", editor";
++  }
++  parts.push_back({Sentence(people) + u" "});
++  std::vector<std::u16string> rest;
++  const bool inside = source.kind == Source::Kind::kInBook;
++  if (inside) {
++    parts.push_back(
++        {base::StrCat({u"\u201c", Sentence(TitleOf(source)), u"\u201d "})});
++    if (!source.journal.empty()) {
++      parts.push_back({source.journal, /*italic=*/true});
++    }
++    if (std::u16string by = EditedBy(source, 2); !by.empty()) {
++      rest.push_back(std::move(by));
++    }
++  } else {
++    parts.push_back({Sentence(TitleOf(source)), /*italic=*/true});
++  }
++  if (!source.publisher.empty()) {
++    rest.push_back(source.publisher);
++  }
++  rest.push_back(source.published.year ? Number(source.published.year)
++                                       : kUnknownDate);
++  if (inside && !source.pages.empty()) {
++    const bool one = source.pages.find(u'\u2013') == std::u16string::npos;
++    rest.push_back((one ? u"p. " : u"pp. ") + source.pages);
++  }
++  if (std::u16string address = AddressOf(source, /*with_scheme=*/false);
++      !address.empty()) {
++    rest.push_back(std::move(address));
++  }
++  const std::u16string_view before =
++      !inside ? u" " : source.journal.empty() ? u"" : u", ";
++  parts.push_back({base::StrCat({before, base::JoinString(rest, u", "), u"."})});
++  return parts;
++}
++
++std::vector<CitationPart> CiteBookChicago(const Source& source) {
++  std::vector<CitationPart> parts;
++  std::u16string people = ChicagoAuthors(source);
++  if (IsEdited(source)) {
++    people += source.editors.size() > 1 ? u", eds." : u", ed.";
++  }
++  parts.push_back({Sentence(people) + u" "});
++  std::u16string rest;
++  if (source.kind == Source::Kind::kInBook) {
++    parts.push_back(
++        {base::StrCat({u"\u201c", Sentence(TitleOf(source)), u"\u201d "})});
++    if (!source.journal.empty()) {
++      parts.push_back({u"In "});
++      parts.push_back({source.journal, /*italic=*/true});
++      if (const std::u16string by = EditedBy(source, 3); !by.empty()) {
++        base::StrAppend(&rest, {u", ", by});
++      }
++      if (!source.pages.empty()) {
++        base::StrAppend(&rest, {u", ", source.pages});
++      }
++      rest = Sentence(rest) + u" ";
++    }
++  } else {
++    parts.push_back({Sentence(TitleOf(source)), /*italic=*/true});
++    rest = u" ";
++  }
++  if (!source.publisher.empty()) {
++    base::StrAppend(&rest, {source.publisher, u", "});
++  }
++  base::StrAppend(&rest, {source.published.year ? Number(source.published.year)
++                                                : kUnknownDate,
++                          u"."});
++  if (const std::u16string address = AddressOf(source, /*with_scheme=*/true);
++      !address.empty()) {
++    base::StrAppend(&rest, {u" ", address, u"."});
++  }
++  parts.push_back({rest});
++  return parts;
++}
++
++std::vector<CitationPart> CiteBookApa(const Source& source) {
++  std::vector<CitationPart> parts;
++  std::u16string people = ApaAuthors(source);
++  if (IsEdited(source)) {
++    people += source.editors.size() > 1 ? u" (Eds.)" : u" (Ed.)";
++  }
++  parts.push_back({base::StrCat(
++      {Sentence(people), u" (",
++       source.published.year ? Number(source.published.year) : kUnknownDate,
++       u"). "})});
++  std::u16string rest;
++  if (source.kind == Source::Kind::kInBook) {
++    parts.push_back({Sentence(TitleOf(source)) + u" "});
++    if (!source.journal.empty()) {
++      std::u16string in = u"In ";
++      const auto& editors = source.editors;
++      for (size_t i = 0; i < editors.size(); ++i) {
++        base::StrAppend(
++            &in, {i == 0                    ? u""
++                  : i + 1 < editors.size()  ? u", "
++                  : editors.size() > 2      ? u", & "
++                                            : u" & ",
++                  editors[i].first.empty()
++                      ? editors[i].last
++                      : base::StrCat({Initials(editors[i].first), u" ",
++                                      editors[i].last})});
++      }
++      if (!editors.empty()) {
++        in += editors.size() > 1 ? u" (Eds.), " : u" (Ed.), ";
++      }
++      parts.push_back({in});
++      parts.push_back({source.journal, /*italic=*/true});
++      if (!source.pages.empty()) {
++        const bool one = source.pages.find(u'\u2013') == std::u16string::npos;
++        base::StrAppend(&rest,
++                        {u" (", one ? u"p. " : u"pp. ", source.pages, u")"});
++      }
++      rest += u".";
++    }
++  } else {
++    parts.push_back({Sentence(TitleOf(source)), /*italic=*/true});
++  }
++  if (!source.publisher.empty()) {
++    base::StrAppend(&rest, {u" ", Sentence(source.publisher)});
++  }
++  if (const std::u16string address = AddressOf(source, /*with_scheme=*/true);
++      !address.empty()) {
++    base::StrAppend(&rest, {u" ", address});
++  }
++  parts.push_back({rest});
++  return parts;
++}
++
+ std::vector<CitationPart> CiteMla(const Source& source) {
+   std::vector<CitationPart> parts;
+   if (!source.by_everyone) {
+@@ -1589,10 +1770,24 @@ Source ReadSource(const base::DictValue&
+       !source.pages.empty() && !last.empty() && last != source.pages) {
+     base::StrAppend(&source.pages, {u"\u2013", last});
+   }
++  if (dict.FindBool("inbook").value_or(false) && !source.journal.empty()) {
++    source.kind = Source::Kind::kInBook;
++  }
+   source.doi = CleanDoi(base::UTF16ToUTF8(text("doi")));
++  if (source.doi.empty()) {
++    source.doi = DoiOfUrl(url);
++  }
+   return source;
+ }
+ 
++void ReadOpening(Source& source, std::u16string words) {
++  source.opening = std::move(words);
++  if (source.doi.empty()) {
++    source.doi = FindDoi(base::UTF16ToUTF8(source.opening));
++    source.doi_in_words = !source.doi.empty();
++  }
++}
++
+ Source ReadPdfSource(const base::FilePath& path,
+                      const GURL& url,
+                      base::Time accessed) {
+@@ -1622,6 +1817,12 @@ Source ReadPdfSource(const base::FilePat
+   }
+   Source source = ReadPdfDocument(doc, url, accessed);
+   CGPDFDocumentRelease(doc);
++  if (source.doi.empty()) {
++    source.doi = DoiOfUrl(GetDownloadAddress(path));
++  }
++  if (source.doi.empty()) {
++    ReadOpening(source, ReadFirstPage(path));
++  }
+   return source;
+ #else
+   return bare;
+@@ -1662,18 +1863,19 @@ Source ReadPdfSource(base::span<const ui
+ }
+ 
+ std::vector<CitationPart> Cite(const Source& source, CitationStyle style) {
++  const bool book = source.kind != Source::Kind::kPage;
+   switch (style) {
+     case CitationStyle::kMla:
+-      return CiteMla(source);
++      return book ? CiteBookMla(source) : CiteMla(source);
+     case CitationStyle::kChicago:
+-      return CiteChicago(source);
++      return book ? CiteBookChicago(source) : CiteChicago(source);
+     case CitationStyle::kApa:
+-      return CiteApa(source);
++      return book ? CiteBookApa(source) : CiteApa(source);
+   }
+ }
+ 
+ std::u16string NameIn(const Source& source, std::u16string_view both) {
+-  if (const auto& authors = source.authors; !authors.empty()) {
++  if (const auto& authors = PeopleOf(source); !authors.empty()) {
+     return authors.size() == 1   ? authors[0].last
+            : authors.size() == 2 ? base::StrCat({authors[0].last, both,
+                                                  authors[1].last})
+@@ -1726,7 +1928,7 @@ std::u16string ToHtml(const std::vector<
+ 
+ std::u16string GetCitationAdvice(const Source& source, CitationStyle style) {
+   std::vector<std::u16string> missing;
+-  if (source.authors.empty() && !source.by_everyone) {
++  if (PeopleOf(source).empty() && !source.by_everyone) {
+     missing.push_back(u"author");
+   }
+   if (source.title.empty()) {
+@@ -1737,15 +1939,31 @@ std::u16string GetCitationAdvice(const S
+   }
+   std::u16string advice;
+   if (!missing.empty()) {
+-    advice = base::StrCat({u"brow couldn't find the ",
+-                           base::JoinString(missing, u" or the "),
+-                           u" on this page. Fill it in yourself. "});
++    advice =
++        source.looked_up
++            ? base::StrCat({u"The paper's registry doesn't name the ",
++                            base::JoinString(missing, u" or the "),
++                            u" either. Fill it in yourself. "})
++            : base::StrCat({u"brow couldn't find the ",
++                            base::JoinString(missing, u" or the "),
++                            u" on this page. Fill it in yourself. "});
++  }
++  if (!source.published.year && source.made.year) {
++    base::StrAppend(&advice, {u"The file was made in ",
++                              Number(source.made.year),
++                              u", but that isn't when it came out. "});
++  }
++  if (source.doi_in_words && !source.looked_up) {
++    advice += u"The DOI stands on the first page: make sure it is this paper's "
++              u"own. ";
+   }
+   if (source.by_everyone) {
+     advice += u"Many people wrote this page, so there is no author to name. ";
+   }
+   if (!source.title.empty()) {
+-    base::StrAppend(&advice, {u"The title is as the page writes it: ",
++    base::StrAppend(&advice, {source.looked_up
++                                  ? u"The title is as its registry writes it: "
++                                  : u"The title is as the page writes it: ",
+                               NameOf(style),
+                               u" may want other capital letters. "});
+   }
+--- a/chrome/browser/ui/views/brow/citation.h
++++ b/chrome/browser/ui/views/brow/citation.h
+@@ -40,7 +40,19 @@ struct Source {
+     int day = 0;
+   };
+ 
++  enum class Kind {
++    // A page, or an article in a journal.
++    kPage,
++    // A chapter, or a paper in a conference's proceedings: `journal` is the
++    // book's name.
++    kInBook,
++    // A book, a report, a thesis.
++    kWhole,
++  };
++
++  Kind kind = Kind::kPage;
+   std::vector<Author> authors;
++  std::vector<Author> editors;
+   // Written by everyone, like Wikipedia: no author to name.
+   bool by_everyone = false;
+   std::u16string title;
+@@ -53,12 +65,21 @@ struct Source {
+   std::u16string issue;
+   std::u16string pages;
+   std::string doi;
++  // The DOI was found among the words of the first page.
++  bool doi_in_words = false;
++  // The facts come from the DOI's registry.
++  bool looked_up = false;
++  // When a PDF's file was made. Not when the paper came out: only good for a
++  // hint.
++  Date made;
++  // The words a PDF starts with, if they were read.
++  std::u16string opening;
+   GURL url;
+   base::Time accessed;
+ };
+ 
+ // brow: citations, put together on this Mac from what a page says about
+-// itself; nothing is looked up anywhere.
++// itself. Only "Look Up Details" asks someone else (look_up.h).
+ enum class CitationStyle { kMla, kChicago, kApa };
+ 
+ inline constexpr std::array<CitationStyle, 3> kCitationStyles = {
+@@ -72,7 +93,8 @@ Source ReadSource(const base::DictValue&
+                   const GURL& url,
+                   base::Time accessed);
+ // Reads what a PDF says about itself (/Info dictionary and XMP metadata
+-// stream); nothing is guessed or looked up anywhere.
++// stream); nothing is guessed or looked up anywhere. A file's DOI may also
++// come from where it was downloaded or from its first page.
+ Source ReadPdfSource(const base::FilePath& path,
+                      const GURL& url,
+                      base::Time accessed);
+@@ -80,6 +102,9 @@ Source ReadPdfSource(base::span<const ui
+                      const GURL& url,
+                      base::Time accessed);
+ 
++// Takes the DOI from a PDF's first page, unless there is one already.
++void ReadOpening(Source& source, std::u16string words);
++
+ // A citation in pieces, as parts of it are italic.
+ struct CitationPart {
+   std::u16string text;
+--- a/chrome/browser/ui/views/brow/cite.cc
++++ b/chrome/browser/ui/views/brow/cite.cc
+@@ -9,8 +9,8 @@
+ #include <optional>
+ #include <string>
+ #include <utility>
++#include <vector>
+ 
+-#include "base/containers/span.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+@@ -22,27 +22,21 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/look_up.h"
+ #include "chrome/browser/ui/views/brow/notice.h"
++#include "chrome/browser/ui/views/brow/paper.h"
+ #include "chrome/common/chrome_isolated_world_ids.h"
++#include "components/pdf/browser/pdf_document_helper.h"
+ #include "components/prefs/pref_service.h"
+-#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/render_frame_host.h"
+-#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "net/base/filename_util.h"
+-#include "net/base/isolation_info.h"
+-#include "net/base/load_flags.h"
+-#include "net/traffic_annotation/network_traffic_annotation.h"
+-#include "services/network/public/cpp/resource_request.h"
+-#include "services/network/public/cpp/shared_url_loader_factory.h"
+-#include "services/network/public/cpp/simple_url_loader.h"
+-#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "pdf/mojom/pdf.mojom.h"
+ #include "ui/base/clipboard/clipboard_buffer.h"
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
+ #include "url/gurl.h"
+-#include "url/origin.h"
+ 
+ namespace brow {
+ 
+@@ -50,53 +44,67 @@ namespace {
+ 
+ constexpr char kStylePref[] = "brow.cite.style";
+ 
+-constexpr size_t kMaxPdfBytes = 50 * 1024 * 1024;
++constexpr uint32_t kMaxPdfBytes = 50 * 1024 * 1024;
+ 
+-constexpr net::NetworkTrafficAnnotationTag kPdfCacheAnnotation =
+-    net::DefineNetworkTrafficAnnotation("brow_pdf_citation_cache", R"(
+-      semantics {
+-        sender: "brow Citations"
+-        description:
+-          "Reads an already-open PDF strictly from Chromium's local HTTP cache "
+-          "(LOAD_ONLY_FROM_CACHE) to extract its embedded citation metadata. "
+-          "Never sends any network request."
+-        trigger: "User chooses Cite This Page on an open PDF tab."
+-        data: "None."
+-        destination: LOCAL
+-      }
+-      policy {
+-        cookies_allowed: NO
+-        setting: "Not applicable; local cache read only, zero network traffic."
+-        policy_exception_justification:
+-          "Strictly local cache read with LOAD_ONLY_FROM_CACHE."
+-      })");
+-
+-void Show(gfx::NativeWindow window, const Source& source, CitationStyle style) {
++void Show(gfx::NativeWindow window,
++          base::WeakPtr<Profile> profile,
++          Source source,
++          CitationStyle style) {
++  if (!profile) {
++    return;
++  }
+   const std::vector<CitationPart> citation = Cite(source, style);
++  std::u16string text = ToPlainText(citation);
++  // With the hanging indent a list of references has.
++  std::u16string html = base::StrCat({u"<p style=\"margin-left:36pt;"
++                                      u"text-indent:-36pt\">",
++                                      ToHtml(citation), u"</p>"});
+   Notice notice;
+   notice.icon = "book";
+   notice.title =
+       base::StrCat({base::UTF16ToUTF8(NameOf(style)), " Citation"});
+-  notice.text = base::UTF16ToUTF8(base::StrCat(
+-      {ToPlainText(citation), u"\n\n", GetCitationAdvice(source, style)}));
+-  notice.buttons = {"Copy", "Cancel"};
+-  ShowNotice(window, notice,
+-             base::BindOnce(
+-                 [](std::u16string text, std::u16string html, int button,
+-                    bool checked) {
+-                   if (button == 0) {
+-                     // With its italics, where they can be pasted.
+-                     ui::ScopedClipboardWriter writer(
+-                         ui::ClipboardBuffer::kCopyPaste);
+-                     writer.WriteText(text);
+-                     writer.WriteHTML(html, std::string());
+-                   }
+-                 },
+-                 ToPlainText(citation),
+-                 // With the hanging indent a list of references has.
+-                 base::StrCat({u"<p style=\"margin-left:36pt;"
+-                               u"text-indent:-36pt\">",
+-                               ToHtml(citation), u"</p>"})));
++  notice.text = base::UTF16ToUTF8(
++      base::StrCat({text, u"\n\n", GetCitationAdvice(source, style)}));
++  if (!source.doi.empty() && !source.looked_up) {
++    notice.buttons = {"Copy", "Look Up Details", "Cancel"};
++    if (!profile->GetPrefs()->GetBoolean(kLookUpToldPref)) {
++      notice.text +=
++          "\n\nLook Up Details asks doi.org and the paper's registry for what "
++          "is missing. Only the paper's number (DOI) is sent.";
++    }
++  } else {
++    notice.buttons = {"Copy", "Cancel"};
++  }
++  const bool can_look_up = notice.buttons.size() == 3;
++  ShowNotice(
++      window, notice,
++      base::BindOnce(
++          [](gfx::NativeWindow window, base::WeakPtr<Profile> profile,
++             Source source, CitationStyle style, std::u16string text,
++             std::u16string html, bool can_look_up, int button, bool checked) {
++            if (button == 0) {
++              // With its italics, where they can be pasted.
++              ui::ScopedClipboardWriter writer(
++                  ui::ClipboardBuffer::kCopyPaste);
++              writer.WriteText(text);
++              writer.WriteHTML(html, std::string());
++            } else if (button == 1 && can_look_up && profile) {
++              // The card comes back, with more on it if there is more.
++              LookUpDetails(
++                  window, profile.get(), source, /*told=*/true,
++                  base::BindOnce(
++                      [](gfx::NativeWindow window,
++                         base::WeakPtr<Profile> profile, Source before,
++                         CitationStyle style, std::optional<Source> found) {
++                        Show(window, profile,
++                             found ? std::move(*found) : std::move(before),
++                             style);
++                      },
++                      window, profile, source, style));
++            }
++          },
++          window, profile, std::move(source), style, std::move(text),
++          std::move(html), can_look_up));
+ }
+ 
+ void SayNo(gfx::NativeWindow window, const char* text) {
+@@ -108,17 +116,27 @@ void SayNo(gfx::NativeWindow window, con
+   ShowNotice(window, notice, base::DoNothing());
+ }
+ 
++void ShowFor(base::WeakPtr<content::WebContents> contents,
++             const GURL& url,
++             CitationStyle style,
++             Source source) {
++  // Gone, or on another page by now.
++  if (!contents || contents->GetLastCommittedURL() != url) {
++    return;
++  }
++  Show(contents->GetTopLevelNativeWindow(),
++       Profile::FromBrowserContext(contents->GetBrowserContext())->GetWeakPtr(),
++       std::move(source), style);
++}
++
+ void CitePdf(content::WebContents* contents,
+              const GURL& url,
+              CitationStyle style) {
++  auto show = base::BindOnce(&ShowFor, contents->GetWeakPtr(), url, style);
+   if (url.SchemeIsFile()) {
+     base::FilePath path;
+-    if (!net::FileURLToFilePath(url, &path)) {
+-      Source bare;
+-      bare.url = url;
+-      Show(contents->GetTopLevelNativeWindow(), bare, style);
+-      return;
+-    }
++    // (Without a path it says that nothing is known.)
++    net::FileURLToFilePath(url, &path);
+     base::ThreadPool::PostTaskAndReplyWithResult(
+         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+         base::BindOnce(
+@@ -126,82 +144,58 @@ void CitePdf(content::WebContents* conte
+               return ReadPdfSource(path, url, base::Time());
+             },
+             std::move(path), url),
+-        base::BindOnce(
+-            [](base::WeakPtr<content::WebContents> contents, const GURL& url,
+-               CitationStyle style, Source source) {
+-              if (!contents || contents->GetLastCommittedURL() != url) {
+-                return;
+-              }
+-              Show(contents->GetTopLevelNativeWindow(), source, style);
+-            },
+-            contents->GetWeakPtr(), url, style));
++        std::move(show));
+     return;
+   }
+ 
+-  // Remote http(s):// PDF: read strictly from the local HTTP cache so zero
+-  // network requests are ever made. On a cache miss, fall back to a bare
+-  // Source with url + accessed.
+-  auto request = std::make_unique<network::ResourceRequest>();
+-  request->url = url;
+-  request->method = "GET";
+-  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+-  request->load_flags =
+-      net::LOAD_ONLY_FROM_CACHE | net::LOAD_SKIP_CACHE_VALIDATION;
+-  request->trusted_params = network::ResourceRequest::TrustedParams();
+-  content::RenderFrameHost* const frame = contents->GetPrimaryMainFrame();
+-  const net::IsolationInfo isolation =
+-      frame ? frame->GetIsolationInfoForSubresources()
+-            : net::IsolationInfo();
+-  request->trusted_params->isolation_info =
+-      !isolation.IsEmpty()
+-          ? isolation
+-          : net::IsolationInfo::CreateForInternalRequest(
+-                url::Origin::Create(url));
+-  auto loader =
+-      network::SimpleURLLoader::Create(std::move(request), kPdfCacheAnnotation);
+-  network::SimpleURLLoader* const raw_loader = loader.get();
+-  raw_loader->DownloadToString(
+-      contents->GetBrowserContext()
+-          ->GetDefaultStoragePartition()
+-          ->GetURLLoaderFactoryForBrowserProcess()
+-          .get(),
++  // The viewer has it already, so nothing is loaded again. (The viewer's own
++  // process looks for the words.)
++  Source bare;
++  bare.url = url;
++  bare.accessed = base::Time::Now();
++  bare.doi = DoiOfUrl(url);
++  pdf::PDFDocumentHelper* const viewer =
++      pdf::PDFDocumentHelper::MaybeGetForFullPagePdf(*contents);
++  if (!viewer || !viewer->IsDocumentLoadComplete()) {
++    std::move(show).Run(std::move(bare));
++    return;
++  }
++  viewer->GetPageText(
++      0,
+       base::BindOnce(
+-          [](std::unique_ptr<network::SimpleURLLoader> /*loader*/,
+-             base::WeakPtr<content::WebContents> contents, const GURL& url,
+-             base::Time accessed, CitationStyle style,
+-             std::optional<std::string> body) {
+-            if (!contents || contents->GetLastCommittedURL() != url) {
+-              return;
+-            }
+-            if (!body || body->empty()) {
+-              Source bare;
+-              bare.url = url;
+-              bare.accessed = accessed;
+-              Show(contents->GetTopLevelNativeWindow(), bare, style);
++          [](base::WeakPtr<content::WebContents> contents, Source bare,
++             base::OnceCallback<void(Source)> show,
++             const std::u16string& words) {
++            pdf::PDFDocumentHelper* const viewer =
++                contents ? pdf::PDFDocumentHelper::MaybeGetForFullPagePdf(
++                               *contents)
++                         : nullptr;
++            if (!viewer) {
+               return;
+             }
+-            base::ThreadPool::PostTaskAndReplyWithResult(
+-                FROM_HERE, {base::TaskPriority::USER_VISIBLE},
+-                base::BindOnce(
+-                    [](std::string data, GURL url, base::Time accessed) {
+-                      return ReadPdfSource(base::as_byte_span(data), url,
+-                                           accessed);
+-                    },
+-                    std::move(*body), url, accessed),
++            viewer->GetPdfBytes(
++                kMaxPdfBytes,
+                 base::BindOnce(
+-                    [](base::WeakPtr<content::WebContents> contents,
+-                       const GURL& url, CitationStyle style, Source source) {
+-                      if (!contents ||
+-                          contents->GetLastCommittedURL() != url) {
+-                        return;
+-                      }
+-                      Show(contents->GetTopLevelNativeWindow(), source, style);
++                    [](Source bare, std::u16string words,
++                       base::OnceCallback<void(Source)> show,
++                       pdf::mojom::PdfListener::GetPdfBytesStatus status,
++                       const std::vector<uint8_t>& bytes, uint32_t pages) {
++                      base::ThreadPool::PostTaskAndReplyWithResult(
++                          FROM_HERE, {base::TaskPriority::USER_VISIBLE},
++                          base::BindOnce(
++                              [](Source bare, std::u16string words,
++                                 std::vector<uint8_t> bytes) {
++                                Source source = ReadPdfSource(
++                                    bytes, bare.url, bare.accessed);
++                                ReadOpening(source, std::move(words));
++                                return source;
++                              },
++                              std::move(bare), std::move(words), bytes),
++                          std::move(show));
+                     },
+-                    contents, url, style));
++                    std::move(bare), words.substr(0, 8000), std::move(show)));
+           },
+-          std::move(loader), contents->GetWeakPtr(), url, base::Time::Now(),
+-          style),
+-      kMaxPdfBytes);
++          contents->GetWeakPtr(), std::move(bare), std::move(show)));
+ }
+ 
+ }  // namespace
+@@ -255,6 +249,8 @@ void CiteContents(content::WebContents*
+               return;
+             }
+             CiteEarlierPage(contents->GetTopLevelNativeWindow(),
++                            Profile::FromBrowserContext(
++                                contents->GetBrowserContext()),
+                             value.is_string() ? value.GetString() : "", title,
+                             url, base::Time::Now(), style);
+           },
+@@ -263,6 +259,7 @@ void CiteContents(content::WebContents*
+ }
+ 
+ void CiteEarlierPage(gfx::NativeWindow window,
++                     Profile* profile,
+                      const std::string& source,
+                      const std::u16string& title,
+                      const GURL& url,
+@@ -273,7 +270,7 @@ void CiteEarlierPage(gfx::NativeWindow w
+   if (!dict) {
+     dict = base::DictValue().Set("title", base::UTF16ToUTF8(title));
+   }
+-  Show(window, ReadSource(*dict, url, read), style);
++  Show(window, profile->GetWeakPtr(), ReadSource(*dict, url, read), style);
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/views/brow/cite.h
++++ b/chrome/browser/ui/views/brow/cite.h
+@@ -21,7 +21,8 @@ class WebContents;
+ namespace brow {
+ 
+ // Cites the page in front: shows the citation, what to check about it, and
+-// copies it. All of it happens on this Mac.
++// copies it. All of it happens on this Mac, but for "Look Up Details" on it
++// (look_up.h).
+ void CitePage(BrowserWindowInterface* browser, CitationStyle style);
+ // In the style you cited in last.
+ CitationStyle GetLastCitationStyle(Profile* profile);
+@@ -29,8 +30,9 @@ CitationStyle GetLastCitationStyle(Profi
+ void CiteContents(content::WebContents* contents, CitationStyle style);
+ 
+ // The same for a page read earlier. `source`: what it said about itself then
+-// (the value of GetSourceScript()), or empty.
++// (the value of GetSourceScript()), or empty. `profile`: whose page it is.
+ void CiteEarlierPage(gfx::NativeWindow window,
++                     Profile* profile,
+                      const std::string& source,
+                      const std::u16string& title,
+                      const GURL& url,
+--- a/chrome/browser/ui/views/brow/library_view.mm
++++ b/chrome/browser/ui/views/brow/library_view.mm
+@@ -3939,15 +3939,16 @@ void LibraryView::AddNoteCard(Profile* p
+       card->AddMenuItem(
+           base::StrCat({u"Cite (", NameOf(style), u")\u2026"}),
+           base::BindRepeating(
+-              [](base::WeakPtr<LibraryView> self, const Note& note,
++              [](base::WeakPtr<LibraryView> self,
++                 base::WeakPtr<Profile> profile, const Note& note,
+                  CitationStyle style) {
+-                if (self) {
++                if (self && profile) {
+                   CiteEarlierPage(self->GetWidget()->GetNativeWindow(),
+-                                  note.source, note.page_title, note.url,
+-                                  note.created, style);
++                                  profile.get(), note.source, note.page_title,
++                                  note.url, note.created, style);
+                 }
+               },
+-              weak_factory_.GetWeakPtr(), note, style));
++              weak_factory_.GetWeakPtr(), profile->GetWeakPtr(), note, style));
+     }
+   }
+   const base::WeakPtr<Profile> weak_profile = profile->GetWeakPtr();
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/look_up.cc
+@@ -0,0 +1,349 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/look_up.h"
++
++#include <memory>
++#include <string>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/json/json_reader.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/views/brow/notice.h"
++#include "chrome/browser/ui/views/brow/paper.h"
++#include "chrome/browser/ui/views/brow/pdf_words.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/storage_partition.h"
++#include "net/base/filename_util.h"
++#include "net/base/load_flags.h"
++#include "net/http/http_request_headers.h"
++#include "net/http/http_response_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "net/url_request/redirect_info.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++// Everyone who worked on a paper and all it cites can come along.
++constexpr size_t kLargestAnswer = 5 * 1024 * 1024;
++constexpr base::TimeDelta kPatience = base::Seconds(15);
++// A quick answer needs no card that says it's coming.
++constexpr base::TimeDelta kQuick = base::Milliseconds(400);
++
++constexpr net::NetworkTrafficAnnotationTag kAnnotation =
++    net::DefineNetworkTrafficAnnotation("brow_look_up_details", R"(
++      semantics {
++        sender: "brow Citations"
++        description:
++          "Asks doi.org for the authors, title, journal, date and pages of a "
++          "paper by its DOI, to complete a citation. doi.org passes the "
++          "question on to the paper's registry, Crossref or DataCite."
++        trigger: "The user clicks Look Up Details."
++        data: "The paper's DOI."
++        destination: OTHER
++        destination_other: "doi.org, api.crossref.org or data.crosscite.org"
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Never happens without a click on Look Up Details."
++        policy_exception_justification: "Only on a click."
++      })");
++
++// Anything else is the paper's own website, which isn't who you were told.
++bool IsRegistry(const GURL& url) {
++  return url.SchemeIs("https") &&
++         (url.host() == "doi.org" || url.host() == "api.crossref.org" ||
++          url.host() == "data.crosscite.org");
++}
++
++enum class Problem { kNone, kOffline, kUnknown, kNoDetails, kBusy };
++
++const char* TextOf(Problem problem) {
++  switch (problem) {
++    case Problem::kNone:
++      return "";
++    case Problem::kOffline:
++      return "brow couldn't reach doi.org. Check your internet connection and "
++             "try again.";
++    case Problem::kUnknown:
++      return "doi.org doesn't know this number. Maybe it was cut off, or it is "
++             "still too new.";
++    case Problem::kNoDetails:
++      return "This paper's registry doesn't give out any details.";
++    case Problem::kBusy:
++      return "The paper's registry can't answer right now. Try again in a "
++             "moment.";
++  }
++}
++
++// One question and its answer. Lives until it has told `done`.
++class Question {
++ public:
++  Question(gfx::NativeWindow window,
++           Profile* profile,
++           Source source,
++           base::OnceCallback<void(std::optional<Source>)> done)
++      : window_(window), source_(std::move(source)), done_(std::move(done)) {
++    auto request = std::make_unique<network::ResourceRequest>();
++    request->url =
++        GURL(base::StrCat({"https://doi.org/", base::EscapePath(source_.doi)}));
++    request->headers.SetHeader(net::HttpRequestHeaders::kAccept,
++                               "application/vnd.citationstyles.csl+json");
++    request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++    // No trace of it stays on the Mac either.
++    request->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
++    loader_ =
++        network::SimpleURLLoader::Create(std::move(request), kAnnotation);
++    loader_->SetTimeoutDuration(kPatience);
++    // (Unretained: the loader goes with this.)
++    loader_->SetOnRedirectCallback(base::BindRepeating(
++        &Question::OnSentOn, base::Unretained(this)));
++    loader_->DownloadToString(
++        // The profile's, as it knows the way out: a proxy or a VPN.
++        profile->GetDefaultStoragePartition()
++            ->GetURLLoaderFactoryForBrowserProcess()
++            .get(),
++        base::BindOnce(&Question::OnAnswer, base::Unretained(this)),
++        kLargestAnswer);
++    wait_.Start(FROM_HERE, kQuick,
++                base::BindOnce(&Question::ShowWaiting, base::Unretained(this)));
++  }
++  Question(const Question&) = delete;
++  Question& operator=(const Question&) = delete;
++
++ private:
++  ~Question() = default;
++
++  void ShowWaiting() {
++    Notice notice;
++    notice.icon = "book";
++    notice.title = "Looking it up\u2026";
++    notice.text = base::StrCat({"brow is asking doi.org about\n\n", source_.doi});
++    notice.buttons = {"Cancel"};
++    close_ = Ask(window_, notice,
++                 base::BindOnce(
++                     [](base::WeakPtr<Question> self, const NoticeAnswer&) {
++                       if (self) {
++                         // It has closed itself.
++                         self->close_.Reset();
++                         self->Finish(std::nullopt);
++                       }
++                     },
++                     weak_factory_.GetWeakPtr()));
++  }
++
++  void OnSentOn(const GURL& /*url_before_redirect*/,
++                const net::RedirectInfo& redirect,
++                const network::mojom::URLResponseHead& /*head*/,
++                std::vector<std::string>* /*to_be_removed_headers*/) {
++    if (!IsRegistry(redirect.new_url)) {
++      Fail(Problem::kNoDetails);
++    }
++  }
++
++  void OnAnswer(std::optional<std::string> body) {
++    const network::mojom::URLResponseHead* const head = loader_->ResponseInfo();
++    const int status =
++        head && head->headers ? head->headers->response_code() : 0;
++    if (!status) {
++      Fail(Problem::kOffline);
++      return;
++    }
++    if (status == 404 && loader_->GetFinalURL().host() == "doi.org") {
++      Fail(Problem::kUnknown);
++      return;
++    }
++    if (status == 429 || status >= 500) {
++      Fail(Problem::kBusy);
++      return;
++    }
++    if (!body) {
++      Fail(Problem::kNoDetails);
++      return;
++    }
++    const std::optional<base::DictValue> dict =
++        base::JSONReader::ReadDict(*body, base::JSON_PARSE_RFC);
++    Source found = dict ? ReadRegistry(*dict) : Source();
++    if (found.title.empty()) {
++      Fail(Problem::kNoDetails);
++      return;
++    }
++    if (source_.opening.empty() && source_.url.SchemeIsFile() &&
++        !IsAbout(source_.title, found.title)) {
++      base::FilePath path;
++      if (net::FileURLToFilePath(source_.url, &path)) {
++        base::ThreadPool::PostTaskAndReplyWithResult(
++            FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++            base::BindOnce(&ReadFirstPage, path),
++            base::BindOnce(
++                [](base::WeakPtr<Question> self, Source found,
++                   std::u16string words) {
++                  if (self) {
++                    self->source_.opening = std::move(words);
++                    self->Compare(std::move(found));
++                  }
++                },
++                weak_factory_.GetWeakPtr(), std::move(found)));
++        return;
++      }
++    }
++    Compare(std::move(found));
++  }
++
++  // A DOI in a paper can be another paper's.
++  void Compare(Source found) {
++    const bool nothing_known = source_.title.empty() && source_.opening.empty();
++    if (!nothing_known && (IsAbout(source_.title, found.title) ||
++                           IsAbout(source_.opening, found.title))) {
++      Finish(JoinSources(std::move(found), source_));
++      return;
++    }
++    Notice notice;
++    notice.icon = "book";
++    notice.title = "Is this the right paper?";
++    notice.text = base::StrCat(
++        {"This number belongs to\n\n\u201c", base::UTF16ToUTF8(found.title),
++         "\u201d",
++         nothing_known ? std::string()
++                       : "\n\nbrow couldn't find that title in what you're "
++                         "citing."});
++    notice.buttons = {"Use It", "Cancel"};
++    CloseWaiting();
++    ShowNotice(window_, notice,
++               base::BindOnce(
++                   [](base::WeakPtr<Question> self, Source found, int button,
++                      bool /*checked*/) {
++                     if (!self) {
++                       return;
++                     }
++                     if (button != 0) {
++                       self->Finish(std::nullopt);
++                       return;
++                     }
++                     // Nothing of the other title or its people stays.
++                     Source place;
++                     place.url = self->source_.url;
++                     place.accessed = self->source_.accessed;
++                     place.doi = self->source_.doi;
++                     self->Finish(JoinSources(std::move(found), place));
++                   },
++                   weak_factory_.GetWeakPtr(), std::move(found)));
++  }
++
++  void Fail(Problem problem) {
++    loader_.reset();
++    CloseWaiting();
++    Notice notice;
++    notice.icon = "book";
++    notice.title = "No details found";
++    notice.text = base::StrCat({TextOf(problem), "\n\n", source_.doi});
++    notice.buttons = {"OK"};
++    ShowNotice(window_, notice,
++               base::BindOnce(
++                   [](base::WeakPtr<Question> self, int, bool) {
++                     if (self) {
++                       self->Finish(std::nullopt);
++                     }
++                   },
++                   weak_factory_.GetWeakPtr()));
++  }
++
++  void CloseWaiting() {
++    wait_.Stop();
++    if (close_) {
++      std::move(close_).Run();
++    }
++  }
++
++  void Finish(std::optional<Source> source) {
++    CloseWaiting();
++    auto done = std::move(done_);
++    delete this;
++    std::move(done).Run(std::move(source));
++  }
++
++  const gfx::NativeWindow window_;
++  Source source_;
++  base::OnceCallback<void(std::optional<Source>)> done_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++  base::OneShotTimer wait_;
++  base::OnceClosure close_;
++  base::WeakPtrFactory<Question> weak_factory_{this};
++};
++
++void AskRegistry(gfx::NativeWindow window,
++                 base::WeakPtr<Profile> profile,
++                 Source source,
++                 base::OnceCallback<void(std::optional<Source>)> done) {
++  if (!profile) {
++    std::move(done).Run(std::nullopt);
++    return;
++  }
++  profile->GetPrefs()->SetBoolean(kLookUpToldPref, true);
++  new Question(window, profile.get(), std::move(source), std::move(done));
++}
++
++}  // namespace
++
++void LookUpDetails(gfx::NativeWindow window,
++                   Profile* profile,
++                   Source source,
++                   bool told,
++                   base::OnceCallback<void(std::optional<Source>)> done) {
++  source.doi = CleanDoi(source.doi);
++  if (source.doi.empty()) {
++    std::move(done).Run(std::nullopt);
++    return;
++  }
++  if (told || profile->GetPrefs()->GetBoolean(kLookUpToldPref)) {
++    AskRegistry(window, profile->GetWeakPtr(), std::move(source),
++                std::move(done));
++    return;
++  }
++  Notice notice;
++  notice.icon = "book";
++  notice.title = "Look up this paper?";
++  notice.text = base::StrCat(
++      {"brow asks doi.org, which passes the question on to the paper's "
++       "registry, for its authors, journal, date and pages. Only the paper's "
++       "number is sent:\n\n",
++       source.doi});
++  notice.buttons = {"Look Up", "Cancel"};
++  ShowNotice(window, notice,
++             base::BindOnce(
++                 [](gfx::NativeWindow window, base::WeakPtr<Profile> profile,
++                    Source source,
++                    base::OnceCallback<void(std::optional<Source>)> done,
++                    int button, bool /*checked*/) {
++                   if (button != 0) {
++                     std::move(done).Run(std::nullopt);
++                     return;
++                   }
++                   AskRegistry(window, profile, std::move(source),
++                               std::move(done));
++                 },
++                 window, profile->GetWeakPtr(), std::move(source),
++                 std::move(done)));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/look_up.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_LOOK_UP_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_LOOK_UP_H_
++
++#include <optional>
++
++#include "base/functional/callback.h"
++#include "chrome/browser/ui/views/brow/citation.h"
++#include "ui/gfx/native_ui_types.h"
++
++class Profile;
++
++namespace brow {
++
++// Whether you've been told whom "Look Up Details" asks. A profile's setting.
++inline constexpr char kLookUpToldPref[] = "brow.cite.look_up_told";
++
++// brow: "Look Up Details", the only thing about citations that asks someone
++// else, and only when you click it. doi.org is asked about source.doi and
++// passes the question on to the registry of that paper (Crossref or DataCite).
++// Nothing but the DOI is sent: no cookies, no page, no name.
++//
++// Says who is asked the first time (unless you've been `told` right there),
++// shows that it's working, and says so when nothing comes back or when the DOI
++// belongs to something else. `done` gets the source with all there is to know,
++// or nothing.
++void LookUpDetails(gfx::NativeWindow window,
++                   Profile* profile,
++                   Source source,
++                   bool told,
++                   base::OnceCallback<void(std::optional<Source>)> done);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_LOOK_UP_H_
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -43,6 +43,7 @@
+ #include "chrome/browser/ui/views/brow/citation.h"
+ #include "chrome/browser/ui/views/brow/file_card.h"
+ #include "chrome/browser/ui/views/brow/library_drop.h"
++#include "chrome/browser/ui/views/brow/look_up.h"
+ #include "chrome/browser/ui/views/brow/notes_media_mac.h"
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/open_file.h"
+@@ -220,6 +221,9 @@ base::DictValue Describe(const Source& s
+       .Set("year", source.published.year
+                        ? base::NumberToString(source.published.year)
+                        : std::string())
++      // With a DOI there may be more to find out (OnLookUp).
++      .Set("doi", source.doi)
++      .Set("lookedUp", source.looked_up)
+       .Set("entry", base::DictValue()
+                         .Set("mla", EntryOf(source, CitationStyle::kMla))
+                         .Set("chicago", EntryOf(source, CitationStyle::kChicago))
+@@ -465,6 +469,9 @@ class NotesPageHandler : public content:
+         "notesDropped", base::BindRepeating(&NotesPageHandler::OnDropped,
+                                             base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
++        "notesLookUp", base::BindRepeating(&NotesPageHandler::OnLookUp,
++                                           base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
+         "notesNative", base::BindRepeating(&NotesPageHandler::OnNative,
+                                            base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
+@@ -972,6 +979,33 @@ class NotesPageHandler : public content:
+             weak_factory_.GetWeakPtr(), args[0].GetString()));
+   }
+ 
++  // [key, DOI, title, kind, site, address]: "Look Up Details" on a source of
++  // this document, which gets it back with all that was found.
++  void OnLookUp(const base::ListValue& args) {
++    if (args.size() != 6 || !std::ranges::all_of(args, &base::Value::is_string)) {
++      return;
++    }
++    Source source;
++    source.doi = args[1].GetString();
++    source.title = base::UTF8ToUTF16(args[2].GetString());
++    source.url = GURL(args[5].GetString());
++    const GURL url = source.url;
++    LookUpDetails(
++        web_ui()->GetWebContents()->GetTopLevelNativeWindow(), profile(),
++        std::move(source), /*told=*/false,
++        base::BindOnce(
++            [](base::WeakPtr<NotesPageHandler> self, const std::string& key,
++               const std::string& kind, const std::u16string& site,
++               const GURL& url, std::optional<Source> found) {
++              if (self && found && self->IsJavascriptAllowed()) {
++                self->Tell(base::DictValue().Set(
++                    "lookedUp", Describe(*found, key, url, kind, site)));
++              }
++            },
++            weak_factory_.GetWeakPtr(), args[0].GetString(),
++            args[3].GetString(), base::UTF8ToUTF16(args[4].GetString()), url));
++  }
++
+   // [token, file://...]: a picture you tagged.
+   void OnKeepFile(const base::ListValue& args) {
+     if (args.size() != 2 || !args[0].is_string() || !args[1].is_string()) {
+--- a/chrome/browser/ui/views/brow/page_marker.mm
++++ b/chrome/browser/ui/views/brow/page_marker.mm
+@@ -1032,8 +1032,10 @@ class PageMarker : public content::WebCo
+     }
+     const Note copy = *note;
+     CloseCard();
+-    CiteEarlierPage(web_contents()->GetTopLevelNativeWindow(), copy.source,
+-                    copy.page_title, copy.url, copy.created, style);
++    CiteEarlierPage(
++        web_contents()->GetTopLevelNativeWindow(),
++        Profile::FromBrowserContext(web_contents()->GetBrowserContext()),
++        copy.source, copy.page_title, copy.url, copy.created, style);
+   }
+ 
+   void Remove() {
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/paper.cc
+@@ -0,0 +1,466 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/paper.h"
++
++#include <algorithm>
++#include <utility>
++#include <vector>
++
++#include "base/containers/fixed_flat_set.h"
++#include "base/no_destructor.h"
++#include "base/strings/escape.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "third_party/icu/source/common/unicode/normalizer2.h"
++#include "third_party/icu/source/common/unicode/uchar.h"
++#include "third_party/icu/source/common/unicode/unistr.h"
++#include "third_party/re2/src/re2/re2.h"
++
++namespace brow {
++
++namespace {
++
++// A figure's or a table's own number, not the paper's.
++bool IsOfAPart(std::string_view doi) {
++  static const base::NoDestructor<re2::RE2> kPart("(?i)\\.[gts]\\d{3}$");
++  return re2::RE2::PartialMatch(doi, *kPart);
++}
++
++// Data that goes with a paper has a number of its own, often on the paper's
++// first page.
++bool IsOfData(std::string_view doi) {
++  return doi.starts_with("10.5061/") || doi.starts_with("10.5281/") ||
++         doi.starts_with("10.6084/") || doi.starts_with("10.17605/");
++}
++
++std::string ArxivDoi(std::string_view id) {
++  static const base::NoDestructor<re2::RE2> kId(
++      "(?i)(\\d{4}\\.\\d{4,5}|[a-z-]+(?:\\.[a-z]{2})?/\\d{7})(?:v\\d+)?");
++  std::string bare;
++  return re2::RE2::FullMatch(id, *kId, &bare)
++             ? base::StrCat({"10.48550/arXiv.", bare})
++             : std::string();
++}
++
++bool IsHost(const GURL& url, std::string_view host) {
++  return url.host() == host ||
++         url.host().ends_with(base::StrCat({".", host}));
++}
++
++std::string Unescape(std::string_view text) {
++  return base::UnescapeURLComponent(
++      text, base::UnescapeRule::NORMAL | base::UnescapeRule::PATH_SEPARATORS |
++                base::UnescapeRule::URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS);
++}
++
++// Without its closing marks; a bracket stays if it was opened in there.
++void TrimEnd(std::string& doi) {
++  while (!doi.empty()) {
++    const char last = doi.back();
++    const auto closes_more = [&](char open, char close) {
++      return last == close && std::ranges::count(doi, close) >
++                                  std::ranges::count(doi, open);
++    };
++    if (std::string_view(".,;:'\"*").find(last) != std::string_view::npos ||
++        closes_more('(', ')') || closes_more('[', ']') ||
++        closes_more('<', '>') || closes_more('{', '}')) {
++      doi.pop_back();
++    } else {
++      return;
++    }
++  }
++}
++
++// Letters and digits only, small, "ﬁ" as two letters.
++std::u16string Fold(std::u16string_view text) {
++  UErrorCode error = U_ZERO_ERROR;
++  const icu::Normalizer2* const folder =
++      icu::Normalizer2::getNFKCCasefoldInstance(error);
++  if (U_FAILURE(error)) {
++    return {};
++  }
++  const icu::UnicodeString folded = folder->normalize(
++      icu::UnicodeString(text.data(), static_cast<int32_t>(text.size())),
++      error);
++  if (U_FAILURE(error)) {
++    return {};
++  }
++  icu::UnicodeString kept;
++  for (int32_t i = 0; i < folded.length();) {
++    const UChar32 c = folded.char32At(i);
++    if (u_isalnum(c)) {
++      kept.append(c);
++    }
++    i += U16_LENGTH(c);
++  }
++  return std::u16string(kept.getBuffer(), static_cast<size_t>(kept.length()));
++}
++
++// "Knowledge Discovery &amp; Data", "<i>E. coli</i>".
++std::u16string PlainText(std::string_view raw) {
++  static const base::NoDestructor<re2::RE2> kTag(
++      "(?i)</?(?:i|b|u|em|strong|su[bp]|scp?|span|tt|p|title|jats:[\\w-]+|"
++      "mml:[\\w-]+)(?:\\s[^>]*)?/?>");
++  std::string text(raw.substr(0, 4000));
++  re2::RE2::GlobalReplace(&text, *kTag, "");
++  text = base::UTF16ToUTF8(base::UnescapeForHTML(base::UTF8ToUTF16(text)));
++  re2::RE2::GlobalReplace(&text, *kTag, "");
++  return base::CollapseWhitespace(base::UTF8ToUTF16(text), true);
++}
++
++// A string, a number, or the first of a list of them.
++std::u16string TextOf(const base::DictValue& dict, std::string_view key) {
++  const base::Value* value = dict.Find(key);
++  if (value && value->is_list()) {
++    value = value->GetList().empty() ? nullptr : &value->GetList()[0];
++  }
++  if (value && value->is_int()) {
++    return base::NumberToString16(value->GetInt());
++  }
++  return value && value->is_string() ? PlainText(value->GetString())
++                                     : std::u16string();
++}
++
++Source::Date DateIn(const base::DictValue& dict, std::string_view key) {
++  const base::DictValue* const date = dict.FindDict(key);
++  const base::ListValue* const parts =
++      date ? date->FindList("date-parts") : nullptr;
++  const base::ListValue* const first =
++      parts && !parts->empty() ? (*parts)[0].GetIfList() : nullptr;
++  const auto number = [&](size_t i, int least, int most) {
++    if (!first || first->size() <= i) {
++      return 0;
++    }
++    int value = (*first)[i].GetIfInt().value_or(0);
++    if (const std::string* const text = (*first)[i].GetIfString()) {
++      base::StringToInt(*text, &value);
++    }
++    return value >= least && value <= most ? value : 0;
++  };
++  Source::Date read{number(0, 1400, 2200), number(1, 1, 12), number(2, 1, 31)};
++  if (!read.year) {
++    return {};
++  }
++  if (!read.month) {
++    read.day = 0;
++  }
++  return read;
++}
++
++std::vector<Source::Author> PeopleIn(const base::DictValue& dict,
++                                     std::string_view key) {
++  std::vector<Source::Author> people;
++  const base::ListValue* const list = dict.FindList(key);
++  if (!list) {
++    return people;
++  }
++  for (const base::Value& value : *list) {
++    const base::DictValue* const person = value.GetIfDict();
++    if (!person) {
++      continue;
++    }
++    std::u16string last = TextOf(*person, "family");
++    std::u16string first = TextOf(*person, "given");
++    for (const char* const whole : {"literal", "name"}) {
++      if (last.empty()) {
++        last = TextOf(*person, whole);
++      }
++    }
++    if (last.empty()) {
++      std::swap(last, first);
++    }
++    if (last.empty()) {
++      continue;
++    }
++    if (const std::u16string particle =
++            TextOf(*person, "non-dropping-particle");
++        !particle.empty()) {
++      last = base::StrCat({particle, u" ", last});
++    }
++    if (const std::u16string suffix = TextOf(*person, "suffix");
++        !suffix.empty() && !first.empty()) {
++      base::StrAppend(&first, {u", ", suffix});
++    }
++    people.push_back({std::move(last), std::move(first)});
++  }
++  // The last one is named in some styles, however many there are.
++  constexpr size_t kMost = 50;
++  if (people.size() > kMost) {
++    people[kMost - 1] = std::move(people.back());
++    people.resize(kMost);
++  }
++  return people;
++}
++
++}  // namespace
++
++std::string CleanDoi(std::string_view raw) {
++  std::string_view rest = base::TrimWhitespaceASCII(raw, base::TRIM_ALL);
++  for (bool again = true; again;) {
++    again = false;
++    for (const std::string_view start :
++         {"https://", "http://", "www.", "dx.doi.org/", "doi.org/",
++          "info:doi/", "urn:doi:", "doi:", "doi "}) {
++      if (base::StartsWith(rest, start,
++                           base::CompareCase::INSENSITIVE_ASCII)) {
++        rest = base::TrimWhitespaceASCII(rest.substr(start.size()),
++                                         base::TRIM_ALL);
++        again = true;
++      }
++    }
++  }
++  std::string doi(rest);
++  if (doi.starts_with("10.") &&
++      base::ToLowerASCII(doi).find("%2f") != std::string::npos) {
++    doi = Unescape(doi);
++  }
++  TrimEnd(doi);
++  static const base::NoDestructor<re2::RE2> kDoi("10\\.\\d{4,9}/[!-~]{1,300}");
++  return re2::RE2::FullMatch(doi, *kDoi) ? doi : std::string();
++}
++
++std::string DoiOfUrl(const GURL& url) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return {};
++  }
++  std::string path = Unescape(url.path());
++  while (path.ends_with("/")) {
++    path.pop_back();
++  }
++  if (url.host() == "doi.org" || url.host() == "dx.doi.org" ||
++      url.host() == "www.doi.org") {
++    return path.empty() ? std::string() : CleanDoi(path.substr(1));
++  }
++  if (IsHost(url, "arxiv.org")) {
++    static const base::NoDestructor<re2::RE2> kPaper(
++        "/(?:abs|pdf|html)/(.+?)(?:\\.pdf)?");
++    std::string id;
++    return re2::RE2::FullMatch(path, *kPaper, &id) ? ArxivDoi(id)
++                                                   : std::string();
++  }
++  std::string found;
++  for (std::string_view query = url.query(); !query.empty();) {
++    const size_t end = query.find('&');
++    const std::string_view pair = query.substr(0, end);
++    query = end == std::string_view::npos ? std::string_view()
++                                          : query.substr(end + 1);
++    if (pair.starts_with("id=") || pair.starts_with("doi=")) {
++      const std::string value = Unescape(pair.substr(pair.find('=') + 1));
++      if (std::string doi = CleanDoi(value); !doi.empty() && !IsOfAPart(doi)) {
++        return doi;
++      }
++    }
++  }
++  // What stands between is known: "/doi/toc/10.1111/..." is a whole journal.
++  static const base::NoDestructor<re2::RE2> kAtlas(
++      "/doi/(?:(?:abs|full|full-xml|pdf|pdfplus|pdfdirect|pdf/direct|epdf|epub|"
++      "reader|book|chapter-epub)/)?(10\\.\\d{4,9}/.+?)(?:\\.pdf)?");
++  // One slash only: more is a part of the page, or the publisher's own mark.
++  static const base::NoDestructor<re2::RE2> kSpringer(
++      "/(?:content/pdf|article|chapter|book|counter/pdf)/"
++      "(10\\.\\d{4,9}/[^/]+?)(?:\\.pdf)?");
++  static const base::NoDestructor<re2::RE2> kPreprint(
++      "/content/(?:biorxiv/early/\\d+/\\d+/\\d+/)?(10\\.\\d{4,9}/[\\d.]+?)"
++      "(?:v\\d+)?(?:\\.(?:full|abstract|full-text))?(?:\\.pdf)?");
++  if (re2::RE2::FullMatch(path, *kAtlas, &found) ||
++      re2::RE2::FullMatch(path, *kSpringer, &found) ||
++      ((IsHost(url, "biorxiv.org") || IsHost(url, "medrxiv.org")) &&
++       re2::RE2::FullMatch(path, *kPreprint, &found))) {
++    found = CleanDoi(found);
++    return IsOfAPart(found) ? std::string() : found;
++  }
++  return {};
++}
++
++std::string FindDoi(std::string_view words) {
++  std::string text(words.substr(0, 20000));
++  // Marks that can't be seen: soft hyphen, zero width space, word joiner.
++  for (const std::string_view hidden :
++       {"\xC2\xAD", "\xE2\x80\x8B", "\xE2\x81\xA0"}) {
++    base::ReplaceSubstringsAfterOffset(&text, 0, hidden, "");
++  }
++  base::ReplaceChars(text, "\r", "\n", &text);
++  // What comes after it belongs to other papers.
++  static const base::NoDestructor<re2::RE2> kOthers(
++      "(?im)^(\\s*(?:\\d+\\.?\\s+)?(?:references|bibliography|works cited|"
++      "literature cited)[ \\t]*:?)[ \\t]*$");
++  std::string_view own = text;
++  if (std::string_view heading;
++      re2::RE2::PartialMatch(text, *kOthers, &heading)) {
++    own = own.substr(0, static_cast<size_t>(heading.data() - text.data()));
++  }
++
++  std::vector<std::string> sure;
++  const auto add = [&](std::string doi) {
++    if (std::ranges::none_of(sure, [&](const std::string& other) {
++          return base::EqualsCaseInsensitiveASCII(other, doi);
++        })) {
++      sure.push_back(std::move(doi));
++    }
++  };
++  static const base::NoDestructor<re2::RE2> kDoi(
++      "(10\\.\\d{4,9}/[!#-;=?-\\[\\]_a-z~]+)");
++  std::string_view rest = own;
++  std::string_view match;
++  while (re2::RE2::FindAndConsume(&rest, *kDoi, &match)) {
++    const size_t start = static_cast<size_t>(match.data() - own.data());
++    if (start > 0 && (base::IsAsciiDigit(own[start - 1]) ||
++                      own[start - 1] == '.')) {
++      continue;
++    }
++    // Old ones hold "<" and ">", which also end one.
++    if (rest.starts_with("<")) {
++      continue;
++    }
++    std::string doi(match);
++    if (rest.starts_with("\n")) {
++      const char last = doi.back();
++      const char next = rest.size() > 1 ? rest[1] : ' ';
++      if (last == '-' || last == '/' || last == '_' || last == '(' ||
++          (last == '.' && (base::IsAsciiLower(next) ||
++                           base::IsAsciiDigit(next)))) {
++        continue;
++      }
++    }
++    TrimEnd(doi);
++    if (doi = CleanDoi(doi); !doi.empty() && !IsOfAPart(doi)) {
++      add(std::move(doi));
++    }
++  }
++  if (sure.size() > 1) {
++    std::erase_if(sure, &IsOfData);
++  }
++  if (sure.size() == 1) {
++    return sure[0];
++  }
++  if (!sure.empty()) {
++    return {};
++  }
++  // arXiv's stamp at the edge: "arXiv:1706.03762v7 [cs.CL] 2 Aug 2023".
++  static const base::NoDestructor<re2::RE2> kStamp(
++      "arXiv:([\\w.-]+(?:/\\d{7})?(?:v\\d+)?)\\s+\\[[\\w.-]+\\]\\s+\\d{1,2}\\s+"
++      "[A-Z][a-z]{2}\\s+\\d{4}");
++  std::string id;
++  return re2::RE2::PartialMatch(own, *kStamp, &id) ? ArxivDoi(id)
++                                                   : std::string();
++}
++
++bool IsAbout(std::u16string_view known, std::u16string_view title) {
++  const std::u16string all = Fold(known);
++  const std::u16string one = Fold(title);
++  if (all.empty() || one.empty()) {
++    return false;
++  }
++  // (Without its subtitle, or with more around it.)
++  return all == one || (one.size() >= 8 && all.contains(one)) ||
++         (all.size() >= 15 && one.contains(all));
++}
++
++Source ReadRegistry(const base::DictValue& dict) {
++  static constexpr auto kInBook = base::MakeFixedFlatSet<std::string_view>(
++      {"paper-conference", "proceedings-article", "chapter", "book-chapter",
++       "book-section", "book-part", "book-track", "reference-entry", "entry",
++       "entry-encyclopedia", "entry-dictionary"});
++  static constexpr auto kWhole = base::MakeFixedFlatSet<std::string_view>(
++      {"book", "monograph", "edited-book", "reference-book", "book-set",
++       "proceedings", "report", "thesis", "dissertation"});
++  static constexpr auto kJournal = base::MakeFixedFlatSet<std::string_view>(
++      {"article-journal", "journal-article", "article-magazine",
++       "article-newspaper", "review", "review-book"});
++  Source source;
++  source.looked_up = true;
++  const std::string* const type = dict.FindString("type");
++  const std::string_view kind = type ? *type : std::string_view();
++  source.kind = kInBook.contains(kind)  ? Source::Kind::kInBook
++                : kWhole.contains(kind) ? Source::Kind::kWhole
++                                        : Source::Kind::kPage;
++
++  source.title = TextOf(dict, "title");
++  if (const std::u16string more = TextOf(dict, "subtitle");
++      !more.empty() && !source.title.empty() &&
++      !IsAbout(source.title, more)) {
++    base::StrAppend(&source.title,
++                    {source.title.ends_with(u':') ? u" " : u": ", more});
++  }
++  source.authors = PeopleIn(dict, "author");
++  source.editors = PeopleIn(dict, "editor");
++  source.publisher = TextOf(dict, "publisher");
++  const std::u16string container = TextOf(dict, "container-title");
++  if (source.kind == Source::Kind::kInBook) {
++    source.journal = container;
++  } else if (kJournal.contains(kind)) {
++    source.journal = container;
++    source.volume = TextOf(dict, "volume");
++    source.issue = TextOf(dict, "issue");
++  } else if (source.kind == Source::Kind::kPage) {
++    // Where it was put: "bioRxiv" says more than the company behind it.
++    if (const base::ListValue* const places = dict.FindList("institution");
++        places && !places->empty() && (*places)[0].is_dict()) {
++      source.site = TextOf((*places)[0].GetDict(), "name");
++    }
++    if (source.site.empty()) {
++      source.site = container.empty() ? source.publisher : container;
++    }
++    source.publisher.clear();
++  }
++  if (!source.journal.empty()) {
++    source.pages = TextOf(dict, "page");
++    if (source.pages.empty()) {
++      source.pages = TextOf(dict, "article-number");
++    }
++    // (Not in "S12-4".)
++    static const base::NoDestructor<re2::RE2> kRange(
++        "([A-Za-z]?\\d+)\\s*(?:--?|\xE2\x80\x93)\\s*([A-Za-z]?\\d+)");
++    std::string first;
++    std::string last;
++    if (re2::RE2::FullMatch(base::UTF16ToUTF8(source.pages), *kRange, &first,
++                            &last)) {
++      source.pages = base::UTF8ToUTF16(
++          first == last ? first : base::StrCat({first, "\xE2\x80\x93", last}));
++    }
++  }
++  // An article counts from the issue it stands in, not from the day it was
++  // online before.
++  for (const char* const key :
++       {"published-print", "issued", "published", "published-online"}) {
++    source.published = DateIn(dict, key);
++    if (source.published.year) {
++      break;
++    }
++  }
++  if (const std::string* const doi = dict.FindString("DOI")) {
++    source.doi = CleanDoi(*doi);
++  }
++  return source;
++}
++
++Source JoinSources(Source registry, const Source& known) {
++  registry.url = known.url;
++  registry.accessed = known.accessed;
++  registry.opening = known.opening;
++  registry.by_everyone = false;
++  if (!known.doi.empty()) {
++    // In the paper's own spelling; capitals make no difference.
++    registry.doi = known.doi;
++  }
++  if (registry.title.empty()) {
++    registry.title = known.title;
++  }
++  if (registry.authors.empty() && registry.editors.empty()) {
++    registry.authors = known.authors;
++  }
++  if (!registry.published.year) {
++    registry.published = known.published;
++  }
++  if (registry.site.empty() && registry.journal.empty() &&
++      registry.kind == Source::Kind::kPage) {
++    registry.site = known.site;
++  }
++  return registry;
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/paper.h
+@@ -0,0 +1,41 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PAPER_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PAPER_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/values.h"
++#include "chrome/browser/ui/views/brow/citation.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++// brow: papers and their number, the DOI. Plain code that asks nobody.
++
++// "https://doi.org/10.1000/182." -> "10.1000/182"; empty if there is none.
++std::string CleanDoi(std::string_view raw);
++
++// The DOI a publisher's address is made of, or that every paper on arXiv has.
++// Empty for addresses that only may have one.
++std::string DoiOfUrl(const GURL& url);
++
++// The paper's own DOI in the words of its first page. Empty when there are
++// several, or when it may have been cut off at the end of a line.
++std::string FindDoi(std::string_view words);
++
++// Whether `title` is what `known` (a title, or the first page) is about,
++// whatever the capitals, spaces and marks.
++bool IsAbout(std::u16string_view known, std::u16string_view title);
++
++// What a DOI's registry says about it (CSL JSON), as a source.
++Source ReadRegistry(const base::DictValue& dict);
++// The same with what was `known` before and the registry leaves out.
++Source JoinSources(Source registry, const Source& known);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PAPER_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/pdf_words.h
+@@ -0,0 +1,28 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_PDF_WORDS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_PDF_WORDS_H_
++
++#include <string>
++
++#include "base/files/file_path.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++// brow: what a PDF on this Mac tells besides its details. Both read files, so
++// only where that is allowed.
++
++// The words its first page starts with; those of the second one when the first
++// is a picture.
++std::u16string ReadFirstPage(const base::FilePath& path);
++
++// The address macOS noted that a file was downloaded from. (Not the page it was
++// linked on, which may be about another paper.)
++GURL GetDownloadAddress(const base::FilePath& path);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_PDF_WORDS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/pdf_words.mm
+@@ -0,0 +1,82 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/pdf_words.h"
++
++#import <Foundation/Foundation.h>
++#import <PDFKit/PDFKit.h>
++#include <sys/stat.h>
++#include <sys/xattr.h>
++
++#include <algorithm>
++
++#include "base/apple/foundation_util.h"
++#include "base/strings/sys_string_conversions.h"
++
++namespace brow {
++
++namespace {
++
++constexpr off_t kLargest = 50 * 1024 * 1024;
++constexpr NSUInteger kMostWords = 8000;
++// Less than this is a stamp on a scan.
++constexpr NSUInteger kFewWords = 40;
++
++}  // namespace
++
++std::u16string ReadFirstPage(const base::FilePath& path) {
++  struct stat info = {};
++  if (path.empty() || stat(path.value().c_str(), &info) != 0 ||
++      !S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > kLargest) {
++    return {};
++  }
++  @autoreleasepool {
++    PDFDocument* const document =
++        [[PDFDocument alloc] initWithURL:base::apple::FilePathToNSURL(path)];
++    if (!document || document.isLocked) {
++      return {};
++    }
++    NSString* words = @"";
++    const NSUInteger pages = std::min<NSUInteger>(document.pageCount, 2);
++    for (NSUInteger i = 0; i < pages && words.length < kFewWords; ++i) {
++      words = [document pageAtIndex:i].string ?: @"";
++    }
++    if (words.length > kMostWords) {
++      // Not through the middle of a letter.
++      words = [words
++          substringToIndex:[words rangeOfComposedCharacterSequenceAtIndex:
++                                      kMostWords]
++                               .location];
++    }
++    return base::SysNSStringToUTF16(words);
++  }
++}
++
++GURL GetDownloadAddress(const base::FilePath& path) {
++  constexpr char kName[] = "com.apple.metadata:kMDItemWhereFroms";
++  constexpr ssize_t kMost = 64 * 1024;
++  const ssize_t size =
++      getxattr(path.value().c_str(), kName, nullptr, 0, 0, 0);
++  if (size <= 0 || size > kMost) {
++    return GURL();
++  }
++  @autoreleasepool {
++    NSMutableData* const data =
++        [NSMutableData dataWithLength:static_cast<NSUInteger>(size)];
++    if (getxattr(path.value().c_str(), kName, data.mutableBytes, data.length, 0,
++                 0) != size) {
++      return GURL();
++    }
++    NSArray* const list = base::apple::ObjCCast<NSArray>(
++        [NSPropertyListSerialization propertyListWithData:data
++                                                  options:0
++                                                   format:nil
++                                                    error:nil]);
++    // The file's own address comes first, then the page's.
++    NSString* const text = base::apple::ObjCCast<NSString>(list.firstObject);
++    return text ? GURL(base::SysNSStringToUTF8(text)) : GURL();
++  }
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -588,6 +588,12 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/citation.h",
+       "../brow/cite.cc",
+       "../brow/cite.h",
++      "../brow/look_up.cc",
++      "../brow/look_up.h",
++      "../brow/paper.cc",
++      "../brow/paper.h",
++      "../brow/pdf_words.h",
++      "../brow/pdf_words.mm",
+       "../brow/marker_panels.h",
+       "../brow/notes_page.cc",
+       "../brow/notes_page.h",
+@@ -842,6 +848,10 @@ source_set("vertical_tab_strip_region_vi
+       "//chrome/browser/ui/views/download",
+       "//components/vector_icons",
+       "//chrome/services/brow_pages/public/mojom",
++      "//components/pdf/browser",
++      "//pdf/mojom",
++      "//third_party/icu",
++      "//third_party/re2",
+       "//third_party/cra",
+       "//third_party/simple-icons",
+       "//ui/display",
+@@ -852,6 +862,7 @@ source_set("vertical_tab_strip_region_vi
+       "AVKit.framework",
+       "AppKit.framework",
+       "CoreMedia.framework",
++      "PDFKit.framework",
+       "QuickLookThumbnailing.framework",
+       "UniformTypeIdentifiers.framework",
+       "Vision.framework",

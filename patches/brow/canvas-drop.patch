@@ -1,0 +1,1539 @@
+--- a/chrome/browser/resources/brow_notes/canvas.js
++++ b/chrome/browser/resources/brow_notes/canvas.js
+@@ -535,11 +535,11 @@ export class Canvas {
+           el('b', {}, thing.title || 'New Note'),
+           el('p', {class: 'start'}, thing.text.slice(0, 700)), arrow ?? '');
+     } else if (thing.kind === 'folder') {
+-      dom.replaceChildren(el('div', {class: 'name'}, folderIcon(),
++      dom.replaceChildren(el('div', {class: 'name'}, folderIcon(thing),
+                              el('b', {}, thing.title)),
+           ...(thing.tabs ?? []).map((tab) => el('button', {
+             'type': 'button', 'class': 'tab', 'title': tab.title,
+-            'data-url': tab.url,
++            'data-url': tab.url, 'data-folder': thing.folder,
+           }, tile('link', tab.title, tab.site), el('span', {}, tab.title))),
+           thing.tabs?.length ? '' : el('small', {}, 'Nothing in it yet'));
+     } else {
+@@ -549,6 +549,11 @@ export class Canvas {
+     }
+   }
+   openThing(thing) {
++    const url = thing.source?.url || thing.url;
++    if (thing.kind === 'link' && /^https?:/.test(url)) {
++      this.page.goTo(url);
++      return;
++    }
+     this.page.openThing(thing);
+   }
+ 
+@@ -922,13 +927,87 @@ export class Canvas {
+         return;
+       }
+     }
+-    const w = {highlight: 270, note: 250, document: 300, folder: 250}[thing.kind] ??
+-        280;
+-    const {id, ...kept} = thing;
+-    this.change(() => this.add({t: 'card', thing: kept, w,
++    const w = widthOf(thing);
++    this.change(() => this.add({t: 'card', thing: keepOf(thing), w,
+         x: round(at.x - w / 2), y: round(at.y - 40),
+         r: thing.kind === 'highlight' ? -1 : 0}));
+   }
++
++  // Tabs and folders dragged here from the sidebar or the row on top. The mouse
++  // belongs to the window meanwhile, so brow says where it is (in parts of the
++  // page). What you see is the card itself, at the size it will have.
++  carry({step, things, x, y}) {
++    if (this.page.broken || this.page.versions.showing) {
++      return;
++    }
++    if (things) {
++      this.letGo();
++      this.carried = {things, dom: el('div', {class: 'carried'},
++          ...things.map((thing) => {
++            const w = widthOf(thing);
++            const dom = el('div', {class: 'it card'});
++            dom.style.width = `${w}px`;
++            this.fillCard(dom, {thing});
++            return dom;
++          }))};
++      this.carried.dom.style.zIndex = this.items.length + 1;
++      this.world.append(this.carried.dom);
++    }
++    const {carried} = this;
++    if (!carried) {
++      return;
++    }
++    if (step === 'gone') {
++      this.letGo();
++      return;
++    }
++    const {left, top, width, height} = this.stage.getBoundingClientRect();
++    const at = this.toBoard(left + x * width, top + y * height);
++    if (step !== 'drop') {
++      carried.dom.style.transform = `translate(${at.x}px, ${at.y - 40}px)`;
++      return;
++    }
++    const places = [...carried.dom.children].map((dom) => dom.offsetTop);
++    this.carried = null;
++    carried.dom.remove();
++    this.finishWriting();
++    // (Files are read first; they come by the same way as from Finder.)
++    const ready = carried.things.map((thing, n) => ({thing, down: places[n]}));
++    const files = ready.filter(({thing}) => thing.file);
++    const cards = ready.filter(({thing}) => !thing.file);
++    if (cards.length) {
++      const made = [];
++      this.change(() => {
++        for (const {thing, down} of cards) {
++          const w = widthOf(thing);
++          made.push(this.add({t: 'card', thing: keepOf(this.live(thing)), w,
++                              x: round(at.x - w / 2),
++                              y: round(at.y - 40 + down), r: 0}).id);
++        }
++        this.fresh = null;
++        this.picked = new Set(made);
++      });
++      for (const id of made) {
++        const dom = this.nodes.get(id)?.dom;
++        dom?.classList.add('landed');
++        dom?.addEventListener('animationend',
++                              () => dom.classList.remove('landed'), {once: true});
++      }
++    }
++    if (files.length) {
++      droppedThings().then((read) => read.forEach((thing, n) => this.addThing(
++          thing, {x: at.x, y: at.y + (files[n]?.down ?? n * 28)})));
++    }
++  }
++  letGo() {
++    const dom = this.carried?.dom;
++    this.carried = null;
++    if (!dom) {
++      return;
++    }
++    dom.classList.add('leaving');
++    setTimeout(() => dom.remove(), 140);
++  }
+   addLink(url, title, at = this.middle()) {
+     let site = '';
+     try {
+@@ -1417,7 +1496,7 @@ export class Canvas {
+         this.picked = new Set([id]);
+       }
+       if (!moving && tab && had) {
+-        this.page.openUrl(tab.dataset.url);
++        this.page.goTo(tab.dataset.url, tab.dataset.folder);
+       }
+       this.commit();
+     });
+@@ -1561,6 +1640,12 @@ function moveBy(i, x, y) {
+   }
+ }
+ 
++// How wide the card of something is.
++const widthOf = (thing) =>
++    ({highlight: 270, note: 250, document: 300, folder: 250})[thing.kind] ?? 280;
++// What a card keeps of it. A folder's picture always comes from the folder.
++const keepOf = ({id, picture, ...kept}) => kept;
++
+ const isField = (node) => Boolean(node?.closest?.(
+     'input, textarea, select, [contenteditable="plaintext-only"]'));
+ 
+@@ -1591,9 +1676,17 @@ function shapeIcon(shape) {
+                      'stroke-width': 1.8, 'stroke-linejoin': 'round',
+                      'aria-hidden': 'true'}, node);
+ }
+-const folderIcon = () => svg('svg',
+-    {'width': 18, 'height': 18, 'viewBox': '0 0 24 24', 'fill': 'currentColor',
+-     'aria-hidden': 'true'},
++// The folder as it looks in the sidebar; without brow's picture of it (it is in
++// another window, or gone) a plain one in its color.
++const folderIcon = ({picture, colour} = {}) => picture ?
++    el('picture', {},
++       el('source', {srcset: picture.dark,
++                     media: '(prefers-color-scheme: dark)'}),
++       el('img', {src: picture.light, width: 23, height: 18, alt: '',
++                  draggable: 'false'})) :
++    svg('svg',
++    {'width': 18, 'height': 18, 'viewBox': '0 0 24 24',
++     'fill': MARKERS[colour]?.[1] ?? 'currentColor', 'aria-hidden': 'true'},
+     svg('path', {d: 'M3 7.500A2.500 2.500 0 0 1 5.500 5h3.700c.7 0 1.300.3 1.800.8l' +
+         '1 1.200h6.500A2.500 2.500 0 0 1 21 9.500v7a2.500 2.500 0 0 1-2.500 2.500h' +
+         '-13A2.500 2.500 0 0 1 3 16.500z'}));
+--- a/chrome/browser/resources/brow_notes/notes.css
++++ b/chrome/browser/resources/brow_notes/notes.css
+@@ -608,7 +608,18 @@ body[data-mode=canvas] { --ground: #fff;
+ .it { position: absolute; }
+ .it.pop { animation: pop .22s cubic-bezier(.2, 1.3, .4, 1); }
+ @keyframes pop { from { scale: .9; opacity: 0; } }
+-@media (prefers-reduced-motion: reduce) { .it.pop { animation: none; } }
++/* Held by the pointer, on its way here from the tabs. */
++.carried { position: absolute; left: 0; top: 0; width: 0; display: flex; flex-direction: column; align-items: center; gap: 14px; pointer-events: none; will-change: transform; transition: opacity .13s ease-out; }
++.carried > .it { position: relative; flex: none; rotate: -2deg; scale: 1.03; box-shadow: 0 0 0 .5px var(--line), 0 14px 38px rgba(0, 0, 0, .22); animation: lifted .2s cubic-bezier(.2, .9, .3, 1); }
++.carried.leaving { opacity: 0; }
++.it.landed { animation: landed .28s cubic-bezier(.2, .9, .3, 1); }
++@keyframes lifted { from { scale: .8; rotate: 0deg; opacity: 0; } }
++@keyframes landed { from { scale: 1.03; rotate: -2deg; box-shadow: 0 0 0 .5px var(--line), 0 14px 38px rgba(0, 0, 0, .22); } }
++@media (prefers-reduced-motion: reduce) {
++  .it.pop, .it.landed, .carried > .it { animation: none; }
++  .carried > .it { rotate: none; scale: none; }
++  .carried { transition: none; }
++}
+ .words { white-space: pre-wrap; overflow-wrap: anywhere; outline: 0; }
+ .words.writing { user-select: text; cursor: text; }
+ .it.text { font: 400 20px/1.28 system-ui; letter-spacing: -.012em; min-width: 8px; min-height: 1em; }
+@@ -641,6 +652,7 @@ body[data-mode=canvas] { --ground: #fff;
+ .start { margin: 0; height: 88px; overflow: hidden; font: 14px/22px Georgia, serif; color: color-mix(in srgb, var(--ink) 78%, transparent); mask: linear-gradient(#000 55%, transparent); }
+ .it.card .name { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; }
+ .it.card .name b { font-size: 15px; }
++.it.card .name picture { display: flex; flex: none; }
+ .it.card .tab { width: 100%; justify-content: flex-start; gap: 9px; height: 30px; padding: 0 7px; margin: 0; border-radius: 9px; text-align: left; }
+ .it.card .tab:hover { background: var(--hover); }
+ .it.card .tab > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -266,6 +266,9 @@ class Page {
+     if (message.lookedUp) {
+       this.lookedUp(message.lookedUp);
+     }
++    if (message.carry) {
++      this.board?.carry(message.carry);
++    }
+     if (message.toggleHighlights) {
+       this.showHighlights(Boolean(this.highlightsOff));
+     }
+@@ -740,6 +743,11 @@ class Page {
+   openUrl(url, note = '') {
+     send('notesOpen', url, note);
+   }
++  // To the tab that shows it already (first the one in that tab folder), else
++  // in a new one.
++  goTo(url, folder = '') {
++    send('notesGo', url, folder);
++  }
+ 
+   // Something from "Your material", where it lives.
+   openThing(thing) {
+--- a/chrome/browser/ui/tabs/brow_undo.cc
++++ b/chrome/browser/ui/tabs/brow_undo.cc
+@@ -169,6 +169,13 @@ class UndoSteps : public TabStripModelOb
+   UndoSteps& operator=(const UndoSteps&) = delete;
+   ~UndoSteps() override = default;
+ 
++  Snapshot Now() const { return Take(); }
++  void BackTo(const Snapshot& before) {
++    if (!StandAlike(before, Take())) {
++      PutBack(before);
++    }
++  }
++
+   bool Undo() {
+     if (!ready_ || IsFilmTabDragging()) {
+       return false;
+@@ -490,6 +497,25 @@ void UndoSteps::OnTabStripModelDestroyed
+   AllSteps().erase(model);  // Deletes this.
+ }
+ 
++class TabsBeforeDrag : public TabsBefore {
++ public:
++  TabsBeforeDrag(TabStripModel* model, Snapshot before)
++      : model_(model), before_(std::move(before)) {}
++
++  // TabsBefore:
++  void PutBack() override {
++    // (The window may be gone.)
++    if (const auto it = AllSteps().find(model_); it != AllSteps().end()) {
++      it->second->BackTo(before_);
++    }
++  }
++
++ private:
++  // Only compared.
++  const raw_ptr<TabStripModel, DisableDanglingPtrDetection> model_;
++  const Snapshot before_;
++};
++
+ }  // namespace
+ 
+ void KeepUndoSteps(BrowserWindowInterface* browser) {
+@@ -504,6 +530,14 @@ bool UndoLastStep(BrowserWindowInterface
+   return it != AllSteps().end() && it->second->Undo();
+ }
+ 
++std::unique_ptr<TabsBefore> RememberTabs(BrowserWindowInterface* browser) {
++  TabStripModel* const model = browser->GetTabStripModel();
++  const auto it = AllSteps().find(model);
++  return it == AllSteps().end()
++             ? nullptr
++             : std::make_unique<TabsBeforeDrag>(model, it->second->Now());
++}
++
+ ScopedNotUndoable::ScopedNotUndoable() {
+   ++g_not_undoable;
+ }
+--- a/chrome/browser/ui/tabs/brow_undo.h
++++ b/chrome/browser/ui/tabs/brow_undo.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_UI_TABS_BROW_UNDO_H_
+ #define CHROME_BROWSER_UI_TABS_BROW_UNDO_H_
+ 
++#include <memory>
++
+ class BrowserWindowInterface;
+ 
+ namespace brow {
+@@ -17,6 +19,16 @@ void KeepUndoSteps(BrowserWindowInterfac
+ // none.
+ bool UndoLastStep(BrowserWindowInterface* browser);
+ 
++// How the tabs stood before a drag, for one that turns out to have moved none
++// (a card on a canvas): order, pins, splits, strips, folders, headings.
++class TabsBefore {
++ public:
++  virtual ~TabsBefore() = default;
++  virtual void PutBack() = 0;
++};
++// Null in windows without undo.
++std::unique_ptr<TabsBefore> RememberTabs(BrowserWindowInterface* browser);
++
+ // What happens while one of these is around was not done by you.
+ class ScopedNotUndoable {
+  public:
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/canvas_drop.cc
+@@ -0,0 +1,392 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/canvas_drop.h"
++
++#include <algorithm>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/browser.h"
++#include "chrome/browser/ui/tabs/brow_film.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/brow_undo.h"
++#include "chrome/browser/ui/tabs/split_tab_metrics.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/library_drop.h"
++#include "chrome/browser/ui/views/brow/notes_page.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/contents_container_view.h"
++#include "chrome/browser/ui/views/frame/contents_web_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
++#include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
++#include "components/split_tabs/split_tab_visual_data.h"
++#include "components/tabs/public/split_tab_data.h"
++#include "content/public/browser/web_contents.h"
++#include "net/base/filename_util.h"
++#include "ui/base/models/list_selection_model.h"
++#include "ui/views/widget/widget.h"
++
++namespace brow {
++
++namespace {
++
++// So close to an edge of the page a tab makes a split view, as over any other
++// page; everywhere else the canvas is for cards.
++constexpr int kSplitEdge = 56;
++
++// The tabs you see together with `tab` that are canvases.
++bool ShowsCanvas(const TabStripModel& model, tabs::TabInterface* tab) {
++  return std::ranges::any_of(
++      GetSplitUnit(model, tab),
++      [](tabs::TabInterface* one) { return IsCanvasPage(one->GetContents()); });
++}
++
++}  // namespace
++
++// static
++std::unique_ptr<CanvasDrop> CanvasDrop::ForTabs(BrowserView* window,
++                                                tabs::TabInterface* pressed,
++                                                tabs::TabInterface* before) {
++  if (!window || !pressed || IsCanvasPage(pressed->GetContents())) {
++    return nullptr;
++  }
++  const TabStripModel& model = *window->browser()->GetTabStripModel();
++  tabs::TabInterface* board = nullptr;
++  // Beside the canvas in a split view, or the canvas you were on.
++  for (tabs::TabInterface* const beside : GetSplitUnit(model, pressed)) {
++    if (IsCanvasPage(beside->GetContents())) {
++      board = beside;
++      break;
++    }
++  }
++  if (!board && before && before != pressed && ShowsCanvas(model, before)) {
++    board = before;
++  }
++  if (!board) {
++    return nullptr;
++  }
++  auto canvas = base::WrapUnique(new CanvasDrop(window, board));
++  canvas->before_ = RememberTabs(window->browser());
++  return canvas->before_ ? std::move(canvas) : nullptr;
++}
++
++// static
++std::unique_ptr<CanvasDrop> CanvasDrop::ForFolder(BrowserView* window,
++                                                  const std::string& folder) {
++  if (!window) {
++    return nullptr;
++  }
++  const TabStripModel& model = *window->browser()->GetTabStripModel();
++  tabs::TabInterface* const active = model.GetActiveTab();
++  if (!active || !ShowsCanvas(model, active)) {
++    return nullptr;
++  }
++  auto canvas = base::WrapUnique(new CanvasDrop(window, active));
++  canvas->folder_ = folder;
++  return canvas;
++}
++
++CanvasDrop::CanvasDrop(BrowserView* window, tabs::TabInterface* board)
++    : window_(window->GetAsWeakPtr()), board_(board->GetHandle()) {}
++
++CanvasDrop::~CanvasDrop() {
++  HideCard();
++}
++
++bool CanvasDrop::IsOverPages(const gfx::Point& in_screen) const {
++  if (!window_ || !window_->GetWidget()) {
++    return false;
++  }
++  const views::View* const pages = window_->multi_contents_view();
++  if (!pages || !pages->GetBoundsInScreen().Contains(in_screen)) {
++    return false;
++  }
++  // (The sidebar may float over them.)
++  const views::View* const list = window_->tab_strip_view();
++  if (list && list->IsDrawn() &&
++      list->GetBoundsInScreen().Contains(in_screen)) {
++    return false;
++  }
++  return true;
++}
++
++ContentsWebView* CanvasDrop::FindCanvas(const gfx::Point& in_screen) const {
++  for (const auto& pane :
++       window_->multi_contents_view()->contents_container_views()) {
++    ContentsWebView* const page = pane ? pane->contents_view() : nullptr;
++    if (page && page->IsDrawn() && page->web_contents() &&
++        page->GetBoundsInScreen().Contains(in_screen) &&
++        IsCanvasPage(page->web_contents())) {
++      return page;
++    }
++  }
++  return nullptr;
++}
++
++bool CanvasDrop::Reaches(const std::vector<content::WebContents*>& tabs,
++                         const gfx::Point& in_screen) const {
++  const tabs::TabInterface* const board = board_.Get();
++  if (!board || !IsOverPages(in_screen) ||
++      std::ranges::contains(tabs, board->GetContents())) {
++    return false;
++  }
++  return std::ranges::any_of(tabs, [](content::WebContents* tab) {
++    return DescribeTab(tab).has_value();
++  });
++}
++
++bool CanvasDrop::MoveTabs(const std::vector<content::WebContents*>& tabs,
++                          TabDragTarget::DragController& controller,
++                          const gfx::Point& in_screen) {
++  if (!Reaches(tabs, in_screen)) {
++    Leave(in_screen);
++    return false;
++  }
++  last_ = in_screen;
++  if (!over_) {
++    over_ = true;
++    tabs_.clear();
++    for (content::WebContents* const tab : tabs) {
++      tabs_.push_back(tab->GetWeakPtr());
++    }
++    ShowBoard();
++  }
++  if (MoveOverEdge(tabs.size(), controller, in_screen)) {
++    HideCard();
++  } else {
++    Carry("over", in_screen);
++  }
++  return true;
++}
++
++bool CanvasDrop::MoveFolder(const gfx::Point& in_screen) {
++  last_ = in_screen;
++  over_ = IsOverPages(in_screen) && FindCanvas(in_screen);
++  if (over_) {
++    Carry("over", in_screen);
++  } else {
++    HideCard();
++  }
++  return over_;
++}
++
++bool CanvasDrop::MoveOverEdge(size_t tabs,
++                              TabDragTarget::DragController& controller,
++                              const gfx::Point& in_screen) {
++  MultiContentsView* const pages = window_->multi_contents_view();
++  MultiContentsViewDropTargetController& zones =
++      pages->drop_target_controller();
++  tabs::TabInterface* const board = board_.Get();
++  const gfx::Rect box = pages->GetBoundsInScreen();
++  const int from_edge =
++      std::min({in_screen.x() - box.x(), box.right() - in_screen.x(),
++                box.bottom() - in_screen.y()});
++  if (tabs != 1 || !pages->IsDragAndDropEnabled() || !board ||
++      GetSplitUnit(*window_->browser()->GetTabStripModel(), board).size() > 1 ||
++      (!zones.GetBrowSide() && from_edge > kSplitEdge)) {
++    if (std::exchange(over_edge_, false)) {
++      zones.OnTabDragExited(in_screen);
++    }
++    return false;
++  }
++  over_edge_ = true;
++  zones.OnTabDragUpdated(controller, in_screen);
++  return zones.GetBrowSide().has_value();
++}
++
++void CanvasDrop::ShowBoard() {
++  TabStripModel* const model = window_->browser()->GetTabStripModel();
++  chosen_.clear();
++  for (const int index : model->selection_model().GetListSelectionModel()
++                             .selected_indices()) {
++    chosen_.push_back(model->GetTabAtIndex(index)->GetHandle());
++  }
++  tabs::TabInterface* const active = model->GetActiveTab();
++  active_ = active ? active->GetHandle() : tabs::TabHandle::Null();
++  tabs::TabInterface* const board = board_.Get();
++  if (const int index = model->GetIndexOfTab(board);
++      board != active && index != TabStripModel::kNoTab) {
++    model->ActivateTabAt(index);
++    if (window_ && window_->GetWidget()) {
++      window_->GetWidget()->LayoutRootViewIfNecessary();
++    }
++  }
++}
++
++void CanvasDrop::Leave(const gfx::Point& in_screen) {
++  if (!over_) {
++    return;
++  }
++  over_ = false;
++  HideCard();
++  if (!window_) {
++    return;
++  }
++  if (std::exchange(over_edge_, false)) {
++    window_->multi_contents_view()->drop_target_controller().OnTabDragExited(
++        in_screen);
++  }
++  TabStripModel* const model = window_->browser()->GetTabStripModel();
++  ui::ListSelectionModel selection;
++  for (const tabs::TabHandle handle : chosen_) {
++    const tabs::TabInterface* const tab = handle.Get();
++    const int index = tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++    if (index == TabStripModel::kNoTab) {
++      continue;
++    }
++    selection.AddIndexToSelection(index);
++    if (handle == active_) {
++      selection.set_active(index);
++      selection.set_anchor(index);
++    }
++  }
++  if (selection.active()) {
++    model->SetSelectionFromModel(selection);
++  }
++}
++
++base::ListValue CanvasDrop::DescribeAll() const {
++  base::ListValue things;
++  if (!folder_.empty()) {
++    // The page knows the rest of it.
++    things.Append(base::DictValue()
++                      .Set("kind", "folder")
++                      .Set("folder", folder_)
++                      .Set("title", "Folder")
++                      .Set("site", "Folder")
++                      .Set("text", "")
++                      .Set("tags", base::ListValue())
++                      .Set("tabs", base::ListValue()));
++    return things;
++  }
++  for (const auto& tab : tabs_) {
++    if (std::optional<base::DictValue> thing = DescribeTab(tab.get())) {
++      things.Append(std::move(*thing));
++    }
++  }
++  return things;
++}
++
++void CanvasDrop::Carry(const char* step, const gfx::Point& in_screen) {
++  ContentsWebView* const view = FindCanvas(in_screen);
++  content::WebContents* const page = view ? view->web_contents() : nullptr;
++  if (page_.get() != page) {
++    HideCard();
++  }
++  const gfx::Rect box = view ? view->GetBoundsInScreen() : gfx::Rect();
++  if (!page || box.IsEmpty()) {
++    return;
++  }
++  base::DictValue carry =
++      base::DictValue()
++          .Set("step", step)
++          .Set("x", double(in_screen.x() - box.x()) / box.width())
++          .Set("y", double(in_screen.y() - box.y()) / box.height());
++  if (!page_) {
++    carry.Set("things", DescribeAll());
++  }
++  // (Still loading: it is told again with the next move.)
++  if (CarryOverCanvas(page, std::move(carry))) {
++    page_ = page->GetWeakPtr();
++  }
++}
++
++void CanvasDrop::HideCard() {
++  if (page_) {
++    CarryOverCanvas(page_.get(), base::DictValue().Set("step", "gone"));
++  }
++  page_.reset();
++}
++
++// static
++void CanvasDrop::FinishFolder(std::unique_ptr<CanvasDrop> canvas, bool drop) {
++  if (canvas && canvas->over_ && drop) {
++    canvas->LetGo(true);
++  }
++}
++
++void CanvasDrop::LetGo(bool drop) {
++  if (window_ && std::exchange(over_edge_, false)) {
++    MultiContentsViewDropTargetController& zones =
++        window_->multi_contents_view()->drop_target_controller();
++    if (drop) {
++      split_ = zones.GetBrowSide();
++    }
++    zones.OnTabDragEnded();
++  }
++  if (!window_ || !drop || split_) {
++    HideCard();
++    return;
++  }
++  if (ContentsWebView* const view = FindCanvas(last_)) {
++    std::vector<base::FilePath> files;
++    for (const auto& tab : tabs_) {
++      base::FilePath path;
++      if (tab && net::FileURLToFilePath(tab->GetLastCommittedURL(), &path)) {
++        files.push_back(path);
++      }
++    }
++    if (!files.empty()) {
++      SetDroppedFiles(view->web_contents(), std::move(files));
++    }
++    Carry("drop", last_);
++  }
++  // The card is the canvas's own now.
++  page_.reset();
++}
++
++// static
++void CanvasDrop::PutTabsBack(std::unique_ptr<CanvasDrop> canvas) {
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](std::unique_ptr<CanvasDrop> canvas) {
++            if (canvas->window_) {
++              canvas->before_->PutBack();
++              TabStripModel* const model =
++                  canvas->window_->browser()->GetTabStripModel();
++              tabs::TabInterface* const board = canvas->board_.Get();
++              const int index =
++                  board ? model->GetIndexOfTab(board) : TabStripModel::kNoTab;
++              if (index != TabStripModel::kNoTab) {
++                model->ActivateTabAt(index);
++              }
++              content::WebContents* const page =
++                  canvas->tabs_.empty() ? nullptr : canvas->tabs_[0].get();
++              tabs::TabInterface* const tab =
++                  page && canvas->split_
++                      ? tabs::TabInterface::MaybeGetFromContents(page)
++                      : nullptr;
++              if (tab && index != TabStripModel::kNoTab && !board->IsSplit()) {
++                using DropSide = MultiContentsDropTargetView::DropSide;
++                if (tab->IsSplit()) {
++                  model->RemoveSplit(*tab->GetSplit());
++                }
++                MatchSavedState(tab, board);
++                model->ActivateTabAt(model->GetIndexOfTab(board));
++                const split_tabs::SplitTabId split = model->AddToNewSplit(
++                    {model->GetIndexOfTab(tab)},
++                    split_tabs::SplitTabVisualData(
++                        *canvas->split_ == DropSide::BOTTOM
++                            ? split_tabs::SplitTabLayout::kStacked
++                            : split_tabs::SplitTabLayout::kSideBySide),
++                    split_tabs::SplitTabCreatedSource::kDragAndDropTab);
++                const bool first =
++                    model->GetSplitData(split)->ListTabs().front() == tab;
++                if (first != (*canvas->split_ == DropSide::START)) {
++                  model->ReverseTabsInSplit(split);
++                }
++                model->ActivateTabAt(model->GetIndexOfTab(tab));
++              }
++            }
++            SetFilmTabDragging(false);
++          },
++          std::move(canvas)));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/canvas_drop.h
+@@ -0,0 +1,103 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_CANVAS_DROP_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_CANVAS_DROP_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
++#include "base/values.h"
++#include "chrome/browser/ui/views/frame/multi_contents_drop_target_view.h"
++#include "chrome/browser/ui/views/tabs/dragging/tab_drag_target.h"
++#include "components/tabs/public/tab_interface.h"
++#include "ui/gfx/geometry/point.h"
++
++class BrowserView;
++class ContentsWebView;
++
++namespace brow {
++
++class TabsBefore;
++
++// brow: tabs and folders dragged out of the sidebar, or out of the row on top,
++// onto a canvas (notes_page.h). They land there as cards; the tabs themselves
++// stay where they were.
++//
++// Pressing a tab shows its page, so the canvas you were on is gone by the time
++// the tab is dragged: it comes back as soon as the pointer is over the pages.
++class CanvasDrop {
++ public:
++  // Null if there is no canvas to drop on. `pressed` is the tab the drag began
++  // with, `before` the one you were on.
++  static std::unique_ptr<CanvasDrop> ForTabs(BrowserView* window,
++                                             tabs::TabInterface* pressed,
++                                             tabs::TabInterface* before);
++  static std::unique_ptr<CanvasDrop> ForFolder(BrowserView* window,
++                                               const std::string& folder);
++  CanvasDrop(const CanvasDrop&) = delete;
++  CanvasDrop& operator=(const CanvasDrop&) = delete;
++  // Takes the card away, if there is one.
++  ~CanvasDrop();
++
++  // Whether the pointer is over the pages, with something in hand that can lie
++  // on a canvas.
++  bool Reaches(const std::vector<content::WebContents*>& tabs,
++               const gfx::Point& in_screen) const;
++  // Whether the drag belongs to the canvas now: then nothing else happens to
++  // the tabs.
++  bool MoveTabs(const std::vector<content::WebContents*>& tabs,
++                TabDragTarget::DragController& controller,
++                const gfx::Point& in_screen);
++  bool MoveFolder(const gfx::Point& in_screen);
++  bool over() const { return over_; }
++
++  // Ends it: the card lands (`drop`) or goes.
++  static void FinishFolder(std::unique_ptr<CanvasDrop> canvas, bool drop);
++  // For tabs in two steps, before and after the list ends its drag: every tab
++  // goes back to where it was. (Runs a little later, when the list is done.)
++  void LetGo(bool drop);
++  static void PutTabsBack(std::unique_ptr<CanvasDrop> canvas);
++
++ private:
++  CanvasDrop(BrowserView* window, tabs::TabInterface* board);
++
++  bool IsOverPages(const gfx::Point& in_screen) const;
++  // The canvas under the pointer.
++  ContentsWebView* FindCanvas(const gfx::Point& in_screen) const;
++  // The zones at the edges that make a split view, only close to the edge.
++  bool MoveOverEdge(size_t tabs,
++                    TabDragTarget::DragController& controller,
++                    const gfx::Point& in_screen);
++  void ShowBoard();
++  // Back over the list: the dragged tabs are the chosen ones again.
++  void Leave(const gfx::Point& in_screen);
++  void Carry(const char* step, const gfx::Point& in_screen);
++  void HideCard();
++  base::ListValue DescribeAll() const;
++
++  const base::WeakPtr<BrowserView> window_;
++  const tabs::TabHandle board_;
++  std::string folder_;
++  std::unique_ptr<TabsBefore> before_;
++  std::vector<base::WeakPtr<content::WebContents>> tabs_;
++
++  bool over_ = false;
++  bool over_edge_ = false;
++  std::optional<MultiContentsDropTargetView::DropSide> split_;
++  gfx::Point last_;
++  // The page with the card on it.
++  base::WeakPtr<content::WebContents> page_;
++  // What was chosen in the list before the canvas came back.
++  std::vector<tabs::TabHandle> chosen_;
++  tabs::TabHandle active_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_CANVAS_DROP_H_
+--- a/chrome/browser/ui/views/brow/library_drop.h
++++ b/chrome/browser/ui/views/brow/library_drop.h
+@@ -33,6 +33,9 @@ void SetDraggedFile(const base::FilePath
+ // The files that were just dropped on one of brow's notes, once. (A page is
+ // told no more than their names.)
+ std::vector<base::FilePath> TakeDroppedFiles(content::WebContents* page);
++// The same for files that are in tabs dropped there.
++void SetDroppedFiles(content::WebContents* page,
++                     std::vector<base::FilePath> files);
+ 
+ // Starts dragging a highlight, or a page.
+ void DragNote(views::View* from, const Note& note);
+--- a/chrome/browser/ui/views/brow/library_drop.mm
++++ b/chrome/browser/ui/views/brow/library_drop.mm
+@@ -369,6 +369,13 @@ void InstallDropHook() {
+   g_drop_hook = &OnDrop;
+ }
+ 
++void SetDroppedFiles(content::WebContents* page,
++                     std::vector<base::FilePath> files) {
++  OnANote& last = LastOnANote();
++  last.page = page->GetWeakPtr();
++  last.files = std::move(files);
++}
++
+ std::vector<base::FilePath> TakeDroppedFiles(content::WebContents* page) {
+   OnANote& last = LastOnANote();
+   if (!page || last.page.get() != page) {
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -8,6 +8,7 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -48,6 +49,7 @@
+ #include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/open_file.h"
+ #include "chrome/browser/ui/views/brow/page_marker.h"
++#include "chrome/browser/ui/views/tabs/common/brow_folder_row.h"
+ #include "chrome/grit/browser_resources.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+@@ -65,6 +67,9 @@
+ #include "content/public/common/url_constants.h"
+ #include "net/base/filename_util.h"
+ #include "services/network/public/mojom/content_security_policy.mojom.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/base/webui/web_ui_util.h"
++#include "ui/gfx/image/image_skia.h"
+ #include "url/gurl.h"
+ 
+ namespace brow {
+@@ -230,6 +235,40 @@ base::DictValue Describe(const Source& s
+                         .Set("apa", EntryOf(source, CitationStyle::kApa)));
+ }
+ 
++// Things let go over a canvas that was still loading: its id to the message.
++std::map<std::string, base::DictValue>& CarriedThere() {
++  static base::NoDestructor<std::map<std::string, base::DictValue>> carried;
++  return *carried;
++}
++
++std::string DocumentIdOf(const GURL& url) {
++  return url.path().starts_with('/') ? std::string(url.path().substr(1))
++                                     : std::string(url.path());
++}
++
++// A folder as the sidebar draws it, on light and on dark paper. Large enough
++// for a canvas looked at from close up.
++base::DictValue PictureOfFolder(const Folder& folder) {
++  static base::NoDestructor<
++      std::map<std::pair<int, std::string>, std::pair<std::string, std::string>>>
++      drawn;
++  auto known = drawn->find({folder.colour, folder.icon});
++  if (known == drawn->end()) {
++    const auto draw = [&](SkColor ink) {
++      return webui::GetBitmapDataUrl(
++          *GetFolderImage({folder.colour, folder.icon}, ink, 4.5f).bitmap());
++    };
++    known = drawn
++                ->insert({{folder.colour, folder.icon},
++                          {draw(SkColorSetRGB(0x1D, 0x1D, 0x1F)),
++                           draw(SkColorSetRGB(0xEC, 0xEC, 0xF0))}})
++                .first;
++  }
++  return base::DictValue()
++      .Set("light", known->second.first)
++      .Set("dark", known->second.second);
++}
++
+ base::ListValue NumbersOf(TagSet tags) {
+   base::ListValue numbers;
+   for (const Marker tag : tags) {
+@@ -415,6 +454,8 @@ base::ListValue GetMaterial(const NotesS
+                     .Set("text", "")
+                     .Set("tags", base::ListValue())
+                     .Set("folder", folder.id)
++                    .Set("colour", folder.colour)
++                    .Set("picture", PictureOfFolder(folder))
+                     .Set("tabs", std::move(tabs[folder.id])));
+   }
+   return list;
+@@ -422,10 +463,24 @@ base::ListValue GetMaterial(const NotesS
+ 
+ class NotesPageHandler : public content::WebUIMessageHandler {
+  public:
+-  NotesPageHandler() = default;
++  NotesPageHandler() { All().insert(this); }
+   NotesPageHandler(const NotesPageHandler&) = delete;
+   NotesPageHandler& operator=(const NotesPageHandler&) = delete;
+-  ~NotesPageHandler() override = default;
++  ~NotesPageHandler() override { All().erase(this); }
++
++  // The one of the note in `page`, once that note has been told what is in it.
++  static NotesPageHandler* Of(content::WebContents* page) {
++    for (NotesPageHandler* const handler : All()) {
++      if (handler->web_ui() && handler->web_ui()->GetWebContents() == page &&
++          handler->IsJavascriptAllowed() && handler->shown_) {
++        return handler;
++      }
++    }
++    return nullptr;
++  }
++  void Carry(base::DictValue carry) {
++    Tell(base::DictValue().Set("carry", std::move(carry)));
++  }
+ 
+   // content::WebUIMessageHandler:
+   void RegisterMessages() override {
+@@ -452,6 +507,9 @@ class NotesPageHandler : public content:
+         "notesOpen", base::BindRepeating(&NotesPageHandler::OnOpen,
+                                          base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
++        "notesGo", base::BindRepeating(&NotesPageHandler::OnGo,
++                                       base::Unretained(this)));
++    web_ui()->RegisterMessageCallback(
+         "notesKeepPicture", base::BindRepeating(&NotesPageHandler::OnKeepPicture,
+                                                 base::Unretained(this)));
+     web_ui()->RegisterMessageCallback(
+@@ -489,6 +547,11 @@ class NotesPageHandler : public content:
+   }
+ 
+  private:
++  static std::set<NotesPageHandler*>& All() {
++    static base::NoDestructor<std::set<NotesPageHandler*>> all;
++    return *all;
++  }
++
+   Profile* profile() { return Profile::FromWebUI(web_ui()); }
+ 
+   void OnReady(const base::ListValue& args) {
+@@ -528,6 +591,9 @@ class NotesPageHandler : public content:
+                       .Set("name", file.mapped().first)
+                       .Set("data", base::Base64Encode(file.mapped().second))));
+     }
++    if (auto carried = CarriedThere().extract(id_); carried && shown_) {
++      Carry(std::move(carried.mapped()));
++    }
+   }
+ 
+   // Tells the page what is new to it.
+@@ -790,6 +856,39 @@ class NotesPageHandler : public content:
+     }
+   }
+ 
++  // [address, tab folder or ""]: to the tab that shows it, else in a new one.
++  void OnGo(const base::ListValue& args) {
++    if (args.size() != 2 || !args[0].is_string() || !args[1].is_string()) {
++      return;
++    }
++    const GURL url(args[0].GetString());
++    BrowserWindowInterface* const window =
++        FindWindowOfPage(web_ui()->GetWebContents());
++    if (!url.SchemeIsHTTPOrHTTPS() || !window) {
++      return;
++    }
++    if (const std::string& folder = args[1].GetString();
++        !folder.empty() && AreFoldersAllowed(window)) {
++      // (Those inside it come after it.)
++      std::set<std::string> inside = {folder};
++      for (const auto& [other, depth] : GetFolders(window)) {
++        if (inside.contains(other.parent)) {
++          inside.insert(other.id);
++        }
++      }
++      TabStripModel* const strip = window->GetTabStripModel();
++      for (int i = 0; i < strip->count(); ++i) {
++        const tabs::TabInterface* const tab = strip->GetTabAtIndex(i);
++        if (tab->GetContents()->GetLastCommittedURL() == url &&
++            inside.contains(GetFolderOf(tab))) {
++          strip->ActivateTabAt(i);
++          return;
++        }
++      }
++    }
++    OpenLibraryLink(window, url);
++  }
++
+   // As in the Library's folders. What brow can't show is shown in Finder.
+   void OpenOwnFile(BrowserWindowInterface* window, const base::FilePath& path) {
+     const MacFile file{.path = path};
+@@ -1242,6 +1341,9 @@ bool IsCanvas(const Note& note) {
+           .contains("\"mode\":\"canvas\"")) {
+     return true;
+   }
++  if (std::string_view(note.document).substr(0, 60).contains("\"mode\":\"")) {
++    return false;
++  }
+   // Older or restored JSON may put other keys first; still read the mode.
+   if (const std::optional<base::DictValue> dict =
+           base::JSONReader::ReadDict(note.document, base::JSON_PARSE_RFC)) {
+@@ -1259,6 +1361,74 @@ bool IsDocumentUrl(const GURL& url) {
+   return url.SchemeIs(content::kChromeUIScheme) && url.host() == kHost;
+ }
+ 
++bool IsCanvasPage(content::WebContents* page) {
++  const GURL url = page ? page->GetLastCommittedURL() : GURL();
++  const NotesStore* const notes =
++      IsDocumentUrl(url)
++          ? NotesStore::Get(
++                Profile::FromBrowserContext(page->GetBrowserContext()))
++          : nullptr;
++  if (!notes) {
++    return false;
++  }
++  const Note* const note = notes->Find(DocumentIdOf(url));
++  // (One that is still empty isn't kept yet.)
++  return note ? IsCanvas(*note) : url.query() == "canvas";
++}
++
++std::optional<base::DictValue> DescribeTab(content::WebContents* tab) {
++  const GURL url = tab ? tab->GetLastCommittedURL() : GURL();
++  base::DictValue thing =
++      base::DictValue().Set("text", "").Set("tags", base::ListValue());
++  if (IsDocumentUrl(url)) {
++    const std::string id = DocumentIdOf(url);
++    const NotesStore* const notes = NotesStore::Get(
++        Profile::FromBrowserContext(tab->GetBrowserContext()));
++    const Note* const note = notes ? notes->Find(id) : nullptr;
++    if (!note) {
++      return std::nullopt;  // Nothing is written in it yet.
++    }
++    // The page knows the rest of it.
++    thing.Set("kind", "document");
++    thing.Set("note", id);
++    thing.Set("title", note->page_title);
++    thing.Set("words", 0);
++    thing.Set("canvas", IsCanvas(*note));
++    return thing;
++  }
++  base::FilePath path;
++  if (url.SchemeIsFile() && net::FileURLToFilePath(url, &path)) {
++    const std::string_view kind = KindOf(path);
++    thing.Set("kind", kind);
++    thing.Set("file", true);
++    thing.Set("title", path.BaseName().LossyDisplayName());
++    thing.Set("site", kind == "pdf" ? "PDF" : "On this Mac");
++    return thing;
++  }
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return std::nullopt;
++  }
++  const std::u16string site = SiteOf(url);
++  thing.Set("kind", "link");
++  thing.Set("title", tab->GetTitle().empty() ? site : tab->GetTitle());
++  thing.Set("site", site);
++  thing.Set("url", url.spec());
++  return thing;
++}
++
++bool CarryOverCanvas(content::WebContents* page, base::DictValue carry) {
++  if (NotesPageHandler* const handler = NotesPageHandler::Of(page)) {
++    handler->Carry(std::move(carry));
++    return true;
++  }
++  const std::string* const step = carry.FindString("step");
++  if (page && step && *step == "drop") {
++    CarriedThere()[DocumentIdOf(page->GetLastCommittedURL())] =
++        std::move(carry);
++  }
++  return false;
++}
++
+ void DeleteDocument(Profile* profile, const std::string& id) {
+   if (NotesStore* const notes = NotesStore::Get(profile)) {
+     notes->Remove(id);
+--- a/chrome/browser/ui/views/brow/notes_page.h
++++ b/chrome/browser/ui/views/brow/notes_page.h
+@@ -5,14 +5,20 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_NOTES_PAGE_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_NOTES_PAGE_H_
+ 
++#include <optional>
+ #include <string>
+ 
+ #include "base/files/file_path.h"
+ #include "base/functional/callback_forward.h"
++#include "base/values.h"
+ class BrowserWindowInterface;
+ class GURL;
+ class Profile;
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace brow {
+ 
+ struct Note;
+@@ -43,6 +49,16 @@ bool IsDocumentUrl(const GURL& url);
+ // The files on this Mac that were dropped into notes: a click there opens them.
+ inline constexpr char kDroppedFilesPref[] = "brow.notes.files";
+ bool IsCanvas(const Note& note);
++// Whether a canvas is open in `page`, and things can be put on it.
++bool IsCanvasPage(content::WebContents* page);
++
++// What a tab becomes on a canvas (canvas.js): a website, one of your notes or a
++// file on this Mac ("file" is true then). Nothing for brow's other pages.
++std::optional<base::DictValue> DescribeTab(content::WebContents* tab);
++// Tells the canvas in `page` where something is held over it or let go
++// (canvas.js, carry()). False if it can't listen yet; then what was let go
++// waits for it.
++bool CarryOverCanvas(content::WebContents* page, base::DictValue carry);
+ 
+ // With its tags.
+ void DeleteDocument(Profile* profile, const std::string& id);
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -595,6 +595,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/pdf_words.h",
+       "../brow/pdf_words.mm",
+       "../brow/marker_panels.h",
++      "../brow/canvas_drop.cc",
++      "../brow/canvas_drop.h",
+       "../brow/notes_page.cc",
+       "../brow/notes_page.h",
+       "../brow/notes_media_mac.h",
+--- a/chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.cc
+@@ -276,6 +276,12 @@ void MultiContentsViewDropTargetControll
+   base::RecordAction(base::UserMetricsAction("Tabs.SplitView.NudgeUsed"));
+ }
+ 
++std::optional<MultiContentsDropTargetView::DropSide>
++MultiContentsViewDropTargetController::GetBrowSide() const {
++  return drop_target_view_->IsVisibleAndNotClosing() ? drop_target_view_->side()
++                                                     : std::nullopt;
++}
++
+ void MultiContentsViewDropTargetController::HandleTabDrop(
+     TabDragTarget::DragController& controller) {
+   CHECK(drop_target_view_->GetVisible());
+--- a/chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h
+@@ -80,6 +80,8 @@ class MultiContentsViewDropTargetControl
+   void OnTabDragExited(const gfx::Point& point_in_screen) override;
+   void OnTabDragEnded() override;
+   bool CanDropTab() override;
++  // brow: the side whose zone is showing, if any.
++  std::optional<MultiContentsDropTargetView::DropSide> GetBrowSide() const;
+   void HandleTabDrop(TabDragTarget::DragController& controller) override;
+   base::CallbackListSubscription RegisterWillDestroyCallback(
+       base::OnceClosure callback) override;
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -518,7 +518,11 @@ bool FolderRowView::OnMouseDragged(const
+   SetTransform(follow);
+   gfx::Point in_screen = in_list;
+   views::View::ConvertPointToScreen(parent(), &in_screen);
+-  host_->OnFolderDragged(id_, in_screen);
++  const bool on_canvas = host_->OnFolderDragged(id_, in_screen);
++  layer()->SetOpacity(on_canvas ? 0.45f : 0.75f);
++  if (on_canvas) {
++    SetTransform(gfx::Transform());
++  }
+   return true;
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -72,7 +72,8 @@ class FolderRowView : public views::Butt
+   class Host {
+    public:
+     virtual ~Host() = default;
+-    virtual void OnFolderDragged(const std::string& id,
++    // True: it is over a canvas now, and the row can wait in its place.
++    virtual bool OnFolderDragged(const std::string& id,
+                                  const gfx::Point& point_in_screen) = 0;
+     virtual void OnFolderDropped(const std::string& id, bool cancelled) = 0;
+     // It takes more room now, or less (GetRowWidth).
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.cc
+@@ -9,6 +9,7 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/brow/canvas_drop.h"
+ #include "chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h"
+ #include "ui/display/screen.h"
+ #include "ui/views/controls/scroll_view.h"
+@@ -237,9 +238,72 @@ void TabDragHandler::InitializeDrag(
+                              EventSourceFromEvent(event)) ==
+       TabDragController::Liveness::kDeleted) {
+     ResetDragState();
++    return;
++  }
++#if BUILDFLAG(IS_MAC)
++  if (node.type() == TabCollectionNode::Type::TAB) {
++    BrowFindCanvas(
++        const_cast<tabs::TabInterface*>(
++            std::get<tabs::ConstDanglingUntriagedTabInterface>(
++                node.GetNodeData())
++                .get()),
++        original_selection_model, drag_init_data.source_dragged_view,
++        offset_from_source);
+   }
++#endif
++}
++
++#if BUILDFLAG(IS_MAC)
++void TabDragHandler::BrowFindCanvas(tabs::TabInterface* pressed,
++                                    const ui::ListSelectionModel& before,
++                                    const views::View* source_view,
++                                    const gfx::Point& offset) {
++  brow_press_in_screen_ = offset;
++  views::View::ConvertPointToScreen(source_view, &brow_press_in_screen_);
++  const std::optional<size_t> index = before.active();
++  tabs::TabInterface* const was_on =
++      index && tab_strip_model_->ContainsIndex(static_cast<int>(*index))
++          ? tab_strip_model_->GetTabAtIndex(static_cast<int>(*index))
++          : nullptr;
++  brow_canvas_ = brow::CanvasDrop::ForTabs(
++      BrowserView::GetBrowserViewForNativeWindow(
++          GetWidget()->GetNativeWindow()),
++      pressed, was_on);
+ }
+ 
++bool TabDragHandler::BrowMoveOverCanvas(const gfx::Point& screen_location) {
++  if (!brow_canvas_ || !drag_controller_ || IsDraggingGroups()) {
++    return false;
++  }
++  std::vector<content::WebContents*> dragged;
++  for (const auto& data : drag_controller_->GetSessionData().tab_drag_data_) {
++    if (data.contents) {
++      dragged.push_back(data.contents);
++    }
++  }
++  if (!drag_controller_->started_drag()) {
++    if (!brow_canvas_->Reaches(dragged, screen_location)) {
++      return false;
++    }
++    // Flung here in one go: it still has to be picked up in the list.
++    auto ref = weak_factory_.GetWeakPtr();
++    const auto liveness =
++        drag_controller_->Drag(brow_press_in_screen_ + gfx::Vector2d(8, 8));
++    if (!ref) {
++      return true;
++    }
++    if (liveness == TabDragController::Liveness::kDeleted) {
++      ResetDragState();
++      return true;
++    }
++    if (!drag_controller_ || !drag_controller_->started_drag()) {
++      return true;
++    }
++  }
++  return brow_canvas_->MoveTabs(dragged, *drag_controller_, screen_location);
++}
++#endif
++
+ void TabDragHandler::InitializeBrowBoxDrag(
+     views::View& event_view,
+     const std::vector<tabs::TabInterface*>& unit,
+@@ -275,7 +339,12 @@ void TabDragHandler::InitializeBrowBoxDr
+                              EventSourceFromEvent(event)) ==
+       TabDragController::Liveness::kDeleted) {
+     ResetDragState();
++    return;
+   }
++#if BUILDFLAG(IS_MAC)
++  BrowFindCanvas(unit.front(), original_selection_model, source_view,
++                 offset_from_source);
++#endif
+ }
+ 
+ void TabDragHandler::BrowTearOut(split_tabs::SplitTabId split_id) {
+@@ -535,11 +604,14 @@ bool TabDragHandler::ContinueDrag(views:
+     const split_tabs::SplitTabId split_id = *brow_drag_split_;
+     brow_drag_split_.reset();
+     auto self = weak_factory_.GetWeakPtr();
++    // (With how the tabs stood before.)
++    std::unique_ptr<brow::CanvasDrop> canvas = std::move(brow_canvas_);
+     drag_controller_->EndDrag(EndDragReason::kCancel);
+     if (!self) {
+       return false;
+     }
+     ResetDragState();
++    brow_canvas_ = std::move(canvas);
+     GetWidget()->SetCapture(this);
+     if (!self) {
+       return false;
+@@ -553,7 +625,10 @@ bool TabDragHandler::ContinueDrag(views:
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
+-  if (const int edge = BrowEdgeAt(screen_location); edge != brow_edge_) {
++  if (const int edge = brow_canvas_ && brow_canvas_->over()
++                           ? 0
++                           : BrowEdgeAt(screen_location);
++      edge != brow_edge_) {
+     brow_edge_ = edge;
+     brow_edge_timer_.Stop();
+     if (edge) {
+@@ -565,6 +640,12 @@ bool TabDragHandler::ContinueDrag(views:
+     // It stays in the list meanwhile, rather than becoming a window.
+     return true;
+   }
++  {
++    auto self = weak_factory_.GetWeakPtr();
++    if (BrowMoveOverCanvas(screen_location)) {
++      return self && drag_controller_;
++    }
++  }
+ #endif
+ 
+   // Dragging may start a blocking loop, which may allow this to be destroyed.
+@@ -584,6 +665,19 @@ void TabDragHandler::EndDrag(EndDragReas
+ #if BUILDFLAG(IS_MAC)
+   brow_edge_ = 0;
+   brow_edge_timer_.Stop();
++  if (drag_controller_ && brow_canvas_ && brow_canvas_->over()) {
++    // The canvas gets a card; the tabs go back to where they were.
++    std::unique_ptr<brow::CanvasDrop> canvas = std::move(brow_canvas_);
++    canvas->LetGo(reason == EndDragReason::kComplete);
++    auto self = weak_factory_.GetWeakPtr();
++    brow_nothing_moved_ = true;
++    drag_controller_->EndDrag(EndDragReason::kCancel);
++    brow::CanvasDrop::PutTabsBack(std::move(canvas));
++    if (self) {
++      brow_nothing_moved_ = false;
++    }
++    return;
++  }
+ #endif
+   // Note: we avoid ending the SystemDnD if the `EndDragReason` is "capture
+   // lost" because some window managers on Wayland don't send exit events to tab
+@@ -600,7 +694,15 @@ void TabDragHandler::EndDrag(EndDragReas
+   // drag (e.g. capture loss while dragging a detached window) and destroy
+   // itself when appropriate.
+   if (drag_controller_) {
++#if BUILDFLAG(IS_MAC)
++    auto self = weak_factory_.GetWeakPtr();
++    drag_controller_->EndDrag(reason);
++    if (self && !drag_controller_) {
++      brow_canvas_.reset();
++    }
++#else
+     drag_controller_->EndDrag(reason);
++#endif
+   }
+ }
+ 
+@@ -781,6 +883,12 @@ TabDragHandler::GetLinkDropIndexForNode(
+ }
+ 
+ void TabDragHandler::OnTabWillBeAdded() {
++#if BUILDFLAG(IS_MAC)
++  if (brow_canvas_ && brow_canvas_->over()) {
++    EndDrag(EndDragReason::kModelAddedTab);
++    return;
++  }
++#endif
+   if (drag_controller_) {
+     drag_controller_->EndDrag(EndDragReason::kModelAddedTab);
+   }
+@@ -790,6 +898,11 @@ void TabDragHandler::OnTabWillBeRemoved(
+   if (drag_controller_) {
+     drag_controller_->OnTabWillBeRemoved(contents);
+   }
++#if BUILDFLAG(IS_MAC)
++  if (!drag_controller_) {
++    brow_canvas_.reset();
++  }
++#endif
+ }
+ 
+ bool TabDragHandler::CanAcceptEvent(const ui::Event& event) {
+@@ -1184,10 +1297,13 @@ void TabDragHandler::StoppedDragging() {
+     }
+   }
+   // Films are tidied once the drop has landed (posted below the merge).
+-  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+-      FROM_HERE, base::BindOnce(&brow::SetFilmTabDragging, false));
++  // (Dropped on a canvas: once the tabs are back, canvas_drop.cc.)
++  if (!brow_nothing_moved_) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&brow::SetFilmTabDragging, false));
++  }
+   // Dropped onto another tab: the two become a split.
+-  if (brow_merge_target_ && drag_controller_ &&
++  if (!brow_nothing_moved_ && brow_merge_target_ && drag_controller_ &&
+       drag_controller_->GetSessionData().tab_drag_data_.size() == 1 &&
+       drag_controller_->GetSessionData().tab_drag_data_[0].contents) {
+     content::WebContents* dragged =
+@@ -1261,7 +1377,7 @@ void TabDragHandler::StoppedDragging() {
+       std::vector<base::WeakPtr<content::WebContents>> dropped;
+       for (const auto& data : drag_controller_->GetSessionData().tab_drag_data_) {
+         // A strip's tab moved inside its own box changes nothing.
+-        if (data.contents &&
++        if (!brow_nothing_moved_ && data.contents &&
+             (box_drag || brow::GetFilmId(data.contents).empty())) {
+           dropped.push_back(data.contents->GetWeakPtr());
+         }
+@@ -1404,6 +1520,7 @@ void TabDragHandler::ResetDragState() {
+   drag_controller_.reset();
+ #if BUILDFLAG(IS_MAC)
+   brow_press_x_.reset();
++  brow_canvas_.reset();
+ #endif
+   scroll_synchronizers_.clear();
+   detached_drag_range_ = gfx::Range();
+--- a/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
++++ b/chrome/browser/ui/views/tabs/common/tab_drag_handler.h
+@@ -31,6 +31,10 @@
+ #include "ui/views/controls/scroll_view.h"
+ #include "ui/views/view_targeter_delegate.h"
+ 
++namespace brow {
++class CanvasDrop;
++}
++
+ class TabCollectionNode;
+ class TabStripModel;
+ class TabLinkDropHandler;
+@@ -251,6 +255,18 @@ class TabDragHandler : public TabDragCon
+   void BrowCarryTab();
+   int brow_edge_ = 0;
+   base::OneShotTimer brow_edge_timer_;
++  // The canvas the dragged tabs can be dropped on as cards; null if you weren't
++  // on one.
++  std::unique_ptr<brow::CanvasDrop> brow_canvas_;
++  void BrowFindCanvas(tabs::TabInterface* pressed,
++                      const ui::ListSelectionModel& before,
++                      const views::View* source_view,
++                      const gfx::Point& offset);
++  // Whether the drag belongs to the canvas now. (May end the drag.)
++  bool BrowMoveOverCanvas(const gfx::Point& screen_location);
++  gfx::Point brow_press_in_screen_;
++  // The drag ends over the canvas: nothing in the list was meant.
++  bool brow_nothing_moved_ = false;
+ #endif
+   const raw_ref<TabCollectionNode> root_node_;
+   const raw_ref<TabStripRegionView> tab_strip_region_view_;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -29,6 +29,7 @@
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/brow/canvas_drop.h"
+ #include "chrome/browser/ui/views/brow/clear_cards.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -2171,12 +2172,26 @@ bool UnpinnedTabContainerView::BrowPlace
+   return false;
+ }
+ 
+-void UnpinnedTabContainerView::OnFolderDragged(
++bool UnpinnedTabContainerView::OnFolderDragged(
+     const std::string& id,
+     const gfx::Point& point_in_screen) {
+   brow_folder_move_ = false;
+   brow_folder_line_.reset();
+   SchedulePaint();
++  if (!brow_canvas_ && BrowWindow()) {
++    brow_canvas_ = brow::CanvasDrop::ForFolder(
++        BrowserView::GetBrowserViewForBrowser(BrowWindow()), id);
++  }
++  if (brow_canvas_ && brow_canvas_->MoveFolder(point_in_screen)) {
++    return true;
++  }
++  BrowMoveFolderLine(id, point_in_screen);
++  return false;
++}
++
++void UnpinnedTabContainerView::BrowMoveFolderLine(
++    const std::string& id,
++    const gfx::Point& point_in_screen) {
+   if (IsBrowRow()) {
+     BrowDragFolderInRow(id, point_in_screen);
+     return;
+@@ -2312,6 +2327,7 @@ void UnpinnedTabContainerView::OnFolderD
+                                                bool cancelled) {
+   brow_folder_line_.reset();
+   SchedulePaint();
++  brow::CanvasDrop::FinishFolder(std::move(brow_canvas_), !cancelled);
+   if (std::exchange(brow_folder_move_, false) && !cancelled) {
+     if (BrowserWindowInterface* const browser = BrowWindow()) {
+       brow::MoveFolder(browser, id, brow_folder_move_parent_,
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -35,6 +35,10 @@ namespace gfx {
+ struct VectorIcon;
+ }
+ 
++namespace brow {
++class CanvasDrop;
++}
++
+ class BrowserAnimationController;
+ class TabCollectionNode;
+ class TabGroupView;
+@@ -172,7 +176,7 @@ class UnpinnedTabContainerView
+   }
+ 
+   // brow::FolderRowView::Host:
+-  void OnFolderDragged(const std::string& id,
++  bool OnFolderDragged(const std::string& id,
+                        const gfx::Point& point_in_screen) override;
+   void OnFolderDropped(const std::string& id, bool cancelled) override;
+   void OnFolderResized() override;
+@@ -320,6 +324,10 @@ class UnpinnedTabContainerView
+   // Strip cards glide with their tabs; the drop outline fades.
+   class BrowCardMotion;
+   std::unique_ptr<BrowCardMotion> brow_card_motion_;
++  // The canvas you're on, while a folder is dragged.
++  std::unique_ptr<brow::CanvasDrop> brow_canvas_;
++  void BrowMoveFolderLine(const std::string& id,
++                          const gfx::Point& point_in_screen);
+   std::string brow_drag_film_;
+   double brow_drag_film_width_ = 0;
+   std::optional<brow::DropZone> brow_drop_zone_;
