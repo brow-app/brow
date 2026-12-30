@@ -1,0 +1,854 @@
+--- a/chrome/browser/ui/views/brow/file_card.mm
++++ b/chrome/browser/ui/views/brow/file_card.mm
+@@ -394,7 +394,7 @@ void PaintFileCard(gfx::Canvas* canvas,
+   canvas->ClipPath(SkPath::RRect(gfx::RectFToSkRect(box), radius, radius),
+                    /*do_anti_alias=*/true);
+   const SkColor ground =
+-      dark ? SkColorSetRGB(0x3A, 0x3C, 0x42) : SkColorSetRGB(0xF1, 0xF2, 0xF5);
++      dark ? SkColorSetRGB(0x3A, 0x3A, 0x3D) : SkColorSetRGB(0xF4, 0xF4, 0xF5);
+   flags.setColor(ground);
+   canvas->DrawRect(box, flags);
+   if (!card) {
+--- a/chrome/browser/ui/views/brow/folder_shelf.h
++++ b/chrome/browser/ui/views/brow/folder_shelf.h
+@@ -19,7 +19,7 @@ namespace brow {
+ 
+ class FolderTile;
+ 
+-// brow: the Library's folders, two in a row, and "Add Folder..." below them.
++// brow: the Library's folders, two in a row, and "Add Folder..." after them.
+ // Rest the pointer on one and it springs open: its newest file stands up, the
+ // others fan out behind it. Scroll or swipe and they go by one at a time. A
+ // click on a card opens the file, one on the folder the folder; a card can be
+--- a/chrome/browser/ui/views/brow/folder_shelf.mm
++++ b/chrome/browser/ui/views/brow/folder_shelf.mm
+@@ -13,6 +13,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/callback_list.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+@@ -21,10 +22,11 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/timer/timer.h"
++#include "cc/paint/color_filter.h"
+ #include "cc/paint/paint_canvas.h"
+ #include "cc/paint/paint_filter.h"
+ #include "cc/paint/paint_flags.h"
+-#include "cc/paint/paint_shader.h"
++#include "cc/paint/path_effect.h"
+ #include "chrome/browser/download/drag_download_item.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -34,7 +36,7 @@
+ #include "chrome/browser/ui/views/brow/move_file.h"
+ #include "chrome/browser/ui/views/brow/open_file.h"
+ #include "chrome/browser/ui/views/brow/open_with.h"
+-#include "third_party/skia/include/core/SkM44.h"
++#include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "ui/base/dragdrop/drag_drop_types.h"
+ #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
+@@ -53,12 +55,15 @@
+ #include "ui/gfx/scoped_canvas.h"
+ #include "ui/gfx/shadow_value.h"
+ #include "ui/gfx/skia_paint_util.h"
++#include "ui/gfx/text_elider.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/animation/brow_motion.h"
++#include "ui/views/brow_logo.h"
+ #include "ui/views/context_menu_controller.h"
+ #include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/focus_ring.h"
++#include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/view_targeter.h"
+ #include "ui/views/view_targeter_delegate.h"
+@@ -68,74 +73,56 @@ namespace brow {
+ 
+ namespace {
+ 
+-// A folder's width; everything about it is a part of that.
+-constexpr float kWide = 118;
+-constexpr float kTall = kWide * .8f;
+-constexpr float kFront = kWide * .52f;
+-// Room above it for the card that stands up, and below for the shadow.
+-constexpr int kHead = 46;
+-constexpr int kFoot = 12;
+-constexpr int kFirstRow = 36;
++// A folder, two in a row. They reach as far as the search field above them.
++constexpr float kWide = 133;
++constexpr float kTall = 102;
++constexpr float kFront = 62;
++constexpr float kRound = 13;
++constexpr int kColumnGap = 8;
++// How far the front sinks when the folder opens.
++constexpr float kSink = 5;
++// Room above it for the card that stands up, and below for its shadow.
++constexpr int kHead = 32;
++constexpr int kFoot = 6;
++constexpr int kFirstRow = 17;
+ // The shelf is as wide as the Library, so that cards aren't cut off; what
+ // stands on it keeps this distance.
+ constexpr int kSide = 8;
+-constexpr int kPitch = 120;
+-constexpr int kAddRow = 40;
++constexpr int kPitch = 131;
+ // The pointer has to rest for that long, not just pass by.
+ constexpr base::TimeDelta kRest = base::Milliseconds(70);
+ // How far the fingers move for the next card.
+ constexpr float kCardStep = 44;
+ constexpr float kDegrees = std::numbers::pi_v<float> / 180;
++constexpr float kCardRound = 6;
+ 
+ enum Command { kOpen = 1, kFinder, kRemove };
+ 
+-float U(float percent) {
+-  return percent * kWide / 100;
+-}
+-
+-// The back: a sheet with its tab at the left.
++// The back: a sheet with one soft tab at the left.
+ SkPath BackPath() {
++  constexpr float kTab = kWide * .1f;
++  constexpr float kFlat = kWide * .34f;
++  constexpr float kSlope = kWide * .13f;
+   return SkPathBuilder()
+-      .moveTo(0, U(8))
+-      .quadTo(0, 0, U(8), 0)
+-      .lineTo(U(30), 0)
+-      .quadTo(U(35), 0, U(38), U(4))
+-      .lineTo(U(40), U(7))
+-      .quadTo(U(42), U(10), U(46), U(10))
+-      .lineTo(U(92), U(10))
+-      .quadTo(U(100), U(10), U(100), U(18))
+-      .lineTo(U(100), U(72))
+-      .quadTo(U(100), U(80), U(92), U(80))
+-      .lineTo(U(8), U(80))
+-      .quadTo(0, U(80), 0, U(72))
+-      .close()
+-      .detach();
+-}
+-
+-// The front: a pocket, a step higher at the right.
+-SkPath FrontPath() {
+-  return SkPathBuilder()
+-      .moveTo(0, U(12))
+-      .quadTo(0, U(5), U(7), U(5))
+-      .lineTo(U(46), U(5))
+-      .quadTo(U(50), U(5), U(53), U(2.5f))
+-      .quadTo(U(56), 0, U(60), 0)
+-      .lineTo(U(93), 0)
+-      .quadTo(U(100), 0, U(100), U(7))
+-      .lineTo(U(100), U(44))
+-      .quadTo(U(100), U(52), U(92), U(52))
+-      .lineTo(U(8), U(52))
+-      .quadTo(0, U(52), 0, U(44))
++      .moveTo(0, kRound)
++      .quadTo(0, 0, kRound, 0)
++      .lineTo(kFlat, 0)
++      .cubicTo(kFlat + kSlope * .55f, 0, kFlat + kSlope * .5f, kTab,
++               kFlat + kSlope * 1.15f, kTab)
++      .lineTo(kWide - kRound, kTab)
++      .quadTo(kWide, kTab, kWide, kTab + kRound)
++      .lineTo(kWide, kTall - kRound)
++      .quadTo(kWide, kTall, kWide - kRound, kTall)
++      .lineTo(kRound, kTall)
++      .quadTo(0, kTall, 0, kTall - kRound)
+       .close()
+       .detach();
+ }
+ 
+-void FillDown(cc::PaintFlags& flags, float height, SkColor top, SkColor end) {
+-  const SkPoint points[] = {{0, 0}, {0, height}};
+-  const SkColor4f colours[] = {SkColor4f::FromColor(top),
+-                               SkColor4f::FromColor(end)};
+-  flags.setShader(cc::PaintShader::MakeLinearGradient(
+-      points, colours, nullptr, 2, SkTileMode::kClamp));
++// The front: a plain pocket. It sinks a little when the folder opens.
++SkPath FrontPath(float sunk) {
++  return SkPath::RRect(
++      SkRect::MakeLTRB(0, kTall - kFront + sunk, kWide, kTall), kRound, kRound);
+ }
+ 
+ sk_sp<cc::DrawLooper> Shadow(int down, double blur, U8CPU alpha) {
+@@ -147,30 +134,105 @@ float Mix(float a, float b, float t) {
+   return a + (b - a) * t;
+ }
+ 
++sk_sp<cc::ColorFilter> Saturate(float by) {
++  const float r = .2126f * (1 - by);
++  const float g = .7152f * (1 - by);
++  const float b = .0722f * (1 - by);
++  const float matrix[20] = {r + by, g, b,      0, 0, r, g + by, b, 0, 0,
++                            r,      g, b + by, 0, 0, 0, 0,      0, 1, 0};
++  return cc::ColorFilter::MakeMatrix(matrix);
++}
++
+ bool IsDark(const views::View* view) {
+   // Light words mean a dark ground, whatever colour the window has.
+   return color_utils::GetRelativeLuminance(view->GetColorProvider()->GetColor(
+              ui::kColorLabelForeground)) > .4f;
+ }
+ 
+-// The back of the folder, with its shadow and edge.
+-void PaintBack(gfx::Canvas* canvas, bool dark) {
++// A folder has no colour of its own: its back is a darker shade of what is
++// behind it, its front a lighter one.
++struct Shades {
++  SkColor back;
++  SkColor front;
++  SkColor edge;
++  SkColor shine;
++};
++
++Shades ShadesOn(SkColor backdrop, bool dark) {
++  const int r = SkColorGetR(backdrop);
++  const int g = SkColorGetG(backdrop);
++  const int b = SkColorGetB(backdrop);
++  const bool colourful = std::max({r, g, b}) - std::min({r, g, b}) > 45;
++  return {
++      .back = dark ? SkColorSetA(SK_ColorWHITE, 0x1C)
++                   : SkColorSetA(SK_ColorBLACK, colourful ? 0x2B : 0x1B),
++      .front = color_utils::AlphaBlend(
++          SK_ColorWHITE, SkColorSetA(backdrop, SK_AlphaOPAQUE),
++          dark ? .2f
++          : colourful ? .42f
++                      : .72f),
++      .edge = dark ? SkColorSetA(SK_ColorWHITE, 0x21)
++                   : SkColorSetA(SK_ColorBLACK, 0x17),
++      .shine = SkColorSetA(SK_ColorWHITE, dark ? 0x33 : 0xE6),
++  };
++}
++
++Shades ShadesFor(const views::View* view, bool dark) {
++  SkColor backdrop = views::GetBrowBackdrop(view);
++  // A panel can be dark over a light window, and the other way round.
++  if ((color_utils::GetRelativeLuminance(backdrop) < .18f) != dark) {
++    const bool fits = color_utils::GetContrastRatio(
++                          backdrop, view->GetColorProvider()->GetColor(
++                                        ui::kColorLabelForeground)) > 3;
++    if (!fits) {
++      backdrop = dark ? SkColorSetRGB(0x26, 0x26, 0x29)
++                      : SkColorSetRGB(0xEC, 0xEC, 0xEE);
++    }
++  }
++  return ShadesOn(backdrop, dark);
++}
++
++void PaintBack(gfx::Canvas* canvas, SkColor colour) {
+   static const base::NoDestructor<SkPath> back(BackPath());
+   cc::PaintFlags flags;
+   flags.setAntiAlias(true);
+-  FillDown(flags, kTall,
+-           dark ? SkColorSetRGB(0x6B, 0x77, 0x8D)
+-                : SkColorSetRGB(0xB3, 0xBF, 0xD1),
+-           dark ? SkColorSetRGB(0x4A, 0x55, 0x69)
+-                : SkColorSetRGB(0x8D, 0x9B, 0xB2));
+-  flags.setLooper(Shadow(3, 10, dark ? 0x60 : 0x2C));
++  flags.setColor(colour);
+   canvas->DrawPath(*back, flags);
++}
++
++// The fine line around the front, and the light on its upper edge.
++void PaintRim(gfx::Canvas* canvas, const SkPath& front, const Shades& shades) {
++  gfx::ScopedCanvas scoped(canvas);
++  canvas->ClipPath(front, /*do_anti_alias=*/true);
+   cc::PaintFlags line;
+   line.setAntiAlias(true);
+   line.setStyle(cc::PaintFlags::kStroke_Style);
+-  line.setStrokeWidth(1);
+-  line.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x2C : 0x8C));
+-  canvas->DrawPath(*back, line);
++  line.setStrokeWidth(1);  // (Its outer half is clipped off.)
++  line.setColor(shades.edge);
++  canvas->DrawPath(front, line);
++  cc::PaintFlags light;
++  light.setAntiAlias(true);
++  light.setColor(shades.shine);
++  canvas->DrawPath(front.makeOffset(0, .8f).makeToggleInverseFillType(), light);
++}
++
++// `name` in at most two lines. A longer one loses its middle, as in Finder, so
++// that the end of a file's name stays.
++std::vector<std::u16string> InTwoLines(const std::u16string& name,
++                                       const gfx::FontList& font,
++                                       float room) {
++  std::vector<std::u16string> lines;
++  for (float all = 2; all > 1; all -= .08f) {
++    lines.clear();
++    const std::u16string some =
++        gfx::ElideText(name, font, room * all, gfx::ELIDE_MIDDLE);
++    if (!gfx::ElideRectangleText(some, font, room, 2 * font.GetHeight(),
++                                 gfx::WRAP_LONG_WORDS, &lines) &&
++        lines.size() <= 2) {
++      return lines;
++    }
++  }
++  return {gfx::ElideText(name, font, room, gfx::ELIDE_MIDDLE)};
+ }
+ 
+ std::u16string ItemsOf(const LibraryFolders::Contents* contents) {
+@@ -193,31 +255,25 @@ std::u16string ItemsOf(const LibraryFold
+ }  // namespace
+ 
+ void PaintPlainFolder(gfx::Canvas* canvas, const gfx::RectF& box, bool dark) {
+-  static const base::NoDestructor<SkPath> front(FrontPath());
+-  // Room for its shadow, too.
+-  const float scale =
+-      std::min(box.width() * .96f / kWide, box.height() * .96f / kTall);
++  static const base::NoDestructor<SkPath> front(FrontPath(0));
++  const float scale = std::min(box.width() / kWide, box.height() / kTall);
+   gfx::ScopedCanvas scoped(canvas);
+   cc::PaintCanvas* const sk = canvas->sk_canvas();
+   sk->translate(box.CenterPoint().x() - kWide * scale / 2,
+                 box.CenterPoint().y() - kTall * scale / 2);
+   sk->scale(scale, scale);
+-  PaintBack(canvas, dark);
+-  sk->translate(0, kTall - kFront);
++  // It lies among other papers, so nothing may shine through.
++  Shades shades = ShadesOn(
++      dark ? SkColorSetRGB(0x46, 0x46, 0x4A) : SkColorSetRGB(0xE6, 0xE6, 0xE9),
++      dark);
++  shades.back =
++      dark ? SkColorSetRGB(0x4A, 0x4A, 0x4E) : SkColorSetRGB(0xCB, 0xCB, 0xCF);
++  PaintBack(canvas, shades.back);
+   cc::PaintFlags flags;
+   flags.setAntiAlias(true);
+-  FillDown(flags, kFront,
+-           dark ? SkColorSetRGB(0x64, 0x71, 0x89)
+-                : SkColorSetRGB(0xBD, 0xC8, 0xD9),
+-           dark ? SkColorSetRGB(0x4E, 0x5A, 0x70)
+-                : SkColorSetRGB(0xB5, 0xC2, 0xD7));
++  flags.setColor(shades.front);
+   canvas->DrawPath(*front, flags);
+-  cc::PaintFlags line;
+-  line.setAntiAlias(true);
+-  line.setStyle(cc::PaintFlags::kStroke_Style);
+-  line.setStrokeWidth(1);
+-  line.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x40 : 0xD8));
+-  canvas->DrawPath(*front, line);
++  PaintRim(canvas, *front, shades);
+ }
+ 
+ class FolderTile : public views::Button,
+@@ -244,9 +300,9 @@ class FolderTile : public views::Button,
+     Refresh();
+   }
+ 
+-  // Where the middle of the folder is, in its own bounds.
+-  void SetMiddle(int x) {
+-    middle_ = x;
++  // Where the folder is, in its own bounds.
++  void SetLeft(int x) {
++    left_ = x;
+     SchedulePaint();
+   }
+   bool in_front() const { return open_.target() > 0 || open_.value() > .01; }
+@@ -383,80 +439,78 @@ class FolderTile : public views::Button,
+ 
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+     const bool dark = IsDark(this);
++    const Shades shades = ShadesFor(this, dark);
+     const float open = static_cast<float>(open_.value());
+     gfx::ScopedCanvas scoped(canvas);
+-    canvas->Translate(gfx::Vector2d(middle_ - static_cast<int>(kWide / 2),
+-                                    kHead));
+-    static const base::NoDestructor<SkPath> front(FrontPath());
+-    PaintBack(canvas, dark);
+-    cc::PaintFlags line;
+-    line.setAntiAlias(true);
+-    line.setStyle(cc::PaintFlags::kStroke_Style);
+-    line.setStrokeWidth(1);
+-
++    canvas->Translate(gfx::Vector2d(left_, kHead));
++    PaintBack(canvas, shades.back);
+     PaintCards(canvas, dark, /*shadows=*/true);
+ 
+-    // The front tips open towards you.
++    const SkPath front = FrontPath(kSink * open);
+     cc::PaintCanvas* const sk = canvas->sk_canvas();
+-    sk->translate(0, kTall - kFront);
+-    const float angle = -14 * open * kDegrees;
+-    if (std::abs(angle) > .001f) {
+-      const SkM44 depth(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0,
+-                        -1 / (kWide * 2.6f), 1);
+-      sk->concat(SkM44::Translate(kWide / 2, kFront) * depth *
+-                 SkM44::Rotate({1, 0, 0}, angle) *
+-                 SkM44::Translate(-kWide / 2, -kFront));
+-    }
+     {
+-      // Frosted: what's in the pocket shows through, out of focus.
+       gfx::ScopedCanvas pocket(canvas);
+-      canvas->ClipPath(*front, /*do_anti_alias=*/true);
+-      canvas->DrawColor(dark ? SkColorSetRGB(0x56, 0x62, 0x78)
+-                             : SkColorSetRGB(0xA3, 0xB0, 0xC6));
++      canvas->ClipPath(front, /*do_anti_alias=*/true);
++      canvas->DrawColor(shades.front);
+       if (!Files().empty()) {
+-        cc::PaintFlags blur;
+-        blur.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
+-            kWide * .07f, kWide * .07f, SkTileMode::kDecal, nullptr));
+-        sk->saveLayer(SkRect::MakeWH(kWide, kFront), blur);
+-        sk->translate(0, kFront - kTall);
++        // Frosted: the colours of what's in the pocket come through.
++        static const base::NoDestructor<sk_sp<cc::ColorFilter>> richer(
++            Saturate(1.35f));
++        cc::PaintFlags frost;
++        frost.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++            9, 9, SkTileMode::kDecal, nullptr));
++        frost.setColorFilter(*richer);
++        frost.setAlphaf(dark ? .34f : .3f);
++        SkRect room = front.getBounds();
++        room.outset(30, 30);
++        sk->saveLayer(room, frost);
+         PaintCards(canvas, dark, /*shadows=*/false);
+         sk->restore();
+       }
+-      cc::PaintFlags frost;
+-      FillDown(frost, kFront,
+-               dark ? SkColorSetARGB(0x80, 0x72, 0x80, 0x9A)
+-                    : SkColorSetARGB(0x80, 0xD6, 0xDF, 0xEC),
+-               dark ? SkColorSetARGB(0xCC, 0x4C, 0x58, 0x6E)
+-                    : SkColorSetARGB(0xCC, 0xBA, 0xC7, 0xDB));
+-      canvas->DrawRect(gfx::RectF(kWide, kFront), frost);
+     }
+-    line.setColor(SkColorSetA(SK_ColorWHITE, dark ? 0x40 : 0xD8));
+-    canvas->DrawPath(*front, line);
++    PaintRim(canvas, front, shades);
+     if (HasFocus()) {
+-      line.setStrokeWidth(3);
+-      line.setColor(
++      cc::PaintFlags ring;
++      ring.setAntiAlias(true);
++      ring.setStyle(cc::PaintFlags::kStroke_Style);
++      ring.setStrokeWidth(3);
++      ring.setColor(
+           GetColorProvider()->GetColor(ui::kColorFocusableBorderFocused));
+-      canvas->DrawPath(*front, line);
++      canvas->DrawPath(front, ring);
+     }
+ 
+     // The folder's name, or that of the card that stands up.
+-    std::u16string name = place_.GetName();
+-    std::u16string about = ItemsOf(contents_ ? &*contents_ : nullptr);
+-    if (open > .5f && !Files().empty()) {
+-      name = GetFileLabel(Files()[Current()]);
+-      about = base::StrCat({base::NumberToString16(Current() + 1), u" of ",
+-                            base::FormatNumber(contents_->count)});
+-    }
+-    const int left = static_cast<int>(U(9));
+-    const int room = static_cast<int>(kWide) - left - 6;
+-    canvas->DrawStringRectWithFlags(
+-        name, name_font_,
+-        dark ? SkColorSetRGB(0xF4, 0xF6, 0xFA) : SkColorSetRGB(0x1B, 0x22, 0x30),
+-        gfx::Rect(left, 22, room, 16), gfx::Canvas::TEXT_ALIGN_LEFT);
+-    canvas->DrawStringRectWithFlags(
+-        about, about_font_,
+-        dark ? SkColorSetRGB(0xC6, 0xCE, 0xDC) : SkColorSetRGB(0x43, 0x4D, 0x60),
+-        gfx::Rect(left, 38, room, 14), gfx::Canvas::TEXT_ALIGN_LEFT);
++    const bool card = open > .5f && !Files().empty();
++    // One goes before the other comes.
++    const float seen =
++        Files().empty() ? 1.0f
++                        : std::clamp(std::abs(open - .5f) * 4, 0.0f, 1.0f);
++    const std::u16string name =
++        card ? GetFileLabel(Files()[Current()]) : place_.GetName();
++    const std::u16string about =
++        card ? base::StrCat({base::NumberToString16(Current() + 1), u" of ",
++                             base::FormatNumber(contents_->count)})
++             : ItemsOf(contents_ ? &*contents_ : nullptr);
++    constexpr int kText = 11;
++    constexpr int kRoom = static_cast<int>(kWide) - kText - 8;
++    if (name != lined_name_) {
++      lined_name_ = name;
++      lines_ = InTwoLines(name, name_font_, kRoom);
++    }
++    const SkColor ink = GetColorProvider()->GetColor(ui::kColorLabelForeground);
++    const auto faded = [&](float alpha) {
++      return SkColorSetA(ink, static_cast<U8CPU>(255 * alpha * seen));
++    };
++    int y = static_cast<int>(kTall) - 8 - 14;
++    canvas->DrawStringRectWithFlags(about, about_font_, faded(.6f),
++                                    gfx::Rect(kText, y, kRoom, 14),
++                                    gfx::Canvas::TEXT_ALIGN_LEFT);
++    for (auto line = lines_.rbegin(); line != lines_.rend(); ++line) {
++      y -= 16;
++      canvas->DrawStringRectWithFlags(
++          *line, name_font_, faded(1), gfx::Rect(kText, y, kRoom + 4, 16),
++          gfx::Canvas::TEXT_ALIGN_LEFT | gfx::Canvas::NO_ELLIPSIS);
++    }
+   }
+ 
+   // views::ContextMenuController:
+@@ -503,11 +557,11 @@ class FolderTile : public views::Button,
+ 
+  private:
+   struct Pose {
+-    float x;  // The middle of the card, and its lower edge.
+-    float bottom;
++    float x;  // The middle of the card, and its upper edge.
++    float top;
+     float width;
++    float high;
+     float angle;
+-    float alpha;
+   };
+ 
+   const std::vector<MacFile>& Files() const {
+@@ -522,38 +576,67 @@ class FolderTile : public views::Button,
+         std::clamp(std::round(index_.value()), 0.0, LastIndex()));
+   }
+   gfx::RectF FolderBox() const {
+-    return gfx::RectF(middle_ - kWide / 2, kHead, kWide, kTall);
++    return gfx::RectF(left_, kHead, kWide, kTall);
++  }
++  float FrontTop() const {
++    return kTall - kFront + kSink * static_cast<float>(open_.value());
+   }
+ 
+-  // Between lying in the folder and standing in the open one.
++  // How large a file's card is in the open folder: pictures and films keep
++  // their shape, everything else stands like a page.
++  gfx::SizeF SizeOf(size_t index) const {
++    constexpr float kMost = kWide * .7f;
++    constexpr float kHighest = 62;
++    const MacFile& file = Files()[index];
++    const FileKind kind = GetFileKind(file);
++    float shape = kind == FileKind::kFolder ? kWide / kTall
++                  : kind == FileKind::kLink ? 1.5f
++                                            : .75f;
++    if (kind == FileKind::kImage || kind == FileKind::kVideo ||
++        kind == FileKind::kSound) {
++      const scoped_refptr<const FileCard> card = FileCards::Get()->Find(file);
++      shape = card && card->preview && card->picture.height() > 0
++                  ? std::clamp(static_cast<float>(card->picture.width()) /
++                                   card->picture.height(),
++                               .75f, 1.8f)
++              : kind == FileKind::kSound ? 1.0f
++                                         : 1.5f;
++    }
++    const float width = shape > 1 ? kMost : std::min(kMost, kMost * .7f);
++    return gfx::SizeF(width, std::min(width / shape, kHighest));
++  }
++
++  // Between lying in the folder and standing in the open one. The front card
++  // is in the middle, one looks out on either side. The next ones wait down in
++  // the folder and come up behind those two: no card is ever see-through.
+   Pose PoseOf(size_t card) const {
+     const float open = static_cast<float>(open_.value());
+-    const float off = static_cast<float>(card - index_.value());
+-    const float away = std::abs(off);
+-    const float up = std::max(0.0f, 1 - away);
+-    // A small stack: one looks out on either side of the front card, the next
+-    // ones wait right behind those two.
+-    const float side = std::clamp(off, -1.0f, 1.0f);
+-    const bool at_edge = (middle_ < width() / 2) == (off < 0);
+-    const float depth = std::min<float>(card, 2);
++    const float index = static_cast<float>(index_.value());
++    const float off = static_cast<float>(card) - index;
++    float side = std::clamp(off, -1.0f, 1.0f);
++    float away = std::abs(off);
++    if (card == 2 && index < 1) {
++      // Nothing comes before the first one: until you go on, the third stands
++      // at the left, then passes behind to the right.
++      side = std::clamp(2 * index - 1, -1.0f, 1.0f);
++      away = 1;
++    }
+     const float back = std::min(away, 1.0f);
+-    const bool shown = away < 2.5f;
++    const float down = std::clamp(away - 1, 0.0f, 1.0f);
++    gfx::SizeF size = SizeOf(card);
++    size.Scale(Mix(.86f, 1, open) * (1 - .2f * down));
++    const float rest = std::max(3.0f, (kWide - size.width()) / 2 - 5);
++    const float up = Mix(std::min(25 - 4 * back, size.height() - 8),
++                         size.height() - 7 - 11 * back, open);
+     return {
+-        .x = kWide / 2 + Mix((1 - depth) * U(1.8f),
+-                             side * (at_edge ? .1f : .14f) * kWide, open),
+-        .bottom = kTall - Mix(U(13.5f) + depth * U(2.8f),
+-                              U(32) - back * U(3) + up * U(20), open),
+-        .width = Mix(U(80), U(76) - back * U(8), open),
+-        .angle = Mix(0, side * 2.5f, open),
+-        .alpha = std::clamp(Mix(card < 3 ? 1.0f : 0.0f, shown ? 1.0f : 0.0f,
+-                                open),
+-                            0.0f, 1.0f),
++        .x = kWide / 2 +
++             side * (1 - .5f * down) * Mix(rest, kWide * .155f, open),
++        .top = FrontTop() - Mix(up, -4, down),
++        .width = size.width(),
++        .high = size.height(),
++        .angle = side * (1 - down) * Mix(3, 5.5f, open),
+     };
+   }
+-  // They keep their shape when they stand further back.
+-  static float HighOf(const Pose& pose) {
+-    return U(50) * std::min(1.0f, pose.width / U(76));
+-  }
+   // The ones to be seen, the front one last.
+   std::vector<size_t> Shown() const {
+     std::vector<size_t> cards;
+@@ -563,6 +646,10 @@ class FolderTile : public views::Button,
+          ++i) {
+       cards.push_back(static_cast<size_t>(i));
+     }
++    std::erase_if(cards, [this](size_t card) {
++      return std::abs(card - index_.value()) >= 2.2 &&
++             (card != 2 || index_.value() >= 1);
++    });
+     std::ranges::stable_sort(cards, [this](size_t a, size_t b) {
+       return std::abs(a - index_.value()) > std::abs(b - index_.value());
+     });
+@@ -572,46 +659,32 @@ class FolderTile : public views::Button,
+   void PaintCards(gfx::Canvas* canvas, bool dark, bool shadows) {
+     for (const size_t i : Shown()) {
+       const Pose pose = PoseOf(i);
+-      if (pose.alpha <= .01f) {
+-        continue;
+-      }
+       gfx::ScopedCanvas scoped(canvas);
+       cc::PaintCanvas* const sk = canvas->sk_canvas();
+-      const float high = HighOf(pose);
+-      sk->translate(pose.x, pose.bottom - high / 2);
++      sk->translate(pose.x, pose.top + pose.high / 2);
+       sk->rotate(pose.angle);
+-      const gfx::RectF box(-pose.width / 2, -high / 2, pose.width, high);
+-      if (pose.alpha < .99f) {
+-        SkRect room = gfx::RectFToSkRect(box);
+-        room.outset(16, 16);
+-        sk->saveLayerAlphaf(room, pose.alpha);
+-      }
++      const gfx::RectF box(-pose.width / 2, -pose.high / 2, pose.width,
++                           pose.high);
+       if (GetFileKind(Files()[i]) == FileKind::kFolder) {
+         PaintPlainFolder(canvas, box, dark);
+-        if (pose.alpha < .99f) {
+-          sk->restore();
+-        }
+         continue;
+       }
+       if (shadows) {
+         cc::PaintFlags under;
+         under.setAntiAlias(true);
+-        under.setColor(dark ? SkColorSetRGB(0x3A, 0x3C, 0x42) : SK_ColorWHITE);
+-        under.setLooper(Shadow(1, 5, dark ? 0x70 : 0x3C));
+-        canvas->DrawRoundRect(box, U(6), under);
++        under.setColor(dark ? SkColorSetRGB(0x3A, 0x3A, 0x3D) : SK_ColorWHITE);
++        under.setLooper(Shadow(1, 4, dark ? 0x66 : 0x29));
++        canvas->DrawRoundRect(box, kCardRound, under);
+       }
+-      PaintFileCard(canvas, box, U(6), FileCards::Get()->Find(Files()[i]).get(),
+-                    dark);
++      PaintFileCard(canvas, box, kCardRound,
++                    FileCards::Get()->Find(Files()[i]).get(), dark);
+       if (shadows) {
+         cc::PaintFlags edge;
+         edge.setAntiAlias(true);
+         edge.setStyle(cc::PaintFlags::kStroke_Style);
+         edge.setStrokeWidth(.5f);
+-        edge.setColor(SkColorSetA(dark ? SK_ColorWHITE : SK_ColorBLACK, 0x28));
+-        canvas->DrawRoundRect(box, U(6), edge);
+-      }
+-      if (pose.alpha < .99f) {
+-        sk->restore();
++        edge.setColor(SkColorSetA(SK_ColorBLACK, dark ? 0x80 : 0x29));
++        canvas->DrawRoundRect(box, kCardRound, edge);
+       }
+     }
+   }
+@@ -620,20 +693,18 @@ class FolderTile : public views::Button,
+   // where its front covers them.
+   std::optional<size_t> CardAt(const gfx::PointF& point) const {
+     if (open_.value() < .5 ||
+-        gfx::RectF(middle_ - kWide / 2, kHead + kTall - kFront, kWide, kFront)
++        gfx::RectF(left_, kHead + FrontTop(), kWide, kTall - FrontTop())
+             .Contains(point)) {
+       return std::nullopt;
+     }
+     const std::vector<size_t> cards = Shown();
+     for (auto it = cards.rbegin(); it != cards.rend(); ++it) {
+       const Pose pose = PoseOf(*it);
+-      const float high = HighOf(pose);
+-      const float dx = point.x() - (middle_ - kWide / 2) - pose.x;
+-      const float dy = point.y() - kHead - (pose.bottom - high / 2);
++      const float dx = point.x() - left_ - pose.x;
++      const float dy = point.y() - kHead - (pose.top + pose.high / 2);
+       const float a = -pose.angle * kDegrees;
+-      if (pose.alpha > .3f &&
+-          std::abs(dx * std::cos(a) - dy * std::sin(a)) <= pose.width / 2 &&
+-          std::abs(dx * std::sin(a) + dy * std::cos(a)) <= high / 2) {
++      if (std::abs(dx * std::cos(a) - dy * std::sin(a)) <= pose.width / 2 &&
++          std::abs(dx * std::sin(a) + dy * std::cos(a)) <= pose.high / 2) {
+         return *it;
+       }
+     }
+@@ -729,18 +800,21 @@ class FolderTile : public views::Button,
+   // It lies in another folder.
+   const bool inner_;
+   std::optional<LibraryFolders::Contents> contents_;
+-  int middle_ = 0;
++  int left_ = 0;
++  // The name last painted, in lines.
++  std::u16string lined_name_;
++  std::vector<std::u16string> lines_;
+   const gfx::FontList name_font_ =
+       gfx::FontList().Derive(0, gfx::Font::NORMAL, gfx::Font::Weight::SEMIBOLD);
+   const gfx::FontList about_font_ = gfx::FontList().DeriveWithSizeDelta(-1);
+ 
+-  // Open or shut, with a small bounce; and which card stands up.
++  // Open or shut, and which card stands up. Short and without a bounce.
+   views::BrowSpringAnimation open_{
+-      this, .34, .72,
++      this, .32, .95,
+       base::BindRepeating([](FolderTile* self, double) { self->SchedulePaint(); },
+                           base::Unretained(this))};
+   views::BrowSpringAnimation index_{
+-      this, .24, .86,
++      this, .26, .92,
+       base::BindRepeating([](FolderTile* self, double) { self->SchedulePaint(); },
+                           base::Unretained(this))};
+   // Where the fingers are.
+@@ -756,6 +830,15 @@ class FolderTile : public views::Button,
+   std::unique_ptr<OpenWithMenu> open_with_;
+   std::unique_ptr<ui::SimpleMenuModel> menu_;
+   std::unique_ptr<views::MenuRunner> menu_runner_;
++  // Its shades follow the page's colour.
++  const base::CallbackListSubscription backdrop_ =
++      views::AddBrowBackdropChangedCallback(base::BindRepeating(
++          [](FolderTile* self, const views::Widget* widget) {
++            if (widget == self->GetWidget()) {
++              self->SchedulePaint();
++            }
++          },
++          base::Unretained(this)));
+   base::WeakPtrFactory<FolderTile> weak_factory_{this};
+ };
+ 
+@@ -764,45 +847,63 @@ END_METADATA
+ 
+ namespace {
+ 
+-class AddFolderRow : public views::Button {
+-  METADATA_HEADER(AddFolderRow, views::Button)
++// The outline of a folder, after the last one.
++class AddFolderTile : public views::Button {
++  METADATA_HEADER(AddFolderTile, views::Button)
+ 
+  public:
+-  explicit AddFolderRow(PressedCallback pressed)
++  explicit AddFolderTile(PressedCallback pressed)
+       : views::Button(std::move(pressed)) {
+     GetViewAccessibility().SetName(u"Add Folder\u2026");
++    views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(),
++                                                  static_cast<int>(kRound));
+   }
+   void StateChanged(ButtonState old_state) override {
+     views::Button::StateChanged(old_state);
+     SchedulePaint();
+   }
+   void PaintButtonContents(gfx::Canvas* canvas) override {
++    static const base::NoDestructor<SkPath> outline(BackPath());
+     const SkColor ink =
+         GetColorProvider()->GetColor(ui::kColorLabelForeground);
+     const bool pressed = GetState() == STATE_PRESSED;
++    const bool lit = pressed || GetState() == STATE_HOVERED;
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+-    if (pressed || GetState() == STATE_HOVERED) {
+-      flags.setColor(SkColorSetA(ink, pressed ? 0x24 : 0x14));
+-      canvas->DrawRoundRect(gfx::RectF(GetLocalBounds()), 10, flags);
++    if (lit) {
++      flags.setColor(SkColorSetA(ink, pressed ? 0x1C : 0x0E));
++      canvas->DrawPath(*outline, flags);
++    }
++    {
++      gfx::ScopedCanvas scoped(canvas);
++      canvas->ClipPath(*outline, /*do_anti_alias=*/true);
++      const float dashes[] = {4, 4};
++      cc::PaintFlags line;
++      line.setAntiAlias(true);
++      line.setStyle(cc::PaintFlags::kStroke_Style);
++      line.setStrokeWidth(2);  // (Its outer half is clipped off.)
++      line.setColor(SkColorSetA(ink, lit ? 0x78 : 0x54));
++      line.setPathEffect(cc::PathEffect::MakeDash(dashes, 2, 0));
++      canvas->DrawPath(*outline, line);
+     }
+     flags.setColor(SkColorSetA(ink, 0xB0));
+     flags.setStyle(cc::PaintFlags::kStroke_Style);
+-    flags.setStrokeWidth(1.5f);
++    flags.setStrokeWidth(1.4f);
+     flags.setStrokeCap(cc::PaintFlags::kRound_Cap);
+-    const gfx::PointF plus(18, height() / 2.0f);
++    const gfx::PointF plus(17, kTall - 34);
+     canvas->DrawLine(plus - gfx::Vector2dF(5, 0), plus + gfx::Vector2dF(5, 0),
+                      flags);
+     canvas->DrawLine(plus - gfx::Vector2dF(0, 5), plus + gfx::Vector2dF(0, 5),
+                      flags);
+-    canvas->DrawStringRect(u"Add Folder\u2026",
+-                           gfx::FontList().DeriveWithSizeDelta(1),
+-                           SkColorSetA(ink, 0xC8),
+-                           gfx::Rect(33, 0, width() - 40, height()));
++    canvas->DrawStringRect(
++        u"Add Folder\u2026",
++        gfx::FontList().Derive(0, gfx::Font::NORMAL, gfx::Font::Weight::MEDIUM),
++        SkColorSetA(ink, 0xB8),
++        gfx::Rect(11, static_cast<int>(kTall) - 24, width() - 19, 16));
+   }
+ };
+ 
+-BEGIN_METADATA(AddFolderRow)
++BEGIN_METADATA(AddFolderTile)
+ END_METADATA
+ 
+ std::vector<base::FilePath> FoldersIn(const ui::OSExchangeData& data) {
+@@ -831,7 +932,7 @@ FolderShelf::FolderShelf(BrowserWindowIn
+         AddChildView(std::make_unique<FolderTile>(browser, delegate, place,
+                                                   /*inner=*/false)));
+   }
+-  add_ = AddChildView(std::make_unique<AddFolderRow>(base::BindRepeating(
++  add_ = AddChildView(std::make_unique<AddFolderTile>(base::BindRepeating(
+       [](FolderShelf* self) {
+         LibraryFolders::Get()->Choose(self->GetWidget()->GetNativeWindow());
+       },
+@@ -858,20 +959,30 @@ void FolderShelf::Refresh() {
+ 
+ gfx::Size FolderShelf::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+-  const int rows = static_cast<int>(tiles_.size() + 1) / 2;
+-  return gfx::Size(0, kFirstRow + rows * kPitch + (add_ ? kAddRow : 0));
++  const int rows =
++      (static_cast<int>(tiles_.size()) + (add_ ? 1 : 0) + 1) / 2;
++  return gfx::Size(0, kFirstRow + rows * kPitch);
+ }
+ 
+ void FolderShelf::Layout(PassKey) {
+   const int high = kHead + static_cast<int>(kTall) + kFoot;
++  // Two to a row; in a wider Library they stand in the middle of their halves.
++  const int half = (width() - 2 * kSide - kColumnGap) / 2;
++  const auto left = [&](size_t i) {
++    return kSide + static_cast<int>(i % 2) * (half + kColumnGap) +
++           (half - static_cast<int>(kWide)) / 2;
++  };
++  const auto top = [](size_t i) {
++    return kFirstRow + static_cast<int>(i / 2) * kPitch;
++  };
+   for (size_t i = 0; i < tiles_.size(); ++i) {
+-    const int row = static_cast<int>(i / 2);
+-    tiles_[i]->SetBounds(0, kFirstRow + row * kPitch - kHead, width(), high);
+-    tiles_[i]->SetMiddle(kSide + (width() - 2 * kSide) * (i % 2 ? 3 : 1) / 4);
++    tiles_[i]->SetBounds(0, top(i) - kHead, width(), high);
++    tiles_[i]->SetLeft(left(i));
+   }
+   if (add_) {
+-    add_->SetBounds(kSide, height() - kAddRow + 4,
+-                    std::max(0, width() - 2 * kSide), 32);
++    const size_t last = tiles_.size();
++    add_->SetBounds(left(last), top(last), static_cast<int>(kWide),
++                    static_cast<int>(kTall));
+   }
+ }
+ 
