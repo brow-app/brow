@@ -1,0 +1,1217 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -51,6 +51,9 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   registry->RegisterDictionaryPref("brow.spaces.folded_pins");
+   registry->RegisterBooleanPref("brow.spaces.in_colour", false);
+   registry->RegisterDictionaryPref("brow.pins.incoming");
++  // brow: whether all spaces share their pins (tabs/brow_shared_pins.h).
++  registry->RegisterBooleanPref("brow.pins.shared", false);
++  registry->RegisterDictionaryPref("brow.pins.common");
+   registry->RegisterDictionaryPref("brow.folders");
+   // brow: the folder other Macs share with this one (folder_sync.h).
+   registry->RegisterStringPref("brow.sync.folder", std::string());
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -441,6 +441,7 @@ if (!is_android) {
+       "brow_folders.h",
+       "brow_pins.h",
+       "brow_saved_tabs.h",
++      "brow_shared_pins.h",
+       "brow_tags.h",
+       "features.h",
+       "helium_pins_navigation_throttle.h",
+@@ -525,6 +526,7 @@ if (!is_android) {
+       "brow_pins.cc",
+       "brow_pins_service.cc",
+       "brow_saved_tabs.cc",
++      "brow_shared_pins.cc",
+       "brow_tags.cc",
+       "brow_undo.cc",
+       "brow_undo.h",
+--- a/chrome/browser/ui/tabs/brow_pins.cc
++++ b/chrome/browser/ui/tabs/brow_pins.cc
+@@ -10,6 +10,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/tabs/brow_shared_pins.h"
+ #include "chrome/browser/ui/tabs/helium_pins_list.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+@@ -25,6 +26,17 @@ PrefService* LocalState() {
+   return g_browser_process ? g_browser_process->local_state() : nullptr;
+ }
+ 
++// The pin service drops them the next time it tidies a window of the profile.
++void DropPins(Profile* profile, const std::string& space) {
++  ScopedDictPrefUpdate(profile->GetPrefs(), kWantedPinsPref)->Remove(space);
++  ScopedDictPrefUpdate update(profile->GetPrefs(), kPinSpacesPref);
++  for (auto entry : *update) {
++    if (entry.second.is_string() && entry.second.GetString() == space) {
++      entry.second = base::Value(kDroppedPin);
++    }
++  }
++}
++
+ }  // namespace
+ 
+ std::vector<std::string> GetSpacesOfProfile(Profile* profile) {
+@@ -74,11 +86,17 @@ bool IsStartupPin(Profile* profile, cons
+ 
+ void MoveSpacePinsOut(Profile* old_profile, const std::string& space) {
+   base::ListValue urls;
+-  const helium_pins::PinList pins = helium_pins::PinList::FromPref(
+-      old_profile->GetPrefs()->GetList(prefs::kPinnedTabs));
+-  for (const helium_pins::Pin& pin : pins) {
+-    if (GetPinSpace(old_profile, pin.id) == space) {
+-      urls.Append(pin.url.spec());
++  if (GetOwnPins(space)) {
++    for (const GURL& url : TakeOwnPinsAlong(space)) {
++      urls.Append(url.spec());
++    }
++  } else {
++    const helium_pins::PinList pins = helium_pins::PinList::FromPref(
++        old_profile->GetPrefs()->GetList(prefs::kPinnedTabs));
++    for (const helium_pins::Pin& pin : pins) {
++      if (GetPinSpace(old_profile, pin.id) == space) {
++        urls.Append(pin.url.spec());
++      }
+     }
+   }
+   PrefService* const local_state = LocalState();
+@@ -89,7 +107,7 @@ void MoveSpacePinsOut(Profile* old_profi
+       waiting->Append(std::move(url));
+     }
+   }
+-  ForgetSpacePins(old_profile, space);
++  DropPins(old_profile, space);
+ }
+ 
+ std::vector<GURL> TakeIncomingPins(const std::string& space) {
+@@ -127,7 +145,16 @@ std::vector<GURL> ReadUrls(const base::L
+ 
+ }  // namespace
+ 
++std::vector<GURL> GetShownPinsOfSpace(Profile* profile,
++                                      const std::string& space) {
++  return ArePinsShared() && GetOwnPins(space) ? GetCommonPins(profile)
++                                              : GetPinsOfSpace(profile, space);
++}
++
+ std::vector<GURL> GetPinsOfSpace(Profile* profile, const std::string& space) {
++  if (std::optional<std::vector<GURL>> own = GetOwnPins(space)) {
++    return *std::move(own);
++  }
+   if (const base::ListValue* const wanted =
+           profile->GetPrefs()->GetDict(kWantedPinsPref).FindList(space)) {
+     return ReadUrls(*wanted);
+@@ -152,6 +179,9 @@ std::vector<GURL> GetPinsOfSpace(Profile
+ void SetPinsOfSpace(Profile* profile,
+                     const std::string& space,
+                     const std::vector<GURL>& urls) {
++  if (SetOwnPins(space, urls)) {
++    return;
++  }
+   base::ListValue list;
+   for (const GURL& url : urls) {
+     list.Append(url.spec());
+@@ -174,15 +204,8 @@ std::optional<std::vector<GURL>> TakeWan
+ }
+ 
+ void ForgetSpacePins(Profile* profile, const std::string& space) {
+-  ScopedDictPrefUpdate(profile->GetPrefs(), kWantedPinsPref)->Remove(space);
+-  // The pin service drops them the next time it tidies a window of the
+-  // profile.
+-  ScopedDictPrefUpdate update(profile->GetPrefs(), kPinSpacesPref);
+-  for (auto entry : *update) {
+-    if (entry.second.is_string() && entry.second.GetString() == space) {
+-      entry.second = base::Value(kDroppedPin);
+-    }
+-  }
++  ForgetOwnPins(space);
++  DropPins(profile, space);
+ }
+ 
+ }  // namespace brow
+--- a/chrome/browser/ui/tabs/brow_pins.h
++++ b/chrome/browser/ui/tabs/brow_pins.h
+@@ -60,8 +60,12 @@ bool IsStartupPin(Profile* profile, cons
+ void MoveSpacePinsOut(Profile* old_profile, const std::string& space);
+ std::vector<GURL> TakeIncomingPins(const std::string& space);
+ 
+-// Addresses that wait there for a window of the space, too.
++// Addresses that wait there for a window of the space, too. While the spaces
++// share their pins (brow_shared_pins.h): those that are its own.
+ std::vector<GURL> GetPinsOfSpace(Profile* profile, const std::string& space);
++// Those you see in it, shared or not.
++std::vector<GURL> GetShownPinsOfSpace(Profile* profile,
++                                      const std::string& space);
+ // Websites that aren't in `urls` are unpinned: asleep they go, open ones go on
+ // as normal tabs. Pins that aren't websites stay.
+ void SetPinsOfSpace(Profile* profile,
+--- a/chrome/browser/ui/tabs/brow_pins_service.cc
++++ b/chrome/browser/ui/tabs/brow_pins_service.cc
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
+ #include "chrome/browser/ui/tabs/brow_pins.h"
++#include "chrome/browser/ui/tabs/brow_shared_pins.h"
+ #include "chrome/browser/ui/tabs/helium_pins_drag_tracker.h"
+ #include "chrome/browser/ui/tabs/helium_pins_list.h"
+ #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+@@ -464,6 +465,10 @@ void HeliumPinsService::SetPinnedUrl(con
+     return;
+   }
+ 
++  if (prefs_) {
++    brow::NoteSharedPinMoved(profile_, brow::GetPinSpace(profile_, id), it->url,
++                             url);
++  }
+   it->url = url;
+   SavePins();
+   for (HeliumPinsTabController* controller : GetPinCopies(id)) {
+@@ -827,6 +832,13 @@ void HeliumPinsService::SavePins() {
+ 
+   // Pin list changes are rare, so write them right away.
+   prefs_->CommitPendingWrite();
++
++  // The other spaces have the same pins, if you want that.
++  if (ArePersistentPinsEnabled(profile_)) {
++    brow::NoteSharedPinsChanged(profile_, pins_);
++  } else {
++    brow::ForgetSeenPins(profile_);
++  }
+ }
+ 
+ void HeliumPinsService::AddPin(BrowserWindowInterface* browser,
+@@ -1157,6 +1169,10 @@ void HeliumPinsService::Reconcile(Browse
+   TabStripModel* const model = browser->GetTabStripModel();
+   bool pins_changed =
+       prefs_ && AssignPinsToSpaces(profile_, pins_, space);
++  if (prefs_ && brow::SettleSharedPins(profile_, pins_, space,
++                                       UnpinnedElsewhere())) {
++    pins_changed = true;
++  }
+ 
+   // Sort the pinned tabs of the window by their pin list entry.
+   std::map<std::string, HeliumPinsTabController*> present;
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_shared_pins.cc
+@@ -0,0 +1,893 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/brow_shared_pins.h"
++
++#include <algorithm>
++#include <map>
++#include <utility>
++
++#include "base/barrier_closure.h"
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/strings/strcat.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/tabs/brow_pins.h"
++#include "chrome/browser/ui/tabs/helium_pins_list.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/split_tabs/split_tab_visual_data.h"
++
++namespace brow {
++
++namespace {
++
++// A pin without the things that differ from space to space.
++struct Tile {
++  std::string url;
++  std::string container;
++  // Not a website: the only profile that shows it.
++  std::string profile;
++  // Tiles with the same number (not 0) are a split.
++  int split = 0;
++  bool stacked = false;
++  double ratio = 0.5;
++
++  friend bool operator==(const Tile&, const Tile&) = default;
++};
++using Tiles = std::vector<Tile>;
++
++struct Home {
++  // Its own, as it gets them back.
++  Tiles own;
++  // Its pins as they were the last time they were in line with the common
++  // ones: whatever is different now, you changed. None = not in line yet.
++  std::optional<Tiles> last;
++  // Pages of pins that were changed in another space, old and new.
++  std::vector<std::pair<std::string, std::string>> moved;
++};
++
++struct State {
++  Tiles common;
++  std::map<std::string, Home> homes;
++};
++
++PrefService* LocalState() {
++  return g_browser_process ? g_browser_process->local_state() : nullptr;
++}
++
++std::string DirOf(Profile* profile) {
++  return profile->GetPath().BaseName().AsUTF8Unsafe();
++}
++
++// ---- Reading and writing.
++
++base::ListValue WriteTiles(const Tiles& tiles) {
++  base::ListValue list;
++  for (const Tile& tile : tiles) {
++    base::DictValue dict = base::DictValue().Set("url", tile.url);
++    if (!tile.container.empty()) {
++      dict.Set("container", tile.container);
++    }
++    if (!tile.profile.empty()) {
++      dict.Set("profile", tile.profile);
++    }
++    if (tile.split) {
++      dict.Set("split", tile.split);
++      dict.Set("stacked", tile.stacked);
++      dict.Set("ratio", tile.ratio);
++    }
++    list.Append(std::move(dict));
++  }
++  return list;
++}
++
++Tiles ReadTiles(const base::ListValue* list) {
++  Tiles tiles;
++  if (!list) {
++    return tiles;
++  }
++  for (const base::Value& value : *list) {
++    const base::DictValue* const dict = value.GetIfDict();
++    const std::string* const url = dict ? dict->FindString("url") : nullptr;
++    if (!url || !GURL(*url).is_valid()) {
++      continue;
++    }
++    Tile tile;
++    tile.url = *url;
++    if (const std::string* const container = dict->FindString("container")) {
++      tile.container = *container;
++    }
++    if (const std::string* const profile = dict->FindString("profile")) {
++      tile.profile = *profile;
++    }
++    tile.split = std::max(0, dict->FindInt("split").value_or(0));
++    if (tile.split) {
++      tile.stacked = dict->FindBool("stacked").value_or(false);
++      tile.ratio = dict->FindDouble("ratio").value_or(0.5);
++    }
++    tiles.push_back(std::move(tile));
++  }
++  return tiles;
++}
++
++State ReadState() {
++  State state;
++  if (!LocalState()) {
++    return state;
++  }
++  const base::DictValue& dict = LocalState()->GetDict(kCommonPinsPref);
++  state.common = ReadTiles(dict.FindList("tiles"));
++  if (const base::DictValue* const homes = dict.FindDict("spaces")) {
++    for (const auto [id, value] : *homes) {
++      const base::DictValue* const home = value.GetIfDict();
++      if (!home) {
++        continue;
++      }
++      Home& read = state.homes[id];
++      read.own = ReadTiles(home->FindList("own"));
++      if (const base::ListValue* const last = home->FindList("last")) {
++        read.last = ReadTiles(last);
++      }
++      if (const base::ListValue* const moved = home->FindList("moved")) {
++        for (const base::Value& pair : *moved) {
++          const base::DictValue* const both = pair.GetIfDict();
++          const std::string* const from =
++              both ? both->FindString("from") : nullptr;
++          const std::string* const to = both ? both->FindString("to") : nullptr;
++          if (from && to && GURL(*to).is_valid()) {
++            read.moved.emplace_back(*from, *to);
++          }
++        }
++      }
++    }
++  }
++  return state;
++}
++
++void WriteState(const State& state) {
++  PrefService* const prefs = LocalState();
++  if (!prefs) {
++    return;
++  }
++  base::DictValue homes;
++  for (const auto& [id, home] : state.homes) {
++    base::DictValue dict = base::DictValue().Set("own", WriteTiles(home.own));
++    if (home.last) {
++      dict.Set("last", WriteTiles(*home.last));
++    }
++    if (!home.moved.empty()) {
++      base::ListValue moved;
++      for (const auto& [from, to] : home.moved) {
++        moved.Append(base::DictValue().Set("from", from).Set("to", to));
++      }
++      dict.Set("moved", std::move(moved));
++    }
++    homes.Set(id, std::move(dict));
++  }
++  base::DictValue dict;
++  if (!state.common.empty() || !state.homes.empty()) {
++    dict.Set("tiles", WriteTiles(state.common));
++    dict.Set("spaces", std::move(homes));
++  }
++  if (dict != prefs->GetDict(kCommonPinsPref)) {
++    prefs->SetDict(kCommonPinsPref, std::move(dict));
++    // The pin lists of the profiles are written right away too.
++    prefs->CommitPendingWrite();
++  }
++}
++
++// The pin services of all open profiles look at their windows again.
++void WakeServices() {
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!manager) {
++    return;
++  }
++  for (Profile* const profile : manager->GetLoadedProfiles()) {
++    if (profile->IsRegularProfile()) {
++      // They watch this one. Nothing in it changes.
++      ScopedDictPrefUpdate(profile->GetPrefs(), kWantedPinsPref).Get();
++    }
++  }
++}
++
++// ---- Lists of tiles.
++
++bool IsSame(const Tile& a, const Tile& b) {
++  return a.url == b.url && a.container == b.container;
++}
++
++Tiles::iterator FindTile(Tiles& tiles, const Tile& tile) {
++  return std::ranges::find_if(
++      tiles, [&](const Tile& other) { return IsSame(tile, other); });
++}
++
++bool HasTile(const Tiles& tiles, const Tile& tile) {
++  return std::ranges::any_of(
++      tiles, [&](const Tile& other) { return IsSame(tile, other); });
++}
++
++// The tiles of a split lie side by side, and one alone is no split. Numbers go
++// up from 1, so that lists can be compared.
++void TidySplits(Tiles& tiles) {
++  std::map<int, int> count;
++  for (const Tile& tile : tiles) {
++    ++count[tile.split];
++  }
++  Tiles tidy;
++  std::set<int> done;
++  int next = 0;
++  for (const Tile& tile : tiles) {
++    if (!tile.split || count[tile.split] < 2) {
++      tidy.push_back(tile);
++      tidy.back().split = 0;
++      tidy.back().stacked = false;
++      tidy.back().ratio = 0.5;
++    } else if (done.insert(tile.split).second) {
++      ++next;
++      for (const Tile& part : tiles) {
++        if (part.split == tile.split) {
++          tidy.push_back(part);
++          tidy.back().split = next;
++          tidy.back().stacked = tile.stacked;
++          tidy.back().ratio = tile.ratio;
++        }
++      }
++    }
++  }
++  tiles = std::move(tidy);
++}
++
++// Which tiles are splits with each other, and how they look.
++std::set<std::string> DescribeSplits(const Tiles& tiles) {
++  std::map<int, std::string> splits;
++  for (const Tile& tile : tiles) {
++    if (tile.split) {
++      std::string& text = splits[tile.split];
++      text = base::StrCat({text, tile.url, "\n", tile.container, "\n",
++                           tile.stacked ? "s" : "b",
++                           base::NumberToString(tile.ratio), "\n"});
++    }
++  }
++  std::set<std::string> all;
++  for (auto& [number, text] : splits) {
++    all.insert(std::move(text));
++  }
++  return all;
++}
++
++// Those of `order` that are in `tiles` take each other's places, so that they
++// come in that order. The others stay where they are.
++void Reorder(Tiles& tiles, const Tiles& order) {
++  std::vector<size_t> places;
++  Tiles sorted;
++  std::set<size_t> taken;
++  for (const Tile& tile : order) {
++    for (size_t i = 0; i < tiles.size(); ++i) {
++      if (IsSame(tiles[i], tile) && taken.insert(i).second) {
++        places.push_back(i);
++        sorted.push_back(tiles[i]);
++        break;
++      }
++    }
++  }
++  std::ranges::sort(places);
++  for (size_t i = 0; i < places.size(); ++i) {
++    tiles[places[i]] = std::move(sorted[i]);
++  }
++}
++
++// Puts list[index] into `tiles`, behind the tile it is behind in `list`.
++void InsertLike(Tiles& tiles, const Tiles& list, size_t index) {
++  Tile tile = list[index];
++  // Splits are taken over on their own.
++  tile.split = 0;
++  tile.stacked = false;
++  tile.ratio = 0.5;
++  for (size_t before = index; before > 0; --before) {
++    if (const auto at = FindTile(tiles, list[before - 1]); at != tiles.end()) {
++      tiles.insert(at + 1, std::move(tile));
++      return;
++    }
++  }
++  tiles.insert(tiles.begin(), std::move(tile));
++}
++
++void TakeSplits(Tiles& tiles, const Tiles& from) {
++  int highest = 0;
++  for (const Tile& tile : tiles) {
++    highest = std::max(highest, tile.split);
++  }
++  for (const Tile& tile : from) {
++    if (const auto at = FindTile(tiles, tile); at != tiles.end()) {
++      at->split = tile.split ? highest + tile.split : 0;
++      at->stacked = tile.stacked;
++      at->ratio = tile.ratio;
++    }
++  }
++  TidySplits(tiles);
++}
++
++// Those of both, in the order of `first`.
++Tiles KeepCommon(const Tiles& first, const Tiles& second) {
++  Tiles both;
++  for (const Tile& tile : first) {
++    if (HasTile(second, tile) && !HasTile(both, tile)) {
++      both.push_back(tile);
++    }
++  }
++  return both;
++}
++
++bool IsSameOrder(const Tiles& a, const Tiles& b) {
++  return std::ranges::equal(KeepCommon(a, b), KeepCommon(b, a), &IsSame);
++}
++
++// What a space of that profile shows.
++Tiles ShownIn(const Tiles& common, const std::string& profile_dir) {
++  Tiles shown;
++  for (const Tile& tile : common) {
++    if (tile.profile.empty() || tile.profile == profile_dir) {
++      shown.push_back(tile);
++    }
++  }
++  TidySplits(shown);
++  return shown;
++}
++
++std::vector<GURL> UrlsOf(const Tiles& tiles) {
++  std::vector<GURL> urls;
++  for (const Tile& tile : tiles) {
++    urls.emplace_back(tile.url);
++  }
++  return urls;
++}
++
++// ---- What happens to them.
++
++// Adds a space's tiles to the common ones, each address once.
++void JoinCommon(Tiles& common, const Tiles& tiles) {
++  Tiles added;
++  for (const Tile& tile : tiles) {
++    if (!HasTile(common, tile) && !HasTile(added, tile)) {
++      added.push_back(tile);
++    }
++  }
++  Tiles bare = added;
++  for (Tile& tile : bare) {
++    tile.split = 0;
++  }
++  common.insert(common.end(), bare.begin(), bare.end());
++  TakeSplits(common, added);
++}
++
++// `space` has the pins `now`. Whatever is different from the last time goes for
++// all. `may_remove`: missing ones were unpinned, rather than lost.
++void TakeChanges(State& state,
++                 const std::string& space,
++                 const Tiles& now,
++                 bool may_remove) {
++  Home& home = state.homes[space];
++  if (!home.last) {
++    JoinCommon(state.common, now);
++    for (size_t i = 0; i < now.size(); ++i) {
++      if (!HasTile(home.own, now[i])) {
++        InsertLike(home.own, now, i);
++      }
++    }
++    TidySplits(home.own);
++    home.last = now;
++    return;
++  }
++  const Tiles last = *home.last;
++  if (may_remove) {
++    for (const Tile& tile : last) {
++      if (HasTile(now, tile)) {
++        continue;
++      }
++      const auto is_it = [&](const Tile& other) { return IsSame(tile, other); };
++      std::erase_if(state.common, is_it);
++      for (auto& [id, other] : state.homes) {
++        std::erase_if(other.own, is_it);
++      }
++    }
++  }
++  for (size_t i = 0; i < now.size(); ++i) {
++    if (HasTile(last, now[i])) {
++      continue;
++    }
++    if (!HasTile(state.common, now[i])) {
++      InsertLike(state.common, now, i);
++    }
++    if (!HasTile(home.own, now[i])) {
++      InsertLike(home.own, now, i);
++    }
++  }
++  if (!IsSameOrder(last, now)) {
++    Reorder(state.common, now);
++    for (auto& [id, other] : state.homes) {
++      Reorder(other.own, now);
++    }
++  }
++  if (DescribeSplits(last) != DescribeSplits(now)) {
++    TakeSplits(state.common, now);
++    for (auto& [id, other] : state.homes) {
++      TakeSplits(other.own, now);
++    }
++  }
++  TidySplits(state.common);
++  for (auto& [id, other] : state.homes) {
++    TidySplits(other.own);
++  }
++  home.last = now;
++}
++
++// ---- Pins and tiles.
++
++// A pinned tab that hasn't got a page yet.
++bool IsStillEmpty(const helium_pins::Pin& pin) {
++  return !pin.url.is_valid() || pin.url.IsAboutBlank();
++}
++
++Tiles TilesOf(Profile* profile,
++              const helium_pins::PinList& pins,
++              const std::string& space) {
++  Tiles tiles;
++  std::map<std::string, int> splits;
++  for (const helium_pins::Pin& pin : pins) {
++    if (IsStillEmpty(pin) || GetPinSpace(profile, pin.id) != space) {
++      continue;
++    }
++    Tile tile;
++    tile.url = pin.url.spec();
++    tile.container = pin.container_id;
++    if (!pin.url.SchemeIsHTTPOrHTTPS()) {
++      tile.profile = DirOf(profile);
++    }
++    if (!pin.split.empty()) {
++      tile.split = splits
++                       .try_emplace(pin.split,
++                                    static_cast<int>(splits.size()) + 1)
++                       .first->second;
++      tile.stacked = pin.split_visual_data.split_layout() ==
++                     split_tabs::SplitTabLayout::kStacked;
++      tile.ratio = pin.split_visual_data.split_ratio();
++    }
++    tiles.push_back(std::move(tile));
++  }
++  TidySplits(tiles);
++  return tiles;
++}
++
++bool IsSamePin(const helium_pins::Pin& a, const helium_pins::Pin& b) {
++  return a.id == b.id && a.url == b.url && a.split == b.split &&
++         a.container_id == b.container_id &&
++         a.split_visual_data == b.split_visual_data;
++}
++
++// Gives `space` pins for exactly these tiles. Returns whether any changed.
++bool PutTiles(Profile* profile,
++              helium_pins::PinList& pins,
++              const std::string& space,
++              const Tiles& tiles,
++              std::set<std::string>& gone) {
++  using helium_pins::Pin;
++  helium_pins::PinList others;
++  std::vector<Pin> mine;
++  for (const Pin& pin : pins) {
++    if (GetPinSpace(profile, pin.id) == space) {
++      mine.push_back(pin);
++    } else {
++      others.insert(others.end(), pin);
++    }
++  }
++  std::vector<Pin> ordered;
++  std::set<std::string> used;
++  std::map<int, std::string> splits;
++  std::vector<std::string> made;
++  for (const Tile& tile : tiles) {
++    const GURL url(tile.url);
++    const auto known = std::ranges::find_if(mine, [&](const Pin& pin) {
++      return pin.url == url && pin.container_id == tile.container &&
++             !used.contains(pin.id);
++    });
++    Pin pin;
++    if (known != mine.end()) {
++      pin = *known;
++    } else {
++      pin.id = helium_pins::CreatePinId();
++      pin.url = url;
++      pin.container_id = tile.container;
++      made.push_back(pin.id);
++    }
++    used.insert(pin.id);
++    pin.split.clear();
++    pin.split_visual_data = split_tabs::SplitTabVisualData();
++    if (tile.split) {
++      pin.split = splits.try_emplace(tile.split, pin.id).first->second;
++      pin.split_visual_data = split_tabs::SplitTabVisualData(
++          tile.stacked ? split_tabs::SplitTabLayout::kStacked
++                       : split_tabs::SplitTabLayout::kSideBySide,
++          tile.ratio);
++    }
++    ordered.push_back(std::move(pin));
++  }
++  // One that has no page yet stays behind the pin it was behind.
++  std::string before;
++  for (const Pin& pin : mine) {
++    if (!used.contains(pin.id)) {
++      if (!IsStillEmpty(pin)) {
++        gone.insert(pin.id);
++        continue;
++      }
++      const auto at = std::ranges::find(ordered, before, &Pin::id);
++      ordered.insert(at == ordered.end() ? ordered.begin() : at + 1, pin);
++    }
++    before = pin.id;
++  }
++  if (std::ranges::equal(mine, ordered, &IsSamePin)) {
++    return false;
++  }
++  if (!made.empty()) {
++    ScopedDictPrefUpdate update(profile->GetPrefs(), kPinSpacesPref);
++    for (const std::string& id : made) {
++      update->Set(id, space);
++    }
++  }
++  for (Pin& pin : ordered) {
++    others.insert(others.end(), std::move(pin));
++  }
++  pins = std::move(others);
++  return true;
++}
++
++// The spaces whose pins have been looked at since brow started. Before that, a
++// pin that isn't there may have been lost, not unpinned.
++std::set<std::string>& SeenSpaces() {
++  static base::NoDestructor<std::set<std::string>> spaces;
++  return *spaces;
++}
++
++// What was chosen last: the profiles may still be loading.
++bool& Wanted() {
++  static bool wanted = false;
++  return wanted;
++}
++
++struct SpaceEntry {
++  std::string id;
++  std::string profile_dir;
++};
++
++std::vector<SpaceEntry> GetAllSpaces() {
++  std::vector<SpaceEntry> spaces;
++  for (const base::Value& value : LocalState()->GetList("brow.spaces.list")) {
++    const base::DictValue* const dict = value.GetIfDict();
++    const std::string* const id = dict ? dict->FindString("id") : nullptr;
++    const std::string* const dir = dict ? dict->FindString("profile") : nullptr;
++    if (id && dir) {
++      spaces.push_back({*id, *dir});
++    }
++  }
++  return spaces;
++}
++
++void ShareNow() {
++  PrefService* const prefs = LocalState();
++  if (!prefs || !Wanted() || ArePinsShared()) {
++    return;
++  }
++  State state = ReadState();
++  state.common.clear();
++  ProfileManager* const manager = g_browser_process->profile_manager();
++  for (const SpaceEntry& space : GetAllSpaces()) {
++    Profile* const profile = manager->GetProfileByPath(
++        manager->user_data_dir().AppendASCII(space.profile_dir));
++    // Those that have to be sorted out first join when their window is looked
++    // at (SettleSharedPins).
++    if (!profile || prefs->GetDict(kIncomingPinsPref).contains(space.id) ||
++        profile->GetPrefs()->GetDict(kWantedPinsPref).contains(space.id)) {
++      continue;
++    }
++    const helium_pins::PinList pins = helium_pins::PinList::FromPref(
++        profile->GetPrefs()->GetList(prefs::kPinnedTabs));
++    if (std::ranges::any_of(pins, [&](const helium_pins::Pin& pin) {
++          return GetPinSpace(profile, pin.id).empty();
++        })) {
++      continue;
++    }
++    const Tiles now = TilesOf(profile, pins, space.id);
++    const auto [home, is_new] = state.homes.try_emplace(space.id);
++    if (is_new) {
++      home->second.own = now;
++    }
++    home->second.last = now;
++    JoinCommon(state.common, home->second.own);
++  }
++  WriteState(state);
++  prefs->SetBoolean(kPinsSharedPref, true);
++  WakeServices();
++}
++
++}  // namespace
++
++bool ArePinsShared() {
++  return LocalState() && LocalState()->GetBoolean(kPinsSharedPref);
++}
++
++void SetPinsShared(bool shared) {
++  PrefService* const prefs = LocalState();
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  if (!prefs || !manager) {
++    return;
++  }
++  Wanted() = shared;
++  if (shared == ArePinsShared()) {
++    return;
++  }
++  if (shared) {
++    std::set<std::string> dirs;
++    for (const SpaceEntry& space : GetAllSpaces()) {
++      dirs.insert(space.profile_dir);
++    }
++    const base::RepeatingClosure loaded = base::BarrierClosure(
++        static_cast<int>(dirs.size()), base::BindOnce(&ShareNow));
++    for (const std::string& dir : dirs) {
++      manager->LoadProfileByPath(
++          manager->user_data_dir().AppendASCII(dir), /*incognito=*/false,
++          base::BindOnce([](base::RepeatingClosure loaded,
++                            Profile* profile) { loaded.Run(); },
++                         loaded));
++    }
++    return;
++  }
++
++  State state = ReadState();
++  // Pins of a space that was deleted meanwhile aren't lost: the space you're in
++  // takes them.
++  if (!state.homes.empty()) {
++    const auto current =
++        state.homes.find(prefs->GetString("brow.spaces.current"));
++    Home& heir = current != state.homes.end() ? current->second
++                                              : state.homes.begin()->second;
++    for (const Tile& tile : state.common) {
++      if (std::ranges::none_of(state.homes, [&](const auto& home) {
++            return HasTile(home.second.own, tile);
++          })) {
++        heir.own.push_back(tile);
++        heir.own.back().split = 0;
++      }
++    }
++    TidySplits(heir.own);
++  }
++  state.common.clear();
++  prefs->SetBoolean(kPinsSharedPref, false);
++  WriteState(state);
++  WakeServices();
++}
++
++bool SettleSharedPins(Profile* profile,
++                      helium_pins::PinList& pins,
++                      const std::string& space,
++                      std::set<std::string>& gone) {
++  const bool shared = ArePinsShared();
++  State state = ReadState();
++  if (space.empty() || (!shared && !state.homes.contains(space))) {
++    return false;
++  }
++  const bool first_look = SeenSpaces().insert(space).second;
++  if (!shared) {
++    const Tiles own = std::move(state.homes[space].own);
++    state.homes.erase(space);
++    const bool changed = PutTiles(profile, pins, space, own, gone);
++    WriteState(state);
++    return changed;
++  }
++
++  bool changed = false;
++  const Tiles common_before = state.common;
++  Home& home = state.homes[space];
++  for (const auto& [from, to] : std::exchange(home.moved, {})) {
++    const GURL old_url(from);
++    const GURL new_url(to);
++    for (helium_pins::Pin& pin : pins) {
++      if (pin.url == old_url && GetPinSpace(profile, pin.id) == space) {
++        pin.url = new_url;
++        changed = true;
++      }
++    }
++    if (home.last) {
++      for (Tile& tile : *home.last) {
++        if (tile.url == from) {
++          tile.url = to;
++          tile.profile = new_url.SchemeIsHTTPOrHTTPS() ? "" : DirOf(profile);
++        }
++      }
++    }
++  }
++  const Tiles now = TilesOf(profile, pins, space);
++  if (!home.last || *home.last != now) {
++    TakeChanges(state, space, now, /*may_remove=*/!first_look);
++  }
++  const Tiles shown = ShownIn(state.common, DirOf(profile));
++  if (now != shown) {
++    changed |= PutTiles(profile, pins, space, shown, gone);
++  }
++  home.last = TilesOf(profile, pins, space);
++  WriteState(state);
++  if (state.common != common_before) {
++    WakeServices();
++  }
++  return changed;
++}
++
++void NoteSharedPinsChanged(Profile* profile, const helium_pins::PinList& pins) {
++  if (!ArePinsShared()) {
++    return;
++  }
++  State state = ReadState();
++  const Tiles before = state.common;
++  for (const std::string& space : GetSpacesOfProfile(profile)) {
++    const auto home = state.homes.find(space);
++    if (home == state.homes.end() || !home->second.last ||
++        !SeenSpaces().contains(space)) {
++      continue;
++    }
++    if (const Tiles now = TilesOf(profile, pins, space);
++        now != *home->second.last) {
++      TakeChanges(state, space, now, /*may_remove=*/true);
++    }
++  }
++  WriteState(state);
++  if (state.common != before) {
++    WakeServices();
++  }
++}
++
++void NoteSharedPinMoved(Profile* profile,
++                        const std::string& space,
++                        const GURL& from,
++                        const GURL& to) {
++  State state = ReadState();
++  // One that only now got its page is a new one.
++  if (!ArePinsShared() || from.IsAboutBlank() ||
++      !state.homes.contains(space)) {
++    return;
++  }
++  const auto move = [&](Tiles& tiles) {
++    for (Tile& tile : tiles) {
++      if (tile.url == from.spec()) {
++        tile.url = to.spec();
++        tile.profile = to.SchemeIsHTTPOrHTTPS() ? "" : DirOf(profile);
++      }
++    }
++  };
++  move(state.common);
++  // Now there may be two of the same.
++  Tiles once;
++  for (const Tile& tile : state.common) {
++    if (!HasTile(once, tile)) {
++      once.push_back(tile);
++    }
++  }
++  TidySplits(once);
++  state.common = std::move(once);
++  for (auto& [id, home] : state.homes) {
++    move(home.own);
++    if (id != space) {
++      home.moved.emplace_back(from.spec(), to.spec());
++    } else if (home.last) {
++      move(*home.last);
++    }
++  }
++  WriteState(state);
++  WakeServices();
++}
++
++void ForgetSeenPins(Profile* profile) {
++  for (const std::string& space : GetSpacesOfProfile(profile)) {
++    SeenSpaces().erase(space);
++  }
++}
++
++std::optional<std::vector<GURL>> GetOwnPins(const std::string& space) {
++  const State state = ReadState();
++  const auto home = state.homes.find(space);
++  return home == state.homes.end()
++             ? std::nullopt
++             : std::make_optional(UrlsOf(home->second.own));
++}
++
++bool SetOwnPins(const std::string& space, const std::vector<GURL>& urls) {
++  State state = ReadState();
++  const auto found = state.homes.find(space);
++  if (found == state.homes.end()) {
++    return false;
++  }
++  Tiles& own = found->second.own;
++  Tiles wanted;
++  for (const GURL& url : urls) {
++    if (url.is_valid()) {
++      // The same page in the same container as before.
++      const auto known = std::ranges::find(own, url.spec(), &Tile::url);
++      Tile tile;
++      tile.url = url.spec();
++      tile.container = known == own.end() ? std::string() : known->container;
++      wanted.push_back(std::move(tile));
++    }
++  }
++  const Tiles before = own;
++  for (const Tile& tile : before) {
++    // What isn't a website never came from another Mac.
++    if (!tile.profile.empty() || HasTile(wanted, tile)) {
++      continue;
++    }
++    const auto is_it = [&](const Tile& other) { return IsSame(tile, other); };
++    std::erase_if(own, is_it);
++    if (std::ranges::none_of(state.homes, [&](const auto& home) {
++          return HasTile(home.second.own, tile);
++        })) {
++      std::erase_if(state.common, is_it);
++    }
++  }
++  for (size_t i = 0; i < wanted.size(); ++i) {
++    if (!HasTile(own, wanted[i])) {
++      InsertLike(own, wanted, i);
++    }
++    if (ArePinsShared() && !HasTile(state.common, wanted[i])) {
++      InsertLike(state.common, wanted, i);
++    }
++  }
++  Reorder(own, wanted);
++  if (!IsSameOrder(before, wanted)) {
++    Reorder(state.common, wanted);
++  }
++  TidySplits(own);
++  TidySplits(state.common);
++  WriteState(state);
++  WakeServices();
++  return true;
++}
++
++std::vector<GURL> GetCommonPins(Profile* profile) {
++  return UrlsOf(ShownIn(ReadState().common, DirOf(profile)));
++}
++
++std::vector<GURL> TakeOwnPinsAlong(const std::string& space) {
++  State state = ReadState();
++  const auto home = state.homes.find(space);
++  if (home == state.homes.end()) {
++    return {};
++  }
++  std::vector<GURL> urls;
++  if (ArePinsShared()) {
++    // It gets the common ones there, and its own if you turn it off.
++    home->second.last.reset();
++    home->second.moved.clear();
++  } else {
++    urls = UrlsOf(home->second.own);
++    state.homes.erase(home);
++  }
++  SeenSpaces().erase(space);
++  WriteState(state);
++  return urls;
++}
++
++void ForgetOwnPins(const std::string& space) {
++  State state = ReadState();
++  if (state.homes.erase(space)) {
++    WriteState(state);
++  }
++  SeenSpaces().erase(space);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_shared_pins.h
+@@ -0,0 +1,69 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_BROW_SHARED_PINS_H_
++#define CHROME_BROWSER_UI_TABS_BROW_SHARED_PINS_H_
++
++#include <optional>
++#include <set>
++#include <string>
++#include <vector>
++
++#include "url/gurl.h"
++
++class Profile;
++
++namespace helium_pins {
++class PinList;
++}
++
++// brow: the same pinned tabs in every space, if you want that. There is one
++// common list then, for the spaces of all profiles. Below it every space keeps
++// the pins that are its own (brow_pins.h), so that turning it off gives them
++// back: what you unpin meanwhile is gone from both, what you pin belongs to the
++// space you were in. A pin that isn't a website stays within its profile.
++namespace brow {
++
++// Local State: whether the spaces share their pins.
++inline constexpr char kPinsSharedPref[] = "brow.pins.shared";
++// Local State: the common list, and what each space has of its own.
++inline constexpr char kCommonPinsPref[] = "brow.pins.common";
++
++bool ArePinsShared();
++// Loads the profiles of all spaces first, if it is to be turned on.
++void SetPinsShared(bool shared);
++
++// For the pin service. Brings the pins of `space` in line with the common list
++// (or gives it back its own) after taking in what is new there. The ids of pins
++// it drops are added to `gone`. Returns whether `pins` changed.
++bool SettleSharedPins(Profile* profile,
++                      helium_pins::PinList& pins,
++                      const std::string& space,
++                      std::set<std::string>& gone);
++// The user changed the pins of `profile`: the other spaces follow.
++void NoteSharedPinsChanged(Profile* profile, const helium_pins::PinList& pins);
++// A pin of `space` has another page now. Before NoteSharedPinsChanged().
++void NoteSharedPinMoved(Profile* profile,
++                        const std::string& space,
++                        const GURL& from,
++                        const GURL& to);
++// Helium's lasting pins were turned off for `profile`: that is no unpinning.
++void ForgetSeenPins(Profile* profile);
++
++// The space's own pins, if they are kept here.
++std::optional<std::vector<GURL>> GetOwnPins(const std::string& space);
++// Another Mac's list of them. False if they aren't kept here.
++bool SetOwnPins(const std::string& space, const std::vector<GURL>& urls);
++// The common ones, as a space of that profile shows them.
++std::vector<GURL> GetCommonPins(Profile* profile);
++
++// The space moves to another profile. Returns the pins to take along; none if
++// it gets the common ones there anyway.
++std::vector<GURL> TakeOwnPinsAlong(const std::string& space);
++// The space is gone.
++void ForgetOwnPins(const std::string& space);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_TABS_BROW_SHARED_PINS_H_
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -50,6 +50,7 @@
+ #include "chrome/browser/ui/chrome_pages.h"
+ #include "chrome/browser/ui/profiles/profile_picker.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
++#include "chrome/browser/ui/tabs/brow_shared_pins.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+ #include "chrome/browser/ui/views/brow/folder_sync.h"
+@@ -1285,6 +1286,16 @@ class SettingsWindow : public ProfileObs
+       FillExtensions(form, extensions);
+     }
+ 
++    [form beginGroup:@"Pinned tabs"];
++    [form addChoice:@"Pinned tabs"
++             detail:@"Shared ones are put together, each website once. Every "
++                    @"Space gets its own back when you turn it off."
++              items:@[ @"Each Space has its own", @"Same in all Spaces" ]
++           selected:ArePinsShared() ? 1 : 0
++             action:^(NSInteger index) {
++               SetPinsShared(index == 1);
++             }];
++
+     const bool tags_shared = TagsAreShared();
+     [form beginGroup:@"Tags"];
+     [form addChoice:@"Tags"
+--- a/chrome/browser/ui/views/brow/spaces_file.mm
++++ b/chrome/browser/ui/views/brow/spaces_file.mm
+@@ -696,16 +696,19 @@ void CollectSpaces(
+         manager->user_data_dir().Append(dir), /*incognito=*/false,
+         base::BindOnce(
+             // `found` lives until the last of these has run.
+-            [](Pins* found, std::vector<std::string> ids,
++            [](Pins* found, std::vector<std::string> ids, bool as_shown,
+                base::RepeatingClosure loaded, Profile* profile) {
+               for (const std::string& id : ids) {
+                 if (profile) {
+-                  (*found)[id] = GetPinsOfSpace(profile, id);
++                  // Shared pins go into the file once, with their own space;
++                  // a space on its own has all you see in it.
++                  (*found)[id] = as_shown ? GetShownPinsOfSpace(profile, id)
++                                          : GetPinsOfSpace(profile, id);
+                 }
+               }
+               loaded.Run();
+             },
+-            base::Unretained(found), ids, loaded));
++            base::Unretained(found), ids, spaces.size() == 1, loaded));
+   }
+ }
+ 
