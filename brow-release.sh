@@ -81,6 +81,14 @@ brow_check_addresses() {
 
 brow_package() {
   cd "$_src_dir"
+  # Apple Intelligence (Swift) is a library of its own, not part of the build's
+  # own bundle.
+  local ai="$_app/../libbrow_apple_intelligence.dylib"
+  if [ ! -f "$ai" ]; then
+    echo "brow: libbrow_apple_intelligence.dylib wasn't built" >&2
+    return 1
+  fi
+  cp "$ai" "$_app/Contents/Frameworks/"
   # Signed for this Mac only (no Apple developer account).
   codesign --force --deep --sign - "$_app"
   local version dmg

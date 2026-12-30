@@ -1,0 +1,389 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -96,6 +96,10 @@
+ #include "chrome/browser/ui/cocoa/handoff_observer.h"
+ #import "chrome/browser/ui/cocoa/history_menu_bridge.h"
+ #import "chrome/browser/ui/cocoa/profiles/profile_menu_controller.h"
++#include "chrome/browser/ui/views/brow/settings_window.h"
++#include "chrome/browser/ui/views/brow/space_glyph.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "ui/gfx/image/image_skia_util_mac.h"
+ #import "chrome/browser/ui/cocoa/share_menu_controller.h"
+ #import "chrome/browser/ui/cocoa/tab_menu_bridge.h"
+ #include "chrome/browser/ui/dialogs/browser_dialogs.h"
+@@ -682,6 +686,108 @@ class AppControllerProfileObserver : pub
+   AppController* const app_controller_;  // Weak; owns us.
+ };
+ 
++// Dynamic native macOS "Spaces" menu in the menu bar, listing every space
++// with its icon and Ctrl+1..9 shortcuts (matching Cra's Spaces menu).
++@interface BrowSpacesMenuController : NSObject <NSMenuDelegate>
++@end
++
++@implementation BrowSpacesMenuController
++
++- (void)menuNeedsUpdate:(NSMenu*)menu {
++  [menu removeAllItems];
++  brow::SpacesController* const spaces = brow::SpacesController::Get();
++  if (!spaces) {
++    return;
++  }
++  BrowserWindowInterface* const current =
++      GlobalBrowserCollection::GetInstance()->GetLastActiveBrowser();
++  const std::string active_id = current ? spaces->GetSpaceOf(current) : "";
++  const auto list = spaces->GetSpaces();
++  for (size_t i = 0; i < list.size(); ++i) {
++    const brow::Space& space = list[i];
++    NSString* title = base::SysUTF8ToNSString(space.name);
++    NSString* key = i < 9 ? [NSString stringWithFormat:@"%zu", i + 1] : @"";
++    NSMenuItem* item = [[NSMenuItem alloc] initWithTitle:title
++                                                  action:@selector(switchSpace:)
++                                           keyEquivalent:key];
++    item.target = self;
++    item.representedObject = base::SysUTF8ToNSString(space.id);
++    if (i < 9) {
++      item.keyEquivalentModifierMask = NSEventModifierFlagControl;
++    }
++    if (space.id == active_id) {
++      item.state = NSControlStateValueOn;
++    }
++    const ui::ImageModel icon = brow::GetSpaceMenuIcon(space.icon);
++    if (icon.IsImage()) {
++      NSImage* img = icon.GetImage().ToNSImage();
++      img.size = NSMakeSize(16, 16);
++      item.image = img;
++    }
++    [menu addItem:item];
++  }
++  [menu addItem:[NSMenuItem separatorItem]];
++  if (!active_id.empty()) {
++    const bool folded = spaces->IsPinsFolded(active_id);
++    NSMenuItem* fold =
++        [[NSMenuItem alloc] initWithTitle:folded ? @"Show Pinned Tabs"
++                                                 : @"Fold Away Pinned Tabs"
++                                   action:@selector(toggleFoldPins:)
++                            keyEquivalent:@""];
++    fold.target = self;
++    fold.representedObject = base::SysUTF8ToNSString(active_id);
++    [menu addItem:fold];
++    [menu addItem:[NSMenuItem separatorItem]];
++  }
++  NSMenuItem* add = [[NSMenuItem alloc] initWithTitle:@"New Space…"
++                                               action:@selector(newSpace:)
++                                        keyEquivalent:@""];
++  add.target = self;
++  [menu addItem:add];
++  NSMenuItem* manage = [[NSMenuItem alloc] initWithTitle:@"Manage Spaces…"
++                                                  action:@selector(manageSpaces:)
++                                           keyEquivalent:@""];
++  manage.target = self;
++  [menu addItem:manage];
++}
++
++- (void)switchSpace:(NSMenuItem*)sender {
++  BrowserWindowInterface* const current =
++      GlobalBrowserCollection::GetInstance()->GetLastActiveBrowser();
++  if (current && sender.representedObject) {
++    brow::SpacesController::Get()->SwitchTo(
++        current, base::SysNSStringToUTF8(sender.representedObject));
++  }
++}
++
++- (void)toggleFoldPins:(NSMenuItem*)sender {
++  if (!sender.representedObject) {
++    return;
++  }
++  const std::string space_id =
++      base::SysNSStringToUTF8(sender.representedObject);
++  brow::SpacesController* const spaces = brow::SpacesController::Get();
++  spaces->SetPinsFolded(space_id, !spaces->IsPinsFolded(space_id));
++}
++
++- (void)newSpace:(id)sender {
++  BrowserWindowInterface* const current =
++      GlobalBrowserCollection::GetInstance()->GetLastActiveBrowser();
++  if (current) {
++    brow::SpacesController::Get()->AddSpace(current);
++  }
++}
++
++- (void)manageSpaces:(id)sender {
++  BrowserWindowInterface* const current =
++      GlobalBrowserCollection::GetInstance()->GetLastActiveBrowser();
++  if (current) {
++    brow::ShowSettingsWindow(current->GetProfile());
++  }
++}
++
++@end
++
+ @implementation AppController {
+   // Manages the state of the command menu items.
+   std::unique_ptr<CommandUpdater> _menuState;
+@@ -2026,6 +2132,23 @@ class AppControllerProfileObserver : pub
+   NSMenu* mainMenu = [NSApp mainMenu];
+   NSMenuItem* profileMenu = [mainMenu itemWithTag:IDC_PROFILE_MAIN_MENU];
+ 
++  // brow: insert top-level Spaces menu into the macOS menu bar.
++  if (![mainMenu itemWithTitle:@"Spaces"]) {
++    static BrowSpacesMenuController* sSpacesController =
++        [[BrowSpacesMenuController alloc] init];
++    NSMenuItem* spacesItem = [[NSMenuItem alloc] initWithTitle:@"Spaces"
++                                                        action:nil
++                                                 keyEquivalent:@""];
++    NSMenu* spacesSubmenu = [[NSMenu alloc] initWithTitle:@"Spaces"];
++    spacesSubmenu.delegate = sSpacesController;
++    spacesItem.submenu = spacesSubmenu;
++    NSInteger index = [mainMenu indexOfItemWithTag:IDC_TAB_MENU];
++    if (index == -1) {
++      index = std::min<NSInteger>(3, mainMenu.numberOfItems);
++    }
++    [mainMenu insertItem:spacesItem atIndex:index];
++  }
++
+   if (!profiles::IsMultipleProfilesEnabled()) {
+     [mainMenu removeItem:profileMenu];
+     return;
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -48,6 +48,7 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   // brow: which space links from other apps open in (link_rules.h).
+   registry->RegisterListPref("brow.link_rules");
+   registry->RegisterDictionaryPref("brow.spaces.parked");
++  registry->RegisterDictionaryPref("brow.spaces.folded_pins");
+   registry->RegisterBooleanPref("brow.spaces.in_colour", false);
+   registry->RegisterDictionaryPref("brow.pins.incoming");
+   registry->RegisterDictionaryPref("brow.folders");
+@@ -236,6 +237,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.tabs.background_below", true);
+   // Option-click (or Cmd+Option-click) opens a web link in Split View.
+   registry->RegisterBooleanPref("brow.tabs.option_click_split", true);
++  // Outline the active favorite tile in colors sampled from its logo.
++  registry->RegisterBooleanPref("brow.favorites.logo_colors", true);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -458,6 +458,18 @@ class Collector {
+     }
+     SpacesController* const spaces = SpacesController::Get();
+     const std::string here = spaces->GetSpaceOf(browser_);
++    if (!here.empty()) {
++      const bool folded = spaces->IsPinsFolded(here);
++      Add("space:fold_pins",
++          folded ? u"Show Pinned Tabs" : u"Fold Away Pinned Tabs",
++          folded ? "chevron.down" : "chevron.up",
++          {u"fold pins", u"pinned tabs", u"favorites"},
++          base::BindRepeating(
++              [](const std::string& id, bool now_folded, Browser*) {
++                SpacesController::Get()->SetPinsFolded(id, !now_folded);
++              },
++              here, folded));
++    }
+     const base::FilePath profile_dir =
+         browser_->GetProfile()->GetPath().BaseName();
+     tabs::TabInterface* const tab = GetTab();
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -51,6 +51,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.auto_pip.enabled",
+     "brow.clean_links.enabled",
+     "brow.command_bar.open_tabs",
++    "brow.favorites.logo_colors",
+     "brow.film.default_percent",
+     "brow.film.enabled",
+     "brow.highlights.pen",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1099,6 +1099,9 @@ class SettingsWindow : public ProfileObs
+               @"Hold ⌥ (or ⌘⌥) when clicking a link to open it beside the "
+               @"current page.",
+               "brow.tabs.option_click_split");
++    AddSwitch(form, @"Favorites in their logo's colors",
++              @"Outline the open favorite tile in colors from its icon.",
++              "brow.favorites.logo_colors");
+     [form beginGroup:@"Previews"];
+     AddSwitch(form, @"Mail",
+               @"Rest the pointer on a pinned or saved Gmail tab to see what's "
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -377,6 +377,35 @@ SpacesController::SpacesController() {
+ }
+ SpacesController::~SpacesController() = default;
+ 
++bool SpacesController::IsPinsFolded(const std::string& space_id) const {
++  if (space_id.empty()) {
++    return false;
++  }
++  PrefService* const prefs = LocalState();
++  return prefs && prefs->GetDict(kSpacesFoldedPinsPref)
++                      .FindBool(space_id)
++                      .value_or(false);
++}
++
++void SpacesController::SetPinsFolded(const std::string& space_id, bool folded) {
++  if (space_id.empty()) {
++    return;
++  }
++  PrefService* const prefs = LocalState();
++  if (!prefs) {
++    return;
++  }
++  {
++    ScopedDictPrefUpdate update(prefs, kSpacesFoldedPinsPref);
++    if (folded) {
++      update->Set(space_id, true);
++    } else {
++      update->Remove(space_id);
++    }
++  }
++  NotifyChanged();
++}
++
+ std::vector<Space> SpacesController::GetSpaces() const {
+   std::vector<Space> spaces;
+   PrefService* prefs = LocalState();
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -57,6 +57,8 @@ struct Space {
+ 
+ // Local State: new spaces get colours of their own.
+ inline constexpr char kSpacesInColourPref[] = "brow.spaces.in_colour";
++// Local State: space id -> bool (whether pinned tabs are folded away).
++inline constexpr char kSpacesFoldedPinsPref[] = "brow.spaces.folded_pins";
+ // Colours to start from, two each: sky, violet, plum, rose, coral, peach, lemon
+ // and mint.
+ const std::vector<SpaceLook>& GetSuggestedLooks();
+@@ -91,6 +93,9 @@ class SpacesController {
+   std::optional<Space> GetCurrentSpace() const;
+   // The space shown in this window, or "" (private windows, popups, apps).
+   std::string GetSpaceOf(BrowserWindowInterface* browser) const;
++  // Whether pinned tabs are folded away in `space_id`.
++  bool IsPinsFolded(const std::string& space_id) const;
++  void SetPinsFolded(const std::string& space_id, bool folded);
+   // "brow-space:<id>" for the session file, or "".
+   std::string GetWorkspaceTag(BrowserWindowInterface* browser) const;
+ 
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view_vertical_layout.cc
+@@ -10,6 +10,7 @@
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -28,6 +29,18 @@ gfx::Size PinnedTabContainerViewVertical
+       PinnedTabContainerView().collection_node_->GetDirectChildren().empty()) {
+     return gfx::Size();
+   }
++#if BUILDFLAG(IS_MAC)
++  if (const auto* controller =
++          PinnedTabContainerView().collection_node_->GetController()) {
++    if (BrowserWindowInterface* browser =
++            controller->GetBrowserWindowInterface()) {
++      brow::SpacesController* const spaces = brow::SpacesController::Get();
++      if (spaces->IsPinsFolded(spaces->GetSpaceOf(browser))) {
++        return gfx::Size();
++      }
++    }
++  }
++#endif
+ 
+   // The minimum size should be enough to show a row and a half, if needed.
+   auto collapse_state = PinnedTabContainerView().GetTabStripCollapseState();
+@@ -65,6 +78,22 @@ PinnedTabContainerViewVerticalLayout::Ca
+     layouts.host_size = gfx::Size(0, 0);
+     return layouts;
+   }
++#if BUILDFLAG(IS_MAC)
++  if (const auto* controller =
++          PinnedTabContainerView().collection_node_->GetController()) {
++    if (BrowserWindowInterface* browser =
++            controller->GetBrowserWindowInterface()) {
++      brow::SpacesController* const spaces = brow::SpacesController::Get();
++      if (spaces->IsPinsFolded(spaces->GetSpaceOf(browser))) {
++        layouts.host_size = gfx::Size(0, 0);
++        for (views::View* child : children) {
++          layouts.child_layouts.emplace_back(child, false, gfx::Rect());
++        }
++        return layouts;
++      }
++    }
++  }
++#endif
+ 
+   // Child width will be uniform and match the largest child's width.
+   bool contains_split = false;
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -1278,6 +1278,67 @@ void TabView::OnPaint(gfx::Canvas* canva
+                           flags);
+   }
+ 
++  // brow: outline the active favorite tile in colors sampled from its logo.
++  if (pinned_ && IsActive() && !collapsed_ && !tab_data_.favicon.IsEmpty()) {
++    bool use_logo_colors = true;
++    if (const tabs::TabInterface* tab = GetTabInterface()) {
++      if (const BrowserWindowInterface* browser =
++              tab->GetBrowserWindowInterface()) {
++        use_logo_colors = browser->GetProfile()->GetPrefs()->GetBoolean(
++            "brow.favorites.logo_colors");
++      }
++    }
++    if (use_logo_colors) {
++      const gfx::ImageSkia skia =
++          tab_data_.favicon.Rasterize(GetColorProvider());
++      if (!skia.isNull() && skia.bitmap()) {
++        const SkBitmap& bmp = *skia.bitmap();
++        double r_sum = 0, g_sum = 0, b_sum = 0, weight_sum = 0;
++        for (int y = 0; y < bmp.height(); ++y) {
++          for (int x = 0; x < bmp.width(); ++x) {
++            const SkColor c = bmp.getColor(x, y);
++            const int a = SkColorGetA(c);
++            if (a < 180) {
++              continue;
++            }
++            const double r = SkColorGetR(c) / 255.0;
++            const double g = SkColorGetG(c) / 255.0;
++            const double b = SkColorGetB(c) / 255.0;
++            const double max_c = std::max({r, g, b});
++            const double min_c = std::min({r, g, b});
++            const double sat = max_c > 0 ? (max_c - min_c) / max_c : 0;
++            if (sat < 0.28 || max_c < 0.18 || min_c > 0.92) {
++              continue;
++            }
++            const double w = sat * (a / 255.0);
++            r_sum += r * w;
++            g_sum += g * w;
++            b_sum += b * w;
++            weight_sum += w;
++          }
++        }
++        if (weight_sum > 2.0) {
++          const SkColor logo_color = SkColorSetARGB(
++              0xD9,
++              static_cast<U8CPU>(std::clamp(r_sum / weight_sum * 255.0, 0.0,
++                                            255.0)),
++              static_cast<U8CPU>(std::clamp(g_sum / weight_sum * 255.0, 0.0,
++                                            255.0)),
++              static_cast<U8CPU>(std::clamp(b_sum / weight_sum * 255.0, 0.0,
++                                            255.0)));
++          cc::PaintFlags ring;
++          ring.setAntiAlias(true);
++          ring.setStyle(cc::PaintFlags::kStroke_Style);
++          ring.setStrokeWidth(1.5f);
++          ring.setColor(logo_color);
++          gfx::RectF rect(GetLocalBounds());
++          rect.Inset(0.75f);
++          canvas->DrawRoundRect(rect, 9.0f, ring);
++        }
++      }
++    }
++  }
++
+   views::View::OnPaint(canvas);
+ }
+ 

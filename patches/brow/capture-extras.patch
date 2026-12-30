@@ -1,0 +1,197 @@
+--- a/chrome/browser/ui/views/brow/screenshot_tool.mm
++++ b/chrome/browser/ui/views/brow/screenshot_tool.mm
+@@ -41,6 +41,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "base/values.h"
++#include "chrome/browser/ui/brow_peek_hook.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
+ #import "chrome/browser/ui/views/brow/screenshot_view.h"
+@@ -429,6 +430,133 @@ class ScreenshotTool : public content::W
+         ISOLATED_WORLD_ID_CHROME_INTERNAL);
+   }
+ 
++  void CopyPortrait(CGImageRef picture, bool use_wallpaper) {
++    // Portrait Mode framing (adapted from Cra's PortraitCapture, MIT, Victor
++    // Kildahl): rounded page inside a translucent glass ring on either the
++    // page's own dominant color gradient or the desktop wallpaper.
++    const size_t src_w = std::max<size_t>(1, CGImageGetWidth(picture));
++    const size_t src_h = std::max<size_t>(1, CGImageGetHeight(picture));
++    const CGFloat page_w = 2160.0;
++    const CGFloat page_h = std::round(page_w * src_h / src_w);
++    const CGFloat margin = 192.0;
++    const CGFloat frame_w = 9.0;
++    const CGFloat canvas_w = page_w + 2 * margin;
++    const CGFloat canvas_h = page_h + 2 * margin;
++
++    ScopedCFTypeRef<CGColorSpaceRef> cs(CGColorSpaceCreateDeviceRGB());
++    ScopedCFTypeRef<CGContextRef> ctx(CGBitmapContextCreate(
++        nullptr, static_cast<size_t>(canvas_w), static_cast<size_t>(canvas_h),
++        8, 0, cs.get(),
++        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
++    if (!ctx) {
++      return;
++    }
++    const CGRect canvas = CGRectMake(0, 0, canvas_w, canvas_h);
++    bool drew_wallpaper = false;
++    if (use_wallpaper) {
++      NSScreen* const screen = NSScreen.mainScreen;
++      NSURL* const wall_url =
++          screen
++              ? [NSWorkspace.sharedWorkspace desktopImageURLForScreen:screen]
++              : nil;
++      NSImage* const wall =
++          wall_url ? [[NSImage alloc] initWithContentsOfURL:wall_url] : nil;
++      CGImageRef wall_cg =
++          wall ? [wall CGImageForProposedRect:nil context:nil hints:nil] : nil;
++      if (wall_cg) {
++        const CGFloat ww = std::max<CGFloat>(1, CGImageGetWidth(wall_cg));
++        const CGFloat wh = std::max<CGFloat>(1, CGImageGetHeight(wall_cg));
++        const CGFloat scale = std::max(canvas_w / ww, canvas_h / wh);
++        const CGFloat dw = ww * scale;
++        const CGFloat dh = wh * scale;
++        CGContextDrawImage(
++            ctx.get(),
++            CGRectMake((canvas_w - dw) / 2, (canvas_h - dh) / 2, dw, dh),
++            wall_cg);
++        drew_wallpaper = true;
++      }
++    }
++    if (!drew_wallpaper) {
++      // Sample the picture's average hue for a calm gradient backdrop.
++      uint8_t px[4 * 8 * 8] = {};
++      ScopedCFTypeRef<CGContextRef> tiny(CGBitmapContextCreate(
++          px, 8, 8, 8, 32, cs.get(),
++          kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big));
++      double r_sum = 0, g_sum = 0, b_sum = 0;
++      if (tiny) {
++        CGContextDrawImage(tiny.get(), CGRectMake(0, 0, 8, 8), picture);
++        for (int i = 0; i < 64; ++i) {
++          r_sum += px[i * 4] / 255.0;
++          g_sum += px[i * 4 + 1] / 255.0;
++          b_sum += px[i * 4 + 2] / 255.0;
++        }
++      }
++      const CGFloat r = static_cast<CGFloat>(r_sum / 64.0);
++      const CGFloat g = static_cast<CGFloat>(g_sum / 64.0);
++      const CGFloat b = static_cast<CGFloat>(b_sum / 64.0);
++      const CGFloat top[4] = {std::min(1.0, r * 0.85 + 0.14),
++                              std::min(1.0, g * 0.85 + 0.14),
++                              std::min(1.0, b * 0.85 + 0.16), 1.0};
++      const CGFloat bot[4] = {r * 0.55 + 0.08, g * 0.55 + 0.08,
++                              b * 0.55 + 0.12, 1.0};
++      ScopedCFTypeRef<CGColorRef> c1(CGColorCreate(cs.get(), top));
++      ScopedCFTypeRef<CGColorRef> c2(CGColorCreate(cs.get(), bot));
++      NSArray* colors = @[ (__bridge id)c1.get(), (__bridge id)c2.get() ];
++      ScopedCFTypeRef<CGGradientRef> grad(CGGradientCreateWithColors(
++          cs.get(), (__bridge CFArrayRef)colors, nullptr));
++      CGContextDrawLinearGradient(
++          ctx.get(), grad.get(), CGPointMake(0, canvas_h),
++          CGPointMake(canvas_w, 0),
++          kCGGradientDrawsBeforeStartLocation |
++              kCGGradientDrawsAfterEndLocation);
++    }
++
++    const CGRect page_rect = CGRectMake(margin, margin, page_w, page_h);
++    const CGRect frame_rect = CGRectInset(page_rect, -frame_w, -frame_w);
++    // Frosted outer glass ring (Cra: white 50% with 88% rim).
++    CGPathRef frame_path = CGPathCreateWithRoundedRect(frame_rect, 18, 18, nil);
++    CGContextAddPath(ctx.get(), frame_path);
++    CGContextSetRGBFillColor(ctx.get(), 1, 1, 1, 0.50);
++    CGContextFillPath(ctx.get());
++    CGContextAddPath(ctx.get(), frame_path);
++    CGContextSetRGBStrokeColor(ctx.get(), 1, 1, 1, 0.88);
++    CGContextSetLineWidth(ctx.get(), 2);
++    CGContextStrokePath(ctx.get());
++    CGPathRelease(frame_path);
++
++    // Clipped rounded page.
++    CGContextSaveGState(ctx.get());
++    CGPathRef page_path = CGPathCreateWithRoundedRect(page_rect, 10, 10, nil);
++    CGContextAddPath(ctx.get(), page_path);
++    CGContextClip(ctx.get());
++    CGContextDrawImage(ctx.get(), page_rect, picture);
++    CGPathRelease(page_path);
++    CGContextRestoreGState(ctx.get());
++
++    // Quiet "Captured with brow" watermark centered in the bottom margin.
++    NSString* const mark = @"Captured with brow";
++    NSDictionary* const attrs = @{
++      NSFontAttributeName : [NSFont systemFontOfSize:26
++                                              weight:NSFontWeightMedium],
++      NSForegroundColorAttributeName : [NSColor colorWithWhite:1 alpha:0.8],
++    };
++    NSGraphicsContext* const old = NSGraphicsContext.currentContext;
++    NSGraphicsContext.currentContext =
++        [NSGraphicsContext graphicsContextWithCGContext:ctx.get() flipped:NO];
++    const NSSize msize = [mark sizeWithAttributes:attrs];
++    [mark drawAtPoint:NSMakePoint((canvas_w - msize.width) / 2,
++                                  (margin - msize.height) / 2)
++       withAttributes:attrs];
++    NSGraphicsContext.currentContext = old;
++    (void)canvas;
++
++    ScopedCFTypeRef<CGImageRef> out(CGBitmapContextCreateImage(ctx.get()));
++    if (out) {
++      CopyPicture(out.get(), 2.0);
++      Say(@"Copied Portrait");
++    }
++  }
++
+   void Do(BrowShotAction action, CGImageRef picture) {
+     if (ending_ || busy_) {
+       return;
+@@ -449,6 +577,12 @@ class ScreenshotTool : public content::W
+       case BrowShotAction::kSaveAs:
+         SaveAs(image);
+         return;
++      case BrowShotAction::kPortraitColor:
++        CopyPortrait(picture, /*use_wallpaper=*/false);
++        return;
++      case BrowShotAction::kPortraitWallpaper:
++        CopyPortrait(picture, /*use_wallpaper=*/true);
++        return;
+       case BrowShotAction::kCopyText:
+         busy_ = true;
+         reading_ = true;
+@@ -950,11 +1084,12 @@ void ToggleScreenshotTool(BrowserWindowI
+     return;
+   }
+   BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
+-  tabs::TabInterface* const tab = browser->GetActiveTabInterface();
+-  if (!view || !tab || !tab->GetContents()) {
++  // Capture the Peek's page if one is open in front (otherwise the active tab).
++  content::WebContents* const page = GetPageInFront(browser);
++  if (!view || !page) {
+     return;
+   }
+-  open = std::make_unique<ScreenshotTool>(view, tab->GetContents(), whole_page);
++  open = std::make_unique<ScreenshotTool>(view, page, whole_page);
+   if (!open->Start()) {
+     open.reset();
+   }
+--- a/chrome/browser/ui/views/brow/screenshot_view.h
++++ b/chrome/browser/ui/views/brow/screenshot_view.h
+@@ -17,6 +17,8 @@ enum class BrowShotAction {
+   kAirDrop,
+   kNotes,
+   kCopyText,
++  kPortraitColor,
++  kPortraitWallpaper,
+ };
+ 
+ @protocol BrowScreenshotDelegate <NSObject>
+--- a/chrome/browser/ui/views/brow/screenshot_view.mm
++++ b/chrome/browser/ui/views/brow/screenshot_view.mm
+@@ -496,6 +496,10 @@ const std::vector<MenuRow>& AllRows() {
+       {kDrawOnIt, @"pencil.tip.crop.circle", @"Draw on It", nil, true},
+       {static_cast<int>(BrowShotAction::kCopyText), @"text.viewfinder",
+        @"Copy Its Text"},
++      {static_cast<int>(BrowShotAction::kPortraitColor), @"photo.artframe",
++       @"Portrait Mode (Color)"},
++      {static_cast<int>(BrowShotAction::kPortraitWallpaper), @"photo.fill",
++       @"Portrait Mode (Wallpaper)"},
+       {kTakeAgain, @"arrow.counterclockwise", @"Take Again"},
+   };
+   return *rows;

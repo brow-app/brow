@@ -1,0 +1,506 @@
+--- a/chrome/browser/ui/views/brow/boosts.mm
++++ b/chrome/browser/ui/views/brow/boosts.mm
+@@ -19,6 +19,7 @@
+ #include "base/apple/foundation_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/json/json_writer.h"
+ #include "base/json/string_escape.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/strings/strcat.h"
+@@ -227,110 +228,341 @@ constexpr char kApply[] = R"js((() => {
+     document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+ })())js";
+ 
+-// Lets you click what should go. A pane of glass lies over the page meanwhile,
+-// so no click gets through to it.
+-constexpr char16_t kStartHiding[] = uR"js((() => {
++// Interactive Zap with a shelf and "Zap all related elements" slider (ported
++// from Cra's BoostZap, MIT, Victor Kildahl). Built purely from DOM elements
++// inside a closed shadow root so Trusted Types pages (YouTube, Gmail, etc.)
++// accept it cleanly.
++constexpr char kStartZapTemplate[] = R"js((() => {
+   if (globalThis.__browHide) return;
+-  const state = globalThis.__browHide = {picked: [], done: false};
+-  const host = document.createElement('div');
+-  const css = (el, rules) => { for (const [k, v] of Object.entries(rules))
+-      el.style.setProperty(k, v, 'important'); };
+-  css(host, {all: 'initial', position: 'fixed', inset: '0', display: 'block',
+-             'z-index': '2147483647', cursor: 'crosshair'});
++  const initialZapped = $1;
++  const state = globalThis.__browHide = {
++    picked: [], unpicked: [], zapped: [...initialZapped], done: false
++  };
++  const host = document.createElement('brow-zap');
+   const root = host.attachShadow({mode: 'closed'});
+-  const box = document.createElement('div');
+-  css(box, {position: 'fixed', display: 'none', 'box-sizing': 'border-box',
+-            border: '2px solid AccentColor', 'border-radius': '6px',
+-            background: 'color-mix(in srgb, AccentColor 18%, transparent)',
+-            'pointer-events': 'none'});
+-  const bar = document.createElement('div');
+-  css(bar, {position: 'fixed', bottom: '22px', left: '50%',
+-            transform: 'translateX(-50%)', display: 'flex', gap: '12px',
+-            'align-items': 'center', padding: '7px 8px 7px 16px',
+-            'border-radius': '99px', font: '500 13px system-ui',
+-            color: '#fff', background: 'rgba(38,38,40,.86)',
+-            'backdrop-filter': 'blur(20px)', cursor: 'default',
+-            'white-space': 'nowrap',
+-            'box-shadow': '0 6px 24px rgba(0,0,0,.3)'});
+-  bar.append('Click what you want to hide');
+-  const done = document.createElement('div');
+-  css(done, {padding: '4px 12px', 'border-radius': '99px',
+-             background: 'rgba(255,255,255,.18)'});
+-  done.textContent = 'Done';
+-  bar.append(done);
+-  root.append(box, bar);
+-  document.documentElement.append(host);
+-
+-  const steady = s => s && s.length < 40 && !/\d{3,}/.test(s);
+-  const count = s => { try { return document.querySelectorAll(s).length; }
+-                       catch { return 0; } };
+-  const describe = el => {
+-    const path = [];
+-    for (let cur = el; cur && cur !== document.body &&
+-         cur !== document.documentElement && path.length < 7;
+-         cur = cur.parentElement) {
+-      if (steady(cur.id) && count('#' + CSS.escape(cur.id)) === 1) {
+-        path.unshift('#' + CSS.escape(cur.id));
+-        break;
++  host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none';
++  const style = document.createElement('style');
++  style.textContent = `
++    *{box-sizing:border-box;font-family:-apple-system,BlinkMacSystemFont,sans-serif;-webkit-font-smoothing:antialiased}
++    .hl{position:fixed;border:1px solid color(display-p3 .9686 .8078 .2745 / .8);border-radius:3px;pointer-events:none}
++    .dim{position:fixed;inset:0;bottom:58px;background:rgba(0,0,0,.36);display:none;pointer-events:none}
++    .pop{position:fixed;display:none;width:max-content;border-radius:16px;overflow:hidden;pointer-events:auto;
++      background:linear-gradient(color(display-p3 .9725 .9765 .9922),color(display-p3 .9451 .949 .9647));
++      box-shadow:0 0 0 .5px rgba(0,0,0,.2),0 8px 24px rgba(0,0,0,.22)}
++    .row{display:flex;flex-wrap:wrap;gap:9px;padding:9.5px 9px}
++    .pop button{all:unset;box-sizing:border-box;min-height:36px;max-width:100%;padding:7px 12px;border-radius:9px;
++      color:#fff;font-size:14px;font-weight:500;line-height:22px;cursor:default;box-shadow:0 2px 8px rgba(0,0,0,.18)}
++    .pop button:enabled:hover{filter:brightness(1.08)}
++    .pop button:enabled:active{filter:brightness(.92)}
++    .this{background:linear-gradient(color(display-p3 .9216 .3059 .2745),color(display-p3 .9176 .1882 .1451))}
++    .rel{flex:1 1 auto;position:relative;overflow:hidden;
++      background:linear-gradient(color(display-p3 .9569 .5922 .3765),color(display-p3 .9255 .4706 .2588))}
++    .rel.scrub{background:linear-gradient(color(display-p3 .6863 .6863 .7059),color(display-p3 .6275 .6275 .6431))}
++    .rel i{position:absolute;left:0;top:0;bottom:0;width:0;display:none;
++      background:linear-gradient(color(display-p3 .9608 .702 .451),color(display-p3 .949 .6431 .3373))}
++    .rel.scrub i{display:block}.rel span{position:relative}
++    .cancel{background:linear-gradient(color(display-p3 .4039 .4039 .4039),color(display-p3 .251 .251 .251))}
++    .pop button:disabled{opacity:.45}
++    .foot{height:30px;line-height:30px;padding:0 13px;background:color(display-p3 .9137 .9137 .9294);
++      color:color(display-p3 .5255 .5255 .5333);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:427px}
++    .foot b{font-weight:600;margin-right:6px}
++    .shelf{position:fixed;left:0;right:0;bottom:0;height:58px;display:flex;align-items:center;gap:8px;padding:10px 14px;
++      background:rgba(30,30,34,.82);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px);
++      border-top:.5px solid rgba(255,255,255,.14);color:#fff;pointer-events:auto}
++    .cells{display:flex;align-items:center;gap:8px;overflow-x:auto;flex:0 1 auto;max-width:calc(100% - 260px)}
++    .cell{flex:0 0 38px;width:38px;height:38px;border-radius:9px;background:rgba(255,255,255,.14);
++      border:.5px solid rgba(255,255,255,.22);display:flex;align-items:center;justify-content:center;
++      color:#ffd04a;font-size:14px;font-weight:600;cursor:default;user-select:none}
++    .cell:hover{background:rgba(255,255,255,.26);color:#fff}
++    .hint{font-size:13px;color:rgba(255,255,255,.76);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1 1 auto}
++    .hint.center{text-align:center}
++    .hint.pill{flex:0 1 auto;background:rgba(255,255,255,.16);padding:4px 12px;border-radius:99px;font-size:12px;color:#fff}
++    .done{all:unset;box-sizing:border-box;flex:0 0 auto;margin-left:auto;min-width:58px;height:38px;padding:0 14px;
++      border-radius:9px;background:rgba(255,255,255,.2);color:#fff;font-size:14px;font-weight:600;
++      display:flex;align-items:center;justify-content:center;cursor:default}
++    .done:hover{background:rgba(255,255,255,.3)}
++  `;
++  const mk = (tag, cls, text) => {
++    const n = document.createElement(tag);
++    if (cls) n.className = cls;
++    if (text != null) n.textContent = text;
++    return n;
++  };
++  const dim = mk('div', 'dim');
++  const hls = mk('div', 'hls');
++  const pop = mk('div', 'pop');
++  const row = mk('div', 'row');
++  const btnThis = mk('button', 'this', 'Zap this');
++  const btnRel = mk('button', 'rel');
++  const relFill = mk('i');
++  btnRel.append(relFill, mk('span', '', 'Zap all related elements'));
++  const btnCancel = mk('button', 'cancel', 'Cancel');
++  row.append(btnThis, btnRel, btnCancel);
++  const foot = mk('div', 'foot');
++  const footCount = mk('b');
++  const footSel = mk('span');
++  foot.append(footCount, footSel);
++  pop.append(row, foot);
++
++  const shelf = mk('div', 'shelf');
++  const cells = mk('div', 'cells');
++  const hint = mk('div', 'hint center', 'Click elements on the page to Zap them');
++  const done = mk('button', 'done', 'Done');
++  shelf.append(cells, hint, done);
++  root.append(style, dim, hls, pop, shelf);
++
++  const tint = document.createElement('brow-zap-tint');
++  tint.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483646;pointer-events:none;mix-blend-mode:multiply';
++  document.documentElement.append(tint, host);
++
++  const count = s => { try { return document.querySelectorAll(s).length; } catch { return 0; } };
++  const esc = CSS.escape;
++  const ok = c => /^[A-Za-z_-][\w-]*$/.test(c) && c.length <= 32 && (c.match(/\d/g) || []).length <= 2;
++  const isPage = e => !e || e === document.body || e === document.documentElement || e === host || e === tint;
++  const part = e => e.tagName.toLowerCase() + [...e.classList].filter(ok).map(c => '.' + esc(c)).join('');
++  const idOf = e => e.id && ok(e.id) && count('#' + esc(e.id)) === 1 ? '#' + esc(e.id) : null;
++  const thisSel = e => {
++    const id = idOf(e);
++    if (id) return id;
++    if (count(part(e)) === 1) return part(e);
++    const p = [];
++    for (let n = e; n && !isPage(n); n = n.parentElement) {
++      const nid = idOf(n);
++      if (nid) { p.unshift(nid); break; }
++      const same = n.parentElement ? [...n.parentElement.children].filter(x => x.tagName === n.tagName) : [n];
++      p.unshift(part(n) + (same.length > 1 ? ':nth-of-type(' + (same.indexOf(n) + 1) + ')' : ''));
++      const s = p.join(' > ');
++      if (count(s) === 1) return s;
++    }
++    return p.join(' > ') || part(e);
++  };
++  const words = ['ad','article','author','banner','body','button','card','comment','container','content','date','entry','feed','footer','grid','header','icon','image','item','label','line','link','list','logo','main','media','menu','meta','nav','news','page','post','promo','row','search','section','sidebar','social','sponsor','story','tag','text','thing','time','title','user','video','widget','wrapper'];
++  const known = s => words.some(w => s.toLowerCase().includes(w));
++  const generated = s => !known(s) && ((s.match(/[0-9]/g) || []).length > 2 || /[bcdfghjklmnpqrstvwxz]{5}/i.test(s));
++  const plain = v => v.length <= 40 && !/["{};@<]/.test(v) && !v.includes('\\') && !v.includes('\n');
++  const semantic = new Set(['a','article','aside','blockquote','button','figure','footer','form','h1','h2','h3','h4','h5','h6','header','img','li','main','nav','p','picture','section','svg','table','td','tr','video']);
++  const terms = n => {
++    const t = [], tag = n.tagName.toLowerCase();
++    if (/^[a-z][a-z0-9-]*$/.test(tag)) t.push([tag, semantic.has(tag) || tag.includes('-') ? .5 : -.1]);
++    if (n.id && ok(n.id) && !generated(n.id)) t.push(['#' + n.id, known(n.id) ? 1 : .2]);
++    for (const c of n.classList) if (ok(c) && !generated(c)) t.push(['.' + c, known(c) ? 1 : .3]);
++    for (const a of ['role','aria-label','data-testid','itemprop']) {
++      const v = n.getAttribute(a);
++      if (v && plain(v)) t.push(['[' + a + '="' + v + '"]', a === 'data-testid' ? 1 : .6]);
++    }
++    const p = n.parentElement;
++    if (p && p.children.length > 1) {
++      const k = [...p.children].indexOf(n);
++      t.push([k === 0 ? ':first-child' : k === p.children.length - 1 ? ':last-child' : ':nth-child(' + (k + 1) + ')', -.1]);
++    }
++    return t;
++  };
++  const cands = e => {
++    const best = new Map(), tried = new Set();
++    const add = (s, score) => {
++      if (tried.has(s) || tried.size > 600) return;
++      tried.add(s);
++      let n;
++      try { if (!e.matches(s) || e.querySelector(s)) return; n = document.querySelectorAll(s).length; } catch { return; }
++      if (n < 2 || n > 100) return;
++      score -= s.length / 200;
++      const b = best.get(n);
++      if (!b || score > b.score) best.set(n, {s, n, score});
++    };
++    const own = terms(e), tag = e.tagName.toLowerCase();
++    for (const [t, v] of own) { add(t, v); if (t !== tag) add(tag + t, v + .2); }
++    let a = e.parentElement;
++    for (let d = 1; a && !isPage(a) && d <= 4; d++, a = a.parentElement) {
++      for (const [at, av] of terms(a)) {
++        for (const [t, v] of own) {
++          add(at + ' ' + t, av + v - .1 * d);
++          if (d === 1) add(at + ' > ' + t, av + v - .15);
++        }
+       }
+-      let part = CSS.escape(cur.localName) + [...cur.classList].filter(steady)
+-          .slice(0, 3).map(c => '.' + CSS.escape(c)).join('');
+-      const all = cur.parentElement ? [...cur.parentElement.children] : [];
+-      if (all.filter(e => e.matches(part)).length > 1)
+-        part += `:nth-child(${all.indexOf(cur) + 1})`;
+-      path.unshift(part);
+-      if (count(path.join(' > ')) === 1) break;
+-    }
+-    return path.join(' > ');
+-  };
+-  let found = null;
+-  const look = e => {
+-    const under = document.elementsFromPoint(e.clientX, e.clientY)
+-        .find(el => el !== host);
+-    found = under && under !== document.body &&
+-            under !== document.documentElement ? under : null;
+-    if (bar.contains(root.elementFromPoint(e.clientX, e.clientY))) found = null;
+-    if (!found) { css(box, {display: 'none'}); return; }
+-    const r = found.getBoundingClientRect();
+-    css(box, {display: 'block', left: r.left + 'px', top: r.top + 'px',
+-              width: r.width + 'px', height: r.height + 'px'});
++    }
++    let list = [...best.values()].sort((x, y) => x.n - y.n);
++    if (list.length > 14) {
++      const kept = new Map();
++      for (const c of list) { const k = Math.floor(Math.log10(c.n) * 6); if (!kept.has(k)) kept.set(k, c); }
++      list = [...kept.values()].slice(0, 14);
++    }
++    const one = thisSel(e);
++    return [{s: one, n: count(one)}, ...list];
++  };
++
++  let over = null, held = null, hoveredCell = null, dimmed = false;
++  const setHint = () => {
++    if (hoveredCell != null && state.zapped[hoveredCell]) {
++      hint.className = 'hint pill';
++      hint.textContent = 'Restore ' + state.zapped[hoveredCell];
++    } else if (state.zapped.length === 0) {
++      hint.className = 'hint center';
++      hint.textContent = 'Click elements on the page to Zap them';
++    } else {
++      hint.className = 'hint';
++      hint.textContent = '← Click to unzap';
++    }
++  };
++  const renderShelf = () => {
++    cells.replaceChildren();
++    state.zapped.forEach((sel, i) => {
++      const cell = mk('div', 'cell', '⚡');
++      cell.title = 'Restore ' + sel;
++      cell.addEventListener('mouseenter', () => {
++        hoveredCell = i; dimmed = true; dim.style.display = 'block'; closePop(); setHint();
++      });
++      cell.addEventListener('mouseleave', () => {
++        if (hoveredCell === i) { hoveredCell = null; dimmed = false; dim.style.display = 'none'; setHint(); }
++      });
++      cell.addEventListener('click', ev => {
++        ev.stopPropagation();
++        state.zapped.splice(i, 1);
++        state.unpicked.push(sel);
++        hoveredCell = null; dimmed = false; dim.style.display = 'none';
++        renderShelf();
++      });
++      cells.append(cell);
++    });
++    setHint();
++  };
++  const box = e => { const r = e.getBoundingClientRect(); return {x: r.left - 4, y: r.top - 4, w: r.width + 8, h: r.height + 8}; };
++  const show = (el, b) => {
++    el.style.display = 'block'; el.style.left = b.x + 'px'; el.style.top = b.y + 'px';
++    if (b.w != null) { el.style.width = b.w + 'px'; el.style.height = b.h + 'px'; }
++  };
++  const light = els => {
++    while (hls.children.length < els.length) {
++      hls.append(mk('div', 'hl'));
++      const f = mk('div');
++      f.style.cssText = 'position:fixed;background:color(display-p3 .9686 .8078 .2745);border-radius:3px';
++      tint.append(f);
++    }
++    [...hls.children].forEach((h, i) => {
++      const f = tint.children[i];
++      if (i < els.length) { const b = box(els[i]); show(h, b); show(f, b); }
++      else { h.style.display = f.style.display = 'none'; }
++    });
++  };
++  const draw = () => {
++    const e = held ? held.el : over;
++    if (!e || !e.isConnected) { light([]); pop.style.display = 'none'; return; }
++    const c = held && held.cands[held.idx];
++    const els = c && held.idx > 0 ? [...document.querySelectorAll(c.s)] : [e];
++    light(els);
++    if (held) {
++      const b = box(e);
++      pop.style.minWidth = Math.min(innerWidth, 427, Math.max(364, b.w + 3)) + 'px';
++      pop.style.maxWidth = innerWidth + 'px';
++      pop.style.display = 'block';
++      const r = pop.getBoundingClientRect(), w = Math.ceil(r.width), ph = Math.ceil(r.height);
++      let x = Math.min(Math.max(0, b.x + (b.w - w) / 2), innerWidth - w);
++      let y = b.y + b.h + 8;
++      if (y + ph > innerHeight - 58 && b.y - 8 - ph >= 0) y = b.y - 8 - ph;
++      y = Math.max(0, Math.min(y, innerHeight - 58 - ph));
++      show(pop, {x, y});
++    } else {
++      pop.style.display = 'none';
++    }
++  };
++  const closePop = () => { held = null; over = null; btnRel.classList.remove('scrub'); draw(); };
++  const updateFoot = () => {
++    const c = held.cands[held.idx];
++    footCount.textContent = String(c.n);
++    footSel.textContent = c.s;
++  };
++  const scrub = f => {
++    if (!held) return;
++    btnRel.classList.toggle('scrub', f != null);
++    if (f == null) {
++      held.idx = 0;
++    } else {
++      const n = held.cands.length;
++      held.idx = Math.min(n - 1, Math.max(0, Math.floor(f * n)));
++      relFill.style.width = Math.max(0, Math.min(1, f)) * 100 + '%';
++    }
++    updateFoot();
++    draw();
++  };
++  btnRel.addEventListener('mousemove', ev => {
++    const r = btnRel.getBoundingClientRect();
++    scrub((ev.clientX - r.left) / r.width);
++  });
++  btnRel.addEventListener('mouseleave', () => scrub(null));
++  const zap = sel => {
++    if (sel && !state.zapped.includes(sel)) {
++      state.zapped.push(sel);
++      state.picked.push(sel);
++      renderShelf();
++    }
++    closePop();
++  };
++  btnThis.onclick = ev => { ev.stopPropagation(); if (held) zap(held.this); };
++  btnRel.onclick = ev => { ev.stopPropagation(); if (held) zap(held.cands[held.idx].s); };
++  btnCancel.onclick = ev => { ev.stopPropagation(); closePop(); };
++  const inChrome = ev => ev.composedPath().some(n => n === pop || n === shelf);
++  const move = ev => {
++    if (held || dimmed || inChrome(ev)) return;
++    const t = document.elementsFromPoint(ev.clientX, ev.clientY).find(el => !isPage(el));
++    if (t !== over) { over = t || null; draw(); }
++  };
++  const block = ev => {
++    if (inChrome(ev)) return;
++    ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation();
++  };
++  const click = ev => {
++    if (inChrome(ev)) return;
++    block(ev);
++    if (dimmed) return;
++    if (held) { closePop(); return; }
++    const t = document.elementsFromPoint(ev.clientX, ev.clientY).find(el => !isPage(el));
++    if (!t) return;
++    const cs = cands(t);
++    held = {el: t, this: cs[0].s, cands: cs, idx: 0};
++    updateFoot();
++    btnRel.disabled = cs.length < 2;
++    draw();
+   };
+   const end = () => {
+     state.done = true;
+-    host.remove();
++    for (const t of ['pointerdown','mousedown','pointerup','mouseup']) document.removeEventListener(t, block, true);
++    document.removeEventListener('mousemove', move, true);
++    document.removeEventListener('click', click, true);
++    removeEventListener('scroll', draw, true);
++    removeEventListener('resize', draw);
+     window.removeEventListener('keydown', key, true);
++    host.remove(); tint.remove();
+     if (globalThis.__browHide === state) globalThis.__browHide = null;
+     globalThis.__browHideLast = state;
+   };
+-  const key = e => {
+-    if (e.key !== 'Escape') return;
+-    e.preventDefault();
+-    e.stopImmediatePropagation();
++  const key = ev => {
++    if (ev.key !== 'Escape') return;
++    ev.preventDefault(); ev.stopImmediatePropagation();
++    if (held) { closePop(); return; }
+     end();
+   };
+-  host.addEventListener('mousemove', look);
+-  host.addEventListener('click', e => {
+-    e.preventDefault();
+-    e.stopPropagation();
+-    const inside = root.elementFromPoint(e.clientX, e.clientY);
+-    if (inside === done) { end(); return; }
+-    if (inside === bar) return;
+-    look(e);
+-    if (!found) return;
+-    const what = describe(found);
+-    if (what) state.picked.push(what);
+-    css(box, {display: 'none'});
+-  });
++  done.addEventListener('click', ev => { ev.stopPropagation(); end(); });
++  for (const t of ['pointerdown','mousedown','pointerup','mouseup']) document.addEventListener(t, block, true);
++  document.addEventListener('mousemove', move, true);
++  document.addEventListener('click', click, true);
++  addEventListener('scroll', draw, true);
++  addEventListener('resize', draw);
+   window.addEventListener('keydown', key, true);
++  renderShelf();
+ })())js";
+ 
+-// What was clicked since the last time, and whether that was it.
++// What was zapped / unzapped since the last call, and whether that was it.
+ constexpr char16_t kAskHiding[] = uR"js((() => {
+   const s = globalThis.__browHide || globalThis.__browHideLast;
+-  if (!s) return {picked: [], done: true};
+-  return {picked: s.picked.splice(0), done: s.done};
++  if (!s) return {picked: [], unpicked: [], done: true};
++  return {picked: s.picked.splice(0), unpicked: s.unpicked.splice(0), done: s.done};
+ })())js";
+ 
++bool IsPlainSelector(const std::string& s) {
++  return !s.empty() && s.size() <= 500 &&
++         s.find_first_of("{};@<\\\r\n") == std::string::npos &&
++         s.find("/*") == std::string::npos;
++}
++
+ constexpr char16_t kStopHiding[] =
+     u"globalThis.__browHide && window.dispatchEvent(new KeyboardEvent("
+     u"'keydown', {key: 'Escape'}))";
+@@ -347,7 +579,19 @@ class BoostHelper : public content::WebC
+     if (!frame) {
+       return;
+     }
+-    frame->ExecuteJavaScriptInIsolatedWorld(kStartHiding, base::DoNothing(),
++    base::ListValue initial;
++    if (const std::optional<Boost> boost = FindBoost(
++            *PrefsOf(web_contents()), HostOf(frame->GetLastCommittedURL()))) {
++      for (const std::string& sel : boost->hidden) {
++        initial.Append(sel);
++      }
++    }
++    std::string json;
++    base::JSONWriter::Write(initial, &json);
++    const std::string script = base::ReplaceStringPlaceholders(
++        kStartZapTemplate, {json.empty() ? "[]" : json}, nullptr);
++    frame->ExecuteJavaScriptInIsolatedWorld(base::UTF8ToUTF16(script),
++                                            base::DoNothing(),
+                                             ISOLATED_WORLD_ID_CHROME_INTERNAL);
+     web_contents()->Focus();
+     ask_.Start(FROM_HERE, base::Milliseconds(150), this, &BoostHelper::Ask);
+@@ -439,19 +683,32 @@ class BoostHelper : public content::WebC
+     if (!dict || !web_contents()) {
+       return;
+     }
++    bool changed = false;
++    PrefService* const prefs = PrefsOf(web_contents());
++    Boost boost = FindBoost(*prefs, host).value_or(Boost());
+     if (const base::ListValue* const picked = dict->FindList("picked");
+         picked && !picked->empty()) {
+-      PrefService* const prefs = PrefsOf(web_contents());
+-      Boost boost = FindBoost(*prefs, host).value_or(Boost());
+-      boost.on = true;
+       for (const base::Value& part : *picked) {
+-        // Only a selector: it goes into a style sheet.
+-        if (part.is_string() &&
+-            part.GetString().find_first_of("{}") == std::string::npos &&
++        if (part.is_string() && IsPlainSelector(part.GetString()) &&
+             !std::ranges::contains(boost.hidden, part.GetString())) {
+           boost.hidden.push_back(part.GetString());
++          boost.on = true;
++          changed = true;
+         }
+       }
++    }
++    if (const base::ListValue* const unpicked = dict->FindList("unpicked");
++        unpicked && !unpicked->empty()) {
++      for (const base::Value& part : *unpicked) {
++        if (part.is_string()) {
++          const size_t erased = std::erase(boost.hidden, part.GetString());
++          if (erased > 0) {
++            changed = true;
++          }
++        }
++      }
++    }
++    if (changed) {
+       SaveBoost(prefs, host, boost);
+     }
+     if (dict->FindBool("done").value_or(true)) {
+@@ -781,7 +1038,7 @@ static constexpr CGFloat kReach = 50;
+                    run:^{
+                      [weak undoHiding];
+                    }];
+-  NSButton* const hide = [self button:@"Hide Parts…"
++  NSButton* const hide = [self button:@"Zap Parts…"
+                                   run:^{
+                                     [weak startHiding];
+                                   }];

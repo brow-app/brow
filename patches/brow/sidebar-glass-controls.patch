@@ -1,0 +1,473 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -241,6 +241,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.favorites.logo_colors", true);
+   // Show splits of four or more panes as a 2x2+ grid instead of a film strip.
+   registry->RegisterBooleanPref("brow.split.grid_four", false);
++  // Liquid Glass behind the sidebar icons and the address bar.
++  registry->RegisterBooleanPref("brow.sidebar.glass_controls", true);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -73,6 +73,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.previews.mail",
+     "brow.previews.pages",
+     "brow.saved.close_removes",
++    "brow.sidebar.glass_controls",
+     "brow.split.grid_four",
+     "brow.tabs.background_below",
+     "brow.tabs.option_click_split",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -949,6 +949,10 @@ class SettingsWindow : public ProfileObs
+               @"The sidebar button and \u2318S turn the sidebar into tabs on "
+               @"top, and back again, instead of hiding it.",
+               "brow.layout.one_click");
++    AddSwitch(form, @"Liquid Glass on sidebar controls",
++              @"Puts Liquid Glass behind the sidebar icons and the address "
++              @"bar. Reduce Transparency turns it off.",
++              "brow.sidebar.glass_controls");
+     if (layout == 2) {
+       [form
+           addChoice:@"Sidebar"
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_control_glass.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_CONTROL_GLASS_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_CONTROL_GLASS_H_
++
++#include <cstdint>
++
++#include "base/memory/raw_ptr.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/view.h"
++
++class PrefService;
++
++namespace brow {
++
++// Local State / profile pref: Liquid Glass behind the sidebar icons and the
++// address bar (Cra's SidebarControlGlass, MIT, Victor Kildahl).
++inline constexpr char kSidebarGlassControlsPref[] =
++    "brow.sidebar.glass_controls";
++
++// True when the switch is on, macOS can draw glass, and Reduce Transparency
++// is off.
++bool SidebarGlassControlsOn(PrefService* prefs);
++
++// A see-through Liquid Glass capsule, as Cra places it: an NSGlassEffectView
++// behind the control, never taking clicks. Sidebar only.
++class GlassBackdrop : public views::View {
++  METADATA_HEADER(GlassBackdrop, views::View)
++
++ public:
++  explicit GlassBackdrop(float corner_radius);
++  GlassBackdrop(const GlassBackdrop&) = delete;
++  GlassBackdrop& operator=(const GlassBackdrop&) = delete;
++  ~GlassBackdrop() override;
++
++  void SetCornerRadius(float corner_radius);
++  // Creates the native glass once the view is in a window, then shows or
++  // hides it from the pref and Reduce Transparency.
++  void Sync(PrefService* prefs);
++
++  // views::View:
++  void AddedToWidget() override;
++  void RemovedFromWidget() override;
++  void Layout(PassKey) override;
++  void OnThemeChanged() override;
++  void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
++  void VisibilityChanged(views::View* starting_from, bool is_visible) override;
++
++ private:
++  void EnsureNativeGlass();
++  void PlaceNativeGlass();
++  void HideNativeGlass();
++
++  float corner_radius_ = 0;
++  raw_ptr<PrefService> prefs_ = nullptr;
++  // Retained NSGlassEffectView, or 0 before macOS 26 / before attach.
++  uintptr_t glass_view_ = 0;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SIDEBAR_CONTROL_GLASS_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/sidebar_control_glass.mm
+@@ -0,0 +1,136 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#import "chrome/browser/ui/views/brow/sidebar_control_glass.h"
++
++#import <Cocoa/Cocoa.h>
++
++#include "base/memory/raw_ptr.h"
++#include "components/prefs/pref_service.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/gfx/native_ui_types.h"
++#include "ui/native_theme/native_theme.h"
++#include "ui/views/controls/native/native_view_host.h"
++#include "ui/views/view_class_properties.h"
++
++// Like the window's own glass, this view never takes clicks: the Views
++// control on top does.
++API_AVAILABLE(macos(26.0))
++@interface BrowSidebarControlGlassView : NSGlassEffectView
++@end
++
++@implementation BrowSidebarControlGlassView
++- (NSView*)hitTest:(NSPoint)point {
++  return nil;
++}
++@end
++
++namespace brow {
++
++bool SidebarGlassControlsOn(PrefService* prefs) {
++  if (!prefs || !prefs->GetBoolean(kSidebarGlassControlsPref)) {
++    return false;
++  }
++  if (@available(macOS 26.0, *)) {
++    if (ui::NativeTheme::GetInstanceForNativeUi()
++            ->prefers_reduced_transparency()) {
++      return false;
++    }
++    return true;
++  }
++  return false;
++}
++
++GlassBackdrop::GlassBackdrop(float corner_radius)
++    : corner_radius_(corner_radius) {
++  SetCanProcessEventsWithinSubtree(false);
++  SetFocusBehavior(FocusBehavior::NEVER);
++  SetProperty(views::kViewIgnoredByLayoutKey, true);
++}
++
++GlassBackdrop::~GlassBackdrop() {
++  if (host_) {
++    static_cast<views::NativeViewHost*>(host_.get())->Detach();
++  }
++  if (glass_view_) {
++    NSView* view =
++        (__bridge_transfer NSView*)reinterpret_cast<void*>(glass_view_);
++    glass_view_ = 0;
++    [view removeFromSuperview];
++  }
++}
++
++void GlassBackdrop::SetCornerRadius(float corner_radius) {
++  corner_radius_ = corner_radius;
++  if (@available(macOS 26.0, *)) {
++    if (NSView* view =
++            (__bridge NSView*)reinterpret_cast<void*>(glass_view_)) {
++      if ([view isKindOfClass:[NSGlassEffectView class]]) {
++        ((NSGlassEffectView*)view).cornerRadius = corner_radius_;
++      }
++    }
++  }
++}
++
++void GlassBackdrop::AddedToWidget() {
++  views::View::AddedToWidget();
++  EnsureNativeGlass();
++}
++
++void GlassBackdrop::Layout(PassKey) {
++  LayoutSuperclass<views::View>(this);
++  if (host_) {
++    host_->SetBoundsRect(GetLocalBounds());
++  }
++}
++
++void GlassBackdrop::OnThemeChanged() {
++  views::View::OnThemeChanged();
++  if (@available(macOS 26.0, *)) {
++    if (NSView* view =
++            (__bridge NSView*)reinterpret_cast<void*>(glass_view_)) {
++      const bool dark = GetNativeTheme() && GetNativeTheme()->preferred_color_scheme() ==
++                                              ui::NativeTheme::PreferredColorScheme::kDark;
++      view.appearance = [NSAppearance
++          appearanceNamed:dark ? NSAppearanceNameDarkAqua
++                               : NSAppearanceNameAqua];
++    }
++  }
++}
++
++void GlassBackdrop::EnsureNativeGlass() {
++  if (host_ || !GetWidget()) {
++    return;
++  }
++  if (@available(macOS 26.0, *)) {
++    BrowSidebarControlGlassView* glass =
++        [[BrowSidebarControlGlassView alloc] initWithFrame:NSZeroRect];
++    glass.wantsLayer = YES;
++    glass.style = NSGlassEffectViewStyleClear;
++    glass.tintColor = nil;
++    glass.cornerRadius = corner_radius_;
++    // Cra draws the control glass at 65% so it reads as a lens, not a pane.
++    glass.alphaValue = 0.65;
++    glass_view_ = reinterpret_cast<uintptr_t>((__bridge_retained void*)glass);
++
++    auto host = std::make_unique<views::NativeViewHost>();
++    host_ = AddChildView(std::move(host));
++    static_cast<views::NativeViewHost*>(host_.get())
++        ->Attach(gfx::NativeView(glass));
++  }
++}
++
++void GlassBackdrop::Sync(PrefService* prefs) {
++  EnsureNativeGlass();
++  const bool on = SidebarGlassControlsOn(prefs);
++  SetVisible(on);
++  if (host_) {
++    host_->SetVisible(on);
++  }
++}
++
++BEGIN_METADATA(GlassBackdrop)
++END_METADATA
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -600,6 +600,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/page_marker.mm",
+       "../brow/command_bar.cc",
+       "../brow/command_bar.h",
++      "../brow/sidebar_control_glass.h",
++      "../brow/sidebar_control_glass.mm",
+       "../brow/search_commands.h",
+       "../brow/search_commands.mm",
+       "../brow/archive_panel.mm",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -73,6 +73,7 @@
+ 
+ #if BUILDFLAG(IS_MAC)
+ #include "chrome/browser/ui/views/brow/downloads_corner_button.h"
++#include "chrome/browser/ui/views/brow/sidebar_control_glass.h"
+ #include "chrome/browser/ui/views/brow/sidebar_downloads_view.h"
+ #include "chrome/browser/ui/views/brow/sidebar_now_playing_view.h"
+ #include "chrome/browser/ui/views/brow/library_view.h"
+@@ -103,6 +104,7 @@
+ #include "ui/display/screen.h"
+ #include "ui/events/event.h"
+ #include "ui/gfx/geometry/point.h"
++#include "ui/views/controls/button/button.h"
+ #include "ui/views/controls/button/label_button.h"
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/controls/resize_area.h"
+@@ -557,6 +559,7 @@ void VerticalTabStripRegionView::AttachT
+                    gfx::Insets::TLBR(kNavRowTop, kTrafficLightsWidth, 0,
+                                      horizontal_padding + kNavRowRightInset));
+   brow_nav_row_ = content_area_view_->AddChildViewAt(std::move(row), 0);
++  UpdateBrowNavGlass();
+ 
+   toolbar->SetProperty(
+       views::kFlexBehaviorKey,
+@@ -646,6 +649,7 @@ std::unique_ptr<views::View> VerticalTab
+       nav_buttons->push_back(brow_nav_row_->RemoveChildViewT(button.get()));
+     }
+     brow_nav_buttons_.clear();
++    brow_nav_glass_.clear();
+     views::View* const row = brow_nav_row_.get();
+     brow_nav_row_ = nullptr;
+     content_area_view_->RemoveChildViewT(row);
+@@ -913,6 +917,9 @@ void VerticalTabStripRegionView::Layout(
+   resize_area_->SetVisible(ShouldShowResizeArea());
+   shadow_frame_->SetBoundsRect(GetLocalBounds());
+ #if BUILDFLAG(IS_MAC)
++  UpdateBrowNavGlass();
++#endif
++#if BUILDFLAG(IS_MAC)
+   if (brow_library_) {
+     // Comes in from the window's edge, moved and not resized on the way.
+     const int out =
+@@ -1961,5 +1968,54 @@ void VerticalTabStripRegionView::OnActiv
+   }
+ }
+ 
++void VerticalTabStripRegionView::UpdateBrowNavGlass() {
++  if (!brow_nav_row_) {
++    return;
++  }
++  PrefService* const prefs =
++      browser_view() ? browser_view()->GetProfile()->GetPrefs() : nullptr;
++  const bool on = brow::SidebarGlassControlsOn(prefs);
++  // Only the real buttons: the spacer is not a control, and a hidden button
++  // must not leave an empty glass circle.
++  std::vector<views::View*> buttons;
++  for (views::View* child : brow_nav_row_->children()) {
++    if (views::AsViewClass<brow::GlassBackdrop>(child)) {
++      continue;
++    }
++    if (!views::AsViewClass<views::Button>(child)) {
++      continue;
++    }
++    if (!child->GetVisible() || child->bounds().IsEmpty()) {
++      continue;
++    }
++    buttons.push_back(child);
++  }
++  while (brow_nav_glass_.size() > buttons.size()) {
++    views::View* const extra = brow_nav_glass_.back();
++    brow_nav_glass_.pop_back();
++    brow_nav_row_->RemoveChildViewT(extra);
++  }
++  while (brow_nav_glass_.size() < buttons.size()) {
++    auto glass = std::make_unique<brow::GlassBackdrop>(18);
++    brow_nav_glass_.push_back(
++        brow_nav_row_->AddChildViewAt(std::move(glass), 0));
++  }
++  for (size_t i = 0; i < buttons.size(); ++i) {
++    views::View* const child = buttons[i];
++    views::View* const glass = brow_nav_glass_[i];
++    auto* const backdrop = static_cast<brow::GlassBackdrop*>(glass);
++    backdrop->Sync(prefs);
++    const gfx::Rect bounds = child->bounds();
++    // Cra's header glass is a 36 pt circle on a 32 pt button.
++    const int side = std::max(bounds.height(), 32) + 4;
++    glass->SetBounds(bounds.CenterPoint().x() - side / 2,
++                     bounds.CenterPoint().y() - side / 2, side, side);
++    backdrop->SetCornerRadius(side / 2.0f);
++    glass->SetVisible(on);
++    glass->DeprecatedLayoutImmediately();
++    brow_nav_row_->ReorderChildView(glass, 0);
++  }
++}
++
+ BEGIN_METADATA(VerticalTabStripRegionView)
+ END_METADATA
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -323,6 +323,10 @@ class VerticalTabStripRegionView final
+   gfx::Insets brow_nav_row_saved_margins_;
+   static constexpr int kBrowSplitGap = 11;
+   std::vector<raw_ptr<views::View>> brow_nav_buttons_;
++  std::vector<raw_ptr<views::View>> brow_nav_glass_;
++  std::vector<raw_ptr<views::View>> brow_corner_glass_;
++  void UpdateBrowNavGlass();
++  void UpdateBrowCornerGlass();
+   // Whether a leading exclusion exists due to window controls.
+   bool has_leading_exclusion_ = false;
+   FloatingStyle floating_style_ = FloatingStyle::kNone;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -82,6 +82,7 @@
+ #include "chrome/browser/ui/views/extensions/extensions_toolbar_desktop.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/views/brow/sidebar_control_glass.h"
+ #include "chrome/browser/ui/views/brow/top_row_view.h"
+ #endif
+ #include "chrome/browser/ui/views/frame/custom_corners_background.h"
+@@ -911,6 +912,10 @@ void ToolbarView::Init() {
+       "brow.address_bar.original", prefs,
+       base::BindRepeating(&ToolbarView::OnBrowAddressPrefChanged,
+                           base::Unretained(this)));
++  brow_glass_controls_.Init(
++      "brow.sidebar.glass_controls", prefs,
++      base::BindRepeating(&ToolbarView::UpdateBrowGlass,
++                          base::Unretained(this)));
+   brow_hover_.SetSlideDuration(base::Milliseconds(160));
+   SetNotifyEnterExitOnChild(true);
+ #endif
+@@ -949,6 +954,15 @@ void ToolbarView::Init() {
+     toolbar_webview_->ToolbarInitialized();
+   }
+ 
++#if BUILDFLAG(IS_MAC)
++  if (!brow_glass_) {
++    auto glass = std::make_unique<brow::GlassBackdrop>(
++        GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius));
++    brow_glass_ = AddChildViewAt(std::move(glass), 0);
++  }
++  UpdateBrowGlass();
++#endif
++
+   initialized_ = true;
+ }
+ 
+@@ -1843,6 +1857,10 @@ void ToolbarView::Layout(PassKey) {
+   // happen.
+   LayoutSuperclass<AccessiblePaneView>(this);
+ 
++#if BUILDFLAG(IS_MAC)
++  UpdateBrowGlass();
++#endif
++
+   // brow: at rest the icons are invisible and the site's name gets the whole
+   // field.
+   if (brow_address_look_ && location_bar_view_ &&
+@@ -1861,7 +1879,8 @@ void ToolbarView::PlaceBrowExtensions()
+   int right = width();
+   for (const views::View* child : children()) {
+     if (child != location_bar_view_ && child != extensions_container_ &&
+-        child != overflow_button_ && child->GetVisible() &&
++        child != overflow_button_ && child != brow_glass_ &&
++        child->GetVisible() &&
+         child->width() > 0 && child->x() >= location_bar_view_->bounds().right()) {
+       right = std::min(right, child->x());
+     }
+@@ -1882,11 +1901,38 @@ void ToolbarView::PlaceBrowExtensions()
+   }
+ }
+ 
++void ToolbarView::UpdateBrowGlass() {
++#if BUILDFLAG(IS_MAC)
++  if (!brow_glass_) {
++    return;
++  }
++  PrefService* const prefs =
++      browser_ ? browser_->GetProfile()->GetPrefs() : nullptr;
++  const bool on = brow_address_look_ && !browser_view_->IsBrowTopRow() &&
++                  brow::SidebarGlassControlsOn(prefs);
++  static_cast<brow::GlassBackdrop*>(brow_glass_.get())->Sync(prefs);
++  brow_glass_->SetVisible(on);
++  if (on) {
++    brow_glass_->SetBoundsRect(GetLocalBounds());
++    static_cast<brow::GlassBackdrop*>(brow_glass_.get())
++        ->SetCornerRadius(
++            GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius));
++    ReorderChildView(brow_glass_, 0);
++  }
++#endif
++}
++
+ void ToolbarView::OnPaintBackground(gfx::Canvas* canvas) {
+   views::AccessiblePaneView::OnPaintBackground(canvas);
+   if (!brow_address_look_ || !GetColorProvider()) {
+     return;
+   }
++#if BUILDFLAG(IS_MAC)
++  // The glass capsule is the field; a second fill would hide it.
++  if (brow_glass_ && brow_glass_->GetVisible()) {
++    return;
++  }
++#endif
+   // In the top row the tab below is the field, and painted as one.
+   if (browser_view_->IsBrowTopRow() && !brow_editing_) {
+     return;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.h
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.h
+@@ -486,6 +486,10 @@ class ToolbarView : public views::Access
+   bool brow_editing_ = false;
+   bool brow_address_look_ = false;
+   BooleanPrefMember brow_address_original_;
++  BooleanPrefMember brow_glass_controls_;
++  raw_ptr<views::View> brow_glass_ = nullptr;
++  void UpdateBrowGlass();
++
+ 
+   // Controls. Most of these can be null, e.g. in popup windows. Only
+   // |location_bar_| is guaranteed to exist. These pointers are owned by the

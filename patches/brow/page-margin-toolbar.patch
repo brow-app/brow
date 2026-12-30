@@ -1,0 +1,516 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -225,6 +225,13 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterDictionaryPref("brow.command_bar.used");
+   // Learned picks from the command bar (query -> {url, title, count, last}).
+   registry->RegisterDictionaryPref("brow.command_bar.picks");
++  // Page card margin in points (1..10; 0/edge-to-edge uses kHeliumRoundedFrame).
++  registry->RegisterIntegerPref("brow.page_margin", 8);
++  // Hide top toolbar completely (no Cmd+Shift+D shortcut; toggle in Settings or
++  // Command Bar > Actions).
++  registry->RegisterBooleanPref("brow.toolbar.hidden", false);
++  // Auto-hide top toolbar until the pointer rests at the top edge of the page.
++  registry->RegisterBooleanPref("brow.toolbar.auto_hide", false);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -402,6 +402,29 @@ class Collector {
+                      view->zen_mode().IsSideChromePinned() ? u"Hide Sidebar"
+                                                            : u"Show Sidebar",
+                      "sidebar.left", {u"toggle sidebar"});
++    } else if (view && !IsSidebarLayout(browser_)) {
++      const bool hidden =
++          browser_->GetProfile()->GetPrefs()->GetBoolean("brow.toolbar.hidden");
++      Add("toolbar:toggle", hidden ? u"Show Toolbar" : u"Hide Toolbar",
++          "menubar.rectangle",
++          {u"toolbar", hidden ? u"show toolbar" : u"hide toolbar",
++           u"toggle toolbar"},
++          base::BindRepeating([](Browser* browser) {
++            PrefService* const prefs = browser->GetProfile()->GetPrefs();
++            prefs->SetBoolean("brow.toolbar.hidden",
++                              !prefs->GetBoolean("brow.toolbar.hidden"));
++          }));
++      const bool auto_hide = browser_->GetProfile()->GetPrefs()->GetBoolean(
++          "brow.toolbar.auto_hide");
++      Add("toolbar:auto_hide",
++          auto_hide ? u"Keep Toolbar Visible" : u"Hide Toolbar Until Hover",
++          "menubar.arrow.up.rectangle",
++          {u"auto hide toolbar", u"toolbar hover", u"toolbar waits"},
++          base::BindRepeating([](Browser* browser) {
++            PrefService* const prefs = browser->GetProfile()->GetPrefs();
++            prefs->SetBoolean("brow.toolbar.auto_hide",
++                              !prefs->GetBoolean("brow.toolbar.auto_hide"));
++          }));
+     }
+     if (IsEnabled(IDC_FULLSCREEN)) {
+       const bool full = browser_->GetWindow()->IsFullscreen();
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -62,6 +62,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.new_tab.shortcut",
+     "brow.now_playing.enabled",
+     "brow.now_playing.notes",
++    "brow.page_margin",
+     "brow.passwords.enabled",
+     "brow.peek.enabled",
+     "brow.peek.other_sites",
+@@ -71,6 +72,8 @@ constexpr const char* kSharedNames[] = {
+     "brow.previews.mail",
+     "brow.previews.pages",
+     "brow.saved.close_removes",
++    "brow.toolbar.auto_hide",
++    "brow.toolbar.hidden",
+     // The changed keyboard shortcuts.
+     "helium.browser.custom_accelerators",
+ };
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -976,6 +976,40 @@ class SettingsWindow : public ProfileObs
+                  }
+                }];
+     }
++    const bool rounded = main_prefs()->GetBoolean(prefs::kHeliumRoundedFrame);
++    const int margin =
++        std::clamp(main_prefs()->GetInteger("brow.page_margin"), 1, 10);
++    [form addChoice:@"Page margin"
++             detail:@"Space around each page card, from edge to edge up to "
++                    @"10 pt."
++              items:@[
++                @"Edge to edge", @"1 pt", @"2 pt", @"3 pt", @"4 pt", @"5 pt",
++                @"6 pt", @"7 pt", @"8 pt", @"9 pt", @"10 pt"
++              ]
++           selected:rounded ? margin : 0
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 if (index == 0) {
++                   weak->main_prefs()->SetBoolean(prefs::kHeliumRoundedFrame,
++                                                  false);
++                 } else {
++                   weak->main_prefs()->SetInteger("brow.page_margin",
++                                                  static_cast<int>(index));
++                   weak->main_prefs()->SetBoolean(prefs::kHeliumRoundedFrame,
++                                                  true);
++                 }
++               }
++             }];
++    if (layout != 2) {
++      AddSwitch(form, @"Hide the toolbar",
++                @"Tucks the top row away until you turn it back on here or "
++                @"from the command bar.",
++                "brow.toolbar.hidden");
++      AddSwitch(form, @"Show the toolbar on hover",
++                @"The top row waits out of sight until the pointer rests at "
++                @"the top edge of the window.",
++                "brow.toolbar.auto_hide");
++    }
+     [form beginGroup:@"Colours"];
+     const std::vector<int> schemes = {
+         static_cast<int>(ThemeService::BrowserColorScheme::kSystem),
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.h
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.h
+@@ -7,6 +7,8 @@
+ 
+ #include <memory>
+ 
++#include "base/functional/callback.h"
++
+ class BrowserWindowInterface;
+ 
+ namespace gfx {
+@@ -33,6 +35,15 @@ std::unique_ptr<SpaceSwipeMonitor> Creat
+     views::View* area,
+     BrowserWindowInterface* browser);
+ 
++// Watches mouse moves in `view`'s window with zero polling (adapted from Cra's
++// ToolbarAutoHide, MIT, Victor Kildahl). Calls `on_reveal(true)` after the
++// pointer rests in the top 6 pt strip for 0.1 s, and `on_reveal(false)` 0.35 s
++// after it leaves `keep_height` + 16 pt below the top edge.
++std::unique_ptr<SpaceSwipeMonitor> CreateTopEdgeHoverMonitor(
++    views::View* view,
++    int keep_height,
++    base::RepeatingCallback<void(bool)> on_reveal);
++
+ // A picture of `view` as it is right now, with everything in it.
+ void DrawViewPicture(views::View* view, gfx::Canvas* canvas, float scale);
+ 
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -794,6 +794,101 @@ class SpaceSwipeMonitorImpl : public Spa
+   base::WeakPtrFactory<SpaceSwipeMonitorImpl> weak_factory_{this};
+ };
+ 
++// Event-driven top-edge hover watcher for "a toolbar that waits" (adapted from
++// Cra's ToolbarAutoHide, MIT, Victor Kildahl). Zero polling.
++class TopEdgeHoverMonitorImpl : public SpaceSwipeMonitor {
++ public:
++  TopEdgeHoverMonitorImpl(views::View* view,
++                          int keep_height,
++                          base::RepeatingCallback<void(bool)> on_reveal)
++      : view_(view),
++        keep_height_(keep_height),
++        on_reveal_(std::move(on_reveal)) {
++    base::WeakPtr<TopEdgeHoverMonitorImpl> weak = weak_factory_.GetWeakPtr();
++    monitor_ = [NSEvent
++        addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved |
++                                              NSEventMaskMouseExited)
++                                     handler:^NSEvent*(NSEvent* event) {
++                                       if (weak) {
++                                         weak->OnMouse(event);
++                                       }
++                                       return event;
++                                     }];
++  }
++
++  ~TopEdgeHoverMonitorImpl() override {
++    if (monitor_) {
++      [NSEvent removeMonitor:monitor_];
++    }
++  }
++
++ private:
++  void OnMouse(NSEvent* event) {
++    if (!view_ || !view_->GetWidget() || !event.window) {
++      return;
++    }
++    NSWindow* const win =
++        view_->GetWidget()->GetNativeWindow().GetNativeNSWindow();
++    if (!win || event.window != win) {
++      return;
++    }
++    const NSPoint loc = event.locationInWindow;
++    const CGFloat top = NSHeight(win.frame);
++    const CGFloat from_top = top - loc.y;
++    // Cra ToolbarAutoHide constants: revealInside=6, revealOutside=4,
++    // leaveOutside=24, leaveSlack=16, revealDwell=0.1s, hideDelay=0.35s.
++    if (event.type == NSEventTypeMouseExited) {
++      ScheduleHide();
++      return;
++    }
++    if (!revealed_) {
++      if (from_top >= -4.0 && from_top <= 6.0) {
++        if (!reveal_timer_.IsRunning()) {
++          reveal_timer_.Start(
++              FROM_HERE, base::Milliseconds(100),
++              base::BindOnce(&TopEdgeHoverMonitorImpl::SetRevealed,
++                             weak_factory_.GetWeakPtr(), true));
++        }
++      } else {
++        reveal_timer_.Stop();
++      }
++    } else {
++      if (from_top >= -24.0 && from_top <= keep_height_ + 16.0) {
++        hide_timer_.Stop();
++      } else {
++        ScheduleHide();
++      }
++    }
++  }
++
++  void ScheduleHide() {
++    reveal_timer_.Stop();
++    if (revealed_ && !hide_timer_.IsRunning()) {
++      hide_timer_.Start(
++          FROM_HERE, base::Milliseconds(350),
++          base::BindOnce(&TopEdgeHoverMonitorImpl::SetRevealed,
++                         weak_factory_.GetWeakPtr(), false));
++    }
++  }
++
++  void SetRevealed(bool revealed) {
++    if (revealed_ == revealed) {
++      return;
++    }
++    revealed_ = revealed;
++    on_reveal_.Run(revealed_);
++  }
++
++  raw_ptr<views::View> view_;
++  const int keep_height_;
++  base::RepeatingCallback<void(bool)> on_reveal_;
++  id monitor_ = nil;
++  bool revealed_ = false;
++  base::OneShotTimer reveal_timer_;
++  base::OneShotTimer hide_timer_;
++  base::WeakPtrFactory<TopEdgeHoverMonitorImpl> weak_factory_{this};
++};
++
+ }  // namespace
+ 
+ std::unique_ptr<SpaceSwipeMonitor> CreateSpaceSwipeMonitor(
+@@ -802,6 +897,14 @@ std::unique_ptr<SpaceSwipeMonitor> Creat
+   return std::make_unique<SpaceSwipeMonitorImpl>(area, browser);
+ }
+ 
++std::unique_ptr<SpaceSwipeMonitor> CreateTopEdgeHoverMonitor(
++    views::View* view,
++    int keep_height,
++    base::RepeatingCallback<void(bool)> on_reveal) {
++  return std::make_unique<TopEdgeHoverMonitorImpl>(view, keep_height,
++                                                   std::move(on_reveal));
++}
++
+ void DrawViewPicture(views::View* view, gfx::Canvas* canvas, float scale) {
+   DrawViewTree(view, canvas, scale);
+ }
+--- a/chrome/browser/ui/views/brow/top_row_view.cc
++++ b/chrome/browser/ui/views/brow/top_row_view.cc
+@@ -212,6 +212,13 @@ TopRowView::TopRowView(BrowserView* brow
+   one_click_layout_.Init(kOneClickLayoutPref, profile->GetPrefs(),
+                          base::BindRepeating(&TopRowView::InvalidateLayout,
+                                              base::Unretained(this), false));
++  toolbar_hidden_.Init("brow.toolbar.hidden", profile->GetPrefs(),
++                       base::BindRepeating(&TopRowView::UpdateToolbarVisibility,
++                                           base::Unretained(this)));
++  toolbar_auto_hide_.Init(
++      "brow.toolbar.auto_hide", profile->GetPrefs(),
++      base::BindRepeating(&TopRowView::UpdateToolbarVisibility,
++                          base::Unretained(this)));
+   if (!profile->IsOffTheRecord()) {
+     key_button_ = add_button(
+         base::BindRepeating(
+@@ -252,6 +259,7 @@ TopRowView::TopRowView(BrowserView* brow
+ }
+ 
+ TopRowView::~TopRowView() {
++  top_edge_monitor_.reset();
+   swipe_.reset();  // Its pictures are in here.
+   Follow(nullptr);
+   scroll_subscriptions_.clear();
+@@ -262,6 +270,7 @@ void TopRowView::AttachToolbar(
+     std::vector<std::unique_ptr<views::View>> nav_buttons) {
+   CHECK(!toolbar_);
+   toolbar_ = cover_->AddChildView(std::move(toolbar));
++  UpdateToolbarVisibility();
+   for (auto& button : nav_buttons) {
+     nav_buttons_.push_back(AddChildView(std::move(button)));
+   }
+@@ -498,10 +507,44 @@ gfx::Size TopRowView::GetMinimumSize() c
+                    kTopRowHeight);
+ }
+ 
++void TopRowView::UpdateToolbarVisibility() {
++  const bool auto_hide =
++      !toolbar_hidden_.GetValue() && toolbar_auto_hide_.GetValue();
++  if (auto_hide && !top_edge_monitor_) {
++    top_edge_monitor_ = CreateTopEdgeHoverMonitor(
++        this, kTopRowHeight,
++        base::BindRepeating(&TopRowView::SetAutoHideRevealed,
++                            weak_factory_.GetWeakPtr()));
++  } else if (!auto_hide) {
++    top_edge_monitor_.reset();
++    auto_hide_revealed_ = false;
++  }
++  PreferredSizeChanged();
++  InvalidateLayout();
++  if (parent()) {
++    parent()->InvalidateLayout();
++  }
++}
++
++void TopRowView::SetAutoHideRevealed(bool revealed) {
++  if (auto_hide_revealed_ == revealed) {
++    return;
++  }
++  auto_hide_revealed_ = revealed;
++  PreferredSizeChanged();
++  InvalidateLayout();
++  if (parent()) {
++    parent()->InvalidateLayout();
++  }
++}
++
+ gfx::Size TopRowView::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
++  const bool shown =
++      tab_strip_view() && !toolbar_hidden_.GetValue() &&
++      (!toolbar_auto_hide_.GetValue() || auto_hide_revealed_);
+   return gfx::Size(available_size.width().value_or(GetMinimumSize().width()),
+-                   tab_strip_view() ? kTopRowHeight : 0);
++                   shown ? kTopRowHeight : 0);
+ }
+ 
+ gfx::Rect TopRowView::GetTabStripDraggableBounds() const {
+--- a/chrome/browser/ui/views/brow/top_row_view.h
++++ b/chrome/browser/ui/views/brow/top_row_view.h
+@@ -110,6 +110,8 @@ class TopRowView : public BaseTabStripRe
+   // Lays the address bar over the tab you're on.
+   void PlaceAddress();
+   void UpdateClearButton();
++  void UpdateToolbarVisibility();
++  void SetAutoHideRevealed(bool revealed);
+ 
+   std::vector<raw_ptr<views::View>> nav_buttons_;
+   // For a saved tab on another page: that page as a new saved tab.
+@@ -127,6 +129,10 @@ class TopRowView : public BaseTabStripRe
+   raw_ptr<ToolbarButton> key_button_ = nullptr;
+   raw_ptr<SidebarNowPlayingView> now_playing_ = nullptr;
+   BooleanPrefMember passwords_enabled_;
++  BooleanPrefMember toolbar_hidden_;
++  BooleanPrefMember toolbar_auto_hide_;
++  bool auto_hide_revealed_ = false;
++  std::unique_ptr<SpaceSwipeMonitor> top_edge_monitor_;
+ 
+   std::unique_ptr<SpaceSwipeMonitor> swipe_;
+   gfx::Rect space_bounds_;
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -100,9 +100,6 @@ void MultiContentsView::ContentsSeparato
+ 
+ namespace {
+ 
+-// brow: space between film panes (the draggable edge).
+-constexpr int kBrowFilmGap = 10;
+-
+ // brow: the draggable edge between two film panes.
+ class BrowFilmEdge : public views::View {
+   METADATA_HEADER(BrowFilmEdge, views::View)
+@@ -403,6 +400,8 @@ MultiContentsView::MultiContentsView(
+       profile_prefs->GetBoolean(prefs::kSplitViewDragAndDropEnabled);
+   is_rounded_frame_pref_enabled_ =
+       profile_prefs->GetBoolean(prefs::kHeliumRoundedFrame);
++  brow_page_margin_ =
++      std::clamp(profile_prefs->GetInteger("brow.page_margin"), 1, 10);
+ 
+   pref_change_registrar_.Init(profile_prefs);
+   pref_change_registrar_.Add(
+@@ -413,6 +412,10 @@ MultiContentsView::MultiContentsView(
+       prefs::kHeliumRoundedFrame,
+       base::BindRepeating(&MultiContentsView::OnRoundedFramePrefStateChange,
+                           base::Unretained(this)));
++  pref_change_registrar_.Add(
++      "brow.page_margin",
++      base::BindRepeating(&MultiContentsView::OnBrowPageMarginPrefStateChange,
++                          base::Unretained(this)));
+ 
+   UpdateContentsBorderAndOverlay();
+ }
+@@ -855,19 +858,19 @@ views::ProposedLayout MultiContentsView:
+   if (IsSplitOrBrowFilm()) {
+     available_space.Inset(split_view_insets_);
+   } else if (should_use_rounded_frame) {
+-    // brow: the page floats as a card with a clear margin of glass around it,
+-    // like Arc and Safari's sidebar layout. The side touching the sidebar gets
+-    // no extra margin because the sidebar brings its own padding.
+-    constexpr int kBrowCardMargin = 8;
+-    gfx::Insets single_insets(kBrowCardMargin);
+-    single_insets.set_top(
+-        std::max(attached_chrome.TopInset(), kBrowCardMargin));
++    // brow: the page floats as a card with a user-configurable margin of
++    // glass around it (1..10 pt, after Cra's PageMargin, MIT, Victor Kildahl).
++    // The side touching the sidebar gets no extra margin because the sidebar
++    // brings its own padding.
++    const int margin = GetBrowCardMargin();
++    gfx::Insets single_insets(margin);
++    single_insets.set_top(std::max(attached_chrome.TopInset(), margin));
+     single_insets.set_left(contents_separators_.leading_side_chrome_attached
+                                ? 0
+-                               : kBrowCardMargin);
++                               : margin);
+     single_insets.set_right(contents_separators_.trailing_side_chrome_attached
+                                 ? 0
+-                                : kBrowCardMargin);
++                                : margin);
+     available_space.Inset(single_insets);
+   }
+   ViewSizes sizes = GetViewSizes(available_space);
+@@ -1393,6 +1396,24 @@ void MultiContentsView::OnRoundedFramePr
+   browser_view_->InvalidateLayout();
+ }
+ 
++void MultiContentsView::OnBrowPageMarginPrefStateChange() {
++  brow_page_margin_ = std::clamp(
++      browser_view_->GetProfile()->GetPrefs()->GetInteger("brow.page_margin"),
++      1, 10);
++  UpdateContentsBorderAndOverlay();
++  InvalidateLayout();
++  browser_view_->InvalidateLayout();
++}
++
++int MultiContentsView::GetBrowCardMargin() const {
++  return std::clamp(brow_page_margin_, 1, 10);
++}
++
++int MultiContentsView::GetBrowFilmGap() const {
++  // Cra PageMargin.splitGap: at least 6 pt, scaling with margin up to 10 pt.
++  return is_rounded_frame_pref_enabled_ ? std::max(6, GetBrowCardMargin()) : 6;
++}
++
+ void MultiContentsView::SetShouldShowTopSeparator(bool should_show) {
+   SetTopChromeAttachmentState(top_edge_attached_to_infobar_, should_show);
+ }
+@@ -1663,7 +1684,7 @@ int MultiContentsView::BrowFilmPaneWidth
+   const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
+   const int own = std::max(
+       1, static_cast<int>(std::round(brow_film_widths_[pane] *
+-                                     std::max(1, area - kBrowFilmGap))));
++                                     std::max(1, area - GetBrowFilmGap()))));
+   // The last page always reaches the right edge (no blank strip when the
+   // pages add up to less than the window).
+   if (pane == static_cast<int>(brow_film_count_) - 1) {
+@@ -1675,7 +1696,7 @@ int MultiContentsView::BrowFilmPaneWidth
+ int MultiContentsView::BrowFilmPaneStart(int pane) const {
+   int start = 0;
+   for (int index = 0; index < pane; ++index) {
+-    start += BrowFilmPaneWidth(index) + kBrowFilmGap;
++    start += BrowFilmPaneWidth(index) + GetBrowFilmGap();
+   }
+   return start;
+ }
+@@ -1813,7 +1834,7 @@ void MultiContentsView::OnBrowFilmEdgeDr
+     }
+   }
+   const int area = brow_film_area_width_ > 0 ? brow_film_area_width_ : width();
+-  const double usable = std::max(1, area - kBrowFilmGap);
++  const double usable = std::max(1, area - GetBrowFilmGap());
+   const int count = static_cast<int>(brow_film_count_);
+   if (pane + 1 >= count) {
+     return;
+@@ -1832,7 +1853,7 @@ void MultiContentsView::OnBrowFilmEdgeDr
+   double end = -brow_film_offset_;
+   for (int index = 0; index < count; ++index) {
+     end += (index == pane ? left : start[index]) +
+-           (index + 1 < count ? kBrowFilmGap : 0);
++           (index + 1 < count ? GetBrowFilmGap() : 0);
+   }
+   if (end < area) {
+     right = std::min(max_w, right + (area - end));
+@@ -1889,7 +1910,7 @@ void MultiContentsView::LayoutBrowFilm(c
+     if (pane + 1 < count) {
+       layouts.child_layouts.emplace_back(
+           brow_film_edges_[pane].get(), true,
+-          gfx::Rect(x + w, area.y(), kBrowFilmGap, area.height()));
++          gfx::Rect(x + w, area.y(), GetBrowFilmGap(), area.height()));
+     }
+   }
+ }
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -169,6 +169,10 @@ class MultiContentsView
+   // brow: pane `index` of a normal split shows the hibernated card for `tab`
+   // instead of a page (null = back to showing its page).
+   void SetBrowSplitAsleep(int index, tabs::TabInterface* tab);
++  // brow: page card margin (1..10 pt) and split gap (min 6 pt, after Cra's
++  // PageMargin, MIT, Victor Kildahl).
++  int GetBrowCardMargin() const;
++  int GetBrowFilmGap() const;
+ 
+   // SplitTabHighlightController::Delegate:
+   void SetHighlightActiveContentsView(bool needs_attention) override;
+@@ -230,6 +234,7 @@ class MultiContentsView
+   bool ShouldUseRoundedFrame() const;
+   void OnDragAndDropPrefStateChange();
+   void OnRoundedFramePrefStateChange();
++  void OnBrowPageMarginPrefStateChange();
+ 
+   void SetShouldShowTopSeparator(bool should_show);
+   void SetTopChromeAttachmentState(bool top_edge_attached_to_infobar,
+@@ -471,6 +476,7 @@ class MultiContentsView
+   PrefChangeRegistrar pref_change_registrar_;
+   bool is_drag_drop_pref_enabled_ = false;
+   bool is_rounded_frame_pref_enabled_ = false;
++  int brow_page_margin_ = 8;
+   bool top_edge_attached_to_infobar_ = false;
+ 
+   // Maps a container to its current focusable children. This is needed since

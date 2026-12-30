@@ -1,0 +1,80 @@
+--- a/ui/compositor/compositor.cc
++++ b/ui/compositor/compositor.cc
+@@ -814,6 +814,8 @@ void Compositor::DidUpdateLayers() {
+ 
+ void Compositor::BeginMainFrame(const viz::BeginFrameArgs& args) {
+   CHECK(!IsLocked(), base::NotFatalUntil::M163);
++  animation_observer_list_.Notify(&CompositorAnimationObserver::OnFrameStep,
++                                  base::TimeTicks::Now());
+   animation_observer_list_.Notify(&CompositorAnimationObserver::OnAnimationStep,
+                                   args.frame_time);
+   if (!animation_observer_list_.empty()) {
+--- a/ui/compositor/compositor_animation_observer.cc
++++ b/ui/compositor/compositor_animation_observer.cc
+@@ -33,6 +33,11 @@ bool default_check_active_duration = tru
+ // with DCHECK error.
+ constexpr base::TimeDelta kThreshold = base::Minutes(1);
+ 
++// If no frame has arrived for this long, the compositor is not producing
++// frames (hidden/minimized window, power suspend, ...), so waiting time is not
++// counted as animation time. Must stay well below |kThreshold|.
++constexpr base::TimeDelta kFrameGap = base::Seconds(1);
++
+ CompositorAnimationObserver::CompositorAnimationObserver(
+     const base::Location& location)
+     : location_(location) {}
+@@ -40,12 +45,30 @@ CompositorAnimationObserver::CompositorA
+ CompositorAnimationObserver::~CompositorAnimationObserver() = default;
+ 
+ void CompositorAnimationObserver::Start() {
++  last_step_.reset();
+   if (default_check_active_duration && check_active_duration_)
+     start_.emplace(base::TimeTicks::Now());
+ }
+ 
++void CompositorAnimationObserver::OnFrameStep(base::TimeTicks now) {
++  if (!start_)
++    return;
++  // Frames were paused (hidden window, suspend, ...): don't count that time.
++  if (!last_step_ || now - *last_step_ > kFrameGap)
++    start_.emplace(now);
++  last_step_ = now;
++}
++
+ void CompositorAnimationObserver::Check() {
+-  if (start_ && (base::TimeTicks::Now() - *start_ > kThreshold)) {
++  if (!start_)
++    return;
++  const base::TimeTicks now = base::TimeTicks::Now();
++  // No frames recently means the compositor is not stepping this animation
++  // (e.g. the window is hidden and its compositor is suspended), so its age
++  // is not a sign of a stuck animation.
++  if (!last_step_ || now - *last_step_ > kFrameGap)
++    return;
++  if (now - *start_ > kThreshold) {
+     NotifyFailure();
+     start_.reset();
+   }
+--- a/ui/compositor/compositor_animation_observer.h
++++ b/ui/compositor/compositor_animation_observer.h
+@@ -28,6 +28,12 @@ class COMPOSITOR_EXPORT CompositorAnimat
+   void Check();
+   void ResetIfActive();
+ 
++  // Called by the compositor on every main frame before OnAnimationStep.
++  // Lets Check() tell an animation that is still waiting on frames apart from
++  // one that is simply not being given any (e.g. a hidden window whose
++  // compositor is suspended).
++  void OnFrameStep(base::TimeTicks now);
++
+   bool is_active_for_test() const { return !!start_; }
+ 
+   // This must be set before adding to the compositor.
+@@ -45,6 +51,7 @@ class COMPOSITOR_EXPORT CompositorAnimat
+   bool check_active_duration_ = true;
+   base::Location location_;
+   std::optional<base::TimeTicks> start_;
++  std::optional<base::TimeTicks> last_step_;
+ };
+ 
+ }  // namespace ui

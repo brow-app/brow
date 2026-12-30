@@ -1,0 +1,1315 @@
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -9,6 +9,8 @@
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ 
++#include "chrome/browser/ui/brow_ask_page_hook.h"
++#include "chrome/browser/ui/views/brow/max_features.h"
+ #include "chrome/browser/ui/brow_archive_hook.h"
+ #include "chrome/browser/ui/brow_carry_tab_hook.h"
+ #include "chrome/browser/ui/brow_drop_hook.h"
+@@ -34,6 +36,7 @@ brow::SpaceSearchHook brow::g_space_sear
+ brow::OpenLittleWindowHook brow::g_open_little_window_hook = nullptr;
+ const brow::LiveFolderHooks* brow::g_live_folder_hooks = nullptr;
+ brow::CarryTabHook brow::g_carry_tab_hook = nullptr;
++brow::AskPageHook brow::g_ask_page_hook = nullptr;
+ brow::OpenByLinkRuleHook brow::g_open_by_link_rule_hook = nullptr;
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+@@ -940,6 +943,11 @@ void BrowserCommandController::HandleCom
+               TabStripUserGestureDetails::GestureType::kKeyboard, time_stamp));
+       break;
+     case IDC_CYCLE_TO_NEXT_TAB:
++#if BUILDFLAG(IS_MAC)
++      if (brow::CycleTabSwitcher(browser_, 1, brow::OptionKeyHeld())) {
++        break;
++      }
++#endif
+       if (IsCtrlTabMruEnabled(browser_)) {
+         base::RecordAction(base::UserMetricsAction("Accel_CycleToNextTab"));
+         CycleToMruTab(browser_,
+@@ -955,6 +963,13 @@ void BrowserCommandController::HandleCom
+       }
+       break;
+     case IDC_CYCLE_TO_PREV_TAB:
++#if BUILDFLAG(IS_MAC)
++      if (brow::CycleTabSwitcher(
++              browser_, -1,
++              [NSEvent modifierFlags] & NSEventModifierFlagOption)) {
++        break;
++      }
++#endif
+       if (IsCtrlTabMruEnabled(browser_)) {
+         base::RecordAction(base::UserMetricsAction("Accel_CycleToPrevTab"));
+         CycleToMruTab(browser_,
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -245,6 +245,12 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.sidebar.glass_controls", true);
+   // Selected tab glow: 0 Off, 1 Soft, 2 Full (Cra's SelectedTabGlow).
+   registry->RegisterIntegerPref("brow.tabs.selected_glow", 0);
++  // Max: Apple Intelligence on this Mac. Off until you turn a feature on.
++  registry->RegisterBooleanPref("brow.max.tidy_tabs", false);
++  registry->RegisterBooleanPref("brow.max.tidy_titles", false);
++  registry->RegisterBooleanPref("brow.max.ask_on_page", false);
++  registry->RegisterBooleanPref("brow.max.tidy_group_names", false);
++  registry->RegisterBooleanPref("brow.max.group_emoji", false);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/BUILD.gn
++++ b/chrome/browser/ui/views/BUILD.gn
+@@ -1543,6 +1543,7 @@ source_set("find_bar_views") {
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/user_education",
+     "//components/find_in_page",
++    "//components/tabs:public",
+     "//components/strings:components_strings",
+     "//components/vector_icons",
+     "//content/public/browser",
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/apple_intelligence.mm
+@@ -0,0 +1,137 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/apple_intelligence.h"
++
++#import <AppKit/AppKit.h>
++#include <dlfcn.h>
++
++#include <cstdint>
++#include <utility>
++
++#include "base/files/file_path.h"
++#include "base/functional/bind.h"
++#include "base/path_service.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/task/sequenced_task_runner.h"
++#include "content/public/browser/browser_thread.h"
++
++namespace brow {
++namespace {
++
++using StatusFn = int32_t (*)();
++using GenerateFn = void (*)(const char*,
++                            const char*,
++                            void*,
++                            void (*)(const char*, void*));
++
++struct Bridge {
++  uintptr_t handle = 0;
++  StatusFn status = nullptr;
++  GenerateFn generate = nullptr;
++};
++
++Bridge& GetBridge() {
++  static Bridge bridge;
++  if (bridge.handle) {
++    return bridge;
++  }
++  const char* name = "libbrow_apple_intelligence.dylib";
++  base::FilePath candidates[3];
++  base::PathService::Get(base::DIR_MODULE, &candidates[0]);
++  base::PathService::Get(base::DIR_EXE, &candidates[1]);
++  candidates[0] = candidates[0].Append(name);
++  candidates[1] = candidates[1].Append(name);
++  candidates[2] = candidates[1].DirName().DirName().Append("Frameworks").Append(
++      name);
++  for (const base::FilePath& path : candidates) {
++    bridge.handle = reinterpret_cast<uintptr_t>(
++        dlopen(path.value().c_str(), RTLD_NOW | RTLD_LOCAL));
++    if (bridge.handle) {
++      break;
++    }
++  }
++  if (!bridge.handle) {
++    bridge.handle =
++        reinterpret_cast<uintptr_t>(dlopen(name, RTLD_NOW | RTLD_LOCAL));
++  }
++  if (bridge.handle) {
++    void* const handle = reinterpret_cast<void*>(bridge.handle);
++    bridge.status = reinterpret_cast<StatusFn>(dlsym(handle, "brow_ai_status"));
++    bridge.generate =
++        reinterpret_cast<GenerateFn>(dlsym(handle, "brow_ai_generate"));
++  }
++  return bridge;
++}
++
++struct PendingAsk {
++  base::OnceCallback<void(std::string)> done;
++  scoped_refptr<base::SequencedTaskRunner> runner;
++};
++
++void OnGenerated(const char* text, void* context) {
++  std::unique_ptr<PendingAsk> pending(static_cast<PendingAsk*>(context));
++  std::string answer = text ? text : "";
++  pending->runner->PostTask(
++      FROM_HERE, base::BindOnce(std::move(pending->done), std::move(answer)));
++}
++
++}  // namespace
++
++AppleIntelligenceStatus GetAppleIntelligenceStatus() {
++  Bridge& bridge = GetBridge();
++  if (!bridge.status) {
++    return AppleIntelligenceStatus::kNeedsNewerMacOS;
++  }
++  const int32_t value = bridge.status();
++  if (value < 0 || value > 5) {
++    return AppleIntelligenceStatus::kOther;
++  }
++  return static_cast<AppleIntelligenceStatus>(value);
++}
++
++bool AppleIntelligenceAvailable() {
++  return GetAppleIntelligenceStatus() == AppleIntelligenceStatus::kAvailable;
++}
++
++std::u16string AppleIntelligenceReason() {
++  switch (GetAppleIntelligenceStatus()) {
++    case AppleIntelligenceStatus::kAvailable:
++      return std::u16string();
++    case AppleIntelligenceStatus::kOff:
++      return u"Turn on Apple Intelligence in System Settings to use Max.";
++    case AppleIntelligenceStatus::kPreparing:
++      return u"Apple Intelligence is still getting ready on this Mac.";
++    case AppleIntelligenceStatus::kNotEligible:
++      return u"This Mac can't run Apple Intelligence.";
++    case AppleIntelligenceStatus::kNeedsNewerMacOS:
++      return u"Max needs macOS 26 or later.";
++    case AppleIntelligenceStatus::kOther:
++      return u"Apple Intelligence isn't available right now.";
++  }
++}
++
++void OpenAppleIntelligenceSettings() {
++  [[NSWorkspace sharedWorkspace]
++      openURL:[NSURL URLWithString:
++                         @"x-apple.systempreferences:com.apple.Siri-Settings."
++                         @"extension"]];
++}
++
++void AskAppleIntelligence(std::string instructions,
++                          std::string prompt,
++                          base::OnceCallback<void(std::string)> done) {
++  Bridge& bridge = GetBridge();
++  if (!bridge.generate || !AppleIntelligenceAvailable()) {
++    std::move(done).Run(std::string());
++    return;
++  }
++  auto pending = std::make_unique<PendingAsk>();
++  pending->done = std::move(done);
++  pending->runner = base::SequencedTaskRunner::GetCurrentDefault();
++  bridge.generate(instructions.c_str(), prompt.c_str(), pending.release(),
++                  &OnGenerated);
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/compile_apple_intelligence.py
+@@ -0,0 +1,33 @@
++#!/usr/bin/env python3
++# Copyright 2026 The brow Authors
++# Compiles the Swift Apple Intelligence bridge to a dylib Chromium can load.
++
++import os
++import subprocess
++import sys
++
++src, out = sys.argv[1], sys.argv[2]
++sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
++swiftc = subprocess.check_output(["xcrun", "-f", "swiftc"], text=True).strip()
++out_dir = os.path.dirname(out)
++if out_dir:
++    os.makedirs(out_dir, exist_ok=True)
++subprocess.check_call([
++    swiftc,
++    "-emit-library",
++    "-parse-as-library",
++    "-O",
++    "-target", "arm64-apple-macos26.0",
++    "-sdk", sdk,
++    "-framework", "Foundation",
++    "-framework", "FoundationModels",
++    src,
++    "-o", out,
++])
++# The running app looks beside its own binary.
++app_macos = os.path.join(os.path.dirname(os.path.abspath(out)),
++                         "brow.app", "Contents", "MacOS")
++if os.path.isdir(app_macos):
++    import shutil
++    shutil.copy2(out, os.path.join(app_macos, os.path.basename(out)))
++
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/max_features.mm
+@@ -0,0 +1,470 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// brow Max: Tidy Tabs, Tidy Tab Titles, Ask on Page, Tidy Group Names and
++// folder emoji, on Apple Intelligence. Ported in spirit from Cra (MIT,
++// Victor Kildahl): the model proposes, brow decides what the sidebar does.
++
++#include "chrome/browser/ui/views/brow/max_features.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <map>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/brow_ask_page_hook.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
++#include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/brow/apple_intelligence.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/prefs/pref_service.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "url/gurl.h"
++
++namespace brow {
++namespace {
++
++constexpr int kTidyMinimumTabs = 6;
++constexpr int kTidyMaximumTabs = 40;
++
++bool PrefOn(PrefService* prefs, const char* name) {
++  return prefs && prefs->GetBoolean(name) && AppleIntelligenceAvailable();
++}
++
++std::string ExtractJsonObject(const std::string& text) {
++  const size_t start = text.find('{');
++  const size_t end = text.rfind('}');
++  if (start == std::string::npos || end == std::string::npos || end <= start) {
++    return std::string();
++  }
++  return text.substr(start, end - start + 1);
++}
++
++std::string Clip(std::string text, size_t max) {
++  if (text.size() > max) {
++    text.resize(max);
++  }
++  return text;
++}
++
++std::u16string CleanTitle(std::string text) {
++  base::TrimWhitespaceASCII(text, base::TRIM_ALL, &text);
++  if (text.size() >= 2 && ((text.front() == '"' && text.back() == '"') ||
++                           (text.front() == '\'' && text.back() == '\''))) {
++    text = text.substr(1, text.size() - 2);
++  }
++  if (text.empty() || text.size() > 80) {
++    return std::u16string();
++  }
++  return base::UTF8ToUTF16(text);
++}
++
++bool LooksLikeQuestion(const std::u16string& text) {
++  if (text.find(u'?') != std::u16string::npos) {
++    return true;
++  }
++  const std::u16string lower = base::ToLowerASCII(text);
++  static constexpr const char16_t* kStarts[] = {
++      u"who ",  u"what ", u"when ", u"where ", u"why ",  u"how ",
++      u"which ", u"whom ", u"is ",   u"are ",   u"can ",  u"does ",
++      u"do ",   u"did ",  u"should ", u"could ", u"would "};
++  for (const char16_t* start : kStarts) {
++    if (base::StartsWith(lower, start, base::CompareCase::SENSITIVE)) {
++      return true;
++    }
++  }
++  return text.find(u' ') != std::u16string::npos;
++}
++
++void ShowAnswer(BrowserWindowInterface* browser,
++                const std::u16string& question,
++                const std::string& answer) {
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  NSWindow* const window =
++      view && view->GetWidget()
++          ? view->GetNativeWindow().GetNativeNSWindow()
++          : nil;
++  NSAlert* alert = [[NSAlert alloc] init];
++  alert.messageText = @"Ask on Page";
++  alert.informativeText =
++      answer.empty()
++          ? @"Apple Intelligence couldn't answer that from this page."
++          : [NSString stringWithUTF8String:answer.c_str()];
++  [alert addButtonWithTitle:@"OK"];
++  if (window) {
++    [alert beginSheetModalForWindow:window completionHandler:nil];
++  } else {
++    [alert runModal];
++  }
++}
++
++void AskWithPageText(BrowserWindowInterface* browser,
++                     std::u16string question,
++                     std::string page_text) {
++  if (page_text.size() > 6000) {
++    page_text.resize(6000);
++  }
++  AskAppleIntelligence(
++      "You answer questions about one web page. Use only the page text. "
++      "If the page does not say, say you cannot tell from this page. "
++      "Keep the answer short.",
++      "Question: " + base::UTF16ToUTF8(question) + "\n\nPage:\n" + page_text,
++      base::BindOnce(
++          [](BrowserWindowInterface* browser, std::u16string question,
++             std::string answer) {
++            ShowAnswer(browser, question, answer);
++          },
++          browser, std::move(question)));
++}
++
++std::vector<tabs::TabInterface*> LooseSessionTabs(
++    BrowserWindowInterface* browser) {
++  std::vector<tabs::TabInterface*> tabs;
++  TabStripModel* const model = browser ? browser->GetTabStripModel() : nullptr;
++  if (!model) {
++    return tabs;
++  }
++  for (int i = 0; i < model->count(); ++i) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++    if (!tab || tab->IsPinned() || IsSavedTab(tab)) {
++      continue;
++    }
++    tabs.push_back(tab);
++  }
++  return tabs;
++}
++
++int TodayTabCount(BrowserWindowInterface* browser) {
++  TabStripModel* const model = browser ? browser->GetTabStripModel() : nullptr;
++  if (!model) {
++    return 0;
++  }
++  int count = 0;
++  for (int i = 0; i < model->count(); ++i) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++    if (tab && !tab->IsPinned()) {
++      ++count;
++    }
++  }
++  return count;
++}
++
++void ApplyTidyPlan(BrowserWindowInterface* browser,
++                   std::vector<tabs::TabHandle> handles,
++                   const std::string& json) {
++  std::optional<base::DictValue> dict =
++      base::JSONReader::ReadDict(ExtractJsonObject(json), base::JSON_PARSE_RFC);
++  if (!dict) {
++    return;
++  }
++  const base::ListValue* assignments = dict->FindList("assignments");
++  if (!assignments) {
++    return;
++  }
++  std::map<std::string, std::vector<tabs::TabHandle>> groups;
++  std::set<int> used;
++  for (const base::Value& item : *assignments) {
++    if (!item.is_dict()) {
++      continue;
++    }
++    const std::optional<int> tab = item.GetDict().FindInt("tab");
++    const std::string* group = item.GetDict().FindString("group");
++    if (!tab || !group || *tab < 0 ||
++        *tab >= static_cast<int>(handles.size()) || used.contains(*tab)) {
++      continue;
++    }
++    std::string name = *group;
++    base::TrimWhitespaceASCII(name, base::TRIM_ALL, &name);
++    if (name.empty()) {
++      continue;
++    }
++    used.insert(*tab);
++    groups[name].push_back(handles[static_cast<size_t>(*tab)]);
++  }
++
++  const auto folders = GetFolders(browser);
++  for (auto& [name, members] : groups) {
++    if (members.size() < 2) {
++      continue;
++    }
++    std::string existing;
++    for (const auto& [folder, depth] : folders) {
++      if (base::EqualsCaseInsensitiveASCII(base::UTF16ToUTF8(folder.name),
++                                           name)) {
++        existing = folder.id;
++        break;
++      }
++    }
++    if (!existing.empty()) {
++      for (const tabs::TabHandle& handle : members) {
++        if (tabs::TabInterface* tab = handle.Get()) {
++          MoveTabToFolder(tab, existing);
++        }
++      }
++      continue;
++    }
++    AddFolder(browser, std::string(), members);
++    const auto after = GetFolders(browser);
++    if (!after.empty()) {
++      RenameFolder(browser, after.back().first.id, base::UTF8ToUTF16(name));
++      PrefService* prefs = browser->GetProfile()->GetPrefs();
++      if (PrefOn(prefs, kMaxGroupEmojiPref)) {
++        AskAppleIntelligence(
++            "Give one emoji that fits this folder name. Reply with the emoji "
++            "only.",
++            name,
++            base::BindOnce(
++                [](BrowserWindowInterface* browser, std::string id,
++                   std::string answer) {
++                  base::TrimWhitespaceASCII(answer, base::TRIM_ALL, &answer);
++                  if (!answer.empty() && answer.size() <= 16) {
++                    if (auto folder = FindFolder(browser, id)) {
++                      SetFolderAppearance(browser, id, folder->colour, answer);
++                    }
++                  }
++                },
++                browser, after.back().first.id));
++      }
++    }
++  }
++}
++
++void MaybeNameFolder(BrowserWindowInterface* browser, std::string id) {
++  PrefService* prefs =
++      browser && browser->GetProfile() ? browser->GetProfile()->GetPrefs()
++                                       : nullptr;
++  if (!PrefOn(prefs, kMaxTidyGroupNamesPref) &&
++      !PrefOn(prefs, kMaxGroupEmojiPref)) {
++    return;
++  }
++  auto folder = FindFolder(browser, id);
++  if (!folder) {
++    return;
++  }
++  std::string titles;
++  TabStripModel* const model = browser->GetTabStripModel();
++  for (int i = 0; model && i < model->count(); ++i) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++    if (tab && GetFolderOf(tab) == id) {
++      if (TabUIHelper* helper = TabUIHelper::From(tab)) {
++        titles += base::UTF16ToUTF8(helper->GetTitle()) + "\n";
++      }
++    }
++  }
++  if (titles.empty()) {
++    return;
++  }
++  if (PrefOn(prefs, kMaxTidyGroupNamesPref) &&
++      (folder->name == u"New Folder" || folder->name.empty())) {
++    AskAppleIntelligence(
++        "Name this folder of browser tabs in one to three words. Reply with "
++        "the name only.",
++        titles,
++        base::BindOnce(
++            [](BrowserWindowInterface* browser, std::string id,
++               std::string answer) {
++              const std::u16string name = CleanTitle(std::move(answer));
++              if (!name.empty()) {
++                RenameFolder(browser, id, name);
++              }
++            },
++            browser, id));
++  }
++}
++
++void OnTabSaved(content::WebContents* contents) {
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::MaybeGetFromContents(contents);
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  PrefService* prefs =
++      browser && browser->GetProfile() ? browser->GetProfile()->GetPrefs()
++                                       : nullptr;
++  if (!tab || !IsSavedTab(tab) || !PrefOn(prefs, kMaxTidyTitlesPref)) {
++    return;
++  }
++  TabUIHelper* const helper = TabUIHelper::From(tab);
++  const std::string title =
++      helper ? base::UTF16ToUTF8(helper->GetTitle()) : std::string();
++  const std::string host(contents->GetLastCommittedURL().host());
++  if (title.empty()) {
++    return;
++  }
++  AskAppleIntelligence(
++      "You rename a browser tab the person just saved. Remove the site name "
++      "and SEO cruft. Keep it specific, in a few words. Reply with the new "
++      "title only.",
++      "The title is `" + Clip(title, 200) + "` (site: " + host + ")",
++      base::BindOnce(
++          [](base::WeakPtr<content::WebContents> contents, std::string answer) {
++            if (!contents) {
++              return;
++            }
++            tabs::TabInterface* tab =
++                tabs::TabInterface::MaybeGetFromContents(contents.get());
++            const std::u16string name = CleanTitle(std::move(answer));
++            if (!tab || name.empty() || !IsSavedTab(tab)) {
++              return;
++            }
++            auto marks = GetSavedTabExtraData(contents.get());
++            marks[kSavedTitleKey] = base::UTF16ToUTF8(name);
++            PutMarksBack(tab, marks);
++          },
++          contents->GetWeakPtr()));
++}
++
++bool HandleAsk(BrowserWindowInterface* browser,
++               const std::u16string& text,
++               int matches) {
++  if (!browser || !browser->GetProfile() ||
++      !PrefOn(browser->GetProfile()->GetPrefs(), kMaxAskOnPagePref)) {
++    return false;
++  }
++  if (text.empty()) {
++    return false;
++  }
++  // A word the page has is still a find. A question, or words the page does
++  // not have, is asked.
++  if (matches > 0 && !LooksLikeQuestion(text)) {
++    return false;
++  }
++  if (matches > 0 && text.find(u'?') == std::u16string::npos &&
++      text.find(u' ') == std::u16string::npos) {
++    return false;
++  }
++  content::WebContents* const contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents || !contents->GetPrimaryMainFrame()) {
++    return true;
++  }
++  contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++      u"document.body ? document.body.innerText : ''",
++      base::BindOnce(
++          [](BrowserWindowInterface* browser, std::u16string question,
++             base::Value value) {
++            AskWithPageText(browser, std::move(question),
++                            value.is_string() ? value.GetString() : "");
++          },
++          browser, text),
++      /*world_id=*/1);
++  return true;
++}
++
++base::CallbackListSubscription& SavedWatch() {
++  static base::NoDestructor<base::CallbackListSubscription> watch;
++  return *watch;
++}
++
++}  // namespace
++
++void StartMax() {
++  g_ask_page_hook = &HandleAsk;
++  if (!SavedWatch()) {
++    SavedWatch() = AddSavedPageChangedCallback(base::BindRepeating(&OnTabSaved));
++  }
++  static base::NoDestructor<base::CallbackListSubscription> folders;
++  if (!*folders) {
++    *folders = AddFoldersChangedCallback(base::BindRepeating([] {
++      auto space = SpacesController::Get()->GetCurrentSpace();
++      if (!space) {
++        return;
++      }
++      BrowserWindowInterface* const browser =
++          SpacesController::Get()->GetWindowOf(space->id);
++      if (!browser) {
++        return;
++      }
++      for (const auto& [folder, depth] : GetFolders(browser)) {
++        if (folder.name == u"New Folder" || folder.name.empty()) {
++          MaybeNameFolder(browser, folder.id);
++        }
++      }
++    }));
++  }
++}
++
++bool MaxTidyTabsOffered(BrowserWindowInterface* browser) {
++  PrefService* prefs =
++      browser && browser->GetProfile() ? browser->GetProfile()->GetPrefs()
++                                       : nullptr;
++  return PrefOn(prefs, kMaxTidyTabsPref) &&
++         TodayTabCount(browser) >= kTidyMinimumTabs &&
++         !LooseSessionTabs(browser).empty();
++}
++
++void TidyTabs(BrowserWindowInterface* browser) {
++  if (!MaxTidyTabsOffered(browser)) {
++    return;
++  }
++  std::vector<tabs::TabInterface*> loose = LooseSessionTabs(browser);
++  if (loose.size() > kTidyMaximumTabs) {
++    loose.resize(kTidyMaximumTabs);
++  }
++  std::string prompt = "Here are my tabs, in the format 'id: title':\n";
++  std::vector<tabs::TabHandle> handles;
++  int id = 0;
++  for (tabs::TabInterface* tab : loose) {
++    TabUIHelper* const helper = TabUIHelper::From(tab);
++    const std::string title =
++        helper ? Clip(base::UTF16ToUTF8(helper->GetTitle()), 80) : std::string();
++    prompt += std::to_string(id++) + ": " + title + "\n";
++    handles.push_back(tab->GetHandle());
++  }
++  AskAppleIntelligence(
++      "You sort a person's open browser tabs into groups. Give each tab a "
++      "group name. Tabs about the same topic get the same name. Reply with "
++      "JSON only: {\"assignments\":[{\"tab\":0,\"group\":\"Name\"}]}",
++      prompt,
++      base::BindOnce(
++          [](BrowserWindowInterface* browser,
++             std::vector<tabs::TabHandle> handles, std::string answer) {
++            ApplyTidyPlan(browser, std::move(handles), answer);
++          },
++          browser, std::move(handles)));
++}
++
++bool MaxAskOnPageOn(PrefService* prefs) {
++  return PrefOn(prefs, kMaxAskOnPagePref);
++}
++
++void AskThisPage(BrowserWindowInterface* browser) {
++  // The find-bar path asks with the typed question. This command asks for a
++  // short summary of the page in front.
++  if (!browser) {
++    return;
++  }
++  content::WebContents* const contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents || !contents->GetPrimaryMainFrame()) {
++    return;
++  }
++  contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++      u"document.body ? document.body.innerText : ''",
++      base::BindOnce(
++          [](BrowserWindowInterface* browser, base::Value value) {
++            AskWithPageText(browser, u"Summarize this page in a few sentences.",
++                            value.is_string() ? value.GetString() : "");
++          },
++          browser),
++      /*world_id=*/1);
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -47,6 +47,7 @@
+ #include "chrome/browser/ui/views/brow/spaces.h"
+ #include "chrome/browser/ui/views/brow/spaces_bar.h"
+ #include "chrome/browser/ui/views/brow/layout_switch.h"
++#include "chrome/browser/ui/views/brow/max_features.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/prefs/pref_service.h"
+@@ -342,6 +343,27 @@ class Collector {
+             UseAsSavedPage(browser->GetTabStripModel()->GetActiveTab());
+           }));
+     }
++    if (brow::MaxTidyTabsOffered(browser_)) {
++      Add("tidy_tabs", u"Tidy Tabs", "sparkles", {u"tidy", u"organize tabs"},
++          base::BindRepeating(
++              [](Browser* browser) { brow::TidyTabs(browser); }));
++    }
++    if (brow::MaxAskOnPageOn(browser_->GetProfile()->GetPrefs())) {
++      Add("ask_page", u"Ask This Page", "sparkles", {u"ask", u"question"},
++          base::BindRepeating(
++              [](Browser* browser) { brow::AskThisPage(browser); }));
++    }
++    if (browser_->GetProfile()->GetPrefs()->GetBoolean("brow.max.reader")) {
++      Add("reader", u"Reader", "doc.plaintext", {u"reader", u"article"},
++          base::BindRepeating(
++              [](Browser* browser) { brow::ToggleReader(browser); }));
++    }
++    if (browser_->GetProfile()->GetPrefs()->GetBoolean("brow.max.notify_me")) {
++      Add("notify_me", u"Notify Me When This Page Changes", "bell",
++          {u"notify", u"watch page"},
++          base::BindRepeating(
++              [](Browser* browser) { brow::WatchThisPage(browser); }));
++    }
+     Add("new_document", u"New Note", "doc.text",
+         {u"write", u"document", u"essay", u"word", u"markdown"},
+         base::BindRepeating(
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -80,6 +80,11 @@ constexpr const char* kSharedNames[] = {
+     "brow.tabs.option_click_split",
+     "brow.toolbar.auto_hide",
+     "brow.toolbar.hidden",
++    "brow.max.tidy_tabs",
++    "brow.max.tidy_titles",
++    "brow.max.ask_on_page",
++    "brow.max.tidy_group_names",
++    "brow.max.group_emoji",
+     // The changed keyboard shortcuts.
+     "helium.browser.custom_accelerators",
+ };
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -56,7 +56,9 @@
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
+ #include "chrome/browser/ui/views/brow/library_folders.h"
+ #include "chrome/browser/ui/views/brow/link_rules.h"
++#include "chrome/browser/ui/views/brow/apple_intelligence.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
++#include "chrome/browser/ui/views/brow/max_features.h"
+ #include "chrome/browser/ui/views/brow/made_by.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/music_notes.h"
+@@ -157,6 +159,10 @@ NSArray<BrowSettingsPage*>* MakePages()
+                            title:@"Search"
+                           symbol:@"magnifyingglass"
+                           colour:NSColor.systemRedColor],
++    [BrowSettingsPage pageWithId:@"max"
++                           title:@"Max"
++                          symbol:@"sparkles"
++                          colour:NSColor.systemBlueColor],
+     [BrowSettingsPage pageWithId:@"passwords"
+                            title:@"Passwords"
+                           symbol:@"key.fill"
+@@ -393,6 +399,8 @@ class SettingsWindow : public ProfileObs
+       FillLinkRules(form);
+     } else if (page == "search") {
+       FillSearch(form);
++    } else if (page == "max") {
++      FillMax(form);
+     } else if (page == "passwords") {
+       FillPasswords(form);
+     } else if (page == "media") {
+@@ -2218,6 +2226,76 @@ class SettingsWindow : public ProfileObs
+     Say(@"The tips will show again.", nil);
+   }
+ 
++  // ---- Max.
++
++  void FillMax(BrowSettingsForm* form) {
++    const base::WeakPtr<SettingsWindow> weak = weak_factory_.GetWeakPtr();
++    const bool available = brow::AppleIntelligenceAvailable();
++    [form beginGroup:@"Max"];
++    const std::u16string reason = brow::AppleIntelligenceReason();
++    [form addItem:@"Apple Intelligence"
++           detail:available ? @"Max runs on this Mac. Nothing is sent away."
++                            : base::SysUTF16ToNSString(reason)
++          leading:nil
++            views:@[]];
++    if (!available &&
++        brow::GetAppleIntelligenceStatus() ==
++            brow::AppleIntelligenceStatus::kOff) {
++      [form addButton:@"Open"
++                title:@"Turn on Apple Intelligence"
++               detail:@"Opens System Settings."
++               action:^{
++                 brow::OpenAppleIntelligenceSettings();
++               }];
++    }
++    const bool any = main_prefs()->GetBoolean(brow::kMaxTidyTabsPref) ||
++                     main_prefs()->GetBoolean(brow::kMaxTidyTitlesPref) ||
++                     main_prefs()->GetBoolean(brow::kMaxAskOnPagePref) ||
++                     main_prefs()->GetBoolean(brow::kMaxTidyGroupNamesPref) ||
++                     main_prefs()->GetBoolean(brow::kMaxGroupEmojiPref);
++    [form addButton:any ? @"Turn Off Max" : @"Turn On Max"
++              title:@"Enable Max"
++             detail:@"Turns every Max feature below on or off together."
++             action:^{
++               if (weak && weak->main_ && available) {
++                 const bool on = !(weak->main_prefs()->GetBoolean(
++                                       brow::kMaxTidyTabsPref) ||
++                                   weak->main_prefs()->GetBoolean(
++                                       brow::kMaxTidyTitlesPref) ||
++                                   weak->main_prefs()->GetBoolean(
++                                       brow::kMaxAskOnPagePref) ||
++                                   weak->main_prefs()->GetBoolean(
++                                       brow::kMaxTidyGroupNamesPref) ||
++                                   weak->main_prefs()->GetBoolean(
++                                       brow::kMaxGroupEmojiPref));
++                 weak->main_prefs()->SetBoolean(brow::kMaxTidyTabsPref, on);
++                 weak->main_prefs()->SetBoolean(brow::kMaxTidyTitlesPref, on);
++                 weak->main_prefs()->SetBoolean(brow::kMaxAskOnPagePref, on);
++                 weak->main_prefs()->SetBoolean(brow::kMaxTidyGroupNamesPref,
++                                                on);
++                 weak->main_prefs()->SetBoolean(brow::kMaxGroupEmojiPref, on);
++                 weak->Reload();
++               }
++             }];
++    [form beginGroup:@"Features"];
++    AddSwitch(form, @"Ask on Page",
++              @"Press ⌘F and type a question. Max answers from the page.",
++              brow::kMaxAskOnPagePref);
++    AddSwitch(form, @"Tidy Tabs",
++              @"When you have six or more tabs below the line, Tidy sorts "
++              @"them into folders.",
++              brow::kMaxTidyTabsPref);
++    AddSwitch(form, @"Tidy Tab Titles",
++              @"When you save a tab, Max gives it a shorter name.",
++              brow::kMaxTidyTitlesPref);
++    AddSwitch(form, @"Tidy Group Names",
++              @"A new folder named from its tabs.",
++              brow::kMaxTidyGroupNamesPref);
++    AddSwitch(form, @"Add emoji to new tab groups",
++              @"A new folder gets an emoji that fits its name.",
++              brow::kMaxGroupEmojiPref);
++  }
++
+   // ---- Search.
+ 
+   void FillSearch(BrowSettingsForm* form) {
+--- a/chrome/browser/ui/views/find_bar_view.cc
++++ b/chrome/browser/ui/views/find_bar_view.cc
+@@ -24,7 +24,9 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/view_ids.h"
+ #include "chrome/browser/ui/views/chrome_layout_provider.h"
++#include "chrome/browser/ui/brow_ask_page_hook.h"
+ #include "chrome/browser/ui/views/find_bar_host.h"
++#include "components/tabs/public/tab_interface.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/browser/user_education/user_education_service.h"
+ #include "chrome/grit/generated_resources.h"
+@@ -617,6 +619,26 @@ bool FindBarView::HandleKeyEvent(views::
+ 
+   if (key_event.key_code() == ui::VKEY_RETURN &&
+       key_event.type() == ui::EventType::kKeyPressed) {
++    // brow Max: a question with Ask on Page on is answered from the page.
++    if (brow::g_ask_page_hook && find_bar_host_ &&
++        find_bar_host_->GetFindBarController()) {
++      content::WebContents* const contents =
++          find_bar_host_->GetFindBarController()->web_contents();
++      tabs::TabInterface* const tab =
++          contents ? tabs::TabInterface::MaybeGetFromContents(contents)
++                   : nullptr;
++      int matches = 0;
++      if (find_in_page::FindTabHelper* helper =
++              contents ? find_in_page::FindTabHelper::FromWebContents(contents)
++                       : nullptr) {
++        matches = helper->find_result().number_of_matches();
++      }
++      if (tab && brow::g_ask_page_hook(tab->GetBrowserWindowInterface(),
++                                       std::u16string(find_text_->GetText()),
++                                       matches)) {
++        return true;
++      }
++    }
+     // Pressing Return/Enter searches forwards, or backwards for Shift+Enter.
+     // Holding Alt jumps to the first match outside of the viewport instead.
+     // (Ctrl+Enter is an accelerator of FindBarHost that activates the match.)
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -835,6 +835,49 @@ source_set("vertical_tab_strip_region_vi
+ 
+     # Moving SF Symbols; macOS 14.
+     weak_frameworks = [ "Symbols.framework" ]
++
++    deps += [ ":brow_max" ]
++  }
++}
++
++if (is_mac) {
++  action("brow_apple_intelligence") {
++    script = "../brow/compile_apple_intelligence.py"
++    sources = [ "../brow/apple_intelligence.swift" ]
++    outputs = [ "$root_out_dir/libbrow_apple_intelligence.dylib" ]
++    args = [
++      rebase_path("../brow/apple_intelligence.swift", root_build_dir),
++      rebase_path("$root_out_dir/libbrow_apple_intelligence.dylib",
++                  root_build_dir),
++    ]
++  }
++
++  source_set("brow_max") {
++    sources = [
++      "../brow/apple_intelligence.h",
++      "../brow/apple_intelligence.mm",
++      "../brow/max_features.h",
++      "../brow/max_features.mm",
++    ]
++    deps = [
++      ":browser_view_header",
++      "//base",
++      "//chrome/browser/profiles:profile",
++      "//chrome/browser/ui:tab_ui_helper",
++      "//chrome/browser/ui/browser_window",
++      "//chrome/browser/ui/tabs",
++      "//chrome/browser/ui/tabs:tab_strip",
++      "//ui/views",
++      "//components/prefs",
++      "//components/tabs:public",
++      "//content/public/browser",
++      "//ui/gfx",
++    ]
++    data_deps = [ ":brow_apple_intelligence" ]
++    frameworks = [ "AppKit.framework" ]
++  }
++} else {
++  source_set("brow_max") {
+   }
+ }
+ 
+@@ -1057,6 +1100,7 @@ source_set("browser_view") {
+     "//components/url_formatter",
+     "//components/vector_icons",
+     ":app_menu_button",
++    ":brow_max",
+     ":browser_frame_view",
+     ":browser_native_widget",
+     ":browser_view_layout",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -221,6 +221,7 @@
+ #include "chrome/browser/ui/views/brow/layout_switch.h"
+ #include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/live_folders.h"
++#include "chrome/browser/ui/views/brow/max_features.h"
+ #include "chrome/browser/ui/views/brow/developer_mode.h"
+ #include "chrome/browser/ui/views/brow/split_pane_bar.h"
+ #include "chrome/browser/ui/views/brow/page_beneath.h"
+@@ -6897,6 +6898,10 @@ void BrowserView::AddedToWidget() {
+     }
+   });
+   brow::StartLiveFolders();
++  brow::StartMax();
++  if (browser() && browser()->GetProfile()) {
++    brow::StartCraFeatures(browser()->GetProfile());
++  }
+   brow::g_developer_mode_hook = [](BrowserWindowInterface* browser) {
+     brow::ToggleDeveloperMode(browser);
+     if (BrowserView* const view = BrowserView::GetBrowserViewForBrowser(
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -153,6 +153,7 @@ source_set("impl") {
+     "//chrome/browser/ui/views:layout_provider",
+     "//chrome/browser/ui/views/animations",
+     "//chrome/browser/ui/views/frame",
++    "//chrome/browser/ui/views/frame:brow_max",
+     "//chrome/browser/ui/views/frame:browser_frame_view",
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/browser/ui/views/frame:frame_separator",
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -26,6 +26,7 @@
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
++#include "chrome/browser/ui/views/brow/max_features.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+@@ -116,6 +117,35 @@ class BrowClearButtonView : public views
+ BEGIN_METADATA(BrowClearButtonView)
+ END_METADATA
+ 
++class BrowTidyButtonView : public views::LabelButton {
++  METADATA_HEADER(BrowTidyButtonView, views::LabelButton)
++
++ public:
++  explicit BrowTidyButtonView(PressedCallback callback)
++      : views::LabelButton(std::move(callback), u"Tidy") {
++    label()->SetFontList(views::Label::GetDefaultFontList().Derive(
++        -2, gfx::Font::NORMAL, gfx::Font::Weight::MEDIUM));
++    label()->SetAutoColorReadabilityEnabled(false);
++    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 4)));
++    SetMinSize(gfx::Size());
++    SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    SetTooltipText(u"Sort the tabs below the line into folders");
++    GetViewAccessibility().SetName(u"Tidy tabs");
++  }
++
++  void OnThemeChanged() override {
++    views::LabelButton::OnThemeChanged();
++    const SkColor fg =
++        GetColorProvider()->GetColor(kColorTabForegroundInactiveFrameActive);
++    SetTextColor(STATE_NORMAL, SkColorSetA(fg, 0xC8));
++    SetTextColor(STATE_HOVERED, fg);
++    SetTextColor(STATE_PRESSED, fg);
++  }
++};
++
++BEGIN_METADATA(BrowTidyButtonView)
++END_METADATA
++
+ // brow: boxes move on the same 200 ms ease as the tabs inside them (they
+ // snapped while the tabs slid), and the drop outline fades in and out.
+ class UnpinnedTabContainerView::BrowCardMotion : public gfx::AnimationDelegate {
+@@ -672,6 +702,18 @@ views::View* UnpinnedTabContainerView::B
+                       },
+                       weak));
+               weak->brow_clear_ = weak->AddChildView(std::move(clear));
++              auto tidy = std::make_unique<BrowTidyButtonView>(
++                  base::BindRepeating(
++                      [](base::WeakPtr<UnpinnedTabContainerView> weak) {
++                        if (weak && weak->collection_node_ &&
++                            weak->collection_node_->GetController()) {
++                          brow::TidyTabs(
++                              weak->collection_node_->GetController()
++                                  ->GetBrowserWindowInterface());
++                        }
++                      },
++                      weak));
++              weak->brow_tidy_ = weak->AddChildView(std::move(tidy));
+               weak->InvalidateLayout();
+             },
+             brow_weak_factory_.GetWeakPtr()));
+@@ -688,6 +730,14 @@ bool UnpinnedTabContainerView::BrowHasCl
+   return model && !brow::GetClearableTabs(*model).empty();
+ }
+ 
++bool UnpinnedTabContainerView::BrowHasTidyTabs() const {
++  BrowserWindowInterface* const browser =
++      collection_node_ && collection_node_->GetController()
++          ? collection_node_->GetController()->GetBrowserWindowInterface()
++          : nullptr;
++  return brow::MaxTidyTabsOffered(browser);
++}
++
+ void UnpinnedTabContainerView::BrowSetDividerEnd(int end) {
+   if (end != brow_divider_end_) {
+     brow_divider_end_ = end;
+@@ -2193,10 +2243,14 @@ void UnpinnedTabContainerView::OnPaint(g
+                        colors->GetColor(ui::kColorSysPrimary));
+     } else {
+       // Up to "Clear" as it is now, not as the next layout wants it.
+-      const int line_end = brow_clear_ && brow_clear_->GetVisible() &&
+-                                   !brow_clear_->size().IsEmpty()
+-                               ? brow_clear_->x() - 4
+-                               : width() - pad - 6;
++      int line_end = width() - pad - 6;
++      if (brow_tidy_ && brow_tidy_->GetVisible() &&
++          !brow_tidy_->size().IsEmpty()) {
++        line_end = brow_tidy_->x() - 4;
++      } else if (brow_clear_ && brow_clear_->GetVisible() &&
++                 !brow_clear_->size().IsEmpty()) {
++        line_end = brow_clear_->x() - 4;
++      }
+       canvas->FillRect(gfx::Rect(pad + 6, brow_divider_y_,
+                                  std::max(0, line_end - pad - 6), 1),
+                        SkColorSetA(fg, 0x70));
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.h
+@@ -256,6 +256,7 @@ class UnpinnedTabContainerView
+   // in the constructor, which reads them.
+   raw_ptr<views::View> brow_new_tab_ = nullptr;
+   raw_ptr<views::View> brow_clear_ = nullptr;
++  raw_ptr<views::View> brow_tidy_ = nullptr;
+   // Where the line ends: short of the Clear button (0: at the edge).
+   int brow_divider_end_ = 0;
+   int brow_divider_x_ = -1;
+@@ -319,6 +320,8 @@ class UnpinnedTabContainerView
+   views::View* BrowNewTabRow();
+   // "Clear" at the right end of the line, made along with the New Tab row.
+   views::View* BrowClearButton() { return brow_clear_; }
++  views::View* BrowTidyButton() { return brow_tidy_; }
++  bool BrowHasTidyTabs() const;
+   void BrowSetDividerEnd(int end);
+   // Returns the header height (0: no header).
+   int BrowUpdateHeader();
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view_vertical_layout.cc
+@@ -409,6 +409,7 @@ UnpinnedTabContainerViewVerticalLayout::
+     layouts.child_layouts.emplace_back(brow_new_tab, false, gfx::Rect());
+   }
+   // "Clear" sits at the right end of the line, which stops short of it.
++  // "Tidy" sits just left of Clear when Max can sort the tabs below.
+   if (views::View* const clear = host.BrowClearButton()) {
+     constexpr int kClearHeight = 17;
+     constexpr int kSide = 4;
+@@ -426,8 +427,24 @@ UnpinnedTabContainerViewVerticalLayout::
+                                  size.width(), kClearHeight);
+     layouts.child_layouts.emplace_back(
+         clear, show_clear, show_clear ? clear_bounds : gfx::Rect());
++    int line_end = show_clear ? clear_bounds.x() - 4 : 0;
++    if (views::View* const tidy = host.BrowTidyButton()) {
++      const gfx::Size tidy_size = tidy->GetPreferredSize();
++      const bool show_tidy = brow_list && brow_divider_y >= 0 &&
++                             size_bounds.width().is_bounded() &&
++                             !host.IsHandlingDrag() && host.BrowHasTidyTabs();
++      const int tidy_right = show_clear ? clear_bounds.x() - 4 : right;
++      const gfx::Rect tidy_bounds(tidy_right - tidy_size.width(),
++                                  brow_divider_y - kClearHeight / 2,
++                                  tidy_size.width(), kClearHeight);
++      layouts.child_layouts.emplace_back(
++          tidy, show_tidy, show_tidy ? tidy_bounds : gfx::Rect());
++      if (show_tidy) {
++        line_end = tidy_bounds.x() - 4;
++      }
++    }
+     if (!focused_group_id.has_value() && size_bounds.width().is_bounded()) {
+-      host.BrowSetDividerEnd(show_clear ? clear_bounds.x() - 4 : 0);
++      host.BrowSetDividerEnd(line_end);
+     }
+   }
+   for (const auto& [id, row] : host.brow_folder_rows_) {
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/apple_intelligence.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_APPLE_INTELLIGENCE_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_APPLE_INTELLIGENCE_H_
++
++#include <string>
++
++#include "base/functional/callback.h"
++
++namespace brow {
++
++// Where Apple Intelligence stands on this Mac.
++enum class AppleIntelligenceStatus {
++  kAvailable = 0,
++  kOff = 1,
++  kPreparing = 2,
++  kNotEligible = 3,
++  kNeedsNewerMacOS = 4,
++  kOther = 5,
++};
++
++AppleIntelligenceStatus GetAppleIntelligenceStatus();
++bool AppleIntelligenceAvailable();
++// Empty when it can run; otherwise a sentence for Settings.
++std::u16string AppleIntelligenceReason();
++void OpenAppleIntelligenceSettings();
++
++// Asks the on-device model. `done` runs on the UI thread with the answer, or
++// an empty string if the model could not answer. Nothing leaves the Mac.
++void AskAppleIntelligence(std::string instructions,
++                          std::string prompt,
++                          base::OnceCallback<void(std::string)> done);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_APPLE_INTELLIGENCE_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/apple_intelligence.swift
+@@ -0,0 +1,75 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Apple Intelligence bridge for brow Max. FoundationModels is Swift-only, so
++// this small library is loaded at run time. Nothing is sent off the Mac.
++// Adapted from Cra's TidyTabsService / TidyTabsModel (MIT, Victor Kildahl).
++
++import Foundation
++
++#if canImport(FoundationModels)
++import FoundationModels
++#endif
++
++public typealias BrowAIDone = @convention(c) (
++    UnsafePointer<CChar>?, UnsafeMutableRawPointer?
++) -> Void
++
++/// 0 available, 1 off, 2 preparing, 3 not eligible, 4 needs newer macOS, 5 other.
++@_cdecl("brow_ai_status")
++public func brow_ai_status() -> Int32 {
++#if canImport(FoundationModels)
++  if #available(macOS 26.0, *) {
++    switch SystemLanguageModel.default.availability {
++    case .available:
++      return 0
++    case .unavailable(.appleIntelligenceNotEnabled):
++      return 1
++    case .unavailable(.modelNotReady):
++      return 2
++    case .unavailable(.deviceNotEligible):
++      return 3
++    case .unavailable:
++      return 5
++    }
++  }
++#endif
++  return 4
++}
++
++@_cdecl("brow_ai_generate")
++public func brow_ai_generate(
++    _ instructions: UnsafePointer<CChar>?,
++    _ prompt: UnsafePointer<CChar>?,
++    _ context: UnsafeMutableRawPointer?,
++    _ done: BrowAIDone?
++) {
++  let instructionsText = instructions.map { String(cString: $0) } ?? ""
++  let promptText = prompt.map { String(cString: $0) } ?? ""
++  Task {
++    let answer = await generate(instructions: instructionsText, prompt: promptText)
++    answer.withCString { cString in
++      done?(cString, context)
++    }
++  }
++}
++
++private func generate(instructions: String, prompt: String) async -> String {
++#if canImport(FoundationModels)
++  if #available(macOS 26.0, *) {
++    let model = SystemLanguageModel.default
++    guard model.availability == .available else { return "" }
++    do {
++      let session = LanguageModelSession(model: model, instructions: instructions)
++      let response = try await session.respond(
++          to: prompt,
++          options: GenerationOptions(sampling: .greedy, maximumResponseTokens: 768))
++      return response.content
++    } catch {
++      return ""
++    }
++  }
++#endif
++  return ""
++}
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/max_features.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_MAX_FEATURES_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_MAX_FEATURES_H_
++
++class BrowserWindowInterface;
++class PrefService;
++
++namespace brow {
++
++inline constexpr char kMaxTidyTabsPref[] = "brow.max.tidy_tabs";
++inline constexpr char kMaxTidyTitlesPref[] = "brow.max.tidy_titles";
++inline constexpr char kMaxAskOnPagePref[] = "brow.max.ask_on_page";
++inline constexpr char kMaxTidyGroupNamesPref[] = "brow.max.tidy_group_names";
++inline constexpr char kMaxGroupEmojiPref[] = "brow.max.group_emoji";
++
++void StartMax();
++
++bool MaxTidyTabsOffered(BrowserWindowInterface* browser);
++void TidyTabs(BrowserWindowInterface* browser);
++
++bool MaxAskOnPageOn(PrefService* prefs);
++void AskThisPage(BrowserWindowInterface* browser);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_MAX_FEATURES_H_

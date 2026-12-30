@@ -1,0 +1,481 @@
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.cc
+@@ -8,13 +8,18 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <ranges>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/containers/span.h"
+ #include "base/functional/bind.h"
++#include "base/i18n/case_conversion.h"
+ #include "base/location.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_top_row.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -23,6 +28,8 @@
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_tags.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
+ #include "chrome/browser/ui/views/tabs/common/folder_icon_picker.h"
+ #include "chrome/browser/ui/views/brow/space_glyph.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+@@ -30,7 +37,10 @@
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "third_party/skia/include/core/SkPoint.h"
++#include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/events/event.h"
+@@ -48,8 +58,15 @@
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/border.h"
+ #include "ui/views/brow_logo.h"
++#include "ui/views/bubble/bubble_border.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
+ #include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/textfield/textfield_controller.h"
++#include "ui/views/layout/box_layout.h"
+ #include "ui/views/widget/widget.h"
+ 
+ namespace brow {
+@@ -265,6 +282,7 @@ FolderRowView::FolderRowView(BrowserWind
+ }
+ 
+ FolderRowView::~FolderRowView() {
++  ClosePreview();
+   if (field_) {
+     field_->RemoveObserver(this);
+     field_->SetController(nullptr);
+@@ -297,6 +315,7 @@ void FolderRowView::Update(const Folder&
+   } else if (open_ != folder.open) {
+     open_ = folder.open;
+     if (open_) {
++      ClosePreview();
+       flap_.Show();
+     } else {
+       flap_.Hide();
+@@ -315,6 +334,7 @@ void FolderRowView::Toggle() {
+ }
+ 
+ void FolderRowView::StartRename() {
++  ClosePreview();
+   if (field_) {
+     return;
+   }
+@@ -409,8 +429,333 @@ void FolderRowView::OnThemeChanged() {
+   SchedulePaint();
+ }
+ 
++namespace {
++
++struct PreviewEntry {
++  tabs::TabHandle handle;
++  std::u16string title;
++  std::u16string host;
++  ui::ImageModel favicon;
++  base::Time last_active;
++};
++
++}  // namespace
++
++// One tab in a folder preview: favicon, title, host.
++class PreviewRow : public views::Button {
++  METADATA_HEADER(PreviewRow, views::Button)
++
++ public:
++  PreviewRow(PressedCallback on_press) : views::Button(std::move(on_press)) {}
++};
++
++BEGIN_METADATA(PreviewRow)
++END_METADATA
++
++// Hover preview popover for closed tab and live folders with instant search
++// and keyboard selection (adapted from Cra's FolderPreviewRows, MIT, Victor
++// Kildahl).
++class FolderPreviewBubble : public views::BubbleDialogDelegateView,
++                            public views::TextfieldController {
++  METADATA_HEADER(FolderPreviewBubble, views::BubbleDialogDelegateView)
++
++ public:
++  FolderPreviewBubble(views::View* anchor,
++                      views::BubbleBorder::Arrow arrow,
++                      BrowserWindowInterface* browser,
++                      const std::u16string& folder_name,
++                      std::vector<PreviewEntry> entries,
++                      base::RepeatingClosure on_hover_enter,
++                      base::RepeatingClosure on_hover_exit,
++                      base::RepeatingClosure on_pick_done)
++      : views::BubbleDialogDelegateView(anchor, arrow),
++        browser_(browser),
++        entries_(std::move(entries)),
++        on_hover_enter_(std::move(on_hover_enter)),
++        on_hover_exit_(std::move(on_hover_exit)),
++        on_pick_done_(std::move(on_pick_done)) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowTitle(false);
++    SetShowCloseButton(false);
++    set_close_on_deactivate(true);
++    set_margins(gfx::Insets(8));
++    set_corner_radius(12);
++    set_fixed_width(276);
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(), 6));
++
++    search_ = AddChildView(std::make_unique<views::Textfield>());
++    search_->SetPlaceholderText(
++        u"Search " + (folder_name.empty() ? u"Folder" : folder_name) +
++        u"\u2026");
++    search_->GetViewAccessibility().SetName(u"Search folder");
++    search_->set_controller(this);
++    SetInitiallyFocusedView(search_);
++
++    scroll_ = AddChildView(std::make_unique<views::ScrollView>());
++    scroll_->ClipHeightTo(0, 6 * 38);
++    list_ = scroll_->SetContents(std::make_unique<views::View>());
++    list_->SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(), 2));
++    RebuildRows();
++  }
++
++  void OnMouseEntered(const ui::MouseEvent& event) override {
++    on_hover_enter_.Run();
++  }
++  void OnMouseExited(const ui::MouseEvent& event) override {
++    if (!GetLocalBounds().Contains(event.location())) {
++      on_hover_exit_.Run();
++    }
++  }
++
++  // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override {
++    filter_ = base::i18n::ToLower(new_contents);
++    selected_ = 0;
++    RebuildRows();
++  }
++
++  bool HandleKeyEvent(views::Textfield* sender,
++                      const ui::KeyEvent& key_event) override {
++    if (key_event.type() != ui::EventType::kKeyPressed) {
++      return false;
++    }
++    const ui::KeyboardCode code = key_event.key_code();
++    if (code == ui::VKEY_ESCAPE) {
++      on_pick_done_.Run();
++      return true;
++    }
++    if (filtered_.empty()) {
++      return false;
++    }
++    const int count = static_cast<int>(filtered_.size());
++    if (code == ui::VKEY_DOWN) {
++      selected_ = (selected_ + 1) % count;
++      UpdateSelection();
++      return true;
++    }
++    if (code == ui::VKEY_UP) {
++      selected_ = (selected_ - 1 + count) % count;
++      UpdateSelection();
++      return true;
++    }
++    if (code == ui::VKEY_RETURN) {
++      OpenIndex(selected_);
++      return true;
++    }
++    return false;
++  }
++
++ private:
++  void RebuildRows() {
++    list_->RemoveAllChildViews();
++    filtered_.clear();
++    row_buttons_.clear();
++    for (const PreviewEntry& entry : entries_) {
++      if (!filter_.empty()) {
++        const std::u16string title_l = base::i18n::ToLower(entry.title);
++        const std::u16string host_l = base::i18n::ToLower(entry.host);
++        if (title_l.find(filter_) == std::u16string::npos &&
++            host_l.find(filter_) == std::u16string::npos) {
++          continue;
++        }
++      }
++      const int idx = static_cast<int>(filtered_.size());
++      filtered_.push_back(entry.handle);
++      auto row = std::make_unique<PreviewRow>(base::BindRepeating(
++          &FolderPreviewBubble::OpenIndex, base::Unretained(this), idx));
++      row->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kHorizontal,
++          gfx::Insets::VH(6, 8), 8));
++      row->SetPreferredSize(gfx::Size(256, 36));
++      row->GetViewAccessibility().SetName(
++          entry.title.empty() ? entry.host : entry.title);
++      auto* icon = row->AddChildView(std::make_unique<views::ImageView>());
++      icon->SetImageSize(gfx::Size(16, 16));
++      if (!entry.favicon.IsEmpty()) {
++        icon->SetImage(entry.favicon);
++      }
++      auto* text = row->AddChildView(std::make_unique<views::View>());
++      text->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kVertical));
++      auto* title = text->AddChildView(
++          std::make_unique<views::Label>(
++              entry.title.empty() ? entry.host : entry.title));
++      title->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++      title->SetElideBehavior(gfx::ELIDE_TAIL);
++      if (!entry.host.empty()) {
++        auto* host =
++            text->AddChildView(std::make_unique<views::Label>(entry.host));
++        host->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++        host->SetElideBehavior(gfx::ELIDE_TAIL);
++        host->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++      }
++      row_buttons_.push_back(list_->AddChildView(std::move(row)));
++    }
++    if (filtered_.empty()) {
++      auto* empty = list_->AddChildView(
++          std::make_unique<views::Label>(u"No matching tabs"));
++      empty->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(10, 8)));
++      empty->SetEnabledColor(ui::kColorLabelForegroundSecondary);
++    }
++    selected_ = std::clamp(
++        selected_, 0, std::max(0, static_cast<int>(filtered_.size()) - 1));
++    UpdateSelection();
++    SizeToContents();
++  }
++
++  void UpdateSelection() {
++    for (size_t i = 0; i < row_buttons_.size(); ++i) {
++      const bool active = static_cast<int>(i) == selected_;
++      row_buttons_[i]->SetBackground(
++          active ? views::CreateRoundedRectBackground(
++                       ui::kColorMenuItemBackgroundSelected, 7)
++                 : nullptr);
++      row_buttons_[i]->SchedulePaint();
++    }
++  }
++
++  void OpenIndex(int idx) {
++    if (idx < 0 || idx >= static_cast<int>(filtered_.size()) || !browser_) {
++      return;
++    }
++    if (tabs::TabInterface* tab = filtered_[idx].Get()) {
++      TabStripModel* const model = browser_->GetTabStripModel();
++      const int model_idx = model->GetIndexOfTab(tab);
++      if (model_idx != TabStripModel::kNoTab) {
++        model->ActivateTabAt(model_idx);
++      }
++    }
++    on_pick_done_.Run();
++  }
++
++  raw_ptr<BrowserWindowInterface> browser_;
++  std::vector<PreviewEntry> entries_;
++  std::vector<tabs::TabHandle> filtered_;
++  std::vector<raw_ptr<PreviewRow>> row_buttons_;
++  std::u16string filter_;
++  int selected_ = 0;
++  raw_ptr<views::Textfield> search_ = nullptr;
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
++  raw_ptr<views::View> list_ = nullptr;
++  base::RepeatingClosure on_hover_enter_;
++  base::RepeatingClosure on_hover_exit_;
++  base::RepeatingClosure on_pick_done_;
++};
++
++BEGIN_METADATA(FolderPreviewBubble)
++END_METADATA
++
++namespace {
++
++std::vector<PreviewEntry> CollectFolderTabs(BrowserWindowInterface* browser,
++                                            const std::string& folder_id) {
++  std::vector<PreviewEntry> out;
++  if (!browser || !browser->GetTabStripModel()) {
++    return out;
++  }
++  const std::vector<FolderRow> rows =
++      GetFolderRows(*browser->GetTabStripModel(), browser);
++  std::vector<std::string> inside_ids = {folder_id};
++  auto is_inside = [&](const std::string& parent) {
++    return std::ranges::contains(inside_ids, parent);
++  };
++  bool added = true;
++  while (added) {
++    added = false;
++    for (const FolderRow& row : rows) {
++      if (row.is_folder() && is_inside(row.parent) &&
++          !is_inside(row.folder)) {
++        inside_ids.push_back(row.folder);
++        added = true;
++      }
++    }
++  }
++  for (const FolderRow& row : rows) {
++    if (row.is_folder() || !is_inside(row.parent) || !row.tab) {
++      continue;
++    }
++    PreviewEntry entry;
++    entry.handle = row.tab->GetHandle();
++    if (TabUIHelper* const helper = TabUIHelper::From(row.tab)) {
++      entry.title = helper->GetTitle();
++      entry.favicon = helper->GetFavicon();
++    }
++    if (content::WebContents* const wc = row.tab->GetContents()) {
++      entry.host = base::UTF8ToUTF16(wc->GetVisibleURL().host());
++      entry.last_active = wc->GetLastActiveTime();
++    }
++    out.push_back(std::move(entry));
++  }
++  std::ranges::sort(out, [](const PreviewEntry& a, const PreviewEntry& b) {
++    return a.last_active > b.last_active;
++  });
++  return out;
++}
++
++}  // namespace
++
++void FolderRowView::ShowPreview() {
++  if (open_ || field_ || dragging_ || !GetWidget() || preview_widget_) {
++    return;
++  }
++  std::vector<PreviewEntry> entries = CollectFolderTabs(browser_, id_);
++  if (entries.empty()) {
++    return;
++  }
++  auto bubble = std::make_unique<FolderPreviewBubble>(
++      this,
++      icon_only_ ? views::BubbleBorder::TOP_LEFT
++                 : views::BubbleBorder::LEFT_TOP,
++      browser_, name_, std::move(entries),
++      base::BindRepeating(
++          [](base::WeakPtr<FolderRowView> weak) {
++            if (weak) {
++              weak->preview_hide_timer_.Stop();
++            }
++          },
++          weak_factory_.GetWeakPtr()),
++      base::BindRepeating(&FolderRowView::ScheduleClosePreview,
++                          weak_factory_.GetWeakPtr()),
++      base::BindRepeating(&FolderRowView::ClosePreview,
++                          weak_factory_.GetWeakPtr()));
++  preview_widget_ = views::BubbleDialogDelegateView::CreateBubble(
++      std::move(bubble));
++  // Cra gives the search field the keys as the preview opens, so typing
++  // filters at once. Rename already closed the preview above.
++  preview_widget_->Show();
++}
++
++void FolderRowView::ClosePreview() {
++  preview_show_timer_.Stop();
++  preview_hide_timer_.Stop();
++  if (preview_widget_) {
++    views::Widget* const widget = preview_widget_;
++    preview_widget_ = nullptr;
++    widget->Close();
++  }
++}
++
++void FolderRowView::ScheduleClosePreview() {
++  preview_show_timer_.Stop();
++  if (preview_widget_) {
++    preview_hide_timer_.Start(FROM_HERE, base::Milliseconds(100), this,
++                              &FolderRowView::ClosePreview);
++  }
++}
++
+ void FolderRowView::OnMouseEntered(const ui::MouseEvent& event) {
+   views::Button::OnMouseEntered(event);
++  if (!open_ && !field_ && !dragging_) {
++    preview_hide_timer_.Stop();
++    if (!preview_widget_) {
++      preview_show_timer_.Start(FROM_HERE, base::Milliseconds(380), this,
++                                &FolderRowView::ShowPreview);
++    }
++    return;
++  }
+   if (!IsValidHoverCardTarget()) {
+     return;
+   }
+@@ -435,6 +780,7 @@ void FolderRowView::OnMouseEntered(const
+ 
+ void FolderRowView::OnMouseExited(const ui::MouseEvent& event) {
+   views::Button::OnMouseExited(event);
++  ScheduleClosePreview();
+   if (icon_only_) {
+     host_->ShowFolderCard(nullptr, HoverCardUpdateType::kHover);
+   }
+@@ -457,6 +803,7 @@ views::BubbleBorder::Arrow FolderRowView
+ }
+ 
+ bool FolderRowView::OnMousePressed(const ui::MouseEvent& event) {
++  ClosePreview();
+   if (icon_only_) {
+     host_->ShowFolderCard(nullptr, HoverCardUpdateType::kEvent);
+   }
+--- a/chrome/browser/ui/views/tabs/common/brow_folder_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_folder_row.h
+@@ -10,6 +10,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/timer/timer.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/hover_card_anchor_target.h"
+ #include "chrome/browser/ui/views/tabs/hovercard/hover_card_update_type.h"
+ #include "third_party/skia/include/core/SkColor.h"
+@@ -137,6 +138,11 @@ class FolderRowView : public views::Butt
+   bool IsLive() const;
+   void FinishRename(bool keep);
+   void EndDragging(bool cancelled);
++  // Hover preview & live search for closed tab and live folders (adapted from
++  // Cra's FolderPreviewRows, MIT, Victor Kildahl).
++  void ShowPreview();
++  void ClosePreview();
++  void ScheduleClosePreview();
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;
+   const raw_ptr<Host> host_;
+@@ -153,6 +159,9 @@ class FolderRowView : public views::Butt
+   gfx::SlideAnimation flap_;
+   gfx::Point press_point_;
+   bool dragging_ = false;
++  base::OneShotTimer preview_show_timer_;
++  base::OneShotTimer preview_hide_timer_;
++  raw_ptr<views::Widget> preview_widget_ = nullptr;
+   base::WeakPtrFactory<FolderRowView> weak_factory_{this};
+ };
+ 
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -51,6 +51,7 @@ namespace brow {
+ class AddressMenu;  // brow: what opens over the address bar.
+ class CommandBar;  // brow: the search pop-up that replaces New Tab.
+ class FolderList;
++class FolderPreviewBubble;  // brow: search a closed folder on hover.
+ class LibraryPanel;
+ class PagePanel;  // brow: everything about the page in front.
+ class PasswordsPanel;  // brow: the passwords pop-up behind the key.
+@@ -922,6 +923,7 @@ class VIEWS_EXPORT BubbleDialogDelegateV
+   friend class ::brow::AddressMenu;
+   friend class ::brow::CommandBar;
+   friend class ::brow::FolderList;
++  friend class ::brow::FolderPreviewBubble;
+   friend class ::brow::LibraryPanel;
+   friend class ::brow::PagePanel;
+   friend class ::brow::PasswordsPanel;

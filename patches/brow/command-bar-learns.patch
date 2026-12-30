@@ -1,0 +1,282 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -223,6 +223,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterIntegerPref("brow.command_bar.offset_y", 0);
+   // How often each command was run from the search (search_commands.h).
+   registry->RegisterDictionaryPref("brow.command_bar.used");
++  // Learned picks from the command bar (query -> {url, title, count, last}).
++  registry->RegisterDictionaryPref("brow.command_bar.picks");
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/command_bar.cc
++++ b/chrome/browser/ui/views/brow/command_bar.cc
+@@ -3,6 +3,7 @@
+ #include "chrome/browser/ui/views/brow/command_bar.h"
+ 
+ #include <algorithm>
++#include <limits>
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -17,6 +18,8 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/cancelable_task_tracker.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/values.h"
+ #include "chrome/browser/autocomplete/autocomplete_classifier_factory.h"
+ #include "chrome/browser/autocomplete/chrome_autocomplete_provider_client.h"
+ #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
+@@ -47,6 +50,7 @@
+ #include "components/omnibox/browser/autocomplete_result.h"
+ #include "components/omnibox/browser/location_bar_model.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
+ #include "components/vector_icons/vector_icons.h"
+@@ -686,6 +690,130 @@ END_METADATA
+ // Profile prefs: how far the panel was dragged from its usual spot.
+ inline constexpr char kOffsetXPref[] = "brow.command_bar.offset_x";
+ inline constexpr char kOffsetYPref[] = "brow.command_bar.offset_y";
++// Profile pref: learned query -> {url, title, count, last} picks (adapted from
++// Cra's ImportedCommandBarPicks / CommandBarRanking, MIT, Victor Kildahl).
++inline constexpr char kPicksPref[] = "brow.command_bar.picks";
++constexpr size_t kMaxLearnedPicks = 500;
++
++std::string NormalizePickQuery(const std::u16string& text) {
++  return base::UTF16ToUTF8(base::i18n::ToLower(
++      std::u16string(base::TrimWhitespace(text, base::TRIM_ALL))));
++}
++
++void RecordLearnedPick(Profile* profile,
++                       const std::u16string& typed,
++                       const AutocompleteMatch& match) {
++  if (!profile || profile->IsOffTheRecord() ||
++      AutocompleteMatch::IsSearchType(match.type) ||
++      !match.destination_url.is_valid() ||
++      !match.destination_url.SchemeIsHTTPOrHTTPS()) {
++    return;
++  }
++  const std::string key = NormalizePickQuery(typed);
++  if (key.empty() || key.size() > 120) {
++    return;
++  }
++  ScopedDictPrefUpdate update(profile->GetPrefs(), kPicksPref);
++  // Keep at most kMaxLearnedPicks by pruning the oldest entry when full.
++  if (!update->Find(key) && update->size() >= kMaxLearnedPicks) {
++    std::string oldest_key;
++    double oldest_time = std::numeric_limits<double>::max();
++    for (const auto [k, v] : *update) {
++      const base::DictValue* dict = v.GetIfDict();
++      const double t = dict ? dict->FindDouble("last").value_or(0.0) : 0.0;
++      if (t < oldest_time) {
++        oldest_time = t;
++        oldest_key = k;
++      }
++    }
++    if (!oldest_key.empty()) {
++      update->Remove(oldest_key);
++    }
++  }
++  const std::string url = match.destination_url.spec();
++  int count = 1;
++  if (const base::DictValue* existing = update->FindDict(key)) {
++    const std::string* prev = existing->FindString("url");
++    if (prev && *prev == url) {
++      count = existing->FindInt("count").value_or(0) + 1;
++    }
++  }
++  base::DictValue entry;
++  entry.Set("url", url);
++  entry.Set("title",
++            match.description.empty() ? match.contents : match.description);
++  entry.Set("count", std::min(count, 1000));
++  entry.Set("last", base::Time::Now().InSecondsFSinceUnixEpoch());
++  update->Set(key, std::move(entry));
++}
++
++void ApplyLearnedPick(Profile* profile,
++                      const std::u16string& typed,
++                      bool compact,
++                      std::vector<AutocompleteMatch>* matches,
++                      std::vector<std::optional<SearchCommand>>* row_commands) {
++  if (!profile || !matches) {
++    return;
++  }
++  const std::string key = NormalizePickQuery(typed);
++  if (key.empty()) {
++    return;
++  }
++  const base::DictValue* entry =
++      profile->GetPrefs()->GetDict(kPicksPref).FindDict(key);
++  if (!entry) {
++    return;
++  }
++  const std::string* url_str = entry->FindString("url");
++  if (!url_str) {
++    return;
++  }
++  const GURL url(*url_str);
++  if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++    return;
++  }
++  // If already in the list, promote it right to the top (row 0, as Cra's +150
++  // boost does so "gh" + Enter goes straight to the learned site).
++  for (size_t i = 0; i < matches->size(); ++i) {
++    if ((*matches)[i].destination_url == url) {
++      if (i > 0) {
++        AutocompleteMatch promoted = std::move((*matches)[i]);
++        matches->erase(matches->begin() + static_cast<ptrdiff_t>(i));
++        matches->insert(matches->begin(), std::move(promoted));
++        if (row_commands) {
++          std::optional<SearchCommand> cmd;
++          if (i < row_commands->size()) {
++            cmd = std::move((*row_commands)[i]);
++            row_commands->erase(row_commands->begin() +
++                                static_cast<ptrdiff_t>(i));
++          }
++          row_commands->insert(row_commands->begin(), std::move(cmd));
++        }
++      }
++      return;
++    }
++  }
++  AutocompleteMatch learned;
++  learned.type = omnibox::AutocompleteMatchType::kHistoryUrl;
++  learned.destination_url = url;
++  const std::string* title_str = entry->FindString("title");
++  const std::u16string title =
++      title_str && !title_str->empty() ? base::UTF8ToUTF16(*title_str)
++                                       : base::UTF8ToUTF16(url.host());
++  learned.contents = compact ? base::UTF8ToUTF16(url.host()) : title;
++  learned.description = compact ? title : base::UTF8ToUTF16(url.host());
++  learned.transition = ui::PAGE_TRANSITION_TYPED;
++  matches->insert(matches->begin(), std::move(learned));
++  if (row_commands) {
++    row_commands->insert(row_commands->begin(), std::nullopt);
++  }
++  if (matches->size() > static_cast<size_t>(kMaxRows)) {
++    matches->pop_back();
++    if (row_commands && row_commands->size() > matches->size()) {
++      row_commands->resize(matches->size());
++    }
++  }
++}
+ 
+ BEGIN_METADATA(SearchView)
+ END_METADATA
+@@ -1162,6 +1290,10 @@ class SearchPanel : public SearchView,
+         matches.push_back(match);
+       }
+     }
++    if (bang_.empty() && !empty && row_bangs_.empty()) {
++      ApplyLearnedPick(browser_->GetProfile(), text, compact_, &matches,
++                       &row_commands_);
++    }
+     for (AutocompleteMatch& match : matches) {
+       UseSpaceSearch(browser_, &match);
+     }
+@@ -1399,6 +1531,10 @@ class SearchPanel : public SearchView,
+     if (!match.destination_url.is_valid()) {
+       return;
+     }
++    if (bang_.empty() && !actions_) {
++      RecordLearnedPick(browser_->GetProfile(), std::u16string(field_->GetText()),
++                        match);
++    }
+     content::WebContents* const own =
+         get_contents_ ? get_contents_.Run() : nullptr;
+     NavigateParams params(browser_, match.destination_url, match.transition);
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -631,30 +631,44 @@ bool StartsWordsOf(const std::vector<std
+ }
+ 
+ // How well `text` (lower case) names the command; 0: not at all.
++// Scoring rules adapted from Cra's ActionSearchScope (MIT, Victor Kildahl):
++// exact whole-word match lifts a command over partial matches (e.g. "close"
++// puts Close Tab ahead of Close Window), and usage nudges within a cap so a
++// habit cannot bury a name typed out in full.
+ int Score(const SearchCommand& command,
+           const std::u16string& text,
+           bool strict) {
+   const std::u16string title = base::i18n::ToLower(command.GetTitle());
++  int base_score = 0;
+   if (title.starts_with(text)) {
+-    return 80;
+-  }
+-  if (std::ranges::any_of(command.words, [&](const std::u16string& words) {
+-        return base::i18n::ToLower(words).starts_with(text);
+-      })) {
+-    return 70;
+-  }
+-  const std::vector<std::u16string> typed = SplitWords(text);
+-  if (typed.empty()) {
+-    return 0;
++    base_score = 80;
++  } else if (std::ranges::any_of(command.words, [&](const std::u16string& words) {
++               return base::i18n::ToLower(words).starts_with(text);
++             })) {
++    base_score = 70;
++  } else {
++    const std::vector<std::u16string> typed = SplitWords(text);
++    if (typed.empty()) {
++      return 0;
++    }
++    // Between other suggestions one word from the middle of a name isn't enough.
++    if (strict && typed.size() < 2) {
++      return 0;
++    }
++    if (StartsWordsOf(typed, title)) {
++      base_score = 60;
++    } else if (!strict && title.find(text) != std::u16string::npos) {
++      base_score = 40;
++    }
+   }
+-  // Between other suggestions one word from the middle of a name isn't enough.
+-  if (strict && typed.size() < 2) {
++  if (base_score == 0) {
+     return 0;
+   }
+-  if (StartsWordsOf(typed, title)) {
+-    return 60;
+-  }
+-  return !strict && title.find(text) != std::u16string::npos ? 40 : 0;
++  const bool exact_word =
++      std::ranges::any_of(command.words, [&](const std::u16string& word) {
++        return base::i18n::ToLower(word) == text;
++      });
++  return exact_word ? base_score + 15 : base_score;
+ }
+ 
+ }  // namespace
+@@ -672,7 +686,7 @@ std::vector<SearchCommand> FindSearchCom
+     return found;
+   }
+   struct Ranked {
+-    int score;
++    int rank;
+     int used;
+     size_t index;
+   };
+@@ -683,11 +697,16 @@ std::vector<SearchCommand> FindSearchCom
+   for (size_t i = 0; i < all.size(); ++i) {
+     const int score = typed.empty() ? 1 : Score(all[i], typed, strict);
+     if (score > 0) {
+-      ranked.push_back({score, used.FindInt(all[i].id).value_or(0), i});
++      const int count = used.FindInt(all[i].id).value_or(0);
++      // With text typed, cap the habit boost (min(uses, 10) * 2) as in Cra's
++      // ActionSearchScope; with nothing typed, sort purely by most used first.
++      const int rank =
++          typed.empty() ? count : score + std::min(count, 10) * 2;
++      ranked.push_back({rank, count, i});
+     }
+   }
+   std::ranges::stable_sort(ranked, [](const Ranked& a, const Ranked& b) {
+-    return std::pair(a.score, a.used) > std::pair(b.score, b.used);
++    return std::pair(a.rank, a.used) > std::pair(b.rank, b.used);
+   });
+   for (const Ranked& one : ranked) {
+     if (found.size() >= limit) {

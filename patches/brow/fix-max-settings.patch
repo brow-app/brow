@@ -1,0 +1,1967 @@
+--- a/chrome/browser/ui/accelerator_table.cc
++++ b/chrome/browser/ui/accelerator_table.cc
+@@ -80,6 +80,10 @@ constexpr AcceleratorMapping kAccelerato
+     // Control modifier is rarely used on Mac, so we allow it only in several
+     // specific cases.
+     {ui::VKEY_TAB, ui::EF_CONTROL_DOWN, IDC_CYCLE_TO_NEXT_TAB},
++    {ui::VKEY_TAB, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN,
++     IDC_BROW_CYCLE_ALL_SPACES_NEXT},
++    {ui::VKEY_TAB, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN | ui::EF_SHIFT_DOWN,
++     IDC_BROW_CYCLE_ALL_SPACES_PREV},
+     {ui::VKEY_NEXT, ui::EF_CONTROL_DOWN, IDC_SELECT_NEXT_TAB},
+     {ui::VKEY_TAB, ui::EF_SHIFT_DOWN | ui::EF_CONTROL_DOWN,
+      IDC_CYCLE_TO_PREV_TAB},
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -964,9 +964,7 @@ void BrowserCommandController::HandleCom
+       break;
+     case IDC_CYCLE_TO_PREV_TAB:
+ #if BUILDFLAG(IS_MAC)
+-      if (brow::CycleTabSwitcher(
+-              browser_, -1,
+-              [NSEvent modifierFlags] & NSEventModifierFlagOption)) {
++      if (brow::CycleTabSwitcher(browser_, -1, brow::OptionKeyHeld())) {
+         break;
+       }
+ #endif
+@@ -1733,6 +1731,12 @@ void BrowserCommandController::HandleCom
+         brow::g_developer_mode_hook(&*browser_);
+       }
+       break;
++    case IDC_BROW_CYCLE_ALL_SPACES_NEXT:
++      brow::CycleTabSwitcher(browser_, 1, true);
++      break;
++    case IDC_BROW_CYCLE_ALL_SPACES_PREV:
++      brow::CycleTabSwitcher(browser_, -1, true);
++      break;
+     case IDC_BROW_NEXT_SPACE:
+       SwitchBrowSpace(browser_, 1);
+       break;
+@@ -2153,6 +2157,10 @@ void BrowserCommandController::InitComma
+   command_updater_->UpdateCommandEnabled(IDC_BROW_HIGHLIGHTS, true);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_NEXT_SPACE, brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_BROW_PREVIOUS_SPACE, brow_window);
++  command_updater_->UpdateCommandEnabled(IDC_BROW_CYCLE_ALL_SPACES_NEXT,
++                                         brow_window);
++  command_updater_->UpdateCommandEnabled(IDC_BROW_CYCLE_ALL_SPACES_PREV,
++                                         brow_window);
+   command_updater_->UpdateCommandEnabled(IDC_CLOSE_TAB, true);
+   command_updater_->UpdateCommandEnabled(
+       IDC_DUPLICATE_TAB,
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -251,6 +251,16 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.max.ask_on_page", false);
+   registry->RegisterBooleanPref("brow.max.tidy_group_names", false);
+   registry->RegisterBooleanPref("brow.max.group_emoji", false);
++  registry->RegisterBooleanPref("brow.max.reader", true);
++  registry->RegisterBooleanPref("brow.max.notify_me", false);
++  registry->RegisterListPref("brow.max.watches");
++  // Cra design settings.
++  registry->RegisterIntegerPref("brow.tabs.row_height", 40);
++  registry->RegisterIntegerPref("brow.tabs.corner_radius", 10);
++  registry->RegisterIntegerPref("brow.favorites.per_row", 4);
++  registry->RegisterIntegerPref("brow.sidebar.glass_opacity", 65);
++  registry->RegisterBooleanPref("brow.toolbar.reveal_now", false);
++  registry->RegisterBooleanPref("brow.tabs.hover_card", true);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/cocoa/accelerators_cocoa.mm
++++ b/chrome/browser/ui/cocoa/accelerators_cocoa.mm
+@@ -99,6 +99,10 @@ const struct AcceleratorMapping {
+     {IDC_CYCLE_TO_NEXT_TAB, ui::EF_CONTROL_DOWN, ui::VKEY_TAB},
+     {IDC_CYCLE_TO_PREV_TAB, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN,
+      ui::VKEY_TAB},
++    {IDC_BROW_CYCLE_ALL_SPACES_NEXT, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN,
++     ui::VKEY_TAB},
++    {IDC_BROW_CYCLE_ALL_SPACES_PREV,
++     ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN | ui::EF_SHIFT_DOWN, ui::VKEY_TAB},
+     {IDC_HELP_PAGE_VIA_MENU, ui::EF_COMMAND_DOWN | ui::EF_SHIFT_DOWN,
+      ui::VKEY_OEM_2},
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+--- a/chrome/browser/ui/layout_constants.cc
++++ b/chrome/browser/ui/layout_constants.cc
+@@ -4,9 +4,11 @@
+ 
+ #include "chrome/browser/ui/layout_constants.h"
+ 
++#include <algorithm>
+ #include <utility>
+ 
+ #include "base/notreached.h"
++#include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/ui/tabs/features.h"
+@@ -36,6 +38,22 @@ HeliumUiDensity GetHeliumUiDensity() {
+   return density;
+ }
+ 
++#if BUILDFLAG(IS_MAC)
++int BrowSharedInt(const char* name, int fallback, int min, int max) {
++  PrefService* local_state =
++      g_browser_process ? g_browser_process->local_state() : nullptr;
++  if (!local_state) {
++    return fallback;
++  }
++  const base::Value* value =
++      local_state->GetDict("brow.settings.shared").Find(name);
++  if (!value || !value->is_int()) {
++    return fallback;
++  }
++  return std::clamp(value->GetInt(), min, max);
++}
++#endif
++
+ int GetLayoutConstant(LayoutConstant constant) {
+   const bool touch_ui = ui::TouchUiController::Get()->touch_ui();
+   const bool spacious = IsSpaciousUiDensity();
+@@ -194,15 +212,15 @@ int GetLayoutConstant(LayoutConstant con
+       return 8;
+     case LayoutConstant::kVerticalTabCornerRadius:
+ #if BUILDFLAG(IS_MAC)
+-      // brow: Cra/Arc's 10 pt corner on a 40 pt row.
+-      return 10;
++      // brow: Cra/Arc's 10 pt corner on a 40 pt row, unless Settings changes it.
++      return BrowSharedInt("brow.tabs.corner_radius", 10, 6, 16);
+ #else
+       return 8;
+ #endif
+     case LayoutConstant::kVerticalTabHeight:
+ #if BUILDFLAG(IS_MAC)
+-      // brow: Cra's default sidebar row, Arc's 40 pt.
+-      return 40;
++      // brow: Cra's default sidebar row, Arc's 40 pt, unless Settings changes it.
++      return BrowSharedInt("brow.tabs.row_height", 40, 28, 48);
+ #else
+       // Spacious density matches the height of horizontal tabs.
+       return spacious ? GetLayoutConstant(LayoutConstant::kLocationBarHeight)
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/cra_features.mm
+@@ -0,0 +1,635 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Reader, Notify Me, and the tab switcher (⌃Tab, ⌃⌥Tab). Reader and the
++// switcher follow Cra (MIT, Victor Kildahl); Notify Me stays on this Mac.
++
++#include "chrome/browser/ui/views/brow/max_features.h"
++
++#import <AppKit/AppKit.h>
++
++#include <algorithm>
++#include <memory>
++#include <optional>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/no_destructor.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#include "chrome/browser/notifications/notification_display_service.h"
++#include "chrome/browser/notifications/notification_display_service_factory.h"
++#include "chrome/browser/notifications/notification_handler.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tab_ui_helper.h"
++#include "chrome/browser/ui/tabs/tab_data.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/thumbnails/thumbnail_image.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/gfx/image/image_skia.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/native_theme/native_theme.h"
++#include "ui/message_center/public/cpp/notification.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/background.h"
++#include "ui/views/controls/image_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/layout/fill_layout.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++class CraFeatureCard : public views::BubbleDialogDelegateView {
++  METADATA_HEADER(CraFeatureCard, views::BubbleDialogDelegateView)
++
++ public:
++  CraFeatureCard(views::View* anchor,
++                 const std::u16string& title,
++                 const std::u16string& body)
++      : views::BubbleDialogDelegateView(anchor, views::BubbleBorder::TOP_RIGHT) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowTitle(false);
++    SetShowCloseButton(true);
++    set_close_on_deactivate(true);
++    set_margins(gfx::Insets(12));
++    set_corner_radius(12);
++    set_fixed_width(360);
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(), 8));
++    auto* heading = AddChildView(std::make_unique<views::Label>(title));
++    heading->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    auto text = std::make_unique<views::Label>(body);
++    text->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    text->SetMultiLine(true);
++    auto* scroll = AddChildView(std::make_unique<views::ScrollView>());
++    scroll->ClipHeightTo(60, 280);
++    scroll->SetContents(std::move(text));
++  }
++};
++
++BEGIN_METADATA(CraFeatureCard)
++END_METADATA
++
++// Cra's TabSwitcherMetrics: cards 182×158, thumbnail 158×105, at most 5.
++class TabSwitcherPanel : public views::BubbleDialogDelegateView {
++  METADATA_HEADER(TabSwitcherPanel, views::BubbleDialogDelegateView)
++
++ public:
++  struct Card {
++    std::u16string title;
++    std::u16string space;
++    ui::ImageModel favicon;
++    gfx::ImageSkia thumbnail;
++  };
++
++  TabSwitcherPanel(views::View* anchor,
++                   const std::vector<Card>& cards,
++                   int index,
++                   bool dark)
++      : views::BubbleDialogDelegateView(anchor,
++                                        views::BubbleBorder::FLOAT) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowTitle(false);
++    SetShowCloseButton(false);
++    // Cra TabSwitcherMetrics: padding 15×16, panel corner 26, card 182×158.
++    set_margins(gfx::Insets::VH(16, 15));
++    set_corner_radius(26);
++    // Cra TabSwitcherView: dark white 22/255, light white 0.97.
++    SetBackground(views::CreateRoundedRectBackground(
++        dark ? SkColorSetRGB(22, 22, 22) : SkColorSetRGB(247, 247, 247), 26));
++    const int n = static_cast<int>(cards.size());
++    set_fixed_width(30 + n * 182);
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 0));
++    for (int i = 0; i < n; ++i) {
++      auto* card = AddChildView(std::make_unique<views::View>());
++      card->SetPreferredSize(gfx::Size(182, 158));
++      card->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kVertical, gfx::Insets::VH(12, 12),
++          8));
++      if (i == index) {
++        card->SetBackground(views::CreateRoundedRectBackground(
++            dark ? SkColorSetA(SK_ColorWHITE, 0x1A)
++                 : SkColorSetA(SK_ColorBLACK, 0x14),
++            8));
++      }
++      auto* thumb = card->AddChildView(std::make_unique<views::ImageView>());
++      thumb->SetPreferredSize(gfx::Size(158, 105));
++      thumb->SetImageSize(gfx::Size(158, 105));
++      if (!cards[static_cast<size_t>(i)].thumbnail.isNull()) {
++        thumb->SetImage(ui::ImageModel::FromImageSkia(
++            cards[static_cast<size_t>(i)].thumbnail));
++      } else {
++        // Cra: a tab never seen since launch is an empty #1C1C1C card.
++        thumb->SetBackground(views::CreateRoundedRectBackground(
++            dark ? SkColorSetRGB(0x1C, 0x1C, 0x1C)
++                 : SkColorSetRGB(0xE8, 0xE8, 0xE8),
++            6.5f));
++      }
++      auto* row = card->AddChildView(std::make_unique<views::View>());
++      row->SetLayoutManager(std::make_unique<views::BoxLayout>(
++          views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 8));
++      auto* icon = row->AddChildView(std::make_unique<views::ImageView>());
++      icon->SetImage(cards[static_cast<size_t>(i)].favicon);
++      icon->SetImageSize(gfx::Size(16, 16));
++      auto* label = row->AddChildView(
++          std::make_unique<views::Label>(cards[static_cast<size_t>(i)].title));
++      label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++      label->SetElideBehavior(gfx::ELIDE_TAIL);
++      label->SetEnabledColor(dark ? SK_ColorWHITE : SK_ColorBLACK);
++      if (!cards[static_cast<size_t>(i)].space.empty()) {
++        auto* space = row->AddChildView(std::make_unique<views::Label>(
++            cards[static_cast<size_t>(i)].space));
++        space->SetEnabledColor(dark ? SkColorSetA(SK_ColorWHITE, 0xB3)
++                                    : SkColorSetA(SK_ColorBLACK, 0x99));
++      }
++    }
++  }
++};
++
++BEGIN_METADATA(TabSwitcherPanel)
++END_METADATA
++
++namespace {
++
++constexpr char kReaderPref[] = "brow.max.reader";
++constexpr char kNotifyPref[] = "brow.max.notify_me";
++constexpr char kWatchesPref[] = "brow.max.watches";
++
++void ShowCard(BrowserWindowInterface* browser,
++              const std::u16string& title,
++              const std::u16string& body) {
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!view) {
++    return;
++  }
++  views::View* anchor = view->contents_container();
++  views::BubbleDialogDelegateView::CreateBubble(
++      std::make_unique<CraFeatureCard>(anchor ? anchor : view, title, body))
++      ->Show();
++}
++
++void ReadPage(BrowserWindowInterface* browser,
++              const std::u16string& script,
++              base::OnceCallback<void(std::string)> done) {
++  content::WebContents* const contents =
++      browser ? browser->GetTabStripModel()->GetActiveWebContents() : nullptr;
++  if (!contents || !contents->GetPrimaryMainFrame()) {
++    std::move(done).Run(std::string());
++    return;
++  }
++  contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++      script,
++      base::BindOnce(
++          [](base::OnceCallback<void(std::string)> done, base::Value value) {
++            std::move(done).Run(value.is_string() ? value.GetString() : "");
++          },
++          std::move(done)),
++      /*world_id=*/1);
++}
++
++struct SwitcherItem {
++  raw_ptr<BrowserWindowInterface> browser = nullptr;
++  raw_ptr<tabs::TabInterface> tab = nullptr;
++  std::u16string title;
++  std::u16string space;
++};
++
++struct SwitcherState {
++  std::vector<SwitcherItem> items;
++  int index = 0;
++  bool all_spaces = false;
++  bool shown = false;
++  raw_ptr<BrowserWindowInterface> browser = nullptr;
++  raw_ptr<views::Widget> widget = nullptr;
++  id monitor = nil;
++  base::OneShotTimer reveal;
++  std::vector<gfx::ImageSkia> thumbs;
++  std::vector<std::unique_ptr<ThumbnailImage::Subscription>> subs;
++};
++
++SwitcherState& Switcher() {
++  static base::NoDestructor<SwitcherState> state;
++  return *state;
++}
++
++void CloseSwitcher(bool commit) {
++  SwitcherState& state = Switcher();
++  state.reveal.Stop();
++  state.shown = false;
++  state.subs.clear();
++  state.thumbs.clear();
++  if (state.monitor) {
++    [NSEvent removeMonitor:state.monitor];
++    state.monitor = nil;
++  }
++  if (state.widget) {
++    state.widget->Close();
++    state.widget = nullptr;
++  }
++  if (commit && state.index >= 0 &&
++      state.index < static_cast<int>(state.items.size())) {
++    const SwitcherItem& item = state.items[static_cast<size_t>(state.index)];
++    if (item.browser && item.tab) {
++      const std::string space =
++          SpacesController::Get()->GetSpaceOf(item.browser);
++      BrowserWindowInterface* from = nullptr;
++      if (auto current = SpacesController::Get()->GetCurrentSpace()) {
++        from = SpacesController::Get()->GetWindowOf(current->id);
++      }
++      if (from && !space.empty()) {
++        SpacesController::Get()->SwitchTo(from, space);
++      }
++      item.browser->GetTabStripModel()->ActivateTab(item.tab);
++      if (item.browser->GetWindow()) {
++        item.browser->GetWindow()->Activate();
++      }
++    }
++  }
++  state.items.clear();
++}
++
++void CollectItems(BrowserWindowInterface* browser,
++                  bool all_spaces,
++                  std::vector<SwitcherItem>* items) {
++  auto add_window = [&](BrowserWindowInterface* window,
++                        const std::u16string& space) {
++    TabStripModel* const model = window ? window->GetTabStripModel() : nullptr;
++    if (!model) {
++      return;
++    }
++    std::vector<tabs::TabInterface*> tabs;
++    for (int i = 0; i < model->count(); ++i) {
++      tabs.push_back(model->GetTabAtIndex(i));
++    }
++    std::ranges::sort(tabs, [](tabs::TabInterface* a, tabs::TabInterface* b) {
++      return a->GetContents()->GetLastActiveTimeTicks() >
++             b->GetContents()->GetLastActiveTimeTicks();
++    });
++    for (tabs::TabInterface* tab : tabs) {
++      TabUIHelper* const helper = TabUIHelper::From(tab);
++      items->push_back({window, tab, helper ? helper->GetTitle() : u"Tab",
++                        space});
++      // Cra shows at most five recent tabs.
++      if (items->size() >= 5) {
++        return;
++      }
++    }
++  };
++  if (!all_spaces) {
++    add_window(browser, std::u16string());
++    return;
++  }
++  for (const Space& space : SpacesController::Get()->GetSpaces()) {
++    add_window(SpacesController::Get()->GetWindowOf(space.id),
++               base::UTF8ToUTF16(space.name));
++    if (items->size() >= 5) {
++      return;
++    }
++  }
++}
++
++void ShowSwitcher(BrowserWindowInterface* browser);
++
++void WatchThumbnails() {
++  SwitcherState& state = Switcher();
++  state.thumbs.resize(state.items.size());
++  state.subs.clear();
++  for (size_t i = 0; i < state.items.size(); ++i) {
++    tabs::TabInterface* const tab = state.items[i].tab;
++    if (!tab) {
++      continue;
++    }
++    const tabs::TabData data = tabs::TabData::FromTabInterface(tab);
++    if (!data.thumbnail) {
++      continue;
++    }
++    auto sub = data.thumbnail->Subscribe();
++    sub->SetSizeHint(gfx::Size(158, 105));
++    sub->SetUncompressedImageCallback(base::BindRepeating(
++        [](size_t index, gfx::ImageSkia image) {
++          SwitcherState& now = Switcher();
++          if (index < now.thumbs.size()) {
++            now.thumbs[index] = std::move(image);
++          }
++          if (now.shown && now.browser) {
++            ShowSwitcher(now.browser);
++          }
++        },
++        i));
++    data.thumbnail->RequestThumbnailImage();
++    state.subs.push_back(std::move(sub));
++  }
++}
++
++void ShowSwitcher(BrowserWindowInterface* browser) {
++  SwitcherState& state = Switcher();
++  BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++  if (!view) {
++    return;
++  }
++  static bool showing = false;
++  if (showing) {
++    return;
++  }
++  showing = true;
++  if (state.widget) {
++    state.widget->Close();
++  }
++  views::View* anchor = view->contents_container();
++  std::vector<TabSwitcherPanel::Card> cards;
++  for (const SwitcherItem& item : state.items) {
++    TabSwitcherPanel::Card card;
++    card.title = item.title;
++    card.space = item.space;
++    if (TabUIHelper* helper = item.tab ? TabUIHelper::From(item.tab) : nullptr) {
++      card.favicon = helper->GetFavicon();
++    }
++    const size_t at = cards.size();
++    if (at < state.thumbs.size()) {
++      card.thumbnail = state.thumbs[at];
++    }
++    cards.push_back(std::move(card));
++  }
++  const bool dark =
++      ui::NativeTheme::GetInstanceForNativeUi()->preferred_color_scheme() ==
++      ui::NativeTheme::PreferredColorScheme::kDark;
++  auto panel = std::make_unique<TabSwitcherPanel>(anchor ? anchor : view, cards,
++                                                  state.index, dark);
++  const gfx::Rect screen = view->GetBoundsInScreen();
++  panel->SetAnchorRect(gfx::Rect(screen.CenterPoint(), gfx::Size()));
++  state.widget =
++      views::BubbleDialogDelegateView::CreateBubble(std::move(panel));
++  state.widget->Show();
++  showing = false;
++}
++
++base::RepeatingTimer& WatchTimer() {
++  static base::NoDestructor<base::RepeatingTimer> timer;
++  return *timer;
++}
++
++void Notify(Profile* profile,
++            const std::string& title,
++            const std::string& url) {
++  NotificationDisplayService* const service =
++      NotificationDisplayServiceFactory::GetForProfile(profile);
++  if (!service) {
++    return;
++  }
++  message_center::Notification notification(
++      message_center::NOTIFICATION_TYPE_SIMPLE, "brow-watch-" + url,
++      base::UTF8ToUTF16(title.empty() ? "A watched page changed" : title),
++      u"This page changed.", ui::ImageModel(), u"brow", GURL(url),
++      message_center::NotifierId(message_center::NotifierType::APPLICATION,
++                                 "brow"),
++      message_center::RichNotificationData(), nullptr);
++  service->Display(NotificationHandler::Type::TRANSIENT, notification, nullptr);
++}
++
++void CheckWatches(Profile* profile) {
++  if (!profile || !profile->GetPrefs()->GetBoolean(kNotifyPref)) {
++    return;
++  }
++  const base::ListValue watches =
++      profile->GetPrefs()->GetList(kWatchesPref).Clone();
++  for (const base::Value& item : watches) {
++    if (!item.is_dict()) {
++      continue;
++    }
++    const std::string* url = item.GetDict().FindString("url");
++    const std::string* before = item.GetDict().FindString("text");
++    const std::string* title = item.GetDict().FindString("title");
++    if (!url || !before) {
++      continue;
++    }
++    for (const Space& space : SpacesController::Get()->GetSpaces()) {
++      BrowserWindowInterface* window =
++          SpacesController::Get()->GetWindowOf(space.id);
++      TabStripModel* model = window ? window->GetTabStripModel() : nullptr;
++      if (!model || window->GetProfile() != profile) {
++        continue;
++      }
++      for (int i = 0; i < model->count(); ++i) {
++        content::WebContents* contents = model->GetWebContentsAt(i);
++        if (!contents || contents->GetLastCommittedURL().spec() != *url ||
++            !contents->GetPrimaryMainFrame()) {
++          continue;
++        }
++        contents->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++            u"document.body ? document.body.innerText.slice(0, 2000) : ''",
++            base::BindOnce(
++                [](Profile* profile, std::string url, std::string title,
++                   std::string before, base::Value value) {
++                  const std::string now =
++                      value.is_string() ? value.GetString() : "";
++                  if (now.empty() || now == before) {
++                    return;
++                  }
++                  Notify(profile, title, url);
++                  ScopedListPrefUpdate update(profile->GetPrefs(),
++                                              kWatchesPref);
++                  for (base::Value& entry : *update) {
++                    if (entry.is_dict() &&
++                        entry.GetDict().FindString("url") &&
++                        *entry.GetDict().FindString("url") == url) {
++                      entry.GetDict().Set("text", now);
++                    }
++                  }
++                },
++                profile, *url, title ? *title : std::string(), *before),
++            /*world_id=*/1);
++      }
++    }
++  }
++}
++
++}  // namespace
++
++void ToggleReader(BrowserWindowInterface* browser) {
++  if (!browser || !browser->GetProfile() ||
++      !browser->GetProfile()->GetPrefs()->GetBoolean(kReaderPref)) {
++    return;
++  }
++  // Cra Reader.jsonScript (MIT, Victor Kildahl): the article with the most
++  // paragraph text, junk stripped, title / byline / site / text as JSON.
++  constexpr char16_t kReaderScript[] =
++      uR"js(JSON.stringify((() => {
++      const textLen = p => (p.checkVisibility && !p.checkVisibility({ visibilityProperty: true })) ? 0 : (p.querySelector('script, style, noscript') ? p.innerText.length : (p.textContent || '').trim().length);
++      const paragraphs = el => [...el.querySelectorAll('p')].reduce((n, p) => n + Math.min(textLen(p), 600), 0);
++      let best = null, bestScore = 0;
++      if (document.getElementsByTagName('p').length) {
++        for (const el of document.querySelectorAll('article, main, [role=main], [itemprop=articleBody], .post-content, .article-body, .entry-content, #content')) {
++          const score = paragraphs(el);
++          if (score > bestScore) { best = el; bestScore = score; }
++        }
++        if (!best || bestScore < 400) {
++          for (const el of document.querySelectorAll('div, section')) {
++            const own = [...el.children].filter(c => c.tagName === 'P').reduce((n, p) => n + textLen(p), 0);
++            if (own > bestScore) { best = el; bestScore = own; }
++          }
++        }
++      }
++      best = best || document.body;
++      const junk = 'script, style, noscript, iframe, form, nav, aside, footer, button, input, select, textarea, svg, video, audio, [aria-hidden=true], [role=navigation], [role=complementary], .ad, .ads, .advert, .advertisement, .share, .social, .related, .newsletter, .comments, .sidebar';
++      const text = (() => { const copy = best.cloneNode(true); copy.querySelectorAll(junk).forEach(n => n.remove()); const holder = document.createElement('div'); holder.style.cssText = 'position:absolute;left:-99999px;width:600px'; holder.appendChild(copy); document.body.appendChild(holder); const t = copy.innerText; holder.remove(); return t; })();
++      const meta = name => (document.querySelector(`meta[property="${name}"], meta[name="${name}"]`) || {}).content || '';
++      const heading = document.querySelector('h1');
++      const title = meta('og:title') || (heading && heading.innerText) || document.title || '';
++      return {
++        title,
++        byline: meta('author') || meta('article:author') || '',
++        site: location.hostname.replace(/^www\./, ''),
++        text: text || ''
++      };
++    })()))js";
++  ReadPage(browser, kReaderScript,
++           base::BindOnce(
++               [](BrowserWindowInterface* browser, std::string json) {
++                 std::u16string title = u"Reader";
++                 std::u16string body = u"This page has no article to show.";
++                 if (std::optional<base::DictValue> parsed =
++                         base::JSONReader::ReadDict(json,
++                                                    base::JSON_PARSE_RFC)) {
++                   const base::DictValue& dict = *parsed;
++                   const std::string* text = dict.FindString("text");
++                   const std::string* name = dict.FindString("title");
++                   const std::string* byline = dict.FindString("byline");
++                   const std::string* site = dict.FindString("site");
++                   if (text && !text->empty()) {
++                     std::string shown = *text;
++                     if (shown.size() > 4000) {
++                       shown.resize(4000);
++                     }
++                     if (name && !name->empty()) {
++                       title = base::UTF8ToUTF16(*name);
++                     }
++                     std::string meta;
++                     if (byline && !byline->empty()) {
++                       meta = *byline;
++                     }
++                     if (site && !site->empty()) {
++                       if (!meta.empty()) {
++                         meta += " · ";
++                       }
++                       meta += *site;
++                     }
++                     body = meta.empty()
++                                ? base::UTF8ToUTF16(shown)
++                                : base::UTF8ToUTF16(meta + "\n\n" + shown);
++                   }
++                 }
++                 ShowCard(browser, title, body);
++               },
++               browser));
++}
++
++void WatchThisPage(BrowserWindowInterface* browser) {
++  if (!browser || !browser->GetProfile() ||
++      !browser->GetProfile()->GetPrefs()->GetBoolean(kNotifyPref)) {
++    return;
++  }
++  content::WebContents* const contents =
++      browser->GetTabStripModel()->GetActiveWebContents();
++  if (!contents) {
++    return;
++  }
++  const std::string url = contents->GetLastCommittedURL().spec();
++  const std::string title = base::UTF16ToUTF8(contents->GetTitle());
++  ReadPage(
++      browser, u"document.body ? document.body.innerText.slice(0, 2000) : ''",
++      base::BindOnce(
++          [](BrowserWindowInterface* browser, std::string url, std::string title,
++             std::string text) {
++            PrefService* prefs = browser->GetProfile()->GetPrefs();
++            ScopedListPrefUpdate update(prefs, kWatchesPref);
++            base::DictValue watch;
++            watch.Set("url", url);
++            watch.Set("title", title);
++            watch.Set("text", text);
++            update->Append(std::move(watch));
++            ShowCard(browser, u"Notify Me",
++                     u"brow will tell you when this page changes.");
++          },
++          browser, url, title));
++}
++
++bool CycleTabSwitcher(BrowserWindowInterface* browser,
++                      int delta,
++                      bool all_spaces) {
++  if (!browser) {
++    return false;
++  }
++  SwitcherState& state = Switcher();
++  if (state.items.empty() || state.all_spaces != all_spaces) {
++    state.items.clear();
++    CollectItems(browser, all_spaces, &state.items);
++    state.all_spaces = all_spaces;
++    if (state.items.empty()) {
++      return false;
++    }
++    const int n = static_cast<int>(state.items.size());
++    state.index = delta > 0 ? (n > 1 ? 1 : 0) : n - 1;
++    WatchThumbnails();
++  } else {
++    const int n = static_cast<int>(state.items.size());
++    state.index = (state.index + delta + n) % n;
++  }
++  state.browser = browser;
++  if (state.shown) {
++    ShowSwitcher(browser);
++  } else if (!state.reveal.IsRunning()) {
++    // Cra waits 0.13 s so a quick tap never flashes the panel.
++    state.reveal.Start(FROM_HERE, base::Milliseconds(130),
++                       base::BindOnce([] {
++                         SwitcherState& now = Switcher();
++                         if (!now.items.empty() && now.browser) {
++                           now.shown = true;
++                           ShowSwitcher(now.browser);
++                         }
++                       }));
++  }
++  if (!state.monitor) {
++    state.monitor = [NSEvent
++        addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
++                                     handler:^NSEvent*(NSEvent* event) {
++                                       if (!(event.modifierFlags &
++                                             NSEventModifierFlagControl)) {
++                                         CloseSwitcher(true);
++                                       }
++                                       return event;
++                                     }];
++  }
++  return true;
++}
++
++bool OptionKeyHeld() {
++  return [NSEvent modifierFlags] & NSEventModifierFlagOption;
++}
++
++void StartCraFeatures(Profile* profile) {
++  if (!WatchTimer().IsRunning()) {
++    WatchTimer().Start(FROM_HERE, base::Minutes(2),
++                       base::BindRepeating(&CheckWatches, profile));
++  }
++}
++
++}  // namespace brow
+--- a/chrome/browser/ui/views/brow/max_features.h
++++ b/chrome/browser/ui/views/brow/max_features.h
+@@ -7,6 +7,7 @@
+ 
+ class BrowserWindowInterface;
+ class PrefService;
++class Profile;
+ 
+ namespace brow {
+ 
+@@ -17,6 +18,7 @@ inline constexpr char kMaxTidyGroupNames
+ inline constexpr char kMaxGroupEmojiPref[] = "brow.max.group_emoji";
+ 
+ void StartMax();
++void StartCraFeatures(Profile* profile);
+ 
+ bool MaxTidyTabsOffered(BrowserWindowInterface* browser);
+ void TidyTabs(BrowserWindowInterface* browser);
+@@ -24,6 +26,14 @@ void TidyTabs(BrowserWindowInterface* br
+ bool MaxAskOnPageOn(PrefService* prefs);
+ void AskThisPage(BrowserWindowInterface* browser);
+ 
++void ToggleReader(BrowserWindowInterface* browser);
++void WatchThisPage(BrowserWindowInterface* browser);
++// True if the tab switcher took Ctrl+Tab. `all_spaces`: ⌃⌥Tab.
++bool CycleTabSwitcher(BrowserWindowInterface* browser,
++                      int delta,
++                      bool all_spaces);
++bool OptionKeyHeld();
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_MAX_FEATURES_H_
+--- a/chrome/browser/ui/views/brow/max_features.mm
++++ b/chrome/browser/ui/views/brow/max_features.mm
+@@ -19,6 +19,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -37,9 +38,51 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/controls/label.h"
++#include "ui/views/controls/scroll_view.h"
++#include "ui/views/layout/box_layout.h"
++#include "ui/views/widget/widget.h"
+ #include "url/gurl.h"
+ 
+ namespace brow {
++
++// Ask on Page's card, in the window, like Cra's find card. Not a system sheet.
++class AskPageCard : public views::BubbleDialogDelegateView {
++  METADATA_HEADER(AskPageCard, views::BubbleDialogDelegateView)
++
++ public:
++  AskPageCard(views::View* anchor,
++              const std::u16string& question,
++              const std::u16string& answer)
++      : views::BubbleDialogDelegateView(anchor,
++                                        views::BubbleBorder::TOP_RIGHT) {
++    SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
++    SetShowTitle(false);
++    SetShowCloseButton(true);
++    set_close_on_deactivate(true);
++    set_margins(gfx::Insets(12));
++    set_corner_radius(12);
++    set_fixed_width(320);
++    SetLayoutManager(std::make_unique<views::BoxLayout>(
++        views::BoxLayout::Orientation::kVertical, gfx::Insets(), 8));
++    auto* heading = AddChildView(std::make_unique<views::Label>(question));
++    heading->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    heading->SetMultiLine(true);
++    auto body = std::make_unique<views::Label>(answer);
++    body->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    body->SetMultiLine(true);
++    auto* scroll = AddChildView(std::make_unique<views::ScrollView>());
++    scroll->ClipHeightTo(40, 220);
++    scroll->SetContents(std::move(body));
++  }
++};
++
++BEGIN_METADATA(AskPageCard)
++END_METADATA
++
+ namespace {
+ 
+ constexpr int kTidyMinimumTabs = 6;
+@@ -94,26 +137,33 @@ bool LooksLikeQuestion(const std::u16str
+   return text.find(u' ') != std::u16string::npos;
+ }
+ 
++base::WeakPtr<views::Widget>& AskCardWidget() {
++  static base::NoDestructor<base::WeakPtr<views::Widget>> widget;
++  return *widget;
++}
++
+ void ShowAnswer(BrowserWindowInterface* browser,
+                 const std::u16string& question,
+                 const std::string& answer) {
+   BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
+-  NSWindow* const window =
+-      view && view->GetWidget()
+-          ? view->GetNativeWindow().GetNativeNSWindow()
+-          : nil;
+-  NSAlert* alert = [[NSAlert alloc] init];
+-  alert.messageText = @"Ask on Page";
+-  alert.informativeText =
+-      answer.empty()
+-          ? @"Apple Intelligence couldn't answer that from this page."
+-          : [NSString stringWithUTF8String:answer.c_str()];
+-  [alert addButtonWithTitle:@"OK"];
+-  if (window) {
+-    [alert beginSheetModalForWindow:window completionHandler:nil];
+-  } else {
+-    [alert runModal];
++  if (!view || !view->GetWidget()) {
++    return;
++  }
++  if (AskCardWidget()) {
++    AskCardWidget()->Close();
+   }
++  views::View* anchor = view->contents_container();
++  if (!anchor) {
++    anchor = view;
++  }
++  auto card = std::make_unique<AskPageCard>(
++      anchor, question,
++      answer.empty() ? u"Apple Intelligence couldn't answer that from this page."
++                     : base::UTF8ToUTF16(answer));
++  views::Widget* widget =
++      views::BubbleDialogDelegateView::CreateBubble(std::move(card));
++  AskCardWidget() = widget->GetWeakPtr();
++  widget->Show();
+ }
+ 
+ void AskWithPageText(BrowserWindowInterface* browser,
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -85,6 +85,14 @@ constexpr const char* kSharedNames[] = {
+     "brow.max.ask_on_page",
+     "brow.max.tidy_group_names",
+     "brow.max.group_emoji",
++    "brow.max.reader",
++    "brow.max.notify_me",
++    "brow.tabs.row_height",
++    "brow.tabs.corner_radius",
++    "brow.favorites.per_row",
++    "brow.sidebar.glass_opacity",
++    "brow.toolbar.reveal_now",
++    "brow.tabs.hover_card",
+     // The changed keyboard shortcuts.
+     "helium.browser.custom_accelerators",
+ };
+@@ -225,6 +233,20 @@ void SettingsSync::OnChanged(Profile* pr
+   }
+   if (name == kBangsPref) {
+     InstallBangs(profile);
++  } else if (name == "brow.tabs.selected_glow" ||
++             name == "brow.sidebar.glass_controls" ||
++             name == "brow.sidebar.glass_opacity") {
++    ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++        [profile](BrowserWindowInterface* browser) {
++          if (browser->GetProfile() == profile) {
++            if (BrowserView* const view =
++                    BrowserView::GetBrowserViewForBrowser(browser)) {
++              view->InvalidateLayout();
++              view->SchedulePaint();
++            }
++          }
++          return true;
++        });
+   } else if (name == kPageColourPref) {
+     ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
+         [profile](BrowserWindowInterface* browser) {
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -957,10 +957,6 @@ class SettingsWindow : public ProfileObs
+               @"The sidebar button and \u2318S turn the sidebar into tabs on "
+               @"top, and back again, instead of hiding it.",
+               "brow.layout.one_click");
+-    AddSwitch(form, @"Liquid Glass on sidebar controls",
+-              @"Puts Liquid Glass behind the sidebar icons and the address "
+-              @"bar. Reduce Transparency turns it off.",
+-              "brow.sidebar.glass_controls");
+     if (layout == 2) {
+       [form
+           addChoice:@"Sidebar"
+@@ -987,13 +983,24 @@ class SettingsWindow : public ProfileObs
+                                                   index == 1);
+                  }
+                }];
++      AddSwitch(form, @"Liquid Glass",
++                @"Puts Liquid Glass on the address bar, the sidebar buttons "
++                @"and the favorites. Reduce Transparency turns it off.",
++                "brow.sidebar.glass_controls");
++      AddNumbers(form, @"Glass opacity",
++                 @"How solid the Liquid Glass on sidebar controls looks.",
++                 "brow.sidebar.glass_opacity",
++                 @[ @"40%", @"65%", @"85%", @"100%" ], {40, 65, 85, 100});
+     }
+     const bool rounded = main_prefs()->GetBoolean(prefs::kHeliumRoundedFrame);
+     const int margin =
+         std::clamp(main_prefs()->GetInteger("brow.page_margin"), 1, 10);
+     [form addChoice:@"Page margin"
+-             detail:@"Space around each page card, from edge to edge up to "
+-                    @"10 pt."
++             detail:layout == 2
++                        ? @"Space around each page card, from edge to edge up "
++                          @"to 10 pt."
++                        : @"Space beside and below each page. Tabs on top keep "
++                          @"the page flush under the tab row."
+               items:@[
+                 @"Edge to edge", @"1 pt", @"2 pt", @"3 pt", @"4 pt", @"5 pt",
+                 @"6 pt", @"7 pt", @"8 pt", @"9 pt", @"10 pt"
+@@ -1021,6 +1028,28 @@ class SettingsWindow : public ProfileObs
+                 @"The top row waits out of sight until the pointer rests at "
+                 @"the top edge of the window.",
+                 "brow.toolbar.auto_hide");
++      if (main_prefs()->GetBoolean("brow.toolbar.auto_hide")) {
++        AddSwitch(form, @"Show the toolbar without waiting",
++                  @"The hidden toolbar comes in as soon as the pointer reaches "
++                  @"the top.",
++                  "brow.toolbar.reveal_now");
++      }
++    }
++    AddSwitch(form, @"Dark websites",
++              @"Light-only sites are drawn dark too.",
++              prefs::kWebKitForceDarkModeEnabled);
++    if (layout == 2) {
++      [form beginGroup:@"Sidebar look"];
++      AddNumbers(form, @"Tab height", @"How tall each tab row is.",
++                 "brow.tabs.row_height",
++                 @[ @"32 pt", @"36 pt", @"40 pt", @"44 pt" ], {32, 36, 40, 44});
++      AddNumbers(form, @"Tab corners", @"How round each tab row is.",
++                 "brow.tabs.corner_radius",
++                 @[ @"8 pt", @"10 pt", @"12 pt" ], {8, 10, 12});
++      AddNumbers(form, @"Favorites per row",
++                 @"How many favorites sit side by side.",
++                 "brow.favorites.per_row", @[ @"3", @"4", @"5", @"6" ],
++                 {3, 4, 5, 6});
+     }
+     [form beginGroup:@"Colours"];
+     const std::vector<int> schemes = {
+@@ -1111,9 +1140,11 @@ class SettingsWindow : public ProfileObs
+               @"Hold ⌥ (or ⌘⌥) when clicking a link to open it beside the "
+               @"current page.",
+               "brow.tabs.option_click_split");
+-    AddSwitch(form, @"Favorites in their logo's colors",
+-              @"Outline the open favorite tile in colors from its icon.",
+-              "brow.favorites.logo_colors");
++    if (main_prefs()->GetInteger(prefs::kHeliumLayout) == 2) {
++      AddSwitch(form, @"Favorites in their logo's colors",
++                @"Outline the open favorite tile in colors from its icon.",
++                "brow.favorites.logo_colors");
++    }
+     [form addChoice:@"Selected tab glow"
+              detail:@"A bright edge and soft glow on the open tab."
+               items:@[ @"Off", @"Soft", @"Full" ]
+@@ -2294,6 +2325,12 @@ class SettingsWindow : public ProfileObs
+     AddSwitch(form, @"Add emoji to new tab groups",
+               @"A new folder gets an emoji that fits its name.",
+               brow::kMaxGroupEmojiPref);
++    AddSwitch(form, @"Reader",
++              @"Show an article as clean text. Also in the command bar.",
++              "brow.max.reader");
++    AddSwitch(form, @"Notify Me",
++              @"brow watches a page and tells you when it changes.",
++              "brow.max.notify_me");
+   }
+ 
+   // ---- Search.
+--- a/chrome/browser/ui/views/brow/sidebar_control_glass.mm
++++ b/chrome/browser/ui/views/brow/sidebar_control_glass.mm
+@@ -1,21 +1,30 @@
+ // Copyright 2026 The brow Authors
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Sidebar control glass, after Cra's SidebarControlGlass (MIT, Victor
++// Kildahl): NSGlassEffectView behind the control, AppKit clear style, 65%
++// opacity (Cra's default Glass opacity).
+ 
+ #import "chrome/browser/ui/views/brow/sidebar_control_glass.h"
+ 
+ #import <Cocoa/Cocoa.h>
+ 
+-#include "base/memory/raw_ptr.h"
++#include <algorithm>
++#include <vector>
++
++#include "base/no_destructor.h"
++#include "chrome/browser/ui/views/brow/library_view.h"
+ #include "components/prefs/pref_service.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/gfx/geometry/rect.h"
++#include "ui/gfx/mac/coordinate_conversion.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "ui/native_theme/native_theme.h"
+-#include "ui/views/controls/native/native_view_host.h"
+ #include "ui/views/view_class_properties.h"
++#include "ui/views/view_utils.h"
++#include "ui/views/widget/widget.h"
+ 
+-// Like the window's own glass, this view never takes clicks: the Views
+-// control on top does.
+ API_AVAILABLE(macos(26.0))
+ @interface BrowSidebarControlGlassView : NSGlassEffectView
+ @end
+@@ -27,8 +36,43 @@ API_AVAILABLE(macos(26.0))
+ @end
+ 
+ namespace brow {
++namespace {
++
++std::vector<GlassBackdrop*>& GlassBackdrops() {
++  static base::NoDestructor<std::vector<GlassBackdrop*>> all;
++  return *all;
++}
++
++LibraryView* FindLibrary(views::View* view) {
++  if (!view) {
++    return nullptr;
++  }
++  if (auto* const library = views::AsViewClass<LibraryView>(view)) {
++    return library;
++  }
++  for (views::View* child : view->children()) {
++    if (LibraryView* const library = FindLibrary(child)) {
++      return library;
++    }
++  }
++  return nullptr;
++}
++
++bool CoveredByLibrary(views::View* glass) {
++  if (!glass || !glass->GetWidget() || !glass->GetWidget()->GetRootView()) {
++    return false;
++  }
++  LibraryView* const library =
++      FindLibrary(glass->GetWidget()->GetRootView());
++  if (!library || library->progress() <= 0.05) {
++    return false;
++  }
++  return library->GetBoundsInScreen().Intersects(glass->GetBoundsInScreen());
++}
+ 
+-bool SidebarGlassControlsOn(PrefService* prefs) {
++}  // namespace
++
++bool SidebarGlassControlsOn(const PrefService* prefs) {
+   if (!prefs || !prefs->GetBoolean(kSidebarGlassControlsPref)) {
+     return false;
+   }
+@@ -47,12 +91,12 @@ GlassBackdrop::GlassBackdrop(float corne
+   SetCanProcessEventsWithinSubtree(false);
+   SetFocusBehavior(FocusBehavior::NEVER);
+   SetProperty(views::kViewIgnoredByLayoutKey, true);
++  GlassBackdrops().push_back(this);
+ }
+ 
+ GlassBackdrop::~GlassBackdrop() {
+-  if (host_) {
+-    static_cast<views::NativeViewHost*>(host_.get())->Detach();
+-  }
++  std::erase(GlassBackdrops(), this);
++  HideNativeGlass();
+   if (glass_view_) {
+     NSView* view =
+         (__bridge_transfer NSView*)reinterpret_cast<void*>(glass_view_);
+@@ -76,12 +120,31 @@ void GlassBackdrop::SetCornerRadius(floa
+ void GlassBackdrop::AddedToWidget() {
+   views::View::AddedToWidget();
+   EnsureNativeGlass();
++  PlaceNativeGlass();
++}
++
++void GlassBackdrop::RemovedFromWidget() {
++  HideNativeGlass();
++  views::View::RemovedFromWidget();
+ }
+ 
+ void GlassBackdrop::Layout(PassKey) {
+   LayoutSuperclass<views::View>(this);
+-  if (host_) {
+-    host_->SetBoundsRect(GetLocalBounds());
++  PlaceNativeGlass();
++}
++
++void GlassBackdrop::OnBoundsChanged(const gfx::Rect& previous_bounds) {
++  views::View::OnBoundsChanged(previous_bounds);
++  PlaceNativeGlass();
++}
++
++void GlassBackdrop::VisibilityChanged(views::View* starting_from,
++                                      bool is_visible) {
++  views::View::VisibilityChanged(starting_from, is_visible);
++  if (is_visible) {
++    PlaceNativeGlass();
++  } else {
++    HideNativeGlass();
+   }
+ }
+ 
+@@ -90,8 +153,10 @@ void GlassBackdrop::OnThemeChanged() {
+   if (@available(macOS 26.0, *)) {
+     if (NSView* view =
+             (__bridge NSView*)reinterpret_cast<void*>(glass_view_)) {
+-      const bool dark = GetNativeTheme() && GetNativeTheme()->preferred_color_scheme() ==
+-                                              ui::NativeTheme::PreferredColorScheme::kDark;
++      const bool dark =
++          GetNativeTheme() &&
++          GetNativeTheme()->preferred_color_scheme() ==
++              ui::NativeTheme::PreferredColorScheme::kDark;
+       view.appearance = [NSAppearance
+           appearanceNamed:dark ? NSAppearanceNameDarkAqua
+                                : NSAppearanceNameAqua];
+@@ -100,33 +165,98 @@ void GlassBackdrop::OnThemeChanged() {
+ }
+ 
+ void GlassBackdrop::EnsureNativeGlass() {
+-  if (host_ || !GetWidget()) {
++  if (glass_view_ || !GetWidget()) {
+     return;
+   }
+   if (@available(macOS 26.0, *)) {
+     BrowSidebarControlGlassView* glass =
+         [[BrowSidebarControlGlassView alloc] initWithFrame:NSZeroRect];
+     glass.wantsLayer = YES;
++    // Cra SidebarControlGlass.show: sidebar controls use AppKit's clear glass.
++    // Tinted vs Clear in Cra is GlassStyle, not NSGlassEffectViewStyleRegular.
+     glass.style = NSGlassEffectViewStyleClear;
+     glass.tintColor = nil;
+     glass.cornerRadius = corner_radius_;
+-    // Cra draws the control glass at 65% so it reads as a lens, not a pane.
+     glass.alphaValue = 0.65;
++    glass.hidden = YES;
+     glass_view_ = reinterpret_cast<uintptr_t>((__bridge_retained void*)glass);
++  }
++}
+ 
+-    auto host = std::make_unique<views::NativeViewHost>();
+-    host_ = AddChildView(std::move(host));
+-    static_cast<views::NativeViewHost*>(host_.get())
+-        ->Attach(gfx::NativeView(glass));
++void GlassBackdrop::HideNativeGlass() {
++  if (!glass_view_) {
++    return;
+   }
++  NSView* view = (__bridge NSView*)reinterpret_cast<void*>(glass_view_);
++  view.hidden = YES;
+ }
+ 
+-void GlassBackdrop::Sync(PrefService* prefs) {
++void GlassBackdrop::PlaceNativeGlass() {
+   EnsureNativeGlass();
+-  const bool on = SidebarGlassControlsOn(prefs);
+-  SetVisible(on);
+-  if (host_) {
+-    host_->SetVisible(on);
++  if (!glass_view_ || !GetWidget() || !GetVisible() || !IsDrawn() ||
++      !SidebarGlassControlsOn(prefs_) || CoveredByLibrary(this)) {
++    HideNativeGlass();
++    return;
++  }
++  NSView* glass = (__bridge NSView*)reinterpret_cast<void*>(glass_view_);
++  NSView* root = GetWidget()->GetNativeView().GetNativeNSView();
++  if (!root) {
++    HideNativeGlass();
++    return;
++  }
++  if (glass.superview != root) {
++    [glass removeFromSuperview];
++    // Behind Chromium's drawing, as Cra puts glass behind the control.
++    [root addSubview:glass positioned:NSWindowBelow relativeTo:nil];
++  }
++  // Widget DIPs, then screen, then AppKit: the old client-height flip put
++  // the capsule off the icon, and ignored the Library's sink transform.
++  const gfx::Rect widget_bounds = ConvertRectToWidget(GetLocalBounds());
++  if (widget_bounds.IsEmpty()) {
++    HideNativeGlass();
++    return;
++  }
++  gfx::Point origin = widget_bounds.origin();
++  views::View::ConvertPointToScreen(GetWidget()->GetRootView(), &origin);
++  const gfx::Rect screen(origin, widget_bounds.size());
++  NSRect frame = [root convertRect:gfx::ScreenRectToNSRect(screen) fromView:nil];
++  glass.frame = frame;
++  if (@available(macOS 26.0, *)) {
++    ((NSGlassEffectView*)glass).cornerRadius = corner_radius_;
++  }
++  const int opacity =
++      prefs_ ? std::clamp(prefs_->GetInteger("brow.sidebar.glass_opacity"), 0,
++                          100)
++             : 65;
++  glass.alphaValue = opacity / 100.0;
++  glass.hidden = NO;
++}
++
++void GlassBackdrop::Sync(const PrefService* prefs) {
++  prefs_ = prefs;
++  EnsureNativeGlass();
++  if (!SidebarGlassControlsOn(prefs)) {
++    SetVisible(false);
++    HideNativeGlass();
++    return;
++  }
++  // A caller that hid this glass (Library covering the tiles) stays hidden.
++  if (!GetVisible()) {
++    HideNativeGlass();
++    return;
++  }
++  PlaceNativeGlass();
++}
++
++void GlassBackdrop::Refresh() {
++  Sync(prefs_);
++}
++
++void RefreshSidebarGlass() {
++  for (GlassBackdrop* glass : GlassBackdrops()) {
++    if (glass) {
++      glass->Refresh();
++    }
+   }
+ }
+ 
+--- a/chrome/browser/ui/views/brow/space_swipe_mac.mm
++++ b/chrome/browser/ui/views/brow/space_swipe_mac.mm
+@@ -21,6 +21,7 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/brow_dark_sites.h"
+ #include "chrome/browser/ui/browser.h"
+@@ -844,8 +845,14 @@ class TopEdgeHoverMonitorImpl : public S
+     if (!revealed_) {
+       if (from_top >= -4.0 && from_top <= 6.0) {
+         if (!reveal_timer_.IsRunning()) {
++          const bool now =
++              g_browser_process && g_browser_process->local_state() &&
++              g_browser_process->local_state()
++                  ->GetDict("brow.settings.shared")
++                  .FindBool("brow.toolbar.reveal_now")
++                  .value_or(false);
+           reveal_timer_.Start(
+-              FROM_HERE, base::Milliseconds(100),
++              FROM_HERE, base::Milliseconds(now ? 0 : 100),
+               base::BindOnce(&TopEdgeHoverMonitorImpl::SetRevealed,
+                              weak_factory_.GetWeakPtr(), true));
+         }
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/views/brow/notes_page.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/toolbar/toolbar_view.h"
+ #include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+@@ -264,6 +265,10 @@ void SplitPaneBar::HostToolbar(std::uniq
+   field_->SetVisible(false);
+   toolbar_ = AddChildView(std::move(toolbar));
+   InvalidateLayout();
++  if (BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser_);
++      view && view->toolbar()) {
++    view->toolbar()->UpdateToolbarLayout();
++  }
+ }
+ 
+ std::unique_ptr<views::View> SplitPaneBar::TakeToolbar() {
+@@ -614,6 +619,8 @@ void SplitPaneBar::OnMouseReleased(const
+   gfx::Point end_screen = event.location();
+   views::View::ConvertPointToScreen(this, &end_screen);
+   if ((end_screen - drag_start_screen_).Length() < 12) {
++    // A click on the bar chooses this pane, as it did before drag-to-rearrange.
++    Activate();
+     return;
+   }
+   if (BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser_);
+@@ -622,6 +629,10 @@ void SplitPaneBar::OnMouseReleased(const
+   }
+ }
+ 
++void SplitPaneBar::OnMouseCaptureLost() {
++  dragging_pane_ = false;
++}
++
+ BEGIN_METADATA(SplitPaneBar)
+ END_METADATA
+ 
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -83,6 +83,7 @@ class SplitPaneBar : public views::View,
+   bool OnMousePressed(const ui::MouseEvent& event) override;
+   bool OnMouseDragged(const ui::MouseEvent& event) override;
+   void OnMouseReleased(const ui::MouseEvent& event) override;
++  void OnMouseCaptureLost() override;
+ 
+  private:
+   class AddressField;
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -858,12 +858,16 @@ if (is_mac) {
+       "../brow/apple_intelligence.mm",
+       "../brow/max_features.h",
+       "../brow/max_features.mm",
++      "../brow/cra_features.mm",
+     ]
+     deps = [
+       ":browser_view_header",
+       "//base",
++      "//chrome/browser/notifications",
+       "//chrome/browser/profiles:profile",
+       "//chrome/browser/ui:tab_ui_helper",
++      "//chrome/browser/ui/thumbnails",
++      "//ui/message_center",
+       "//chrome/browser/ui/browser_window",
+       "//chrome/browser/ui/tabs",
+       "//chrome/browser/ui/tabs:tab_strip",
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -869,7 +869,12 @@ views::ProposedLayout MultiContentsView:
+     // brings its own padding.
+     const int margin = GetBrowCardMargin();
+     gfx::Insets single_insets(margin);
+-    single_insets.set_top(std::max(attached_chrome.TopInset(), margin));
++    // Tabs on top already sit above the page: no extra margin there.
++    const bool tabs_on_top = browser_view_->IsBrowTopRow();
++    single_insets.set_top(
++        tabs_on_top || attached_chrome.top
++            ? 0
++            : std::max(attached_chrome.TopInset(), margin));
+     single_insets.set_left(contents_separators_.leading_side_chrome_attached
+                                ? 0
+                                : margin);
+@@ -1976,8 +1981,12 @@ void MultiContentsView::LayoutBrowFilm(c
+       const int c = pane % cols;
+       const int x = area.x() + c * (cell_w + gap);
+       const int y = area.y() + r * (cell_h + gap);
+-      const bool last_pane = (pane == count - 1);
+-      const int w = last_pane || c == cols - 1
++      // Cra SplitGridLayout: the last pane takes what its line leaves; a full
++      // line's last slot still meets the far edge after rounding.
++      const bool last_pane = pane == count - 1;
++      const bool last_col = c == cols - 1;
++      const bool full_row = r < rows - 1 || count % cols == 0;
++      const int w = last_pane || (last_col && full_row)
+                         ? std::max(1, area.right() - x)
+                         : cell_w;
+       const int h = (r == rows - 1) ? std::max(1, area.bottom() - y) : cell_h;
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -124,6 +124,7 @@ source_set("impl") {
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser/ui/helium:helium_layout_state_controller",
+     "//chrome/browser/ui/views/helium:native_frame_materials",
++    "//chrome/browser:browser_process",
+     "//chrome/browser:primitives",
+     "//chrome/browser/dictation",
+     "//chrome/browser/glic",
+--- a/chrome/browser/ui/views/tabs/common/brow_pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/brow_pinned_tab_container_view_vertical_layout.cc
+@@ -11,7 +11,10 @@
+ #include <optional>
+ 
+ #include "base/numerics/safe_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "components/prefs/pref_service.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_pin_tile.h"
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+@@ -117,9 +120,18 @@ PinnedTabContainerViewVerticalLayout::Ca
+       const int gap = brow::kPinTileGap;
+       const int fits = std::max(1, (*row_width + gap) / (slot_width + gap));
+       const int wide = (*row_width + gap) / (kWideTile + gap);
++      int per_row = brow::kPinTilesPerRow;
++      if (PrefService* local_state =
++              g_browser_process ? g_browser_process->local_state() : nullptr) {
++        if (const base::Value* value =
++                local_state->GetDict("brow.settings.shared")
++                    .Find("brow.favorites.per_row");
++            value && value->is_int()) {
++          per_row = std::clamp(value->GetInt(), 3, 6);
++        }
++      }
+       slots_per_row =
+-          std::min({fits, std::max(brow::kPinTilesPerRow, wide),
+-                    std::max(1, total_slots)});
++          std::min({fits, std::max(per_row, wide), std::max(1, total_slots)});
+     }
+   }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -212,8 +212,16 @@ void TabCollectionAnimatingLayoutManager
+       }
+     }
+     animation_.Reset(0.0);
+-    animation_.SetSlideDuration(
+-        gfx::Animation::RichAnimationDuration(base::Milliseconds(200)));
++    bool dragging = requesting_manager->IsHostDragging();
++    for (TabCollectionAnimatingLayoutManager* manager : managers_) {
++      dragging = dragging || manager->IsHostDragging();
++    }
++    // Cra's drag gap: 0.125 s ease-out (SidebarDragGap.gapSlide).
++    animation_.SetSlideDuration(gfx::Animation::RichAnimationDuration(
++        base::Milliseconds(dragging ? 125 : 200)));
++    if (dragging) {
++      animation_.SetTweenType(gfx::Tween::EASE_OUT);
++    }
+     animation_.Show();
+   } else {
+     // We are still early in the animation. Simply update the starting offset
+@@ -259,6 +267,12 @@ void TabCollectionAnimatingLayoutManager
+   animation_.SetTweenType(tween_type);
+ }
+ 
++void TabCollectionAnimatingLayoutManager::AnimationCoordinator::SetSlideDuration(
++    base::TimeDelta duration) {
++  animation_.SetSlideDuration(
++      gfx::Animation::RichAnimationDuration(duration));
++}
++
+ void TabCollectionAnimatingLayoutManager::AnimationCoordinator::
+     AnimationProgressed(const gfx::Animation* animation) {
+   if (current_offset_ == animation->GetCurrentValue()) {
+--- a/ui/views/bubble/bubble_dialog_delegate_view.h
++++ b/ui/views/bubble/bubble_dialog_delegate_view.h
+@@ -52,6 +52,9 @@ class AddressMenu;  // brow: what opens
+ class CommandBar;  // brow: the search pop-up that replaces New Tab.
+ class FolderList;
+ class FolderPreviewBubble;  // brow: search a closed folder on hover.
++class AskPageCard;  // brow: Ask on Page, in the window.
++class CraFeatureCard;  // brow: Reader and Notify Me.
++class TabSwitcherPanel;  // brow: Ctrl+Tab.
+ class LibraryPanel;
+ class PagePanel;  // brow: everything about the page in front.
+ class PasswordsPanel;  // brow: the passwords pop-up behind the key.
+@@ -924,6 +927,9 @@ class VIEWS_EXPORT BubbleDialogDelegateV
+   friend class ::brow::CommandBar;
+   friend class ::brow::FolderList;
+   friend class ::brow::FolderPreviewBubble;
++  friend class ::brow::AskPageCard;
++  friend class ::brow::CraFeatureCard;
++  friend class ::brow::TabSwitcherPanel;
+   friend class ::brow::LibraryPanel;
+   friend class ::brow::PagePanel;
+   friend class ::brow::PasswordsPanel;
+--- a/chrome/browser/ui/views/brow/sidebar_control_glass.h
++++ b/chrome/browser/ui/views/brow/sidebar_control_glass.h
+@@ -22,7 +22,11 @@ inline constexpr char kSidebarGlassContr
+ 
+ // True when the switch is on, macOS can draw glass, and Reduce Transparency
+ // is off.
+-bool SidebarGlassControlsOn(PrefService* prefs);
++bool SidebarGlassControlsOn(const PrefService* prefs);
++
++// Re-place or hide every sidebar glass view. Used when the Library covers
++// the sidebar, so leftover capsules do not show through it.
++void RefreshSidebarGlass();
+ 
+ // A see-through Liquid Glass capsule, as Cra places it: an NSGlassEffectView
+ // behind the control, never taking clicks. Sidebar only.
+@@ -38,7 +42,8 @@ class GlassBackdrop : public views::View
+   void SetCornerRadius(float corner_radius);
+   // Creates the native glass once the view is in a window, then shows or
+   // hides it from the pref and Reduce Transparency.
+-  void Sync(PrefService* prefs);
++  void Sync(const PrefService* prefs);
++  void Refresh();
+ 
+   // views::View:
+   void AddedToWidget() override;
+@@ -54,7 +59,7 @@ class GlassBackdrop : public views::View
+   void HideNativeGlass();
+ 
+   float corner_radius_ = 0;
+-  raw_ptr<PrefService> prefs_ = nullptr;
++  raw_ptr<const PrefService> prefs_ = nullptr;
+   // Retained NSGlassEffectView, or 0 before macOS 26 / before attach.
+   uintptr_t glass_view_ = 0;
+ };
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -58,7 +58,9 @@
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/toasts/api/toast_id.h"
+ #include "chrome/browser/ui/toasts/toast_controller.h"
++#include "chrome/browser/ui/views/brow/library_view.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/event_utils.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+@@ -74,6 +76,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_horizontal_layout.h"
+ #include "chrome/browser/ui/views/brow/selected_tab_glow.h"
++#include "chrome/browser/ui/views/brow/sidebar_control_glass.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_top_row.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_top_row_layout.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
+@@ -687,6 +690,20 @@ std::optional<SkColor> TabView::GetBackg
+     if (IsBrowTileFlowing() || brow_here_) {
+       return std::nullopt;  // OnPaint() does it.
+     }
++    // Cra favorite tiles keep a see-through fill so the glass shows.
++    if (pinned_ && !collapsed_ &&
++        orientation_ == TabStripOrientation::kVertical) {
++      const PrefService* prefs = nullptr;
++      if (const tabs::TabInterface* tab = GetTabInterface()) {
++        if (const BrowserWindowInterface* browser =
++                tab->GetBrowserWindowInterface()) {
++          prefs = browser->GetProfile()->GetPrefs();
++        }
++      }
++      if (brow::SidebarGlassControlsOn(prefs)) {
++        return std::nullopt;
++      }
++    }
+     const SkColor text = tab_styling()->CalculateTargetColors().foreground_color;
+     // The active row's highlight fades in while the previous one fades out;
+     // other selected rows (multi-select) are filled at once.
+@@ -721,8 +738,64 @@ SkPath TabView::GetPath() const {
+                                 {.render_units = TabStyle::RenderUnits::kDips});
+ }
+ 
++void TabView::UpdateBrowFavoriteGlass() {
++#if BUILDFLAG(IS_MAC)
++  bool want = pinned_ && !collapsed_ &&
++              orientation_ == TabStripOrientation::kVertical;
++  // The Library covers the tiles; leftover glass would show through it.
++  for (views::View* view = parent(); view; view = view->parent()) {
++    auto* const region =
++        views::AsViewClass<VerticalTabStripRegionView>(view);
++    if (!region) {
++      continue;
++    }
++    for (views::View* child : region->children()) {
++      if (brow::LibraryView* library =
++              views::AsViewClass<brow::LibraryView>(child)) {
++        if (library->progress() > 0.05) {
++          want = false;
++        }
++      }
++    }
++    break;
++  }
++  const PrefService* prefs = nullptr;
++  if (const tabs::TabInterface* tab = GetTabInterface()) {
++    if (const BrowserWindowInterface* browser =
++            tab->GetBrowserWindowInterface()) {
++      prefs = browser->GetProfile()->GetPrefs();
++    }
++  }
++  if (!want || !brow::SidebarGlassControlsOn(prefs)) {
++    if (brow_favorite_glass_) {
++      brow_favorite_glass_->SetVisible(false);
++      static_cast<brow::GlassBackdrop*>(brow_favorite_glass_.get())
++          ->Sync(prefs);
++    }
++    return;
++  }
++  if (!brow_favorite_glass_) {
++    // Cra FavoriteTileMetrics / TabSize.arcTileCorner: 12 pt on every tile.
++    auto glass = std::make_unique<brow::GlassBackdrop>(12);
++    brow_favorite_glass_ = AddChildViewAt(std::move(glass), 0);
++  }
++  brow_favorite_glass_->SetBoundsRect(GetLocalBounds());
++  brow_favorite_glass_->SetVisible(true);
++  static_cast<brow::GlassBackdrop*>(brow_favorite_glass_.get())
++      ->SetCornerRadius(12);
++  static_cast<brow::GlassBackdrop*>(brow_favorite_glass_.get())->Sync(prefs);
++  brow_favorite_glass_->DeprecatedLayoutImmediately();
++#endif
++}
++
+ void TabView::Layout(PassKey) {
+   LayoutSuperclass<views::View>(this);
++  UpdateBrowFavoriteGlass();
++#if BUILDFLAG(IS_MAC)
++  if (IsBrowList()) {
++    UpdateClipPathAndRoundedCorners();
++  }
++#endif
+   if (brow_peek_mark_) {
+     brow_peek_mark_->SetBoundsRect(
+         brow_peek_mark_->GetBoundsIn(size(), pinned_ || collapsed_));
+@@ -1243,9 +1316,24 @@ void TabView::OnPaint(gfx::Canvas* canva
+   // brow: pinned tabs are soft tiles; the selected one looks like a selected
+   // row.
+   // (On top the tab you're on is one too: it is the address field.)
+-  if (brow::IsTopRow(orientation_) ? pinned_ || brow_here_
++  bool favorite_glass = false;
++#if BUILDFLAG(IS_MAC)
++  if (pinned_ && !collapsed_ &&
++      orientation_ == TabStripOrientation::kVertical) {
++    const PrefService* prefs = nullptr;
++    if (const tabs::TabInterface* tab = GetTabInterface()) {
++      if (const BrowserWindowInterface* browser =
++              tab->GetBrowserWindowInterface()) {
++        prefs = browser->GetProfile()->GetPrefs();
++      }
++    }
++    favorite_glass = brow::SidebarGlassControlsOn(prefs);
++  }
++#endif
++  if (!favorite_glass &&
++      (brow::IsTopRow(orientation_) ? pinned_ || brow_here_
+                                    : pinned_ && !collapsed_ && !IsActive() &&
+-                                         !IsBrowTileFlowing()) {
++                                         !IsBrowTileFlowing())) {
+     brow::PaintSunkFill(canvas, GetLocalBounds(), GetColorProvider());
+   }
+   if (IsBrowTileFlowing()) {
+@@ -1259,6 +1347,11 @@ void TabView::OnPaint(gfx::Canvas* canva
+         IsHoverAnimationActive() ? 0.5 * GetHoverAnimationValue() : 0.0,
+         active_, brow_tile_flow_);
+   }
++  // Glass sits behind the compositor; a filled tile would hide it.
++  if (!favorite_glass) {
++    tab_styling()->PaintTab(canvas);
++  }
++  container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ #if BUILDFLAG(IS_MAC)
+   if (ShowsSelectedTabGlow()) {
+     const PrefService* prefs = nullptr;
+@@ -1270,14 +1363,13 @@ void TabView::OnPaint(gfx::Canvas* canva
+     }
+     const SkColor fill =
+         tab_styling()->CalculateTargetColors().background_color;
++    // After the fill, as Cra draws the hairline and glow on the open row.
+     brow::PaintSelectedTabGlow(
+         canvas, GetLocalBounds(),
+         GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius),
+         color_utils::IsDark(fill), brow::GetSelectedTabGlow(prefs));
+   }
+ #endif
+-  tab_styling()->PaintTab(canvas);
+-  container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ 
+   if (ShowsBrowCountdown()) {
+     static const base::NoDestructor<gfx::FontList> kCountdownFont(
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -352,6 +352,8 @@ class TabView : public views::View,
+   bool brow_pressed_here_ = false;
+   double brow_cover_ = 0;
+   SkPath GetBrowClipPath() const;
++  void UpdateBrowFavoriteGlass();
++  raw_ptr<views::View> brow_favorite_glass_ = nullptr;
+   std::unique_ptr<ContainerTabAccent> container_accent_;
+   float hover_opacity_min_;
+   float hover_opacity_max_;
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -1910,14 +1910,15 @@ void ToolbarView::UpdateBrowGlass() {
+       browser_ ? browser_->GetProfile()->GetPrefs() : nullptr;
+   const bool on = brow_address_look_ && !browser_view_->IsBrowTopRow() &&
+                   brow::SidebarGlassControlsOn(prefs);
+-  static_cast<brow::GlassBackdrop*>(brow_glass_.get())->Sync(prefs);
+   brow_glass_->SetVisible(on);
++  static_cast<brow::GlassBackdrop*>(brow_glass_.get())->Sync(prefs);
+   if (on) {
+     brow_glass_->SetBoundsRect(GetLocalBounds());
++    // Cra's address field is a capsule.
+     static_cast<brow::GlassBackdrop*>(brow_glass_.get())
+-        ->SetCornerRadius(
+-            GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius));
++        ->SetCornerRadius(height() / 2.0f);
+     ReorderChildView(brow_glass_, 0);
++    brow_glass_->DeprecatedLayoutImmediately();
+   }
+ #endif
+ }
+@@ -1928,8 +1929,19 @@ void ToolbarView::OnPaintBackground(gfx:
+     return;
+   }
+ #if BUILDFLAG(IS_MAC)
+-  // The glass capsule is the field; a second fill would hide it.
++  // The glass capsule is the field. Cra still draws a hairline round it.
+   if (brow_glass_ && brow_glass_->GetVisible()) {
++    const bool dark = !color_utils::IsDark(
++        GetColorProvider()->GetColor(kColorToolbarButtonIcon));
++    cc::PaintFlags hair;
++    hair.setAntiAlias(true);
++    hair.setStyle(cc::PaintFlags::kStroke_Style);
++    hair.setStrokeWidth(0.5f);
++    hair.setColor(dark ? SkColorSetA(SK_ColorWHITE, 0x26)
++                       : SkColorSetA(SK_ColorWHITE, 0xFA));
++    gfx::RectF bounds(GetLocalBounds());
++    bounds.Inset(0.25f);
++    canvas->DrawRoundRect(bounds, height() / 2.0f, hair);
+     return;
+   }
+ #endif
+--- a/chrome/browser/ui/views/brow/selected_tab_glow.cc
++++ b/chrome/browser/ui/views/brow/selected_tab_glow.cc
+@@ -78,10 +78,13 @@ void PaintSelectedTabGlow(gfx::Canvas* c
+                          static_cast<U8CPU>(0.15f * 255 * opacity))
+            : SkColorSetA(SK_ColorBLACK,
+                          static_cast<U8CPU>(0.12f * 255 * opacity));
++  // Cra SelectedTabLook: dark white 0.15 / 0.15, light white 0.98 / black 0.06.
+   const SkColor hair_top =
+-      dark ? SkColorSetA(SK_ColorWHITE, 0x26) : SkColorSetA(SK_ColorWHITE, 0xFA);
++      dark ? SkColorSetA(SK_ColorWHITE, static_cast<U8CPU>(0.15f * 255))
++           : SkColorSetA(SK_ColorWHITE, static_cast<U8CPU>(0.98f * 255));
+   const SkColor hair_bottom =
+-      dark ? SkColorSetA(SK_ColorWHITE, 0x26) : SkColorSetA(SK_ColorBLACK, 0x0F);
++      dark ? SkColorSetA(SK_ColorWHITE, static_cast<U8CPU>(0.15f * 255))
++           : SkColorSetA(SK_ColorBLACK, static_cast<U8CPU>(0.06f * 255));
+ 
+   gfx::RectF fill(bounds);
+   const SkRRect shape = SkRRect::MakeRectXY(gfx::RectFToSkRect(fill),
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -487,6 +487,7 @@ VerticalTabStripRegionView::MakeBrowSide
+           },
+           base::Unretained(this)));
+   toggle->SetVectorIcon(brow::NavSidebarIcon());
++  toggle->SetHorizontalAlignment(gfx::ALIGN_CENTER);
+   toggle->EnableBrowPress(/*slide=*/0, /*turn=*/0);
+   const bool changes_layout =
+       browser_view() &&
+@@ -546,10 +547,20 @@ void VerticalTabStripRegionView::AttachT
+     // forward and reload at the far end.
+     if (button->GetProperty(views::kElementIdentifierKey) ==
+         kToolbarBatterySaverButtonElementId) {
++      if (auto* const label =
++              views::AsViewClass<views::LabelButton>(button.get())) {
++        label->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++      }
+       brow_nav_buttons_.push_back(
+           row->AddChildViewAt(std::move(button), *row->GetIndexOf(spacer)));
+       continue;
+     }
++    if (auto* const label =
++            views::AsViewClass<views::LabelButton>(button.get())) {
++      // Toolbar buttons sit their icon on the right. In a glass circle that
++      // leaves the back arrow off centre.
++      label->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    }
+     brow_nav_buttons_.push_back(row->AddChildView(std::move(button)));
+   }
+ 
+@@ -918,6 +929,7 @@ void VerticalTabStripRegionView::Layout(
+   shadow_frame_->SetBoundsRect(GetLocalBounds());
+ #if BUILDFLAG(IS_MAC)
+   UpdateBrowNavGlass();
++  UpdateBrowCornerGlass();
+ #endif
+ #if BUILDFLAG(IS_MAC)
+   if (brow_library_) {
+@@ -1262,6 +1274,8 @@ void VerticalTabStripRegionView::OnBrowL
+   }
+   content_area_view_->SetTransform(sink);
+   UpdatePanelClipAndOpacity();
++  UpdateBrowNavGlass();
++  brow::RefreshSidebarGlass();
+   InvalidateLayout();
+   browser_view()->InvalidateLayout();
+ }
+@@ -1274,6 +1288,7 @@ void VerticalTabStripRegionView::OnBrowL
+   RemoveChildViewT(std::exchange(brow_library_, nullptr));
+   content_area_view_->SetTransform(gfx::Transform());
+   UpdatePanelClipAndOpacity();
++  brow::RefreshSidebarGlass();
+   resize_area_->SetVisible(ShouldShowResizeArea());
+   InvalidateLayout();
+   browser_view()->InvalidateLayout();
+@@ -1996,25 +2011,87 @@ void VerticalTabStripRegionView::UpdateB
+     brow_nav_row_->RemoveChildViewT(extra);
+   }
+   while (brow_nav_glass_.size() < buttons.size()) {
+-    auto glass = std::make_unique<brow::GlassBackdrop>(18);
++    auto glass = std::make_unique<brow::GlassBackdrop>(14);
+     brow_nav_glass_.push_back(
+         brow_nav_row_->AddChildViewAt(std::move(glass), 0));
+   }
++  // Glass fills the button, as Cra's does. A 36 pt disc around a smaller
++  // button made the capsule too big and left the icon off centre.
++  if (auto* layout =
++          static_cast<views::BoxLayout*>(brow_nav_row_->GetLayoutManager())) {
++    layout->set_between_child_spacing(on ? 6 : 4);
++    brow_nav_row_->InvalidateLayout();
++  }
+   for (size_t i = 0; i < buttons.size(); ++i) {
+     views::View* const child = buttons[i];
+     views::View* const glass = brow_nav_glass_[i];
+     auto* const backdrop = static_cast<brow::GlassBackdrop*>(glass);
+-    backdrop->Sync(prefs);
+-    const gfx::Rect bounds = child->bounds();
+-    // Cra's header glass is a 36 pt circle on a 32 pt button.
+-    const int side = std::max(bounds.height(), 32) + 4;
+-    glass->SetBounds(bounds.CenterPoint().x() - side / 2,
+-                     bounds.CenterPoint().y() - side / 2, side, side);
++    gfx::Rect bounds = child->bounds();
++    // A circle on the button's centre, so a wide button cannot pull the
++    // capsule off the icon.
++    const int side = std::min(bounds.width(), bounds.height());
++    bounds = gfx::Rect(bounds.CenterPoint().x() - side / 2,
++                       bounds.CenterPoint().y() - side / 2, side, side);
++    glass->SetBoundsRect(bounds);
+     backdrop->SetCornerRadius(side / 2.0f);
+     glass->SetVisible(on);
++    backdrop->Sync(prefs);
+     glass->DeprecatedLayoutImmediately();
+     brow_nav_row_->ReorderChildView(glass, 0);
+   }
++  UpdateBrowCornerGlass();
++}
++
++void VerticalTabStripRegionView::UpdateBrowCornerGlass() {
++  if (!brow_corner_row_) {
++    return;
++  }
++  PrefService* const prefs =
++      browser_view() ? browser_view()->GetProfile()->GetPrefs() : nullptr;
++  const bool library_covers =
++      brow_library_ && brow_library_->progress() > 0.05;
++  const bool on = brow::SidebarGlassControlsOn(prefs) && !library_covers;
++  std::vector<views::View*> controls;
++  for (views::View* child : brow_corner_row_->children()) {
++    if (views::AsViewClass<brow::GlassBackdrop>(child)) {
++      continue;
++    }
++    if (!child->GetVisible() || child->bounds().IsEmpty()) {
++      continue;
++    }
++    controls.push_back(child);
++  }
++  while (brow_corner_glass_.size() > controls.size()) {
++    views::View* const extra = brow_corner_glass_.back();
++    brow_corner_glass_.pop_back();
++    brow_corner_row_->RemoveChildViewT(extra);
++  }
++  while (brow_corner_glass_.size() < controls.size()) {
++    auto glass = std::make_unique<brow::GlassBackdrop>(16);
++    brow_corner_glass_.push_back(
++        brow_corner_row_->AddChildViewAt(std::move(glass), 0));
++  }
++  for (size_t i = 0; i < controls.size(); ++i) {
++    views::View* const child = controls[i];
++    views::View* const glass = brow_corner_glass_[i];
++    auto* const backdrop = static_cast<brow::GlassBackdrop*>(glass);
++    gfx::Rect bounds = child->bounds();
++    // Cra's spaces rail is one capsule around the icons, not the whole row.
++    if (auto* const bar = views::AsViewClass<brow::SpacesBar>(child)) {
++      bounds = bar->GetRailBounds();
++      bounds.Offset(child->x(), child->y());
++    } else {
++      const int side = std::min(bounds.width(), bounds.height());
++      bounds = gfx::Rect(bounds.CenterPoint().x() - side / 2,
++                         bounds.CenterPoint().y() - side / 2, side, side);
++    }
++    glass->SetBoundsRect(bounds);
++    backdrop->SetCornerRadius(bounds.height() / 2.0f);
++    glass->SetVisible(on);
++    backdrop->Sync(prefs);
++    glass->DeprecatedLayoutImmediately();
++    brow_corner_row_->ReorderChildView(glass, 0);
++  }
+ }
+ 
+ BEGIN_METADATA(VerticalTabStripRegionView)
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -737,7 +737,8 @@ int Score(const SearchCommand& command,
+       std::ranges::any_of(command.words, [&](const std::u16string& word) {
+         return base::i18n::ToLower(word) == text;
+       });
+-  return exact_word ? base_score + 15 : base_score;
++  // Cra ActionSearchScope.score: an exact word adds 1.
++  return exact_word ? base_score + 1 : base_score;
+ }
+ 
+ }  // namespace

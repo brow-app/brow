@@ -1,0 +1,299 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -239,6 +239,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.tabs.option_click_split", true);
+   // Outline the active favorite tile in colors sampled from its logo.
+   registry->RegisterBooleanPref("brow.favorites.logo_colors", true);
++  // Show splits of four or more panes as a 2x2+ grid instead of a film strip.
++  registry->RegisterBooleanPref("brow.split.grid_four", false);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/search_commands.mm
++++ b/chrome/browser/ui/views/brow/search_commands.mm
+@@ -426,6 +426,18 @@ class Collector {
+                               !prefs->GetBoolean("brow.toolbar.auto_hide"));
+           }));
+     }
++    const bool grid_splits =
++        browser_->GetProfile()->GetPrefs()->GetBoolean("brow.split.grid_four");
++    Add("split:grid",
++        grid_splits ? u"Show Splits as Scrolling Strip"
++                    : u"Show Four Panes as Grid",
++        grid_splits ? "rectangle.split.3x1" : "rectangle.split.2x2",
++        {u"split grid", u"four panes", u"2x2", u"grid"},
++        base::BindRepeating([](Browser* browser) {
++          PrefService* const prefs = browser->GetProfile()->GetPrefs();
++          prefs->SetBoolean("brow.split.grid_four",
++                            !prefs->GetBoolean("brow.split.grid_four"));
++        }));
+     if (IsEnabled(IDC_FULLSCREEN)) {
+       const bool full = browser_->GetWindow()->IsFullscreen();
+       AddNumberedOne(IDC_FULLSCREEN,
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -73,6 +73,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.previews.mail",
+     "brow.previews.pages",
+     "brow.saved.close_removes",
++    "brow.split.grid_four",
+     "brow.tabs.background_below",
+     "brow.tabs.option_click_split",
+     "brow.toolbar.auto_hide",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1865,6 +1865,10 @@ class SettingsWindow : public ProfileObs
+                }
+              }];
+     if (main_prefs()->GetBoolean(kFilmEnabledPref)) {
++      AddSwitch(form, @"Show four panes as a grid",
++                @"Splits of four or more pages arrange in a grid instead of a "
++                @"scrolling strip.",
++                "brow.split.grid_four");
+       AddNumbers(form, @"Width of a new page",
+                  @"You can still drag the edges between pages.",
+                  kFilmDefaultPercentPref,
+--- a/chrome/browser/ui/views/brow/split_pane_bar.cc
++++ b/chrome/browser/ui/views/brow/split_pane_bar.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/views/brow/notes_page.h"
+ #include "chrome/browser/ui/views/brow/website_colour.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/multi_contents_view.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/text_utils.h"
+@@ -591,6 +592,36 @@ void SplitPaneBar::Separate() {
+           browser_.get(), contents->GetWeakPtr()));
+ }
+ 
++bool SplitPaneBar::OnMousePressed(const ui::MouseEvent& event) {
++  if (!event.IsOnlyLeftMouseButton() || for_peek_ || for_developer_) {
++    return false;
++  }
++  dragging_pane_ = true;
++  drag_start_screen_ = event.location();
++  views::View::ConvertPointToScreen(this, &drag_start_screen_);
++  return true;
++}
++
++bool SplitPaneBar::OnMouseDragged(const ui::MouseEvent& event) {
++  return dragging_pane_;
++}
++
++void SplitPaneBar::OnMouseReleased(const ui::MouseEvent& event) {
++  if (!dragging_pane_) {
++    return;
++  }
++  dragging_pane_ = false;
++  gfx::Point end_screen = event.location();
++  views::View::ConvertPointToScreen(this, &end_screen);
++  if ((end_screen - drag_start_screen_).Length() < 12) {
++    return;
++  }
++  if (BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser_);
++      view && view->multi_contents_view() && web_contents()) {
++    view->multi_contents_view()->RearrangeBrowPane(web_contents(), end_screen);
++  }
++}
++
+ BEGIN_METADATA(SplitPaneBar)
+ END_METADATA
+ 
+--- a/chrome/browser/ui/views/brow/split_pane_bar.h
++++ b/chrome/browser/ui/views/brow/split_pane_bar.h
+@@ -80,6 +80,9 @@ class SplitPaneBar : public views::View,
+ 
+   // views::View: the bar takes its page's website colour.
+   void OnPaintBackground(gfx::Canvas* canvas) override;
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  bool OnMouseDragged(const ui::MouseEvent& event) override;
++  void OnMouseReleased(const ui::MouseEvent& event) override;
+ 
+  private:
+   class AddressField;
+@@ -105,6 +108,8 @@ class SplitPaneBar : public views::View,
+   bool showing_stop_ = false;
+   bool for_peek_ = false;
+   bool for_developer_ = false;
++  bool dragging_pane_ = false;
++  gfx::Point drag_start_screen_;
+   raw_ptr<DeveloperStrip> developer_ = nullptr;
+   raw_ptr<ExtensionIcons> extensions_ = nullptr;
+   raw_ptr<views::View> close_button_ = nullptr;
+--- a/chrome/browser/ui/views/frame/multi_contents_view.cc
++++ b/chrome/browser/ui/views/frame/multi_contents_view.cc
+@@ -402,6 +402,7 @@ MultiContentsView::MultiContentsView(
+       profile_prefs->GetBoolean(prefs::kHeliumRoundedFrame);
+   brow_page_margin_ =
+       std::clamp(profile_prefs->GetInteger("brow.page_margin"), 1, 10);
++  brow_split_grid_four_ = profile_prefs->GetBoolean("brow.split.grid_four");
+ 
+   pref_change_registrar_.Init(profile_prefs);
+   pref_change_registrar_.Add(
+@@ -416,6 +417,10 @@ MultiContentsView::MultiContentsView(
+       "brow.page_margin",
+       base::BindRepeating(&MultiContentsView::OnBrowPageMarginPrefStateChange,
+                           base::Unretained(this)));
++  pref_change_registrar_.Add(
++      "brow.split.grid_four",
++      base::BindRepeating(&MultiContentsView::OnBrowSplitGridPrefStateChange,
++                          base::Unretained(this)));
+ 
+   UpdateContentsBorderAndOverlay();
+ }
+@@ -1414,6 +1419,68 @@ int MultiContentsView::GetBrowFilmGap()
+   return is_rounded_frame_pref_enabled_ ? std::max(6, GetBrowCardMargin()) : 6;
+ }
+ 
++void MultiContentsView::OnBrowSplitGridPrefStateChange() {
++  brow_split_grid_four_ =
++      browser_view_->GetProfile()->GetPrefs()->GetBoolean("brow.split.grid_four");
++  GlideBrowPanes();
++  InvalidateLayout();
++}
++
++bool MultiContentsView::IsBrowFilmGrid() const {
++  // Cra SplitGridLayout: four or more panes arrange in a 2x2+ grid.
++  return brow_split_grid_four_ && brow_film_count_ >= 4;
++}
++
++void MultiContentsView::RearrangeBrowPane(content::WebContents* dragged,
++                                          const gfx::Point& screen_point) {
++  if (!dragged) {
++    return;
++  }
++  // Normal 2-pane split: swap the two panes if dropped over the other pane.
++  if (!IsInBrowFilm() && IsInSplitView()) {
++    for (int i = 0; i < 2; ++i) {
++      ContentsContainerView* const target = contents_container_views_[i].get();
++      if (target && target->GetVisible() &&
++          target->GetBoundsInScreen().Contains(screen_point) &&
++          target->contents_view()->GetWebContents() != dragged) {
++        GlideBrowPanes();
++        SwapContentsInSplitView();
++        return;
++      }
++    }
++    return;
++  }
++  if (!IsInBrowFilm() || brow_film_count_ < 2) {
++    return;
++  }
++  int from = -1;
++  int to = -1;
++  for (int pane = 0; pane < static_cast<int>(brow_film_count_); ++pane) {
++    if (brow_film_contents_[pane] == dragged) {
++      from = pane;
++    }
++    ContentsContainerView* const c =
++        contents_container_views_[BrowFilmContainerIndex(pane)].get();
++    views::View* const shown =
++        brow_film_asleep_[pane] ? brow_film_sleep_cards_[pane].get()
++                                : static_cast<views::View*>(c);
++    if (shown && shown->GetBoundsInScreen().Contains(screen_point)) {
++      to = pane;
++    }
++  }
++  if (from < 0 || to < 0 || from == to) {
++    return;
++  }
++  TabStripModel* const model = browser_view_->browser()->GetTabStripModel();
++  const int from_index = model->GetIndexOfWebContents(brow_film_contents_[from]);
++  const int to_index = model->GetIndexOfWebContents(brow_film_contents_[to]);
++  if (from_index == TabStripModel::kNoTab || to_index == TabStripModel::kNoTab) {
++    return;
++  }
++  GlideBrowPanes();
++  model->MoveWebContentsAt(from_index, to_index, /*select_after_move=*/false);
++}
++
+ void MultiContentsView::SetShouldShowTopSeparator(bool should_show) {
+   SetTopChromeAttachmentState(top_edge_attached_to_infobar_, should_show);
+ }
+@@ -1702,6 +1769,9 @@ int MultiContentsView::BrowFilmPaneStart
+ }
+ 
+ int MultiContentsView::BrowFilmMaxOffset() const {
++  if (IsBrowFilmGrid()) {
++    return 0;
++  }
+   if (!IsInBrowFilm()) {
+     return 0;
+   }
+@@ -1891,12 +1961,43 @@ void MultiContentsView::LayoutBrowFilm(c
+                                        views::ProposedLayout& layouts) const {
+   brow_film_area_width_ = area.width();
+   const int count = static_cast<int>(brow_film_count_);
+-  const int max_offset = BrowFilmMaxOffset();
+-  const int offset = std::clamp(
+-      static_cast<int>(std::round(brow_film_offset_)), 0, max_offset);
+   layouts.child_layouts.emplace_back(resize_area_.get(), false, gfx::Rect());
+   layouts.child_layouts.emplace_back(contents_container_views_[1].get(), false,
+                                      gfx::Rect());
++  // Cra SplitGridLayout: 2x2 for 4 panes, ceil(sqrt(n)) columns for 5+.
++  if (IsBrowFilmGrid()) {
++    const int gap = GetBrowFilmGap();
++    const int cols = static_cast<int>(std::ceil(std::sqrt(count)));
++    const int rows = (count + cols - 1) / cols;
++    const int cell_w = std::max(1, (area.width() - (cols - 1) * gap) / cols);
++    const int cell_h = std::max(1, (area.height() - (rows - 1) * gap) / rows);
++    for (int pane = 0; pane < count; ++pane) {
++      const int r = pane / cols;
++      const int c = pane % cols;
++      const int x = area.x() + c * (cell_w + gap);
++      const int y = area.y() + r * (cell_h + gap);
++      const bool last_pane = (pane == count - 1);
++      const int w = last_pane || c == cols - 1
++                        ? std::max(1, area.right() - x)
++                        : cell_w;
++      const int h = (r == rows - 1) ? std::max(1, area.bottom() - y) : cell_h;
++      const gfx::Rect pane_rect(x, y, w, h);
++      const bool sleeping = brow_film_asleep_[pane];
++      layouts.child_layouts.emplace_back(
++          contents_container_views_[BrowFilmContainerIndex(pane)].get(),
++          !sleeping, pane_rect);
++      layouts.child_layouts.emplace_back(brow_film_sleep_cards_[pane].get(),
++                                         sleeping, pane_rect);
++      if (pane + 1 < count) {
++        layouts.child_layouts.emplace_back(brow_film_edges_[pane].get(), false,
++                                           gfx::Rect());
++      }
++    }
++    return;
++  }
++  const int max_offset = BrowFilmMaxOffset();
++  const int offset = std::clamp(
++      static_cast<int>(std::round(brow_film_offset_)), 0, max_offset);
+   for (int pane = 0; pane < count; ++pane) {
+     const int x = area.x() + BrowFilmPaneStart(pane) - offset;
+     const int w = BrowFilmPaneWidth(pane);
+--- a/chrome/browser/ui/views/frame/multi_contents_view.h
++++ b/chrome/browser/ui/views/frame/multi_contents_view.h
+@@ -173,6 +173,10 @@ class MultiContentsView
+   // PageMargin, MIT, Victor Kildahl).
+   int GetBrowCardMargin() const;
+   int GetBrowFilmGap() const;
++  bool IsBrowFilmGrid() const;
++  // brow: drag-to-rearrange a pane in a normal split, film strip, or grid.
++  void RearrangeBrowPane(content::WebContents* dragged,
++                         const gfx::Point& screen_point);
+ 
+   // SplitTabHighlightController::Delegate:
+   void SetHighlightActiveContentsView(bool needs_attention) override;
+@@ -235,6 +239,7 @@ class MultiContentsView
+   void OnDragAndDropPrefStateChange();
+   void OnRoundedFramePrefStateChange();
+   void OnBrowPageMarginPrefStateChange();
++  void OnBrowSplitGridPrefStateChange();
+ 
+   void SetShouldShowTopSeparator(bool should_show);
+   void SetTopChromeAttachmentState(bool top_edge_attached_to_infobar,
+@@ -477,6 +482,7 @@ class MultiContentsView
+   bool is_drag_drop_pref_enabled_ = false;
+   bool is_rounded_frame_pref_enabled_ = false;
+   int brow_page_margin_ = 8;
++  bool brow_split_grid_four_ = false;
+   bool top_edge_attached_to_infobar_ = false;
+ 
+   // Maps a container to its current focusable children. This is needed since

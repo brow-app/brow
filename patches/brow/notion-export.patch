@@ -1,0 +1,158 @@
+--- a/chrome/browser/resources/brow_notes/export.js
++++ b/chrome/browser/resources/brow_notes/export.js
+@@ -382,6 +382,7 @@ function markdown({blocks, notes, pictur
+       let t = m.code ? `\`${core}\`` : plain(core);
+       t = m.sup ? `<sup>${t}</sup>` : m.sub ? `<sub>${t}</sub>` : t;
+       t = m.strike ? `~~${t}~~` : t;
++      t = m.underline ? `<u>${t}</u>` : t;
+       t = m.em ? `*${t}*` : t;
+       t = m.strong ? `**${t}**` : t;
+       t = m.marker ? `==${t}==` : t;
+--- a/chrome/browser/resources/brow_notes/read.js
++++ b/chrome/browser/resources/brow_notes/read.js
+@@ -114,6 +114,62 @@ async function tidy(page, web, keepPictu
+     all('p, h1, h2, h3, h4').forEach((p) => p.style.lineHeight = '');
+   }
+   all('h5, h6').forEach((h) => h.replaceWith(renamed(h, 'h4')));
++  // Notion's HTML export writes a callout as <aside>, with the icon beside it.
++  for (const aside of all('aside')) {
++    const mark = aside.querySelector('[data-emoji], .icon');
++    const icon = (mark?.getAttribute('data-emoji') || mark?.textContent || '💡')
++        .trim() || '💡';
++    const wrap = mark?.closest('div');
++    if (wrap && wrap !== aside && aside.contains(wrap) &&
++        wrap.textContent.trim() === (mark.textContent || '').trim()) {
++      wrap.remove();
++    } else {
++      mark?.remove();
++    }
++    const box = page.createElement('div');
++    box.dataset.callout = '';
++    box.dataset.icon = icon;
++    box.dataset.tint = 'neutral';
++    while (aside.firstChild) {
++      box.append(aside.firstChild);
++    }
++    if (!box.textContent.trim()) {
++      box.append(page.createElement('p'));
++    }
++    aside.replaceWith(box);
++  }
++  // Notion's HTML export writes each todo as its own list with a checkbox.
++  for (const list of all('ul.to-do-list, ul[data-task-list]')) {
++    list.dataset.taskList = '';
++    for (const item of [...list.children].filter((n) => n.tagName === 'LI')) {
++      const tick = item.querySelector('input[type="checkbox"]');
++      item.dataset.taskItem = '';
++      item.dataset.checked = String(Boolean(
++          tick?.checked || tick?.hasAttribute('checked') ||
++          item.dataset.checked === 'true'));
++      tick?.remove();
++      if (![...item.children].some((n) =>
++          /^(P|UL|OL|PRE|TABLE|H[1-4]|DIV|BLOCKQUOTE)$/.test(n.tagName))) {
++        const p = page.createElement('p');
++        while (item.firstChild) {
++          p.append(item.firstChild);
++        }
++        item.append(p);
++      }
++    }
++  }
++  // Notion's HTML export writes each numbered line as its own list.
++  for (const list of all('ol')) {
++    let next = list.nextElementSibling;
++    while (next?.tagName === 'OL') {
++      while (next.firstChild) {
++        list.append(next.firstChild);
++      }
++      const gone = next;
++      next = next.nextElementSibling;
++      gone.remove();
++    }
++  }
+   for (const quote of all('blockquote')) {
+     if (!quote.querySelector('p, ul, ol, pre, table, h1, h2, h3, h4')) {
+       const p = renamed(quote, 'p');
+@@ -126,6 +182,36 @@ async function tidy(page, web, keepPictu
+   all('.caption').forEach((p) => p.dataset.style = 'caption');
+   all('.reference').forEach((p) => p.dataset.style = 'reference');
+   all('.break').forEach((n) => n.dataset.pageBreak = '');
++  // Notion's HTML export underlines with a bottom border, not <u>.
++  for (const span of all('span[style*="border-bottom"]')) {
++    if (/border-bottom:\s*0\.05em solid/.test(span.getAttribute('style') || '')) {
++      span.replaceWith(renamed(span, 'u'));
++    }
++  }
++  // Notion's HTML export uses <mark> for both text colour and highlight.
++  const notionText = {
++    gray: '#787774', brown: '#9f6b53', orange: '#d9730d', yellow: '#cb912f',
++    green: '#448361', blue: '#337ea9', purple: '#9065b0', pink: '#c14c8a',
++    red: '#e03e3e',
++  };
++  const notionMark = {
++    yellow: 0, orange: 1, red: 2, pink: 2, purple: 3, brown: 3, blue: 4,
++    green: 5, gray: 0,
++  };
++  for (const mark of all('mark[data-notion-highlight]')) {
++    const name = mark.dataset.notionHighlight || '';
++    if (name.endsWith('_background')) {
++      mark.dataset.colour = String(
++          notionMark[name.replace(/_background$/, '')] ?? 0);
++    } else {
++      const span = page.createElement('span');
++      span.style.color = notionText[name] || '#e03e3e';
++      while (mark.firstChild) {
++        span.append(mark.firstChild);
++      }
++      mark.replaceWith(span);
++    }
++  }
+   all('mark').forEach((m) =>
+       m.dataset.colour ??= colourOf(m.style.backgroundColor));
+ 
+@@ -205,7 +291,9 @@ export function fromMarkdown(text) {
+         .replace(/\[((?:[^[\]]|\[[^\]]*\])+)\](?:\(([^)\s]*)[^)]*\)|\[([^\]]*)\])/g,
+             (all, words, url, id) => {
+               const to = safeHref(url ?? refs[(id || words).toLowerCase()]);
+-              return !to ? all :
++              // A Notion export links to files beside it. Those paths are not
++              // addresses brow will open, so only the words stay.
++              return !to ? words :
+                   `${keep(`<a href="${esc(to)}">`)}${words}${keep('</a>')}`;
+             })
+         .replace(/(^|[\s(])(https?:\/\/[^\s<\ue000]*[^\s<.,;:!?)\ue000])/g,
+@@ -259,6 +347,34 @@ export function fromMarkdown(text) {
+       } else if ((m = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/.exec(line))) {
+         out += `<h${m[1].length}>${inline(m[2] ?? '')}</h${m[1].length}>`;
+         i++;
++      } else if (/^ {0,3}<aside\b/i.test(line)) {
++        // Notion's Markdown export writes a callout as <aside>, not as a quote.
++        const inside = [];
++        const open = line.replace(/^ {0,3}<aside\b[^>]*>/i, '');
++        const closed = /<\/aside>/i.test(line);
++        if (open.replace(/<\/aside>\s*$/i, '').trim()) {
++          inside.push(open.replace(/<\/aside>\s*$/i, ''));
++        }
++        if (!closed) {
++          for (i++; i < lines.length && !/^ {0,3}<\/aside>/i.test(lines[i]); i++) {
++            inside.push(lines[i]);
++          }
++        }
++        i++;
++        const body = inside.map((l) => l.trim()).filter(Boolean);
++        const lead = /^(\p{Extended_Pictographic}\uFE0F?)(?:\s+(.*))?$/u
++            .exec(body[0] ?? '');
++        let icon = '💡';
++        if (lead) {
++          icon = lead[1];
++          if (lead[2]) {
++            body[0] = lead[2];
++          } else {
++            body.shift();
++          }
++        }
++        out += `<div data-callout data-icon="${esc(icon)}" data-tint="neutral">${
++            blocks(body) || '<p></p>'}</div>`;
+       } else if (/^ {0,3}<details\b/i.test(line)) {
+         const openAttr = /\bopen\b/i.test(line) ? ' open' : '';
+         const sumMatch = /<summary>([^]*?)<\/summary>/i.exec(line);

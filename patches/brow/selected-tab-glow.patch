@@ -1,0 +1,358 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -243,6 +243,8 @@ void RegisterBrowserUserPrefs(user_prefs
+   registry->RegisterBooleanPref("brow.split.grid_four", false);
+   // Liquid Glass behind the sidebar icons and the address bar.
+   registry->RegisterBooleanPref("brow.sidebar.glass_controls", true);
++  // Selected tab glow: 0 Off, 1 Soft, 2 Full (Cra's SelectedTabGlow).
++  registry->RegisterIntegerPref("brow.tabs.selected_glow", 0);
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
+   const uint32_t pref_registration_flags = PrefRegistry::NO_REGISTRATION_FLAGS;
+--- a/chrome/browser/ui/views/brow/settings_sync.cc
++++ b/chrome/browser/ui/views/brow/settings_sync.cc
+@@ -74,6 +74,7 @@ constexpr const char* kSharedNames[] = {
+     "brow.previews.pages",
+     "brow.saved.close_removes",
+     "brow.sidebar.glass_controls",
++    "brow.tabs.selected_glow",
+     "brow.split.grid_four",
+     "brow.tabs.background_below",
+     "brow.tabs.option_click_split",
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1106,6 +1106,17 @@ class SettingsWindow : public ProfileObs
+     AddSwitch(form, @"Favorites in their logo's colors",
+               @"Outline the open favorite tile in colors from its icon.",
+               "brow.favorites.logo_colors");
++    [form addChoice:@"Selected tab glow"
++             detail:@"A bright edge and soft glow on the open tab."
++              items:@[ @"Off", @"Soft", @"Full" ]
++           selected:std::clamp(main_prefs()->GetInteger("brow.tabs.selected_glow"),
++                               0, 2)
++             action:^(NSInteger index) {
++               if (weak && weak->main_) {
++                 weak->main_prefs()->SetInteger("brow.tabs.selected_glow",
++                                                static_cast<int>(index));
++               }
++             }];
+     [form beginGroup:@"Previews"];
+     AddSwitch(form, @"Mail",
+               @"Rest the pointer on a pinned or saved Gmail tab to see what's "
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -602,6 +602,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/command_bar.h",
+       "../brow/sidebar_control_glass.h",
+       "../brow/sidebar_control_glass.mm",
++      "../brow/selected_tab_glow.h",
++      "../brow/selected_tab_glow.cc",
+       "../brow/search_commands.h",
+       "../brow/search_commands.mm",
+       "../brow/archive_panel.mm",
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -170,6 +170,7 @@ source_set("impl") {
+     "//chrome/browser/ui/window_metadata",
+     "//components/contextual_tasks/public:feature_list",
+     "//components/performance_manager",
++    "//components/prefs",
+     "//components/tab_groups",
+     "//components/tabs:impl",
+     "//content/public/browser",
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -73,6 +73,7 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_utils.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_horizontal_layout.h"
++#include "chrome/browser/ui/views/brow/selected_tab_glow.h"
+ #include "chrome/browser/ui/views/tabs/common/brow_top_row.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_top_row_layout.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
+@@ -92,6 +93,7 @@
+ #include "chrome/grit/generated_resources.h"
+ #include "chrome/grit/theme_resources.h"
+ #include "components/contextual_tasks/public/features.h"
++#include "components/prefs/pref_service.h"
+ #include "components/tab_groups/tab_group_id.h"
+ #include "components/tabs/public/tab_alert.h"
+ #include "components/tabs/public/tab_collection_types.h"
+@@ -1203,6 +1205,10 @@ void TabView::PaintChildren(const views:
+   if (const std::optional<SkPath> clip_path =
+           tab_styling()->GetChildClipPath(paint_recording_scale)) {
+     clip_recorder.ClipPathWithAntiAliasing(clip_path.value());
++  } else if (ShowsSelectedTabGlow()) {
++    // The row's own clip is opened so the glow can spill; keep the title and
++    // icon inside the tab.
++    clip_recorder.ClipPathWithAntiAliasing(GetPath());
+   }
+ 
+   View::PaintChildren(info);
+@@ -1253,6 +1259,23 @@ void TabView::OnPaint(gfx::Canvas* canva
+         IsHoverAnimationActive() ? 0.5 * GetHoverAnimationValue() : 0.0,
+         active_, brow_tile_flow_);
+   }
++#if BUILDFLAG(IS_MAC)
++  if (ShowsSelectedTabGlow()) {
++    const PrefService* prefs = nullptr;
++    if (const tabs::TabInterface* tab = GetTabInterface()) {
++      if (const BrowserWindowInterface* browser =
++              tab->GetBrowserWindowInterface()) {
++        prefs = browser->GetProfile()->GetPrefs();
++      }
++    }
++    const SkColor fill =
++        tab_styling()->CalculateTargetColors().background_color;
++    brow::PaintSelectedTabGlow(
++        canvas, GetLocalBounds(),
++        GetLayoutConstant(LayoutConstant::kVerticalTabCornerRadius),
++        color_utils::IsDark(fill), brow::GetSelectedTabGlow(prefs));
++  }
++#endif
+   tab_styling()->PaintTab(canvas);
+   container_accent_->Paint(canvas, *this, *tab_styling(), IsActive());
+ 
+@@ -1411,6 +1434,25 @@ bool TabView::IsBrowList() const {
+          brow::IsTopRow(orientation_);
+ }
+ 
++bool TabView::ShowsSelectedTabGlow() const {
++#if BUILDFLAG(IS_MAC)
++  if (!active_ || pinned_ || split_ ||
++      orientation_ != TabStripOrientation::kVertical) {
++    return false;
++  }
++  const PrefService* prefs = nullptr;
++  if (const tabs::TabInterface* tab = GetTabInterface()) {
++    if (const BrowserWindowInterface* browser =
++            tab->GetBrowserWindowInterface()) {
++      prefs = browser->GetProfile()->GetPrefs();
++    }
++  }
++  return brow::GetSelectedTabGlow(prefs) != brow::SelectedTabGlow::kOff;
++#else
++  return false;
++#endif
++}
++
+ TabView::BrowRowWidths TabView::GetBrowRowWidths() const {
+   tabs::TabInterface* const tab =
+       collection_node_ ? const_cast<tabs::TabInterface*>(GetTabInterface())
+@@ -1570,6 +1612,27 @@ void TabView::OnViewBlurred(views::View*
+ }
+ 
+ SkPath TabView::GetBrowClipPath() const {
++  if (ShowsSelectedTabGlow()) {
++    const PrefService* prefs = nullptr;
++    if (const tabs::TabInterface* tab = GetTabInterface()) {
++      if (const BrowserWindowInterface* browser =
++              tab->GetBrowserWindowInterface()) {
++        prefs = browser->GetProfile()->GetPrefs();
++      }
++    }
++    const SkColor fill =
++        tab_styling()->CalculateTargetColors().background_color;
++    const int reach = brow::SelectedTabGlowReach(
++        brow::GetSelectedTabGlow(prefs), color_utils::IsDark(fill));
++    gfx::Rect spill = GetLocalBounds();
++    spill.Inset(-reach);
++    if (brow_clip_top_ > 0 || brow_clip_left_ > 0) {
++      spill.Intersect(gfx::Rect(brow_clip_left_, brow_clip_top_,
++                                width() - brow_clip_left_,
++                                height() - brow_clip_top_));
++    }
++    return SkPath::Rect(gfx::RectToSkRect(spill));
++  }
+   return brow_clip_top_ > 0 || brow_clip_left_ > 0
+              ? SkPath::Rect(SkRect::MakeLTRB(brow_clip_left_, brow_clip_top_,
+                                              width(), height()))
+@@ -1870,6 +1933,14 @@ void TabView::OnTabStateChanged() {
+   alert_indicator_->UpdateEnabledForMuteToggle();
+   UpdateZOrder();
+   InvalidateLayout();
++#if BUILDFLAG(IS_MAC)
++  if (IsBrowList()) {
++    UpdateClipPathAndRoundedCorners();
++    if (parent()) {
++      parent()->SchedulePaint();
++    }
++  }
++#endif
+ }
+ 
+ void TabView::UpdateZOrder() {
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/selected_tab_glow.h
+@@ -0,0 +1,38 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_SELECTED_TAB_GLOW_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_SELECTED_TAB_GLOW_H_
++
++#include "ui/gfx/geometry/rect.h"
++
++class PrefService;
++
++namespace gfx {
++class Canvas;
++}
++
++namespace brow {
++
++// Cra's Selected tab glow (MIT, Victor Kildahl): Off, Soft, Full.
++inline constexpr char kSelectedTabGlowPref[] = "brow.tabs.selected_glow";
++
++enum class SelectedTabGlow { kOff = 0, kSoft = 1, kFull = 2 };
++
++SelectedTabGlow GetSelectedTabGlow(const PrefService* prefs);
++
++// How far the glow still shows outside the row, in points.
++int SelectedTabGlowReach(SelectedTabGlow mode, bool dark);
++
++// Hairline and outer glow on the open tab. No-op when the setting is Off.
++// The glow is drawn only outside `bounds`, so the row's fill stays clean.
++void PaintSelectedTabGlow(gfx::Canvas* canvas,
++                          const gfx::Rect& bounds,
++                          float corner_radius,
++                          bool dark,
++                          SelectedTabGlow mode);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_SELECTED_TAB_GLOW_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/selected_tab_glow.cc
+@@ -0,0 +1,130 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++//
++// Selected tab glow, after Cra's SelectedTabLook (MIT, Victor Kildahl): a
++// half-point hairline and an outer glow around the open tab.
++
++#include "chrome/browser/ui/views/brow/selected_tab_glow.h"
++
++#include <algorithm>
++#include <cmath>
++
++#include "cc/paint/paint_filter.h"
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
++#include "components/prefs/pref_service.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkPath.h"
++#include "third_party/skia/include/core/SkPathBuilder.h"
++#include "third_party/skia/include/core/SkRRect.h"
++#include "third_party/skia/include/core/SkTileMode.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++
++namespace brow {
++namespace {
++
++float OpacityScale(SelectedTabGlow mode) {
++  return mode == SelectedTabGlow::kSoft ? 0.45f : 1.0f;
++}
++
++float RadiusScale(SelectedTabGlow mode) {
++  return mode == SelectedTabGlow::kSoft ? 0.6f : 1.0f;
++}
++
++float GlowRadius(SelectedTabGlow mode, bool dark) {
++  return (dark ? 15.0f : 12.5f) * RadiusScale(mode);
++}
++
++}  // namespace
++
++SelectedTabGlow GetSelectedTabGlow(const PrefService* prefs) {
++  if (!prefs) {
++    return SelectedTabGlow::kOff;
++  }
++  switch (prefs->GetInteger(kSelectedTabGlowPref)) {
++    case 1:
++      return SelectedTabGlow::kSoft;
++    case 2:
++      return SelectedTabGlow::kFull;
++    default:
++      return SelectedTabGlow::kOff;
++  }
++}
++
++int SelectedTabGlowReach(SelectedTabGlow mode, bool dark) {
++  if (mode == SelectedTabGlow::kOff) {
++    return 0;
++  }
++  // Cra: drop (0.5) plus four σ, where the glow fades out.
++  return static_cast<int>(std::ceil(0.5f + 4.0f * GlowRadius(mode, dark)));
++}
++
++void PaintSelectedTabGlow(gfx::Canvas* canvas,
++                          const gfx::Rect& bounds,
++                          float corner_radius,
++                          bool dark,
++                          SelectedTabGlow mode) {
++  if (mode == SelectedTabGlow::kOff || bounds.IsEmpty()) {
++    return;
++  }
++
++  const float opacity = OpacityScale(mode);
++  const float glow_radius = GlowRadius(mode, dark);
++  const SkColor glow =
++      dark ? SkColorSetA(SK_ColorWHITE,
++                         static_cast<U8CPU>(0.15f * 255 * opacity))
++           : SkColorSetA(SK_ColorBLACK,
++                         static_cast<U8CPU>(0.12f * 255 * opacity));
++  const SkColor hair_top =
++      dark ? SkColorSetA(SK_ColorWHITE, 0x26) : SkColorSetA(SK_ColorWHITE, 0xFA);
++  const SkColor hair_bottom =
++      dark ? SkColorSetA(SK_ColorWHITE, 0x26) : SkColorSetA(SK_ColorBLACK, 0x0F);
++
++  gfx::RectF fill(bounds);
++  const SkRRect shape = SkRRect::MakeRectXY(gfx::RectFToSkRect(fill),
++                                            corner_radius, corner_radius);
++
++  // Outer glow, only outside the fill (Cra masks the shadow to the outside so
++  // a translucent row does not turn grey).
++  {
++    gfx::RectF spill = fill;
++    spill.Outset(SelectedTabGlowReach(mode, dark) + 1);
++    SkPathBuilder outside;
++    outside.addRect(gfx::RectFToSkRect(spill));
++    outside.addRRect(shape);
++    outside.setFillType(SkPathFillType::kEvenOdd);
++
++    canvas->Save();
++    canvas->ClipPath(outside.detach(), true);
++    gfx::RectF dropped = fill;
++    dropped.Offset(0, 0.5f);
++    cc::PaintFlags glow_flags;
++    glow_flags.setAntiAlias(true);
++    glow_flags.setStyle(cc::PaintFlags::kFill_Style);
++    glow_flags.setColor(glow);
++    glow_flags.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++        glow_radius, glow_radius, SkTileMode::kDecal, nullptr));
++    canvas->DrawRoundRect(dropped, corner_radius, glow_flags);
++    canvas->Restore();
++  }
++
++  // Hairline, half a point, top to bottom.
++  gfx::RectF hair = fill;
++  hair.Inset(0.25f);
++  const SkPoint ends[2] = {SkPoint::Make(hair.x(), hair.y()),
++                           SkPoint::Make(hair.x(), hair.bottom())};
++  const SkColor4f colors[2] = {SkColor4f::FromColor(hair_top),
++                               SkColor4f::FromColor(hair_bottom)};
++  cc::PaintFlags hair_flags;
++  hair_flags.setAntiAlias(true);
++  hair_flags.setStyle(cc::PaintFlags::kStroke_Style);
++  hair_flags.setStrokeWidth(0.5f);
++  hair_flags.setShader(cc::PaintShader::MakeLinearGradient(
++      ends, colors, nullptr, 2, SkTileMode::kClamp));
++  canvas->DrawRoundRect(hair, std::max(0.0f, corner_radius - 0.25f), hair_flags);
++}
++
++}  // namespace brow

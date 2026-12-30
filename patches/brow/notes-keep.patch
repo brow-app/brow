@@ -1,0 +1,356 @@
+--- a/chrome/browser/ui/tabs/brow_tags.cc
++++ b/chrome/browser/ui/tabs/brow_tags.cc
+@@ -6,8 +6,10 @@
+ 
+ #include <algorithm>
+ #include <memory>
++#include <optional>
+ #include <utility>
+ 
++#include "base/files/file.h"
+ #include "base/files/file_util.h"
+ #include "base/files/important_file_writer.h"
+ #include "base/functional/bind.h"
+@@ -39,6 +41,8 @@ namespace {
+ 
+ constexpr char kStoreKey[] = "brow_tags";
+ constexpr base::FilePath::CharType kFileName[] = FILE_PATH_LITERAL("brow Tags");
++// Larger than any real tags file.
++constexpr size_t kMaxTagsBytes = 64 * 1024 * 1024;
+ 
+ struct Shades {
+   const char16_t* name;
+@@ -119,19 +123,29 @@ void RenameInDict(Marker marker,
+   }
+ }
+ 
+-std::optional<std::string> Read(const base::FilePath& path) {
++bool TooLarge(const base::FilePath& path) {
++  base::File::Info info;
++  return base::GetFileInfo(path, &info) &&
++         info.size > static_cast<int64_t>(kMaxTagsBytes);
++}
++
++std::pair<std::optional<std::string>, bool> Read(const base::FilePath& path) {
+   std::string json;
+   if (!base::PathExists(path)) {
+-    return std::nullopt;
++    return {std::nullopt, false};
+   }
+-  if (!base::ReadFileToString(path, &json) ||
++  if (TooLarge(path)) {
++    // Leave the file where it is: never move or write over it.
++    return {std::nullopt, true};
++  }
++  if (!base::ReadFileToStringWithMaxSize(path, &json, kMaxTagsBytes) ||
+       !base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC)) {
+     // Can't be read: kept beside the new one, never written over.
+     base::Move(path, base::GetUniquePath(
+                          path.AddExtension(FILE_PATH_LITERAL("damaged"))));
+-    return std::nullopt;
++    return {std::nullopt, false};
+   }
+-  return json;
++  return {std::move(json), false};
+ }
+ 
+ // The page an address stands for: not the place on it, unless the website uses
+@@ -274,7 +288,9 @@ void WriteThingsFile(const base::FilePat
+     return;
+   }
+   if (std::optional<std::string> json = JsonOf(things)) {
+-    base::ImportantFileWriter::WriteFileAtomically(path, *json);
++    if (json->size() <= kMaxTagsBytes) {
++      base::ImportantFileWriter::WriteFileAtomically(path, *json);
++    }
+   }
+ }
+ 
+@@ -301,14 +317,19 @@ struct ProfileTagSnapshot {
+ 
+ // Unions every profile's tags. Loaded profiles hand over what they have in
+ // memory; the others are read from disk. The shared file is not read: after
+-// tags are split again it would be out of date.
+-std::vector<TaggedThing> MergeProfileTagSnapshots(
++// tags are split again it would be out of date. Empty if any file is too
++// large: switching then would drop that profile's tags.
++std::optional<std::vector<TaggedThing>> MergeProfileTagSnapshots(
+     std::vector<ProfileTagSnapshot> snapshots) {
+   std::vector<TaggedThing> merged;
+   for (ProfileTagSnapshot& snapshot : snapshots) {
+     std::vector<TaggedThing> things = std::move(snapshot.things);
+     if (!snapshot.unread_path.empty()) {
+-      things = ThingsFromJson(Read(snapshot.unread_path));
++      const auto loaded = Read(snapshot.unread_path);
++      if (loaded.second) {
++        return std::nullopt;
++      }
++      things = ThingsFromJson(loaded.first);
+     }
+     for (TaggedThing& thing : things) {
+       if (thing.profile_dir.empty()) {
+@@ -378,9 +399,9 @@ bool TagsAreShared() {
+ 
+ void FinishShare(Profile* names_from,
+                  base::OnceClosure done,
+-                 std::vector<TaggedThing> merged) {
++                 std::optional<std::vector<TaggedThing>> merged) {
+   PrefService* const local = LocalState();
+-  if (!local) {
++  if (!local || !merged || TooLarge(SharedTagsPath())) {
+     if (done) {
+       std::move(done).Run();
+     }
+@@ -392,7 +413,7 @@ void FinishShare(Profile* names_from,
+                    names_from->GetPrefs()->GetDict(kTagNamesPref).Clone());
+   }
+   if (TagsStore* const store = SharedStore()) {
+-    store->ReplaceThings(std::move(merged));
++    store->ReplaceThings(std::move(*merged));
+   }
+   local->SetBoolean(kTagsSharedPref, true);
+   if (done) {
+@@ -485,8 +506,25 @@ void SetTagsShared(bool shared, Profile*
+     base::ThreadPool::PostTaskAndReplyWithResult(
+         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+         base::BindOnce(
+-            []() { return ThingsFromJson(Read(SharedTagsPath())); }),
+-        base::BindOnce(&FinishUnshare, std::move(done)));
++            []() -> std::optional<std::vector<TaggedThing>> {
++              const auto loaded = Read(SharedTagsPath());
++              if (loaded.second) {
++                return std::nullopt;
++              }
++              return ThingsFromJson(loaded.first);
++            }),
++        base::BindOnce(
++            [](base::OnceClosure done,
++               std::optional<std::vector<TaggedThing>> shared) {
++              if (!shared) {
++                if (done) {
++                  std::move(done).Run();
++                }
++                return;
++              }
++              FinishUnshare(std::move(done), std::move(*shared));
++            },
++            std::move(done)));
+     return;
+   }
+   FinishUnshare(std::move(done), std::move(snapshot));
+@@ -725,14 +763,19 @@ void TagsStore::Set(TaggedThing thing) {
+ }
+ 
+ void TagsStore::ReplaceThings(std::vector<TaggedThing> things) {
++  if (blocked_) {
++    return;
++  }
+   things_ = std::move(things);
+   read_ = true;
+   Write();
+   changed_.Notify();
+ }
+ 
+-void TagsStore::OnRead(std::optional<std::string> json) {
++void TagsStore::OnRead(std::pair<std::optional<std::string>, bool> loaded) {
+   read_ = true;
++  blocked_ = loaded.second;
++  const std::optional<std::string>& json = loaded.first;
+   // What was tagged while the file was being read stays in front.
+   const bool made = !things_.empty();
+   if (const std::optional<base::DictValue> dict =
+@@ -754,7 +797,7 @@ void TagsStore::OnRead(std::optional<std
+       }
+     }
+   }
+-  if (made) {
++  if (made && !blocked_) {
+     Write();
+   }
+   if (!things_.empty()) {
+@@ -767,6 +810,10 @@ void TagsStore::Write() {
+     // What is in the file isn't known yet: OnRead() writes all of it.
+     return;
+   }
++  if (blocked_ || TooLarge(writer_.path())) {
++    blocked_ = true;
++    return;
++  }
+   base::ListValue list;
+   for (const TaggedThing& thing : things_) {
+     list.Append(ToDict(thing));
+@@ -774,7 +821,9 @@ void TagsStore::Write() {
+   if (std::optional<std::string> json = base::WriteJson(
+           base::DictValue().Set("version", 1).Set("things",
+                                                   std::move(list)))) {
+-    writer_.WriteNow(std::move(*json));
++    if (json->size() <= kMaxTagsBytes) {
++      writer_.WriteNow(std::move(*json));
++    }
+   }
+ }
+ 
+--- a/chrome/browser/ui/tabs/brow_tags.h
++++ b/chrome/browser/ui/tabs/brow_tags.h
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/callback_list.h"
+@@ -135,11 +136,13 @@ class TagsStore : public base::SupportsU
+  private:
+   TaggedThing* Find(const GURL& url, const base::FilePath& path);
+   void Set(TaggedThing thing);
+-  void OnRead(std::optional<std::string> json);
++  void OnRead(std::pair<std::optional<std::string>, bool> loaded);
+   void Write();
+ 
+   std::vector<TaggedThing> things_;
+   bool read_ = false;
++  // The file is too large to read safely: leave it, and never write over it.
++  bool blocked_ = false;
+   scoped_refptr<base::SequencedTaskRunner> files_;
+   base::ImportantFileWriter writer_;
+   base::RepeatingClosureList changed_;
+--- a/chrome/browser/ui/views/brow/note_versions.cc
++++ b/chrome/browser/ui/views/brow/note_versions.cc
+@@ -156,7 +156,8 @@ void NoteVersions::OnChange(const Note&
+ }
+ 
+ void NoteVersions::Keep(const Note& note) {
+-  if (note.document.empty() || !IsSafe(note.id)) {
++  if (note.document.empty() || !IsSafe(note.id) ||
++      note.document.size() > kMaxVersionBytes) {
+     return;
+   }
+   std::optional<std::string> json = base::WriteJson(
+--- a/chrome/browser/ui/views/brow/notes_page.cc
++++ b/chrome/browser/ui/views/brow/notes_page.cc
+@@ -104,6 +104,19 @@ bool IsMediaName(std::string_view name)
+ 
+ constexpr size_t kMaxPictureBytes = 25 * 1024 * 1024;
+ constexpr size_t kMaxNoteDocumentBytes = 64 * 1024 * 1024;
++constexpr size_t kMaxNoteTitleBytes = 8 * 1024;
++constexpr size_t kMaxNoteTextBytes = 64 * 1024 * 1024;
++
++bool IsSafeNoteId(std::string_view id) {
++  return !id.empty() && id.size() <= 64 &&
++         std::ranges::all_of(id, [](char c) {
++           return base::IsAsciiAlphaNumeric(c) || c == '-';
++         });
++}
++
++bool DocumentTooLarge(std::string_view document) {
++  return document.size() > kMaxNoteDocumentBytes;
++}
+ 
+ // These run where files may be read and written. The name of the copy, empty if
+ // there is none.
+@@ -476,6 +489,17 @@ class NotesPageHandler : public content:
+       return;
+     }
+     id_ = args[0].GetString();
++    const GURL url = web_ui()->GetWebContents()->GetLastCommittedURL();
++    const std::string from_url =
++        url.path().starts_with('/') ? std::string(url.path().substr(1))
++                                    : std::string(url.path());
++    // The page may only open the note named in its own address.
++    if (!IsSafeNoteId(id_) || id_ != from_url) {
++      AllowJavascript();
++      Tell(base::DictValue().Set(
++          "off", "This document can’t be read. Its file was left alone."));
++      return;
++    }
+     AllowJavascript();
+     NotesStore* const notes = NotesStore::Get(profile());
+     TagsStore* const tags = TagsStore::Get(profile());
+@@ -533,7 +557,11 @@ class NotesPageHandler : public content:
+     const Note* const note = notes->Find(id_);
+     const std::string document = note ? note->document : std::string();
+     if (!shown_ || *shown_ != document) {
+-      if (shown_ && document.empty()) {
++      if (DocumentTooLarge(document)) {
++        // Keep it on disk: never send a document the page might write over.
++        message.Set("off",
++                    "This document is too large. Its file was left alone.");
++      } else if (shown_ && document.empty()) {
+         message.Set("off", "This document was deleted.");
+       } else {
+         // The first time, or written in from another tab.
+@@ -572,13 +600,19 @@ class NotesPageHandler : public content:
+       return;
+     }
+     const Note* const known = notes->Find(id_);
++    if (known && DocumentTooLarge(known->document)) {
++      OnWritten(args[4].GetString(), false);
++      return;
++    }
+     Note note = known ? *known : Note();
+     note.id = id_;
+     note.document = args[1].GetString();
+     note.page_title = base::UTF8ToUTF16(args[2].GetString());
+     note.text = base::UTF8ToUTF16(args[3].GetString());
+-    if (note.document.empty() ||
+-        note.document.size() > kMaxNoteDocumentBytes) {
++    if (note.document.empty() || DocumentTooLarge(note.document) ||
++        args[2].GetString().size() > kMaxNoteTitleBytes ||
++        args[3].GetString().size() > kMaxNoteTextBytes) {
++      OnWritten(args[4].GetString(), false);
+       return;
+     }
+     // Already on the page: it isn't told again.
+@@ -1168,9 +1202,18 @@ bool OpenFileAsNote(BrowserWindowInterfa
+ 
+ bool IsCanvas(const Note& note) {
+   // (The page writes what it is first.)
+-  return std::string_view(note.document)
+-      .substr(0, 60)
+-      .contains("\"mode\":\"canvas\"");
++  if (std::string_view(note.document)
++          .substr(0, 60)
++          .contains("\"mode\":\"canvas\"")) {
++    return true;
++  }
++  // Older or restored JSON may put other keys first; still read the mode.
++  if (const std::optional<base::DictValue> dict =
++          base::JSONReader::ReadDict(note.document, base::JSON_PARSE_RFC)) {
++    const std::string* const mode = dict->FindString("mode");
++    return mode && *mode == "canvas";
++  }
++  return false;
+ }
+ 
+ GURL GetDocumentUrl(const std::string& id) {
+--- a/chrome/browser/ui/views/brow/notes_store.cc
++++ b/chrome/browser/ui/views/brow/notes_store.cc
+@@ -269,15 +269,21 @@ void NotesStore::Write(base::OnceCallbac
+   for (const Note& note : notes_) {
+     list.Append(ToDict(note));
+   }
+-  if (std::optional<std::string> json = base::WriteJson(
+-          base::DictValue().Set("version", 1).Set("notes", std::move(list)))) {
++  std::optional<std::string> json = base::WriteJson(
++      base::DictValue().Set("version", 1).Set("notes", std::move(list)));
++  // A file larger than this would be refused on the next start and look empty.
++  if (!json || json->size() > kMaxNotesBytes) {
+     if (written) {
+-      writer_.RegisterOnNextWriteCallbacks(
+-          base::OnceClosure(),
+-          base::BindPostTaskToCurrentDefault(std::move(written)));
++      std::move(written).Run(false);
+     }
+-    writer_.WriteNow(std::move(*json));
++    return;
+   }
++  if (written) {
++    writer_.RegisterOnNextWriteCallbacks(
++        base::OnceClosure(),
++        base::BindPostTaskToCurrentDefault(std::move(written)));
++  }
++  writer_.WriteNow(std::move(*json));
+ }
+ 
+ }  // namespace brow
