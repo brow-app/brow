@@ -1,0 +1,292 @@
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -168,6 +168,8 @@ if (!is_android) {
+ 
+   source_set("tab_menu_impl") {
+     sources = [
++      "brow_categories_menu.cc",
++      "brow_categories_menu.h",
+       "brow_folders_menu.cc",
+       "brow_folders_menu.h",
+       "contextual_tasks_tab_sub_menu_model.cc",
+--- a/chrome/browser/ui/tabs/brow_categories.cc
++++ b/chrome/browser/ui/tabs/brow_categories.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_service.h"
+@@ -46,6 +47,13 @@ base::RepeatingClosureList& Callbacks()
+   return *callbacks;
+ }
+ 
++// The window and the name of a category that was just made by hand.
++std::pair<SessionID, std::string>& CategoryToRename() {
++  static base::NoDestructor<std::pair<SessionID, std::string>> made(
++      SessionID::InvalidValue(), std::string());
++  return *made;
++}
++
+ std::vector<tabs::TabHandle> TabsOf(const TabStripModel& model,
+                                     const std::string& name) {
+   std::vector<tabs::TabHandle> found;
+@@ -129,6 +137,31 @@ void PutInCategory(BrowserWindowInterfac
+   ArrangeTabs(model);
+ }
+ 
++void AddCategory(BrowserWindowInterface* browser,
++                 const std::vector<tabs::TabHandle>& tabs) {
++  if (!browser) {
++    return;
++  }
++  const std::vector<std::string> names =
++      GetCategories(*browser->GetTabStripModel());
++  std::string name = "New Heading";
++  for (int i = 2; std::ranges::contains(names, name); ++i) {
++    name = "New Heading " + base::NumberToString(i);
++  }
++  CategoryToRename() = {browser->GetSessionID(), name};
++  PutInCategory(browser, tabs, name);
++}
++
++std::string TakeCategoryToRename(BrowserWindowInterface* browser) {
++  auto& [window, name] = CategoryToRename();
++  if (name.empty() || window != browser->GetSessionID() ||
++      !std::ranges::contains(GetCategories(*browser->GetTabStripModel()),
++                             name)) {
++    return std::string();
++  }
++  return std::exchange(name, std::string());
++}
++
+ void RenameCategory(BrowserWindowInterface* browser,
+                     const std::string& from,
+                     const std::string& to) {
+--- a/chrome/browser/ui/tabs/brow_categories.h
++++ b/chrome/browser/ui/tabs/brow_categories.h
+@@ -45,6 +45,11 @@ std::vector<std::string> GetCategories(c
+ void PutInCategory(BrowserWindowInterface* browser,
+                    const std::vector<tabs::TabHandle>& tabs,
+                    const std::string& name);
++// A new one for these tabs, whose name you type right in its place.
++void AddCategory(BrowserWindowInterface* browser,
++                 const std::vector<tabs::TabHandle>& tabs);
++// The one just made in this window, once; or "".
++std::string TakeCategoryToRename(BrowserWindowInterface* browser);
+ // Takes the name of another one: they become one.
+ void RenameCategory(BrowserWindowInterface* browser,
+                     const std::string& from,
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_categories_menu.cc
+@@ -0,0 +1,77 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/tabs/brow_categories_menu.h"
++
++#include <algorithm>
++#include <string>
++#include <utility>
++
++#include "base/memory/raw_ptr.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/brow_categories.h"
++#include "ui/menus/simple_menu_model.h"
++
++namespace brow {
++
++namespace {
++
++constexpr int kNewHeading = 2401;
++constexpr int kNoHeading = 2402;
++constexpr int kFirstHeading = 2403;
++
++class CategoriesMenu : public ui::SimpleMenuModel,
++                       public ui::SimpleMenuModel::Delegate {
++ public:
++  CategoriesMenu(BrowserWindowInterface* browser,
++                 std::vector<tabs::TabHandle> tabs)
++      : ui::SimpleMenuModel(this),
++        browser_(browser),
++        tabs_(std::move(tabs)),
++        names_(GetCategories(*browser->GetTabStripModel())) {
++    AddItem(kNewHeading, u"New Heading");
++    if (!names_.empty()) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++    }
++    for (size_t i = 0; i < names_.size(); ++i) {
++      AddItem(kFirstHeading + static_cast<int>(i),
++              base::UTF8ToUTF16(names_[i]));
++    }
++    if (std::ranges::any_of(tabs_, [](tabs::TabHandle tab) {
++          return !GetCategoryOf(tab.Get()).empty();
++        })) {
++      AddSeparator(ui::NORMAL_SEPARATOR);
++      AddItem(kNoHeading, u"Take Out of Heading");
++    }
++  }
++
++  // ui::SimpleMenuModel::Delegate:
++  void ExecuteCommand(int command_id, int event_flags) override {
++    if (command_id == kNewHeading) {
++      AddCategory(browser_, tabs_);
++      return;
++    }
++    const size_t index = static_cast<size_t>(command_id - kFirstHeading);
++    PutInCategory(browser_, tabs_,
++                  command_id >= kFirstHeading && index < names_.size()
++                      ? names_[index]
++                      : std::string());
++  }
++
++ private:
++  const raw_ptr<BrowserWindowInterface> browser_;
++  const std::vector<tabs::TabHandle> tabs_;
++  const std::vector<std::string> names_;
++};
++
++}  // namespace
++
++std::unique_ptr<ui::SimpleMenuModel> CreateCategoriesMenu(
++    BrowserWindowInterface* browser,
++    std::vector<tabs::TabHandle> tabs) {
++  return std::make_unique<CategoriesMenu>(browser, std::move(tabs));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/tabs/brow_categories_menu.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_TABS_BROW_CATEGORIES_MENU_H_
++#define CHROME_BROWSER_UI_TABS_BROW_CATEGORIES_MENU_H_
++
++#include <memory>
++#include <vector>
++
++#include "components/tabs/public/tab_interface.h"
++
++class BrowserWindowInterface;
++
++namespace ui {
++class SimpleMenuModel;
++}
++
++namespace brow {
++
++// The "Move to Heading" submenu of an open tab's menu: a new heading, those
++// that are there, and out of the one the tab is under.
++std::unique_ptr<ui::SimpleMenuModel> CreateCategoriesMenu(
++    BrowserWindowInterface* browser,
++    std::vector<tabs::TabHandle> tabs);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_TABS_BROW_CATEGORIES_MENU_H_
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -39,6 +39,7 @@
+ #include "chrome/browser/ui/tabs/glic_tab_sub_menu_model.h"
+ #include "chrome/browser/ui/tabs/brow_film.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/tabs/brow_categories_menu.h"
+ #include "chrome/browser/ui/tabs/brow_folders_menu.h"
+ #include "chrome/browser/ui/tabs/brow_tags.h"
+ #include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+@@ -612,6 +613,14 @@ void TabMenuModel::Build(tabs::TabHandle
+           context_tab_ptr->GetBrowserWindowInterface(), tabs);
+       AddSubMenu(TabStripModel::CommandBrowFolder, u"Move to Folder",
+                  brow_folders_submenu_.get());
++      // Headings are for the open tabs, below the line.
++      if (!brow::IsSavedTab(context_tab_ptr) &&
++          !brow::IsStuckTab(context_tab_ptr)) {
++        brow_categories_submenu_ = brow::CreateCategoriesMenu(
++            context_tab_ptr->GetBrowserWindowInterface(), tabs);
++        AddSubMenu(TabStripModel::CommandBrowHeading, u"Move to Heading",
++                   brow_categories_submenu_.get());
++      }
+     }
+     if (brow::IsAwayFromSavedPage(context_tab_ptr->GetContents())) {
+       AddItem(TabStripModel::CommandBrowReturnToSaved, u"Back to Saved Page");
+--- a/chrome/browser/ui/tabs/tab_menu_model.h
++++ b/chrome/browser/ui/tabs/tab_menu_model.h
+@@ -108,6 +108,7 @@ class TabMenuModel : public ui::SimpleMe
+ 
+   std::unique_ptr<ui::SimpleMenuModel> add_to_existing_group_submenu_;
+   std::unique_ptr<ui::SimpleMenuModel> brow_folders_submenu_;
++  std::unique_ptr<ui::SimpleMenuModel> brow_categories_submenu_;
+   // brow: the row of tags.
+   std::unique_ptr<brow::TagDots> brow_tag_dots_;
+   std::unique_ptr<ui::SimpleMenuModel> add_to_existing_window_submenu_;
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -253,6 +253,7 @@ bool ShouldActivateWindowForContextMenuC
+     case TabStripModel::CommandBrowFilm:
+     case TabStripModel::CommandBrowFilmSleep:
+     case TabStripModel::CommandBrowFolder:
++    case TabStripModel::CommandBrowHeading:
+     case TabStripModel::CommandBrowTags:
+       return true;
+   }
+@@ -3200,6 +3201,7 @@ bool TabStripModel::IsContextMenuCommand
+ 
+     case CommandBrowToggleSaved:
+     case CommandBrowFolder:
++    case CommandBrowHeading:
+       return !context_tab_ptr->IsPinned();
+ 
+     case CommandBrowReturnToSaved:
+@@ -3485,6 +3487,7 @@ void TabStripModel::ExecuteContextMenuCo
+       break;
+ 
+     case CommandBrowFolder:
++    case CommandBrowHeading:
+       // Its submenu's items do the work.
+       break;
+ 
+--- a/chrome/browser/ui/views/tabs/common/brow_category_row.h
++++ b/chrome/browser/ui/views/tabs/common/brow_category_row.h
+@@ -86,8 +86,9 @@ class CategoryRowView : public views::Vi
+   // views::ViewObserver (of the text field):
+   void OnViewBlurred(views::View* observed_view) override;
+ 
+- private:
+   void StartRename();
++
++ private:
+   void FinishRename(bool keep);
+ 
+   const raw_ptr<BrowserWindowInterface> browser_;
+--- a/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/unpinned_tab_container_view.cc
+@@ -1495,6 +1495,12 @@ void UnpinnedTabContainerView::BrowSyncF
+     GetWidget()->LayoutRootViewIfNecessary();
+     it->second->StartRename();
+   }
++  if (const auto it =
++          brow_category_rows_.find(brow::TakeCategoryToRename(browser));
++      it != brow_category_rows_.end()) {
++    GetWidget()->LayoutRootViewIfNecessary();
++    it->second->StartRename();
++  }
+ }
+ 
+ void UnpinnedTabContainerView::BrowSyncCategories(
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -55,6 +55,7 @@ enum TabContextMenuCommand {
+   CommandBrowFilmSleep,
+   CommandBrowFolder,
+   CommandBrowTags,
++  CommandBrowHeading,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
