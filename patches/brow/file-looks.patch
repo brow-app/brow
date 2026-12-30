@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/chrome/browser/ui/views/brow/file_look.h
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,227 @@
 +// Copyright 2026 The brow Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -97,6 +97,15 @@
 +  void SetChanged(base::RepeatingClosure changed) {
 +    changed_ = std::move(changed);
 +  }
++  // A sound gets a button on its picture. Only for a host that hands clicks to
++  // PressPlay().
++  void ShowPlayButton() { has_button_ = true; }
++  // Whether `point` is on that button; it plays or pauses then. `point` is in
++  // the tile, or in a row from the middle of the picture. `cannot` runs if macOS
++  // can't play it.
++  bool PressPlay(const gfx::PointF& point,
++                 bool in_row,
++                 base::OnceClosure cannot);
 +  // The quiet line below the name.
 +  std::u16string GetAbout(const FileCard* card) const;
 +
@@ -110,6 +119,11 @@
 +  void TurnPages();
 +  void OnFacts(FileFacts facts);
 +  void OnZipsChanged();
++  void OnSoundChanged();
++  bool IsPlaying() const;
++  void PaintPlayButton(gfx::Canvas* canvas,
++                       const gfx::PointF& middle,
++                       float radius);
 +
 +  // What stands behind the glass of a tile.
 +  void PaintBehind(gfx::Canvas* canvas, const FileCard* card, bool dark);
@@ -179,6 +193,10 @@
 +  base::RepeatingTimer blink_;
 +  bool cursor_ = true;
 +
++  bool has_button_ = false;
++  bool sounded_ = false;
++  base::CallbackListSubscription sounds_;
++
 +  base::CallbackListSubscription zips_;
 +  bool packing_ = false;
 +  // Zips and folders have the Library's folder colour.
@@ -212,7 +230,7 @@
 +#endif  // CHROME_BROWSER_UI_VIEWS_BROW_FILE_LOOK_H_
 --- /dev/null
 +++ b/chrome/browser/ui/views/brow/file_look.mm
-@@ -0,0 +1,1366 @@
+@@ -0,0 +1,1493 @@
 +// Copyright 2026 The brow Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -225,11 +243,13 @@
 +#include <algorithm>
 +#include <array>
 +#include <cmath>
++#include <map>
 +#include <numbers>
 +#include <optional>
 +#include <utility>
 +
 +#include "base/functional/bind.h"
++#include "base/task/sequenced_task_runner.h"
 +#include "base/no_destructor.h"
 +#include "base/strings/strcat.h"
 +#include "base/strings/string_number_conversions.h"
@@ -242,6 +262,7 @@
 +#include "cc/paint/paint_shader.h"
 +#include "chrome/browser/ui/views/brow/folder_shades.h"
 +#include "chrome/browser/ui/views/brow/folder_shelf.h"
++#include "chrome/browser/ui/views/brow/small_player.h"
 +#include "chrome/browser/ui/views/brow/tag_dots.h"
 +#include "chrome/browser/ui/views/brow/zip_file.h"
 +#include "third_party/skia/include/core/SkPath.h"
@@ -314,7 +335,17 @@
 +constexpr float kDepth = 420;
 +
 +constexpr float kZipHover = .46f;
++// The button on a sound: in a tile, and in a row.
++constexpr gfx::PointF kPlayMiddle(FileLook::kTileWide / 2, 28);
++constexpr float kPlayRound = 15;
++constexpr float kPlayRowRound = 11;
 +constexpr double kLetterTime = .7;
++
++// How often each sound is shown now.
++std::map<base::FilePath, int>& SoundsShown() {
++  static base::NoDestructor<std::map<base::FilePath, int>> shown;
++  return *shown;
++}
 +
 +SkColor White(U8CPU alpha) {
 +  return SkColorSetA(SK_ColorWHITE, alpha);
@@ -713,10 +744,66 @@
 +    if (const ZipFiles::Job* const job = ZipFiles::Get()->Find(file.path)) {
 +      zipper_.Reset(job->progress);
 +    }
++  } else if (kind_ == Kind::kSound) {
++    ++SoundsShown()[file_.path];
++    sounds_ = AddSoundChanged(
++        base::BindRepeating(&FileLook::OnSoundChanged, base::Unretained(this)));
++    sounded_ = GetSoundState(file_.path).on;
++    open_.Reset(IsPlaying() ? 1 : 0);
 +  }
 +}
 +
-+FileLook::~FileLook() = default;
++FileLook::~FileLook() {
++  if (kind_ != Kind::kSound || --SoundsShown()[file_.path] > 0) {
++    return;
++  }
++  SoundsShown().erase(file_.path);
++  if (!GetSoundState(file_.path).on) {
++    return;
++  }
++  // Nothing shows it any more, so nothing could stop it. (The page may only be
++  // made anew.)
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](const base::FilePath& path) {
++            if (!SoundsShown().contains(path) && GetSoundState(path).on) {
++              StopSound();
++            }
++          },
++          file_.path),
++      base::Milliseconds(500));
++}
++
++bool FileLook::IsPlaying() const {
++  return kind_ == Kind::kSound && GetSoundState(file_.path).playing;
++}
++
++void FileLook::OnSoundChanged() {
++  // It stays up for as long as it plays.
++  const double up = over_ || IsPlaying() ? 1 : 0;
++  if (open_.target() != up) {
++    open_.AnimateTo(up);
++  }
++  if (const bool on = GetSoundState(file_.path).on;
++      std::exchange(sounded_, on) || on) {
++    Changed();
++  }
++}
++
++bool FileLook::PressPlay(const gfx::PointF& point,
++                         bool in_row,
++                         base::OnceClosure cannot) {
++  if (kind_ != Kind::kSound || !has_button_) {
++    return false;
++  }
++  const gfx::PointF middle = in_row ? gfx::PointF() : kPlayMiddle;
++  if ((point - middle).Length() > (in_row ? kPlayRowRound : kPlayRound) + 3) {
++    return false;
++  }
++  PlayOrPauseSound(file_.path, std::move(cannot));
++  return true;
++}
 +
 +void FileLook::Repaint() {
 +  host_->SchedulePaint();
@@ -825,7 +912,7 @@
 +    Wake();
 +    played_ = 0;
 +  }
-+  open_.AnimateTo(over ? 1 : 0);
++  open_.AnimateTo(over || IsPlaying() ? 1 : 0);
 +  if (kind_ == Kind::kPages) {
 +    TurnPages();
 +  } else if (kind_ == Kind::kFilm && over) {
@@ -951,6 +1038,10 @@
 +      }
 +      return card ? card->length : std::u16string();
 +    case Kind::kSound:
++      if (const SoundState sound = GetSoundState(file_.path); sound.on) {
++        return base::StrCat(
++            {Clock(std::floor(sound.at)), u" of ", Clock(sound.seconds)});
++      }
 +      return card ? card->length : std::u16string();
 +    case Kind::kWebsite:
 +      return card ? card->site : std::u16string();
@@ -1011,6 +1102,9 @@
 +  Shift(canvas, middle.x(), middle.y() - (y - kMiddleY) * scale);
 +  canvas->sk_canvas()->scale(scale, scale);
 +  Paint(canvas, gfx::PointF(), card, dark);
++  if (has_button_ && kind_ == Kind::kSound) {
++    PaintPlayButton(canvas, gfx::PointF(), kPlayRowRound / scale);
++  }
 +}
 +
 +void FileLook::Paint(gfx::Canvas* canvas,
@@ -1061,7 +1155,7 @@
 +      }
 +      break;
 +    case Kind::kSound:
-+      if (card->cover && card->preview) {
++      if (card->preview) {
 +        DrawSheet(canvas, Around(kMiddleX, kMiddleY, 78, 78), kPictureRound,
 +                  &card->picture, dark);
 +        return;
@@ -1411,8 +1505,59 @@
 +  edge.Inset(.25f);
 +  canvas->DrawRoundRect(edge, kRound - .25f,
 +                        Line(dark ? White(0x1A) : Black(0x14), .5f));
++  if (has_button_ && kind_ == Kind::kSound) {
++    PaintPlayButton(canvas, kPlayMiddle, kPlayRound);
++  }
 +  return dark ? SkColorSetRGB(0xF5, 0xF5, 0xF7)
 +              : SkColorSetRGB(0x1D, 0x1D, 0x1F);
++}
++
++// As on a sound in Finder: play or pause, and a ring that fills.
++void FileLook::PaintPlayButton(gfx::Canvas* canvas,
++                               const gfx::PointF& middle,
++                               float radius) {
++  const float seen = std::clamp<float>(open_.value(), 0, 1);
++  if (seen <= .01f) {
++    return;
++  }
++  const SoundState sound = GetSoundState(file_.path);
++  const auto faded = [seen](SkColor colour) {
++    return SkColorSetA(
++        colour, static_cast<U8CPU>(std::lround(SkColorGetA(colour) * seen)));
++  };
++  gfx::ScopedCanvas scoped(canvas);
++  Shift(canvas, middle.x(), middle.y());
++  const float k = radius / 15 * (.8f + .2f * seen);
++  canvas->sk_canvas()->scale(k, k);
++  canvas->DrawCircle(gfx::PointF(), 15, Fill(faded(Black(0x8C))));
++  canvas->DrawCircle(gfx::PointF(), 13.2f,
++                     Line(faded(White(sound.on ? 0x4D : 0xD9)), 1.6f));
++  if (sound.on && sound.seconds > 0) {
++    const float part =
++        std::clamp(static_cast<float>(sound.at / sound.seconds), 0.0f, 1.0f);
++    if (part > 0) {
++      canvas->DrawPath(
++          SkPathBuilder()
++              .addArc(gfx::RectFToSkRect(Around(0, 0, 26.4f, 26.4f)), -90,
++                      std::min(359.9f, 360 * part))
++              .detach(),
++          Line(faded(SK_ColorWHITE), 1.8f));
++    }
++  }
++  const cc::PaintFlags ink = Fill(faded(SK_ColorWHITE));
++  if (sound.playing) {
++    canvas->DrawRoundRect(gfx::RectF(-4.6f, -5.2f, 3.2f, 10.4f), .9f, ink);
++    canvas->DrawRoundRect(gfx::RectF(1.4f, -5.2f, 3.2f, 10.4f), .9f, ink);
++    return;
++  }
++  const SkPath play = SkPathBuilder()
++                          .moveTo(-3, -4.7f)
++                          .lineTo(5, 0)
++                          .lineTo(-3, 4.7f)
++                          .close()
++                          .detach();
++  canvas->DrawPath(play, ink);
++  canvas->DrawPath(play, Line(faded(SK_ColorWHITE), 1.4f));
 +}
 +
 +void FileLook::PaintBehind(gfx::Canvas* canvas,
@@ -1489,8 +1634,8 @@
 +      }
 +      break;
 +    case Kind::kSound:
-+      // Its cover, else what Finder shows.
-+      if (card->cover && card->preview) {
++      // As on its card out of a folder: its cover, or macOS's own note.
++      if (card->preview) {
 +        DrawSheet(canvas,
 +                  gfx::RectF(kMiddle - 89 / 2.0f, 2 - 6 * p, 89, 89), kPicture,
 +                  &card->picture, dark);
@@ -2770,15 +2915,17 @@
  #include "chrome/browser/ui/views/brow/library_drop.h"
  #include "chrome/browser/ui/views/brow/link_card.h"
  #include "chrome/browser/ui/views/brow/move_file.h"
-@@ -71,6 +73,7 @@
+@@ -70,7 +72,9 @@
+ #include "chrome/browser/ui/views/brow/open_with.h"
  #include "chrome/browser/ui/views/brow/page_marker.h"
  #include "chrome/browser/ui/views/brow/tab_archive.h"
++#include "chrome/browser/ui/views/brow/small_player.h"
  #include "chrome/browser/ui/views/brow/tag_dots.h"
 +#include "chrome/browser/ui/views/brow/zip_file.h"
  #include "components/download/public/common/download_item.h"
  #include "components/favicon/core/favicon_service.h"
  #include "components/favicon_base/favicon_types.h"
-@@ -153,14 +156,20 @@ constexpr int kFieldRadius = 10;
+@@ -153,14 +157,20 @@ constexpr int kFieldRadius = 10;
  constexpr int kListTop = 57;
  constexpr int kRowHeight = 56;
  constexpr int kPictureSize = 24;
@@ -2802,7 +2949,7 @@
  constexpr int kPartHeight = 26;
  constexpr int kTitleHeight = 28;
  constexpr size_t kMaxDownloads = 200;
-@@ -884,7 +893,7 @@ class LibraryRow : public views::Button,
+@@ -884,7 +894,7 @@ class LibraryRow : public views::Button,
   public:
    LibraryRow(PressedCallback callback, int picture_size)
        : views::Button(std::move(callback)) {
@@ -2811,7 +2958,7 @@
      auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
          views::BoxLayout::Orientation::kHorizontal,
          gfx::Insets::TLBR(0, 11, 0, 6), 8));
-@@ -935,6 +944,22 @@ class LibraryRow : public views::Button,
+@@ -935,6 +945,22 @@ class LibraryRow : public views::Button,
      badge_ = AddChildViewAt(std::make_unique<ProfileBadge>(name, icon), index);
    }
  
@@ -2834,7 +2981,7 @@
    // Runs the first time the row scrolls into sight.
    void SetWhenSeen(base::OnceClosure when_seen) {
      when_seen_ = std::move(when_seen);
-@@ -1009,6 +1034,11 @@ class LibraryRow : public views::Button,
+@@ -1009,6 +1035,11 @@ class LibraryRow : public views::Button,
      views::Button::StateChanged(old_state);
      const bool hot =
          GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
@@ -2846,7 +2993,7 @@
      if (action_) {
        action_->SetVisible(hot);
      }
-@@ -1018,15 +1048,22 @@ class LibraryRow : public views::Button,
+@@ -1018,15 +1049,22 @@ class LibraryRow : public views::Button,
      SchedulePaint();
    }
    void OnPaintBackground(gfx::Canvas* canvas) override {
@@ -2874,7 +3021,7 @@
    }
    bool OnMousePressed(const ui::MouseEvent& event) override {
      press_point_ = event.location();
-@@ -1098,6 +1135,11 @@ class LibraryRow : public views::Button,
+@@ -1098,6 +1136,11 @@ class LibraryRow : public views::Button,
      action_ = nullptr;
      draws_itself_ = true;
    }
@@ -2886,7 +3033,7 @@
    void SetExternalBadge(ProfileBadge* badge) { badge_ = badge; }
  
   private:
-@@ -1123,6 +1165,12 @@ class LibraryRow : public views::Button,
+@@ -1123,6 +1166,12 @@ class LibraryRow : public views::Button,
    raw_ptr<ProfileBadge> badge_ = nullptr;
    raw_ptr<TagMarks> marks_ = nullptr;
    bool draws_itself_ = false;
@@ -2899,7 +3046,7 @@
    std::unique_ptr<ui::SimpleMenuModel> menu_model_;
    std::unique_ptr<TagDots> menu_dots_;
    std::unique_ptr<views::MenuRunner> menu_runner_;
-@@ -1140,12 +1188,15 @@ class DownloadRow : public LibraryRow {
+@@ -1140,12 +1189,15 @@ class DownloadRow : public LibraryRow {
  
   public:
    // `shows_folders`: a click on a folder shows what's in it, not Finder.
@@ -2917,14 +3064,15 @@
          browser_(browser),
          guid_(file.guid),
          file_(file.file) {
-@@ -1192,6 +1243,20 @@ class DownloadRow : public LibraryRow {
+@@ -1192,6 +1244,21 @@ class DownloadRow : public LibraryRow {
        SetTexts(GetFileLabel(file_), u"Moved or deleted");
        return;
      }
 +    // What it says about itself while the pointer is on it: the page that's
 +    // open, how far the zip is...
 +    if (look_ && (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED ||
-+                  ZipFiles::Get()->Find(GetPath()))) {
++                  ZipFiles::Get()->Find(GetPath()) ||
++                  GetSoundState(GetPath()).on)) {
 +      if (const std::u16string about = look_->GetAbout(GetCard().get());
 +          !about.empty()) {
 +        SetTexts(GetItem() ? GetItem()
@@ -2938,7 +3086,7 @@
      if (guid_.empty()) {
        const std::u16string kind = KindOf(file_.path);
        SetTexts(GetFileLabel(file_), file_.folder           ? u"Folder"
-@@ -1213,6 +1278,32 @@ class DownloadRow : public LibraryRow {
+@@ -1213,7 +1280,44 @@ class DownloadRow : public LibraryRow {
      was_done_ = done;
    }
  
@@ -2969,9 +3117,21 @@
 +  }
 +
   protected:
++  // The button on a sound plays it right there.
++  void NotifyClick(const ui::Event& event) override {
++    if (!look_ || dragging() || !event.IsLocatedEvent() ||
++        !look_->PressPlay(
++            event.AsLocatedEvent()->location_f() -
++                GetPictureMiddle().OffsetFromOrigin(),
++            /*in_row=*/true,
++            base::BindOnce(&DownloadRow::Open, weak_factory_.GetWeakPtr()))) {
++      LibraryRow::NotifyClick(event);
++    }
++  }
    void AddAfterOpen(ui::SimpleMenuModel* menu) override {
      if (HasFile()) {
-@@ -1221,7 +1312,8 @@ class DownloadRow : public LibraryRow {
+       open_with_ = std::make_unique<OpenWithMenu>(
+@@ -1221,7 +1325,8 @@ class DownloadRow : public LibraryRow {
      }
    }
    virtual void Open() {
@@ -2981,7 +3141,7 @@
        return;
      }
      if (open_override_) {
-@@ -1273,8 +1365,38 @@ class DownloadRow : public LibraryRow {
+@@ -1273,8 +1378,39 @@ class DownloadRow : public LibraryRow {
    }
  
   private:
@@ -3007,6 +3167,7 @@
 +      image_ = gfx::Image();
 +      SetPicture(ui::ImageModel());
 +      look_ = std::make_unique<FileLook>(this, GetFile());
++      look_->ShowPlayButton();
 +      look_->SetChanged(
 +          base::BindRepeating(&DownloadRow::Update, base::Unretained(this)));
 +      FileCards::Get()->Load(
@@ -3020,7 +3181,7 @@
      const base::FilePath path = GetPath();
      image_ = FinderIcon(path);
      if (!image_.IsEmpty()) {
-@@ -1345,12 +1467,15 @@ class DownloadRow : public LibraryRow {
+@@ -1345,12 +1481,15 @@ class DownloadRow : public LibraryRow {
    }
    void DragOut() {
      if (HasFile()) {
@@ -3037,7 +3198,7 @@
    raw_ptr<BrowserWindowInterface> browser_;
    const std::string guid_;
    const MacFile file_;
-@@ -1367,7 +1492,31 @@ class DownloadRow : public LibraryRow {
+@@ -1367,7 +1506,31 @@ class DownloadRow : public LibraryRow {
  BEGIN_METADATA(DownloadRow)
  END_METADATA
  
@@ -3070,7 +3231,7 @@
  class FileTile : public DownloadRow {
    METADATA_HEADER(FileTile, DownloadRow)
  
-@@ -1383,16 +1532,20 @@ class FileTile : public DownloadRow {
+@@ -1383,16 +1546,21 @@ class FileTile : public DownloadRow {
                    ? file.path.BaseName().RemoveExtension().LossyDisplayName()
                    : GetFileLabel(file)) {
      HideParts();
@@ -3083,6 +3244,7 @@
 +                      kTileFoot));
      SetTooltipText(name_);
 +    look_ = std::make_unique<FileLook>(this, file_);
++    look_->ShowPlayButton();
      SetWhenSeen(base::BindOnce(
          [](FileTile* self, base::WeakPtr<Profile> profile) {
            FileCards::Get()->Load(
@@ -3093,7 +3255,7 @@
            self->SchedulePaint();
          },
          base::Unretained(this), browser->GetProfile()->GetWeakPtr()));
-@@ -1400,77 +1553,171 @@ class FileTile : public DownloadRow {
+@@ -1400,77 +1568,181 @@ class FileTile : public DownloadRow {
  
    void StateChanged(ButtonState old_state) override {
      DownloadRow::StateChanged(old_state);
@@ -3227,17 +3389,27 @@
    }
  
   protected:
++  void NotifyClick(const ui::Event& event) override {
++    if (dragging() || !event.IsLocatedEvent() ||
++        !look_->PressPlay(
++            event.AsLocatedEvent()->location_f() -
++                gfx::Vector2dF(GetLeft(), kTileHead),
++            /*in_row=*/false,
++            base::BindOnce(&FileTile::Open, weak_factory_.GetWeakPtr()))) {
++      DownloadRow::NotifyClick(event);
++    }
++  }
    void Open() override {
 -    if (!dragging()) {
 -      open_.Run(file_);
 +    if (dragging()) {
 +      return;
-     }
++    }
 +    // A zip comes out right here, beside itself.
 +    if (look_->kind() == FileLook::Kind::kZip) {
 +      ZipFiles::Get()->Unzip(file_.path, GetWidget()->GetNativeWindow());
 +      return;
-+    }
+     }
 +    open_.Run(file_);
    }
    void AddToMenu(ui::SimpleMenuModel* menu) override {
@@ -3299,7 +3471,7 @@
    base::WeakPtrFactory<FileTile> weak_factory_{this};
  };
  
-@@ -1756,6 +2003,8 @@ const char16_t* NameOf(TagKind kind) {
+@@ -1756,6 +2028,8 @@ const char16_t* NameOf(TagKind kind) {
        return u"Links";
      case TagKind::kTabFolders:
        return u"Tab Folders";
@@ -3308,7 +3480,7 @@
      case TagKind::kPdfs:
        return u"PDFs";
      case TagKind::kImages:
-@@ -1767,7 +2016,21 @@ const char16_t* NameOf(TagKind kind) {
+@@ -1767,7 +2041,21 @@ const char16_t* NameOf(TagKind kind) {
    }
  }
  
@@ -3330,7 +3502,7 @@
    const std::u16string kind = KindOf(path);
    return kind == u"Image"   ? TagKind::kImages
           : kind == u"Video" ? TagKind::kVideos
-@@ -2110,7 +2373,15 @@ LibraryView::LibraryView(BrowserWindowIn
+@@ -2110,7 +2398,15 @@ LibraryView::LibraryView(BrowserWindowIn
      : views::AnimationDelegateViews(this),
        browser_(browser),
        on_moved_(std::move(on_moved)),
@@ -3347,7 +3519,7 @@
    SetPaintToLayer();
    layer()->SetFillsBoundsOpaquely(false);
    GetViewAccessibility().SetRole(ax::mojom::Role::kPane);
-@@ -2170,6 +2441,19 @@ LibraryView::LibraryView(BrowserWindowIn
+@@ -2170,6 +2466,19 @@ LibraryView::LibraryView(BrowserWindowIn
    list_->SetInsideBorderInsets(
        gfx::Insets::TLBR(4, kBodyInset, kBodyInset, kBodyInset));
  
@@ -3367,7 +3539,7 @@
    if (content::DownloadManager* manager = GetManager(browser_)) {
      download_notifier_ =
          std::make_unique<download::AllDownloadItemNotifier>(manager, this);
-@@ -2192,6 +2476,7 @@ LibraryView::LibraryView(BrowserWindowIn
+@@ -2192,6 +2501,7 @@ LibraryView::LibraryView(BrowserWindowIn
              if (self->shelf_ && !list) {
                // In place: one of them may be open under the pointer.
                self->shelf_->Refresh();
@@ -3375,7 +3547,7 @@
                if (self->shown_files_ &&
                    self->shown_files_ != self->GetFilesHere()) {
                  self->RebuildSoon();
-@@ -2265,12 +2550,17 @@ LibraryView::~LibraryView() {
+@@ -2265,12 +2575,17 @@ LibraryView::~LibraryView() {
  
  void LibraryView::Open(LibraryPage page) {
    ShowPage(page);
@@ -3393,7 +3565,7 @@
  }
  
  void LibraryView::Close(bool animate) {
-@@ -2386,6 +2676,7 @@ void LibraryView::Arrive() {
+@@ -2386,6 +2701,7 @@ void LibraryView::Arrive() {
  
  void LibraryView::ShowPage(LibraryPage page) {
    page_ = page;
@@ -3401,7 +3573,7 @@
    // Every visit starts with all the folders.
    inside_.clear();
    only_.clear();
-@@ -2485,6 +2776,19 @@ void LibraryView::RebuildSoon() {
+@@ -2485,6 +2801,19 @@ void LibraryView::RebuildSoon() {
  
  void LibraryView::Rebuild() {
    rebuild_timer_.Stop();
@@ -3421,7 +3593,7 @@
    favicon_tracker_.TryCancelAll();
    history_tracker_.TryCancelAll();
    download_rows_.clear();
-@@ -2524,6 +2828,188 @@ void LibraryView::Rebuild() {
+@@ -2524,6 +2853,188 @@ void LibraryView::Rebuild() {
    list_->InvalidateLayout();
    body_->InvalidateLayout();
    InvalidateLayout();
@@ -3610,7 +3782,7 @@
  }
  
  std::vector<LibraryFile> LibraryView::FindFiles(
-@@ -2601,11 +3087,24 @@ std::optional<std::vector<MacFile>> Libr
+@@ -2601,11 +3112,24 @@ std::optional<std::vector<MacFile>> Libr
    return files;
  }
  
@@ -3635,7 +3807,7 @@
      return;
    }
    shown_files_ = GetFilesHere();
-@@ -2675,6 +3174,15 @@ void LibraryView::AddFolders(const std::
+@@ -2675,6 +3199,15 @@ void LibraryView::AddFolders(const std::
      shelf_ = list_->AddChildView(
          std::make_unique<FolderShelf>(browser_, this, inner));
    }
@@ -3651,7 +3823,7 @@
  
    std::u16string age;
    views::BoxLayoutView* row = nullptr;
-@@ -2697,17 +3205,13 @@ void LibraryView::AddFolders(const std::
+@@ -2697,17 +3230,13 @@ void LibraryView::AddFolders(const std::
      }
      if (!row || in_row == kTilesPerRow) {
        row = list_->AddChildView(std::make_unique<views::BoxLayoutView>());
@@ -3673,7 +3845,7 @@
      ++in_row;
    }
    fill_row();
-@@ -2786,6 +3290,7 @@ void LibraryView::LeaveFolder() {
+@@ -2786,6 +3315,7 @@ void LibraryView::LeaveFolder() {
  
  void LibraryView::ShowTitle() {
    only_.clear();
@@ -3681,7 +3853,7 @@
    search_->SetText(u"");
    scroll_->ScrollToOffset(gfx::PointF());
    // Later: what was clicked goes away with the old page.
-@@ -2827,13 +3332,17 @@ void LibraryView::ShowTitle() {
+@@ -2827,13 +3357,17 @@ void LibraryView::ShowTitle() {
  void LibraryView::OpenFile(const MacFile& file) {
    if (GetFileKind(file) == FileKind::kFolder) {
      EnterFolder({LibraryPlace::Kind::kFolder, file.path});
@@ -3701,7 +3873,7 @@
    std::u16string age;
    for (const LibraryFile& file : files) {
      if (std::u16string next = AgeOf(file.file.time); next != age) {
-@@ -2841,8 +3350,10 @@ void LibraryView::AddDownloads(const std
+@@ -2841,8 +3375,10 @@ void LibraryView::AddDownloads(const std
        AddHeader(age);
      }
      download_rows_.push_back(
@@ -3714,7 +3886,7 @@
    }
    if (files.empty()) {
      ShowEmpty(query.empty() ? u"Nothing here yet" : u"No matches",
-@@ -2962,6 +3473,9 @@ void LibraryView::BindTagsStore() {
+@@ -2962,6 +3498,9 @@ void LibraryView::BindTagsStore() {
            for (LibraryRow* const row : self->tagged_rows_) {
              row->UpdateTags();
            }
@@ -3724,7 +3896,7 @@
          },
          base::Unretained(this)));
    }
-@@ -3543,7 +4057,8 @@ void LibraryView::AddDocumentCard(Profil
+@@ -3543,7 +4082,8 @@ void LibraryView::AddDocumentCard(Profil
  
  void LibraryView::TagFile(LibraryRow* row,
                            Profile* profile,
@@ -3734,7 +3906,7 @@
    if (!profile || !TagsStore::Get(profile)) {
      return;
    }
-@@ -3558,14 +4073,15 @@ void LibraryView::TagFile(LibraryRow* ro
+@@ -3558,14 +4098,15 @@ void LibraryView::TagFile(LibraryRow* ro
                     weak_profile, path),
                 base::BindRepeating(
                     [](base::WeakPtr<Profile> owner,
@@ -3754,7 +3926,7 @@
    tagged_rows_.push_back(row);
  }
  
-@@ -3844,6 +4360,7 @@ void LibraryView::AddTags(const std::u16
+@@ -3844,6 +4385,7 @@ void LibraryView::AddTags(const std::u16
        } else {
          file.file.path = path;
          file.file.time = entry.thing->time;
@@ -3762,7 +3934,7 @@
        }
        const bool gone = gone_files_.contains(path);
        if (entry.profile == browser_->GetProfile()) {
-@@ -3856,6 +4373,25 @@ void LibraryView::AddTags(const std::u16
+@@ -3856,6 +4398,25 @@ void LibraryView::AddTags(const std::u16
            list_->AddChildView(std::make_unique<DownloadRow>(browser_, file));
        if (gone) {
          row->SetGone();
@@ -3788,7 +3960,7 @@
        } else if (entry.profile != browser_->GetProfile()) {
          row->SetOpenOverride(base::BindRepeating(
              &LibraryView::OpenFileInProfile, weak_factory_.GetWeakPtr(),
-@@ -3864,7 +4400,7 @@ void LibraryView::AddTags(const std::u16
+@@ -3864,7 +4425,7 @@ void LibraryView::AddTags(const std::u16
        if (!profile_name.empty()) {
          row->SetProfileBadge(profile_name, profile_icon);
        }
@@ -3863,7 +4035,26 @@
  void ReadAgain(const base::FilePath& folder) {
    LibraryFolders* const library = LibraryFolders::Get();
    const LibraryPlace inside{LibraryPlace::Kind::kFolder, folder};
-@@ -145,6 +146,18 @@ void Ask(const base::FilePath& file, boo
+@@ -129,22 +130,29 @@ void Ask(const base::FilePath& file, boo
+                        name];
+   panel.prompt = copy ? @"Copy" : @"Move";
+   __weak NSWindow* const weak = window;
+-  void (^done)(NSModalResponse) = ^(NSModalResponse response) {
+-    if (response == NSModalResponseOK && panel.URL) {
++  AskForFiles(panel, gfx::NativeWindow(window), ^{
++    if (panel.URL) {
+       CopyOrMoveFile(path,
+                      base::FilePath(base::SysNSStringToUTF8(panel.URL.path)),
+                      copy, gfx::NativeWindow(weak));
+     }
+-  };
+-  if (window) {
+-    [panel beginSheetModalForWindow:window completionHandler:done];
+-  } else {
+-    [panel beginWithCompletionHandler:done];
+-  }
++  });
+ }
  
  }  // namespace
  
@@ -3882,7 +4073,7 @@
  void CopyOrMoveFile(const base::FilePath& from,
                      const base::FilePath& into,
                      bool copy,
-@@ -191,7 +204,8 @@ void CopyOrMoveFile(const base::FilePath
+@@ -191,7 +199,8 @@ void CopyOrMoveFile(const base::FilePath
  
  MoveMenu::MoveMenu(ui::SimpleMenuModel* menu,
                     const base::FilePath& path,
@@ -3892,7 +4083,7 @@
      : path_(path), window_(window) {
    for (const bool copy : {true, false}) {
      ui::SimpleMenuModel* const places = NewMenu();
-@@ -199,6 +213,9 @@ MoveMenu::MoveMenu(ui::SimpleMenuModel*
+@@ -199,6 +208,9 @@ MoveMenu::MoveMenu(ui::SimpleMenuModel*
      menu->AddSubMenu(copy ? kCopyTo : kMoveTo, copy ? u"Copy To" : u"Move To",
                       places);
    }
@@ -3902,7 +4093,7 @@
  }
  
  MoveMenu::~MoveMenu() {
-@@ -273,6 +290,14 @@ void MoveMenu::Fill(ui::SimpleMenuModel*
+@@ -273,6 +285,14 @@ void MoveMenu::Fill(ui::SimpleMenuModel*
    AddTarget(menu, u"Other Folder\u2026", base::FilePath(), copy);
  }
  
@@ -5493,18 +5684,26 @@
  #include "ui/gfx/image/image_skia.h"
  #include "url/gurl.h"
  
-@@ -60,6 +61,10 @@ struct FileCard : base::RefCounted<FileC
+@@ -60,6 +61,8 @@ struct FileCard : base::RefCounted<FileC
    // What's in the file, or only its Finder icon.
    gfx::ImageSkia picture;
    bool preview = false;
 +  // Its icon in Finder, even when there is a preview.
 +  gfx::ImageSkia icon;
-+  // For sound: it brings a picture of its own, not only macOS's note.
-+  bool cover = false;
    // "0:34", for video and sound.
    std::u16string length;
    // For a link: where to, and what's known of it.
-@@ -117,6 +122,9 @@ void PaintFileThumbnail(gfx::Canvas* can
+@@ -97,6 +100,9 @@ class FileCards {
+   ~FileCards();
+ 
+   void Changed(const Key& key);
++  // What's in the file, as in Finder. `type` (as on the web) if its name says
++  // something else than what it is.
++  void AskForPicture(const Key& key, const std::string& type);
+   void OnLink(const Key& key, base::WeakPtr<Profile> profile, GURL url);
+ 
+   std::map<Key, std::unique_ptr<Entry>> cards_;
+@@ -117,6 +123,9 @@ void PaintFileThumbnail(gfx::Canvas* can
                          const gfx::RectF& box,
                          const FileCard* card,
                          bool dark);
@@ -5516,7 +5715,15 @@
  
 --- a/chrome/browser/ui/views/brow/file_card.mm
 +++ b/chrome/browser/ui/views/brow/file_card.mm
-@@ -248,7 +248,8 @@ void FileCards::Load(const MacFile& file
+@@ -24,6 +24,7 @@
+ #include "cc/paint/paint_flags.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/views/brow/small_player.h"
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/favicon_base/favicon_types.h"
+ #include "components/keyed_service/core/service_access_type.h"
+@@ -248,7 +249,8 @@ void FileCards::Load(const MacFile& file
    if (card.kind == FileKind::kFolder) {
      return;  // Drawn as a folder, without a look inside.
    }
@@ -5526,40 +5733,76 @@
    if (card.kind == FileKind::kLink) {
      ++entry->missing;
      base::ThreadPool::PostTaskAndReplyWithResult(
-@@ -263,7 +264,7 @@ void FileCards::Load(const MacFile& file
-     AVURLAsset* const film = [AVURLAsset URLAssetWithURL:UrlOf(file.path)
-                                                  options:nil];
+@@ -260,38 +262,43 @@ void FileCards::Load(const MacFile& file
+   }
+   if (card.kind == FileKind::kVideo || card.kind == FileKind::kSound) {
+     ++entry->missing;
+-    AVURLAsset* const film = [AVURLAsset URLAssetWithURL:UrlOf(file.path)
+-                                                 options:nil];
      const Key copy = key;
 -    [film loadValuesAsynchronouslyForKeys:@[ @"duration" ]
-+    [film loadValuesAsynchronouslyForKeys:@[ @"duration", @"commonMetadata" ]
-                         completionHandler:^{
-                           const double seconds =
-                               [film statusOfValueForKey:@"duration"
-@@ -271,11 +272,23 @@ void FileCards::Load(const MacFile& file
-                                       AVKeyValueStatusLoaded
-                                   ? CMTimeGetSeconds(film.duration)
-                                   : 0;
-+                          const bool cover =
-+                              [film statusOfValueForKey:@"commonMetadata"
-+                                                  error:nil] ==
-+                                  AVKeyValueStatusLoaded &&
-+                              [AVMetadataItem
-+                                  metadataItemsFromArray:film.commonMetadata
-+                                                 withKey:
-+                                                     AVMetadataCommonKeyArtwork
-+                                                keySpace:
-+                                                    AVMetadataKeySpaceCommon]
-+                                      .count > 0;
-                           dispatch_async(dispatch_get_main_queue(), ^{
-                             FileCards* const self = FileCards::Get();
-                             if (const auto it = self->cards_.find(copy);
-                                 it != self->cards_.end()) {
-                               it->second->card->length = LengthOf(seconds);
-+                              it->second->card->cover = cover;
-                               self->Changed(copy);
-                             }
-                           });
-@@ -519,4 +532,30 @@ void PaintFileThumbnail(gfx::Canvas* can
+-                        completionHandler:^{
+-                          const double seconds =
+-                              [film statusOfValueForKey:@"duration"
+-                                                  error:nil] ==
+-                                      AVKeyValueStatusLoaded
+-                                  ? CMTimeGetSeconds(film.duration)
+-                                  : 0;
+-                          dispatch_async(dispatch_get_main_queue(), ^{
+-                            FileCards* const self = FileCards::Get();
+-                            if (const auto it = self->cards_.find(copy);
+-                                it != self->cards_.end()) {
+-                              it->second->card->length = LengthOf(seconds);
+-                              self->Changed(copy);
+-                            }
+-                          });
+-                        }];
+-  }
+-
+-  // What's in the file, as in Finder. Quick Look makes it, on this Mac and in
+-  // a process of its own.
+-  ++entry->missing;
++    LoadFilm(file.path, @[ @"duration" ], ^(AVURLAsset* film, NSString* type) {
++      const double seconds =
++          [film statusOfValueForKey:@"duration" error:nil] ==
++                  AVKeyValueStatusLoaded
++              ? CMTimeGetSeconds(film.duration)
++              : 0;
++      FileCards* const self = FileCards::Get();
++      if (const auto it = self->cards_.find(copy); it != self->cards_.end()) {
++        it->second->card->length = LengthOf(seconds);
++        if (it->second->card->kind == FileKind::kSound) {
++          // Only now: its cover isn't found under a wrong name.
++          self->AskForPicture(copy, base::SysNSStringToUTF8(type));
++        }
++        self->Changed(copy);
++      }
++    });
++  }
++  if (card.kind != FileKind::kSound) {
++    AskForPicture(key, std::string());
++  }
++}
++
++void FileCards::AskForPicture(const Key& key, const std::string& type) {
++  // Quick Look makes it, on this Mac and in a process of its own.
++  ++cards_.find(key)->second->missing;
+   QLThumbnailGenerationRequest* const request =
+       [[QLThumbnailGenerationRequest alloc]
+-            initWithFileAtURL:UrlOf(file.path)
++            initWithFileAtURL:UrlOf(key.first)
+                          size:CGSizeMake(kPictureSide, kPictureSide)
+                         scale:2
+           representationTypes:
+               QLThumbnailGenerationRequestRepresentationTypeThumbnail];
++  if (!type.empty()) {
++    request.contentType =
++        [UTType typeWithMIMEType:base::SysUTF8ToNSString(type)];
++  }
+   const Key copy = key;
+   [QLThumbnailGenerator.sharedGenerator
+       generateBestRepresentationForRequest:request
+@@ -519,4 +526,30 @@ void PaintFileThumbnail(gfx::Canvas* can
    canvas->DrawRoundRect(all, radius, edge);
  }
  
@@ -6729,3 +6972,610 @@
      tags.Put(marker);
    }
    store->SetTags(path, tags);
+--- a/chrome/browser/ui/views/brow/library_folders.mm
++++ b/chrome/browser/ui/views/brow/library_folders.mm
+@@ -15,6 +15,7 @@
+ #include "base/task/thread_pool.h"
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/ui/views/brow/notice.h"
+ #include "components/prefs/pref_service.h"
+ #include "components/prefs/scoped_user_pref_update.h"
+ 
+@@ -221,19 +222,12 @@ void LibraryFolders::Choose(gfx::NativeW
+   panel.allowsMultipleSelection = YES;
+   panel.message = @"Choose folders for the Library. They stay where they are.";
+   panel.prompt = @"Add";
+-  void (^done)(NSModalResponse) = ^(NSModalResponse response) {
+-    if (response == NSModalResponseOK) {
+-      for (NSURL* url in panel.URLs) {
+-        LibraryFolders::Get()->Add(
+-            base::FilePath(base::SysNSStringToUTF8(url.path)));
+-      }
++  AskForFiles(panel, window, ^{
++    for (NSURL* url in panel.URLs) {
++      LibraryFolders::Get()->Add(
++          base::FilePath(base::SysNSStringToUTF8(url.path)));
+     }
+-  };
+-  if (NSWindow* const parent = window.GetNativeNSWindow()) {
+-    [panel beginSheetModalForWindow:parent completionHandler:done];
+-  } else {
+-    [panel beginWithCompletionHandler:done];
+-  }
++  });
+ }
+ 
+ const LibraryFolders::Contents* LibraryFolders::GetContents(
+--- a/chrome/browser/ui/views/brow/library_panel.cc
++++ b/chrome/browser/ui/views/brow/library_panel.cc
+@@ -81,7 +81,7 @@ class LibraryPanel : public views::Bubbl
+     // it.
+     // The small player only lies over it.
+     if (!active && !HasCardOpen(widget->GetNativeWindow()) && !IsMenuOpen() &&
+-        !IsSmallPlayerInUse()) {
++        !IsChoosingFiles() && !IsSmallPlayerInUse()) {
+       Leave();
+     }
+   }
+--- a/chrome/browser/ui/views/brow/notice.h
++++ b/chrome/browser/ui/views/brow/notice.h
+@@ -10,6 +10,10 @@
+ #include "chrome/browser/ui/brow_notice_hook.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
++#if defined(__OBJC__)
++@class NSOpenPanel;
++#endif
++
+ namespace brow {
+ 
+ // The glass card of brow_notice.h, for code that isn't Objective-C.
+@@ -19,6 +23,17 @@ namespace brow {
+ bool HasCardOpen(gfx::NativeWindow window);
+ // Whether one of macOS's menus is open. It may take the focus while it is.
+ bool IsMenuOpen();
++// Whether macOS's window for choosing files is open, asked for by
++// AskForFiles().
++bool IsChoosingFiles();
++#if defined(__OBJC__)
++// Shows `panel` on the browser window that `window` is or lies on, so that what
++// lies there (the Library with tabs on top) stays open and gets the focus back.
++// `chosen` runs if it isn't cancelled.
++void AskForFiles(NSOpenPanel* panel,
++                 gfx::NativeWindow window,
++                 void (^chosen)(void));
++#endif
+ // Runs `other` when a window gets the focus that is neither `window` nor a card
+ // on it, until the runner is gone.
+ base::ScopedClosureRunner WatchOtherWindows(gfx::NativeWindow window,
+--- a/chrome/browser/ui/views/brow/notice.mm
++++ b/chrome/browser/ui/views/brow/notice.mm
+@@ -85,6 +85,43 @@ bool IsMenuOpen() {
+   return open > 0 || ui::GetActiveCocoaMenuAnchorLocation().has_value();
+ }
+ 
++namespace {
++int g_choosing = 0;
++}  // namespace
++
++bool IsChoosingFiles() {
++  return g_choosing > 0;
++}
++
++void AskForFiles(NSOpenPanel* panel,
++                 gfx::NativeWindow window,
++                 void (^chosen)(void)) {
++  __weak NSWindow* const own = window.GetNativeNSWindow();
++  NSWindow* parent = own;
++  while (parent.parentWindow) {
++    parent = parent.parentWindow;
++  }
++  ++g_choosing;
++  void (^const done)(NSModalResponse) = ^(NSModalResponse response) {
++    [panel orderOut:nil];
++    if (response == NSModalResponseOK) {
++      chosen();
++    }
++    // The focus goes to the browser window first.
++    dispatch_async(dispatch_get_main_queue(), ^{
++      if (own.visible) {
++        [own makeKeyWindow];
++      }
++      --g_choosing;
++    });
++  };
++  if (parent) {
++    [panel beginSheetModalForWindow:parent completionHandler:done];
++  } else {
++    [panel beginWithCompletionHandler:done];
++  }
++}
++
+ base::ScopedClosureRunner WatchOtherWindows(gfx::NativeWindow window,
+                                             base::RepeatingClosure other) {
+   __weak NSWindow* const own = window.GetNativeNSWindow();
+@@ -93,8 +130,9 @@ base::ScopedClosureRunner WatchOtherWind
+                   object:nil
+                    queue:nil
+               usingBlock:^(NSNotification* notification) {
+-                if (IsMenuOpen() || IsSmallPlayerInUse()) {
+-                  return;  // The menu itself, or the player.
++                if (IsMenuOpen() || IsChoosingFiles() ||
++                    IsSmallPlayerInUse()) {
++                  return;  // The menu itself, the files, or the player.
+                 }
+                 for (NSWindow* at = notification.object; at;
+                      at = at.parentWindow) {
+--- a/chrome/browser/ui/views/brow/open_with.mm
++++ b/chrome/browser/ui/views/brow/open_with.mm
+@@ -12,6 +12,7 @@
+ #include "base/functional/bind.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/ui/views/brow/notice.h"
+ #include "ui/base/models/image_model.h"
+ #include "ui/gfx/image/image.h"
+ 
+@@ -54,16 +55,11 @@ void AskForApp(const base::FilePath& fil
+                        base::SysUTF16ToNSString(
+                            path.BaseName().LossyDisplayName())];
+   panel.prompt = @"Open";
+-  void (^done)(NSModalResponse) = ^(NSModalResponse response) {
+-    if (response == NSModalResponseOK && panel.URL) {
++  AskForFiles(panel, gfx::NativeWindow(window), ^{
++    if (panel.URL) {
+       OpenWith(path, panel.URL);
+     }
+-  };
+-  if (window) {
+-    [panel beginSheetModalForWindow:window completionHandler:done];
+-  } else {
+-    [panel beginWithCompletionHandler:done];
+-  }
++  });
+ }
+ 
+ }  // namespace
+--- a/chrome/browser/ui/views/brow/small_player.h
++++ b/chrome/browser/ui/views/brow/small_player.h
+@@ -7,16 +7,23 @@
+ 
+ #include <string>
+ 
++#include "base/callback_list.h"
+ #include "base/files/file_path.h"
+-#include "base/functional/callback_forward.h"
++#include "base/functional/callback.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/native_ui_types.h"
+ 
++#if defined(__OBJC__)
++#import <Foundation/Foundation.h>
++@class AVURLAsset;
++#endif
++
+ namespace brow {
+ 
+ // Plays a video or sound file from this Mac in a small window over `parent`. A
+ // sound gets a small card with its name, a slider and the buttons. Drag it
+-// anywhere, or by a corner to make it larger; there is only one at a time.
++// anywhere, or by a corner to make it larger; there is only one at a time. A
++// sound that plays where its file is shown moves over and goes on.
+ // `cannot` runs if macOS can't play it. It opens beside the pointer, or beside
+ // `beside` (on the screen) to leave that free.
+ void PlayInSmallPlayer(const base::FilePath& path,
+@@ -37,6 +44,30 @@ void ShowInSmallPlayer(const base::FileP
+ // what lies below it, so nothing there should close.
+ bool IsSmallPlayerInUse();
+ 
++#if defined(__OBJC__)
++// Opens a video or sound file and loads `keys` of it. macOS goes by the name
++// alone and refuses e.g. an ".mp3" that is an M4A inside; such a file is opened
++// as what it really is, which `type` tells then. `done` runs on the main thread.
++void LoadFilm(const base::FilePath& path,
++              NSArray<NSString*>* keys,
++              void (^done)(AVURLAsset* film, NSString* type));
++#endif
++
++// A sound that plays right where its file is shown, without a window. There is
++// only one at a time, and none while the small player plays something.
++struct SoundState {
++  bool on = false;  // It plays, or is paused on its way.
++  bool playing = false;
++  double at = 0;
++  double seconds = 0;
++};
++SoundState GetSoundState(const base::FilePath& path);
++// `cannot` runs if macOS can't play it.
++void PlayOrPauseSound(const base::FilePath& path, base::OnceClosure cannot);
++void StopSound();
++// Runs when it starts, stops or moves on.
++base::CallbackListSubscription AddSoundChanged(base::RepeatingClosure changed);
++
+ }  // namespace brow
+ 
+ #endif  // CHROME_BROWSER_UI_VIEWS_BROW_SMALL_PLAYER_H_
+--- a/chrome/browser/ui/views/brow/small_player.mm
++++ b/chrome/browser/ui/views/brow/small_player.mm
+@@ -21,6 +21,7 @@
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
++#include "base/no_destructor.h"
+ #include "base/strings/sys_string_conversions.h"
+ #include "base/task/thread_pool.h"
+ #include "services/data_decoder/public/cpp/decode_image.h"
+@@ -565,6 +566,10 @@ float g_volume = 1;
+                        pointer:(NSPoint)pointer
+                         beside:(NSRect)beside
+                         parent:(NSWindow*)parent;
++- (void)pause;
++// The file it plays, and how far it is in it (invalid for another one).
++@property(nonatomic, copy) NSString* file;
++- (CMTime)timeOf:(const base::FilePath&)path;
+ @end
+ 
+ namespace {
+@@ -612,6 +617,7 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+   BOOL _resting;
+   BOOL _fullScreen;
+   NSTimeInterval _looked;
++  NSString* _file;
+   // Had the keyboard before a click in here; gets it back.
+   __weak NSWindow* _before;
+   AVPlayer* _player;
+@@ -620,6 +626,7 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+   id _watch;
+   BOOL _watchingRate;
+ }
++@synthesize file = _file;
+ 
+ - (instancetype)initWithPlayer:(AVPlayer*)player
+                        picture:(CGImageRef)picture
+@@ -1045,6 +1052,16 @@ NSRect PlaceFor(NSSize size, NSPoint poi
+                               }];
+ }
+ 
++- (void)pause {
++  [_player pause];
++}
++
++- (CMTime)timeOf:(const base::FilePath&)path {
++  return _player && [_file isEqualToString:base::SysUTF8ToNSString(path.value())]
++             ? _player.currentTime
++             : kCMTimeInvalid;
++}
++
+ - (BOOL)canBecomeKeyWindow {
+   return YES;
+ }
+@@ -1181,6 +1198,216 @@ bool IsSmallPlayerInUse() {
+          (g_player.keyWindow || NSApp.currentEvent.window == g_player);
+ }
+ 
++namespace {
++// What kind of sound or film a file is, by how it begins. Reads the disk.
++NSString* TypeInside(const base::FilePath& path) {
++  std::string start;
++  base::ReadFileToStringWithMaxSize(path, &start, 12);
++  if (start.size() < 12) {
++    return nil;
++  }
++  const std::string_view all(start);
++  const auto byte = [&all](size_t at) {
++    return static_cast<unsigned char>(all[at]);
++  };
++  if (all.substr(4, 4) == "ftyp") {
++    return @"audio/mp4";
++  }
++  if (all.starts_with("RIFF") && all.substr(8, 4) == "WAVE") {
++    return @"audio/wav";
++  }
++  if (all.starts_with("FORM")) {
++    return @"audio/aiff";
++  }
++  if (all.starts_with("fLaC")) {
++    return @"audio/flac";
++  }
++  if (all.starts_with("caff")) {
++    return @"audio/x-caf";
++  }
++  if (all.starts_with("ID3")) {
++    return @"audio/mpeg";
++  }
++  if (byte(0) == 0xFF && (byte(1) & 0xE0) == 0xE0) {
++    return (byte(1) & 0x06) ? @"audio/mpeg" : @"audio/aac";
++  }
++  return nil;
++}
++
++bool CanPlay(AVURLAsset* film) {
++  return [film statusOfValueForKey:@"playable" error:nil] ==
++             AVKeyValueStatusLoaded &&
++         film.playable;
++}
++}  // namespace
++
++void LoadFilm(const base::FilePath& file,
++              NSArray<NSString*>* keys,
++              void (^done)(AVURLAsset* film, NSString* type)) {
++  const base::FilePath path = file;  // For the blocks, which are run later.
++  NSURL* const url =
++      [NSURL fileURLWithPath:base::SysUTF8ToNSString(path.value())];
++  NSArray<NSString*>* const all = [keys arrayByAddingObject:@"playable"];
++  AVURLAsset* const film = [AVURLAsset URLAssetWithURL:url options:nil];
++  void (^const again)(NSString*) = ^(NSString* type) {
++    if (!type) {
++      done(film, nil);
++      return;
++    }
++    NSDictionary* options = nil;
++    if (@available(macOS 14, *)) {
++      options = @{AVURLAssetOverrideMIMETypeKey : type};
++    }
++    AVURLAsset* const other = [AVURLAsset URLAssetWithURL:url options:options];
++    [other loadValuesAsynchronouslyForKeys:all
++                         completionHandler:^{
++                           dispatch_async(dispatch_get_main_queue(), ^{
++                             if (CanPlay(other)) {
++                               done(other, type);
++                             } else {
++                               done(film, nil);
++                             }
++                           });
++                         }];
++  };
++  [film loadValuesAsynchronouslyForKeys:all
++                      completionHandler:^{
++                        dispatch_async(dispatch_get_main_queue(), ^{
++                          if (CanPlay(film)) {
++                            done(film, nil);
++                            return;
++                          }
++                          base::ThreadPool::PostTaskAndReplyWithResult(
++                              FROM_HERE,
++                              {base::MayBlock(),
++                               base::TaskPriority::USER_VISIBLE},
++                              base::BindOnce(&TypeInside, path),
++                              base::BindOnce(again));
++                        });
++                      }];
++}
++
++namespace {
++struct Sound {
++  base::FilePath path;
++  AVPlayer* __strong player = nil;
++  id __strong clock = nil;
++  id __strong end = nil;
++  double seconds = 0;
++  int asked = 0;
++  base::RepeatingClosureList changed;
++};
++Sound& GetSound() {
++  static base::NoDestructor<Sound> sound;
++  return *sound;
++}
++}  // namespace
++
++SoundState GetSoundState(const base::FilePath& path) {
++  const Sound& sound = GetSound();
++  if (!sound.player || sound.path != path) {
++    return SoundState();
++  }
++  return {.on = true,
++          .playing = sound.player.rate > 0,
++          .at = CMTimeGetSeconds(sound.player.currentTime),
++          .seconds = sound.seconds};
++}
++
++base::CallbackListSubscription AddSoundChanged(base::RepeatingClosure changed) {
++  return GetSound().changed.Add(std::move(changed));
++}
++
++namespace {
++// Gives the player away as it is, or nil if there's none.
++AVPlayer* TakeSound() {
++  Sound& sound = GetSound();
++  ++sound.asked;
++  sound.path = base::FilePath();
++  AVPlayer* const player = sound.player;
++  if (!player) {
++    return nil;
++  }
++  [sound.player removeTimeObserver:sound.clock];
++  [NSNotificationCenter.defaultCenter removeObserver:sound.end];
++  sound.player = nil;
++  sound.clock = nil;
++  sound.end = nil;
++  sound.changed.Notify();
++  return player;
++}
++}  // namespace
++
++void StopSound() {
++  [TakeSound() pause];
++}
++
++void PlayOrPauseSound(const base::FilePath& path, base::OnceClosure cannot) {
++  Sound& sound = GetSound();
++  if (sound.path == path) {
++    if (!sound.player) {
++      StopSound();  // It was still being opened.
++    } else {
++      if (sound.player.rate > 0) {
++        [sound.player pause];
++      } else {
++        [g_player pause];
++        [sound.player play];
++      }
++      sound.changed.Notify();
++    }
++    return;
++  }
++  StopSound();
++  sound.path = path;
++  const int asked = sound.asked;
++  // The small player may be in the middle of it.
++  const CMTime start = g_player ? [g_player timeOf:path] : kCMTimeInvalid;
++  __block base::OnceClosure otherwise = std::move(cannot);
++  LoadFilm(path, @[ @"duration" ], ^(AVURLAsset* asset, NSString*) {
++    Sound& now = GetSound();
++    if (asked != now.asked) {
++      return;
++    }
++    if (!CanPlay(asset)) {
++      StopSound();
++      std::move(otherwise).Run();
++      return;
++    }
++    const double seconds = CMTimeGetSeconds(asset.duration);
++    now.seconds = std::isfinite(seconds) ? std::max(0.0, seconds) : 0;
++    now.player =
++        [AVPlayer playerWithPlayerItem:[AVPlayerItem playerItemWithAsset:asset]];
++    now.player.volume = g_volume;
++    if (CMTIME_IS_NUMERIC(start) &&
++        CMTimeGetSeconds(start) < now.seconds - .5) {
++      [now.player seekToTime:start
++             toleranceBefore:kCMTimeZero
++              toleranceAfter:kCMTimeZero];
++    }
++    // Often enough for a ring that fills smoothly, and no more.
++    now.clock = [now.player
++        addPeriodicTimeObserverForInterval:CMTimeMakeWithSeconds(
++                                               std::clamp(now.seconds / 160,
++                                                          1.0 / 30, .5),
++                                               600)
++                                     queue:dispatch_get_main_queue()
++                                usingBlock:^(CMTime) {
++                                  GetSound().changed.Notify();
++                                }];
++    now.end = [NSNotificationCenter.defaultCenter
++        addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
++                    object:now.player.currentItem
++                     queue:NSOperationQueue.mainQueue
++                usingBlock:^(NSNotification*) {
++                  StopSound();
++                }];
++    [g_player pause];
++    [now.player play];
++    now.changed.Notify();
++  });
++}
++
+ void PlayInSmallPlayer(const base::FilePath& path,
+                        const std::u16string& name,
+                        gfx::NativeWindow parent,
+@@ -1189,64 +1416,58 @@ void PlayInSmallPlayer(const base::FileP
+   const NSRect free =
+       beside.IsEmpty() ? NSZeroRect : gfx::ScreenRectToNSRect(beside);
+   NSWindow* const window = parent.GetNativeNSWindow();
+-  AVURLAsset* const film = [AVURLAsset
+-      URLAssetWithURL:[NSURL fileURLWithPath:base::SysUTF8ToNSString(
+-                                                 path.value())]
+-              options:nil];
+   // Where it was clicked, however long the file takes to open.
+   const NSPoint pointer = NSEvent.mouseLocation;
+   const int asked = ++g_asked;
+   NSString* const title = base::SysUTF16ToNSString(name);
++  NSString* const file = base::SysUTF8ToNSString(path.value());
++  void (^const show)(AVPlayer*, NSSize, BOOL) =
++      ^(AVPlayer* player, NSSize size, BOOL sound) {
++        [g_player finish];
++        g_player = [[BrowSmallPlayer alloc] initWithPlayer:player
++                                                   picture:nil
++                                                    moving:nil
++                                                      name:title
++                                                      size:size
++                                                     sound:sound
++                                                   pointer:pointer
++                                                    beside:free
++                                                    parent:window];
++        g_player.file = file;
++        [player play];
++      };
++  if (window && GetSoundState(path).on) {
++    // It plays already: goes on without a gap.
++    show(TakeSound(), NSMakeSize(kSoundWidth, kSoundHeight), YES);
++    return;
++  }
+   __block base::OnceClosure otherwise = std::move(cannot);
+-  [film
+-      loadValuesAsynchronouslyForKeys:@[ @"playable", @"tracks" ]
+-                    completionHandler:^{
+-                      dispatch_async(dispatch_get_main_queue(), ^{
+-                        if (asked != g_asked) {
+-                          return;
+-                        }
+-                        if ([film statusOfValueForKey:@"playable"
+-                                                error:nil] !=
+-                                AVKeyValueStatusLoaded ||
+-                            !film.playable || !window) {
+-                          std::move(otherwise).Run();
+-                          return;
+-                        }
+-                        [g_player finish];
+-                        AVAssetTrack* const track =
+-                            [film tracksWithMediaType:AVMediaTypeVideo]
+-                                .firstObject;
+-                        NSSize size =
+-                            NSMakeSize(kSoundWidth, kSoundHeight);
+-                        if (track) {
+-                          const CGRect box = CGRectApplyAffineTransform(
+-                              CGRectMake(0, 0, track.naturalSize.width,
+-                                         track.naturalSize.height),
+-                              track.preferredTransform);
+-                          const CGFloat shape =
+-                              box.size.width > 0 && box.size.height > 0
+-                                  ? box.size.height / box.size.width
+-                                  : 9.0 / 16;
+-                          size.height = std::min(kMostHeight, kWidth * shape);
+-                          size.width = std::max<CGFloat>(
+-                              240, std::min(kWidth, size.height / shape));
+-                        }
+-                        AVPlayer* const player = [AVPlayer
+-                            playerWithPlayerItem:
+-                                [AVPlayerItem playerItemWithAsset:film]];
+-                        g_player =
+-                            [[BrowSmallPlayer alloc] initWithPlayer:player
+-                                                            picture:nil
+-                                                             moving:nil
+-                                                               name:title
+-                                                               size:size
+-                                                              sound:!track
+-                                                            pointer:pointer
+-                                                             beside:free
+-                                                             parent:window];
+-                        [player play];
+-                      });
+-                    }];
++  LoadFilm(path, @[ @"tracks" ], ^(AVURLAsset* film, NSString*) {
++    if (asked != g_asked) {
++      return;
++    }
++    if (!CanPlay(film) || !window) {
++      std::move(otherwise).Run();
++      return;
++    }
++    AVAssetTrack* const track =
++        [film tracksWithMediaType:AVMediaTypeVideo].firstObject;
++    NSSize size = NSMakeSize(kSoundWidth, kSoundHeight);
++    if (track) {
++      const CGRect box = CGRectApplyAffineTransform(
++          CGRectMake(0, 0, track.naturalSize.width, track.naturalSize.height),
++          track.preferredTransform);
++      const CGFloat shape = box.size.width > 0 && box.size.height > 0
++                                ? box.size.height / box.size.width
++                                : 9.0 / 16;
++      size.height = std::min(kMostHeight, kWidth * shape);
++      size.width =
++          std::max<CGFloat>(240, std::min(kWidth, size.height / shape));
++    }
++    StopSound();
++    show([AVPlayer playerWithPlayerItem:[AVPlayerItem playerItemWithAsset:film]],
++         size, !track);
++  });
+ }
+ 
+ void ShowInSmallPlayer(const base::FilePath& file,
