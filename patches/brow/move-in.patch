@@ -1,0 +1,2865 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -1951,6 +1951,11 @@ class AppControllerProfileObserver : pub
+       break;
+     }
+     case IDC_IMPORT_SETTINGS: {
++      // brow: its own page, which brings spaces too.
++      if (brow::g_show_import_hook) {
++        brow::g_show_import_hook(profile);
++        break;
++      }
+       if (BrowserWindowInterface* browser = ActivateBrowser(profile)) {
+         chrome::ShowImportDialog(browser);
+       } else {
+--- a/chrome/browser/ui/brow_settings_hook.h
++++ b/chrome/browser/ui/brow_settings_hook.h
+@@ -16,6 +16,8 @@ using ShowSettingsHook = void (*)(Profil
+ extern ShowSettingsHook g_show_settings_hook;
+ // The same window, on the page about this profile.
+ extern ShowSettingsHook g_show_profile_settings_hook;
++// brow's page that brings things from another browser.
++extern ShowSettingsHook g_show_import_hook;
+ 
+ }  // namespace brow
+ 
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -41,6 +41,7 @@ brow::OpenByLinkRuleHook brow::g_open_by
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_profile_settings_hook = nullptr;
++brow::ShowSettingsHook brow::g_show_import_hook = nullptr;
+ brow::ShowPasswordsHook brow::g_show_passwords_hook = nullptr;
+ brow::TogglePagePanelHook brow::g_toggle_page_panel_hook = nullptr;
+ brow::ScreenshotHook brow::g_screenshot_hook = nullptr;
+@@ -1562,6 +1563,10 @@ void BrowserCommandController::HandleCom
+       break;
+     }
+     case IDC_IMPORT_SETTINGS:
++      if (brow::g_show_import_hook) {
++        brow::g_show_import_hook(browser_->GetProfile());
++        break;
++      }
+       ShowImportDialog(browser_);
+       break;
+     case IDC_TOGGLE_REQUEST_TABLET_SITE:
+--- a/chrome/browser/ui/views/brow/arc_import.cc
++++ b/chrome/browser/ui/views/brow/arc_import.cc
+@@ -4,23 +4,28 @@
+ //
+ // How Arc's file is laid out was learned from Volet's src/lib/import/arc.ts
+ // (github.com/pierregoutheraud/volet, GPL-3.0-or-later) and from Helium's
+-// chrome/utility/importer/arc_sidebar_importer.cc (GPL-3.0).
++// chrome/utility/importer/arc_sidebar_importer.cc (GPL-3.0). Profiles, colours,
++// splits and open tabs: from Cra's ArcImporter, ArcThemeImport and ArcSpaceIcon
++// (https://github.com/crabrowser/cra). Copyright (c) 2026 Victor Kildahl, MIT
++// License: see third_party/cra/LICENSE.
+ 
+ #include "chrome/browser/ui/views/brow/arc_import.h"
+ 
++#include <algorithm>
++#include <iterator>
+ #include <map>
+ #include <set>
+ #include <utility>
+ 
+-#include "base/base_paths.h"
+-#include "base/files/file_path.h"
++#include "base/containers/fixed_flat_map.h"
+ #include "base/files/file_util.h"
+ #include "base/json/json_reader.h"
+ #include "base/memory/raw_ref.h"
+-#include "base/path_service.h"
+ #include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversion_utils.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/uuid.h"
++#include "chrome/browser/ui/views/brow/imported_sidebar.h"
+ 
+ namespace brow {
+ 
+@@ -28,16 +33,62 @@ namespace {
+ 
+ // Much more than any sidebar; keeps a broken file from filling memory.
+ constexpr size_t kMaxFileSize = 64 * 1024 * 1024;
+-constexpr size_t kMaxTabs = 1000;
+ constexpr int kMaxDepth = 30;
+ 
+ using Items = std::map<std::string, const base::DictValue*>;
+ 
++// Arc's own icons, and which of brow's says the same.
++constexpr auto kIcons = base::MakeFixedFlatMap<std::string_view,
++                                               std::string_view>({
++    {"airplane", "plane"},       {"bag", "bag"},
++    {"barbell", "weights"},      {"baseball", "ball"},
++    {"bonfire", "flame"},        {"book", "book"},
++    {"bulb", "bulb"},            {"chatBubbleEllipses", "chat"},
++    {"cloud", "cloud"},          {"cloudOutline", "cloud"},
++    {"code", "code"},            {"colorPallete", "palette"},
++    {"flag", "flag"},            {"flash", "bolt"},
++    {"gift", "gift"},            {"heart", "heart"},
++    {"leaf", "leaf"},            {"mail", "mail"},
++    {"map", "pin"},              {"moon", "moon"},
++    {"musicalNote", "music"},    {"paw", "paw"},
++    {"planet", "planet"},        {"star", "star"},
++    {"sunny", "sun"},            {"terminal", "code"},
++    {"video", "film"},
++});
++
++// What stands on a space or a folder: an emoji, or one of brow's icons.
++std::string FindIcon(const base::DictValue* info) {
++  const base::DictValue* const icon =
++      info ? info->FindDict("iconType") : nullptr;
++  if (!icon) {
++    return std::string();
++  }
++  if (const std::string* const emoji = icon->FindString("emoji_v2");
++      emoji && IsEmoji(*emoji)) {
++    return *emoji;
++  }
++  // The older way: the number of the character.
++  if (const std::optional<int> number = icon->FindInt("emoji");
++      number && *number > 0xFF) {
++    std::string emoji;
++    base::WriteUnicodeCharacter(static_cast<base_icu::UChar32>(*number),
++                                &emoji);
++    return emoji;
++  }
++  const std::string* const name = icon->FindString("icon");
++  const auto known = name ? kIcons.find(*name) : kIcons.end();
++  return known == kIcons.end() ? std::string() : std::string(known->second);
++}
++
+ // Fills one space from the items inside a container.
+ struct Walker {
+   const raw_ref<const Items> items;
+   const raw_ref<ImportedSpace> space;
+-  std::set<std::string> seen;
++  // Where tabs go: the saved ones, or the open ones (without folders).
++  const raw_ref<std::vector<ImportedTab>> tabs;
++  const bool open = false;
++  std::set<std::string> seen = {};
++  int splits = 0;
+ 
+   const base::DictValue* Find(const std::string& id) const {
+     const auto it = items->find(id);
+@@ -60,7 +111,7 @@ struct Walker {
+ 
+   void Walk(const std::string& id, const std::string& folder, int depth) {
+     const base::DictValue* const item = Find(id);
+-    if (!item || !seen.insert(id).second || space->tabs.size() >= kMaxTabs) {
++    if (!item || !seen.insert(id).second) {
+       return;
+     }
+     const std::string* const title = item->FindString("title");
+@@ -70,46 +121,137 @@ struct Walker {
+       const std::string* const address = tab->FindString("savedURL");
+       GURL url(address ? *address : std::string());
+       // Arc's own pages (arc://) don't exist here.
+-      if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS()) {
++      if (!CanComeAlong(url)) {
++        return;
++      }
++      if (tabs->size() >= (open ? kMostImportedOpenTabs : kMostImportedTabs)) {
++        ++space->left_out;
+         return;
+       }
+       // `title` is a name you gave it, `savedTitle` the page's own.
+-      const std::string* name = title && !title->empty()
+-                                    ? title
+-                                    : tab->FindString("savedTitle");
+-      space->tabs.push_back(
++      const std::string* const name = title && !title->empty()
++                                          ? title
++                                          : tab->FindString("savedTitle");
++      tabs->push_back(
+           {std::move(url), name ? base::UTF8ToUTF16(*name) : std::u16string(),
+            folder});
+       return;
+     }
+-    if (data && data->FindDict("list")) {
++    const base::DictValue* const list = data ? data->FindDict("list") : nullptr;
++    if (list && !open) {
+       Folder made;
+       made.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+       made.name = title && !title->empty() ? base::UTF8ToUTF16(*title)
+                                            : std::u16string(u"Folder");
+       made.parent = folder;
+       made.open = false;
+-      made.spot = static_cast<int>(space->tabs.size());
++      made.icon = FindIcon(list->FindDict("customInfo"));
++      made.spot = static_cast<int>(tabs->size());
+       const std::string made_id = made.id;
+       space->folders.push_back(std::move(made));
+       WalkChildren(*item, made_id, depth + 1);
+       return;
+     }
+-    // Anything else that holds tabs (a split): just what's in it.
++    // Anything else that holds tabs: just what's in it.
++    const size_t first = tabs->size();
++    const size_t folders = space->folders.size();
+     WalkChildren(*item, folder, depth + 1);
++    if (data && data->FindDict("splitView") && tabs->size() == first + 2 &&
++        space->folders.size() == folders && !(*tabs)[first].split &&
++        !(*tabs)[first + 1].split) {
++      (*tabs)[first].split = (*tabs)[first + 1].split = ++splits;
++    }
+   }
+ };
+ 
+-std::string FindIcon(const base::DictValue& space) {
+-  const base::DictValue* const icon =
+-      space.FindDictByDottedPath("customInfo.iconType");
+-  const std::string* const emoji =
+-      icon ? icon->FindString("emoji_v2") : nullptr;
+-  // An emoji, not a name of one of Arc's drawings.
+-  return emoji && !emoji->empty() && emoji->size() <= 32 &&
+-                 !base::IsStringASCII(*emoji)
+-             ? *emoji
+-             : std::string();
++// Arc's numbers can be beyond sRGB.
++std::optional<Rgb> ReadColour(const base::DictValue* dict) {
++  const std::optional<double> r = dict ? dict->FindDouble("red") : std::nullopt;
++  const std::optional<double> g =
++      dict ? dict->FindDouble("green") : std::nullopt;
++  const std::optional<double> b =
++      dict ? dict->FindDouble("blue") : std::nullopt;
++  if (!r || !g || !b) {
++    return std::nullopt;
++  }
++  return Rgb{std::clamp(*r, 0.0, 1.0), std::clamp(*g, 0.0, 1.0),
++             std::clamp(*b, 0.0, 1.0)};
++}
++
++void AddColours(const base::ListValue* list, std::vector<Rgb>& colours) {
++  if (!list) {
++    return;
++  }
++  for (const base::Value& value : *list) {
++    const base::DictValue* const dict = value.GetIfDict();
++    // The clear end of what Arc lays over the first two.
++    if (!dict || dict->FindDouble("alpha").value_or(1) <= 0) {
++      continue;
++    }
++    if (const std::optional<Rgb> colour = ReadColour(dict)) {
++      colours.push_back(*colour);
++    }
++  }
++}
++
++std::optional<SpaceLook> FindLook(const base::DictValue& space) {
++  const base::DictValue* const theme =
++      space.FindDictByDottedPath("customInfo.windowTheme");
++  if (!theme) {
++    return std::nullopt;
++  }
++  // One for light and one for dark: brow's go with both, so the light one.
++  const base::DictValue* half =
++      theme->FindDictByDottedPath("background.appearanceBased.light");
++  if (!half) {
++    half = theme->FindDictByDottedPath("background.appearanceBased.dark");
++  }
++  if (!half) {
++    half = theme->FindDictByDottedPath("background.single._0");
++  }
++  const base::DictValue* const style =
++      half ? half->FindDictByDottedPath("style.color._0") : nullptr;
++  std::vector<Rgb> colours;
++  std::optional<Wheel> wheel;
++  const base::DictValue* source = nullptr;
++  if (style) {
++    if ((source = style->FindDictByDottedPath("blendedSingleColor._0"))) {
++      if (const std::optional<Rgb> colour =
++              ReadColour(source->FindDict("color"))) {
++        colours.push_back(*colour);
++      }
++    } else if ((source = style->FindDictByDottedPath("blendedGradient._0"))) {
++      AddColours(source->FindList("baseColors"), colours);
++      AddColours(source->FindList("overlayColors"), colours);
++      if (source->FindDictByDottedPath("wheel.analogous")) {
++        wheel = Wheel::kNeighbours;
++      } else if (source->FindDictByDottedPath("wheel.complimentary")) {
++        wheel = Wheel::kOpposites;
++      }
++    }
++  }
++  if (colours.empty()) {
++    if (const std::optional<Rgb> colour = ReadColour(
++            theme->FindDictByDottedPath("primaryColorPalette.midTone"))) {
++      colours.push_back(*colour);
++    }
++  }
++  const auto part = [&](const char* key, double otherwise) {
++    const base::DictValue* const modifiers =
++        source ? source->FindDict("modifiers") : nullptr;
++    return modifiers ? modifiers->FindDouble(key).value_or(otherwise)
++                     : otherwise;
++  };
++  return MakeLook(colours, part("intensityFactor", SpaceLook().strength),
++                  part("noiseFactor", 0), wheel);
++}
++
++// {"default": true} or {"custom": {"_0": {"directoryBasename": "Profile 1"}}}
++std::string FindProfile(const base::DictValue* profile) {
++  const std::string* const folder =
++      profile ? profile->FindStringByDottedPath("custom._0.directoryBasename")
++              : nullptr;
++  return folder && !folder->empty() ? *folder : "Default";
+ }
+ 
+ // The id that comes after `label` in ["pinned", id, "unpinned", id].
+@@ -133,6 +275,10 @@ ImportedSpace& ImportedSpace::operator=(
+ ImportedSpace& ImportedSpace::operator=(ImportedSpace&&) = default;
+ ImportedSpace::~ImportedSpace() = default;
+ 
++bool ImportedSpace::IsEmpty() const {
++  return tabs.empty() && folders.empty() && open.empty() && pins.empty();
++}
++
+ std::vector<ImportedSpace> ParseArcSidebar(const base::DictValue& root) {
+   std::vector<ImportedSpace> spaces;
+   const base::ListValue* const containers =
+@@ -140,51 +286,71 @@ std::vector<ImportedSpace> ParseArcSideb
+   if (!containers) {
+     return spaces;
+   }
+-  const base::ListValue* space_list = nullptr;
+-  const base::ListValue* item_list = nullptr;
+-  const base::ListValue* top_list = nullptr;
++  // There can be an older one, with next to nothing in it, before the real one.
++  const base::DictValue* main = nullptr;
++  size_t most = 0;
+   for (const base::Value& value : *containers) {
+     const base::DictValue* const container = value.GetIfDict();
+-    if (container && container->FindList("spaces") &&
+-        container->FindList("items")) {
+-      space_list = container->FindList("spaces");
+-      item_list = container->FindList("items");
+-      top_list = container->FindList("topAppsContainerIDs");
+-      break;
++    const base::ListValue* const list =
++        container && container->FindList("spaces")
++            ? container->FindList("items")
++            : nullptr;
++    if (list && (!main || list->size() > most)) {
++      main = container;
++      most = list->size();
+     }
+   }
+-  if (!space_list) {
++  if (!main) {
+     return spaces;
+   }
+   // Both lists go: id, object, id, object...
+   Items items;
+-  for (size_t i = 0; i + 1 < item_list->size(); ++i) {
+-    const std::string* const id = (*item_list)[i].GetIfString();
+-    const base::DictValue* const item = (*item_list)[i + 1].GetIfDict();
++  const base::ListValue& item_list = *main->FindList("items");
++  for (size_t i = 0; i + 1 < item_list.size(); ++i) {
++    const std::string* const id = item_list[i].GetIfString();
++    const base::DictValue* const item = item_list[i + 1].GetIfDict();
+     if (id && item) {
+       items[*id] = item;
+     }
+   }
+ 
+-  std::vector<GURL> pins;
+-  if (top_list) {
+-    for (const base::Value& value : *top_list) {
+-      const std::string* const id = value.GetIfString();
+-      if (!id || !items.contains(*id)) {
+-        continue;
++  // Every profile has favourites of its own; its spaces share them.
++  std::map<std::string, std::vector<GURL>> pins;
++  const auto add_pins = [&](const std::string& profile,
++                            const base::DictValue& container) {
++    ImportedSpace top;
++    Walker walker{ToRawRef(items), ToRawRef(top), ToRawRef(top.tabs)};
++    walker.WalkChildren(container, std::string(), 0);
++    std::vector<GURL>& list = pins[profile];
++    for (ImportedTab& tab : top.tabs) {
++      if (!std::ranges::contains(list, tab.url)) {
++        list.push_back(std::move(tab.url));
+       }
+-      // The first profile's.
+-      ImportedSpace top;
+-      Walker walker{ToRawRef(items), ToRawRef(top), {}};
+-      walker.WalkChildren(*items[*id], std::string(), 0);
+-      for (ImportedTab& tab : top.tabs) {
+-        pins.push_back(std::move(tab.url));
++    }
++  };
++  for (const auto& [id, item] : items) {
++    if (const base::DictValue* const top = item->FindDictByDottedPath(
++            "data.itemContainer.containerType.topApps")) {
++      add_pins(FindProfile(top->FindDict("_0")), *item);
++    }
++  }
++  if (const base::ListValue* const tops =
++          pins.empty() ? main->FindList("topAppsContainerIDs") : nullptr) {
++    // Profile, id, profile, id... or only ids.
++    std::string profile = "Default";
++    for (const base::Value& value : *tops) {
++      if (value.is_dict()) {
++        profile = FindProfile(&value.GetDict());
++      } else if (value.is_string()) {
++        const auto item = items.find(value.GetString());
++        if (item != items.end() && !pins.contains(profile)) {
++          add_pins(profile, *item->second);
++        }
+       }
+-      break;
+     }
+   }
+ 
+-  for (const base::Value& value : *space_list) {
++  for (const base::Value& value : *main->FindList("spaces")) {
+     const base::DictValue* const stored = value.GetIfDict();
+     if (!stored) {
+       continue;
+@@ -197,28 +363,37 @@ std::vector<ImportedSpace> ParseArcSideb
+     if (space.name.empty()) {
+       space.name = "From Arc";
+     }
+-    space.icon = FindIcon(*stored);
+-    const std::string* const pinned =
+-        FindAfter(stored->FindList("containerIDs"), "pinned");
+-    if (pinned && items.contains(*pinned)) {
+-      Walker walker{ToRawRef(items), ToRawRef(space), {}};
++    space.icon = FindIcon(stored->FindDict("customInfo"));
++    space.look = FindLook(*stored);
++    space.profile = FindProfile(stored->FindDict("profile"));
++    const base::ListValue* const ids = stored->FindList("containerIDs");
++    std::set<std::string> seen;
++    if (const std::string* const pinned = FindAfter(ids, "pinned");
++        pinned && items.contains(*pinned)) {
++      Walker walker{ToRawRef(items), ToRawRef(space), ToRawRef(space.tabs)};
+       walker.WalkChildren(*items[*pinned], std::string(), 0);
++      seen = std::move(walker.seen);
++    }
++    if (const std::string* const today = FindAfter(ids, "unpinned");
++        today && items.contains(*today)) {
++      Walker walker{ToRawRef(items), ToRawRef(space), ToRawRef(space.open),
++                    /*open=*/true, std::move(seen)};
++      walker.WalkChildren(*items[*today], std::string(), 0);
++    }
++    if (const auto own = pins.find(space.profile); own != pins.end()) {
++      space.pins = own->second;
+     }
+-    space.pins = pins;
+-    if (!space.tabs.empty() || !space.folders.empty() || !pins.empty()) {
++    if (!space.IsEmpty()) {
+       spaces.push_back(std::move(space));
+     }
+   }
+   return spaces;
+ }
+ 
+-std::vector<ImportedSpace> ReadArcSidebar() {
+-  base::FilePath home;
++std::vector<ImportedSpace> ReadArcSidebar(const base::FilePath& folder) {
+   std::string text;
+-  if (!base::PathService::Get(base::DIR_HOME, &home) ||
+-      !base::ReadFileToStringWithMaxSize(
+-          home.Append("Library/Application Support/Arc/StorableSidebar.json"),
+-          &text, kMaxFileSize)) {
++  if (!base::ReadFileToStringWithMaxSize(
++          folder.Append("StorableSidebar.json"), &text, kMaxFileSize)) {
+     return {};
+   }
+   const std::optional<base::DictValue> root =
+--- a/chrome/browser/ui/views/brow/arc_import.h
++++ b/chrome/browser/ui/views/brow/arc_import.h
+@@ -5,17 +5,20 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_ARC_IMPORT_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_ARC_IMPORT_H_
+ 
++#include <cstddef>
+ #include <optional>
+ #include <string>
+ #include <vector>
+ 
++#include "base/files/file_path.h"
+ #include "base/values.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
+ #include "url/gurl.h"
+ 
+-// brow: reads Arc's sidebar (a file on this Mac): its spaces with their
+-// pinned tabs and folders, and the favourites. Those become brow's spaces,
+-// saved tabs, folders and pins.
++// brow: reads Arc's sidebar (a file on this Mac): its spaces with their colours,
++// pinned tabs, folders and open tabs, and the favourites. Those become brow's
++// spaces, saved tabs, folders, open tabs and pins.
+ namespace brow {
+ 
+ struct ImportedTab {
+@@ -23,6 +26,8 @@ struct ImportedTab {
+   std::u16string title;
+   // The id of the folder it is in, or "".
+   std::string folder;
++  // Two tabs with the same number (not 0) are a split.
++  int split = 0;
+ };
+ 
+ struct ImportedSpace {
+@@ -34,20 +39,30 @@ struct ImportedSpace {
+   ~ImportedSpace();
+ 
+   std::string name;
+-  // An emoji, or "" for one of brow's.
++  // An emoji or the key of one of brow's icons; "" = brow picks one.
+   std::string icon;
++  // Its colours; none = those of a new space.
++  std::optional<SpaceLook> look;
++  // The other browser's profile it belongs to: the name of its folder there.
++  std::string profile;
+   std::vector<Folder> folders;
+-  // From top to bottom.
++  // The saved ones, from top to bottom.
+   std::vector<ImportedTab> tabs;
++  // Those that were just open.
++  std::vector<ImportedTab> open;
+   // Arc shows the same favourites in every space of a profile.
+   std::vector<GURL> pins;
++  // How many tabs were too many.
++  size_t left_out = 0;
++
++  bool IsEmpty() const;
+ };
+ 
+ // Nothing in it that brow can use: an empty list.
+ std::vector<ImportedSpace> ParseArcSidebar(const base::DictValue& root);
+ 
+ // Reads the file, so not on the UI thread.
+-std::vector<ImportedSpace> ReadArcSidebar();
++std::vector<ImportedSpace> ReadArcSidebar(const base::FilePath& folder);
+ 
+ }  // namespace brow
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/dia_import.h
+@@ -0,0 +1,43 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_DIA_IMPORT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_DIA_IMPORT_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "chrome/browser/ui/views/brow/imported_sidebar.h"
++
++// brow: reads Dia's sidebar (since Dia 1.55 an encrypted file on this Mac): its
++// spaces with their colours, pinned tabs, folders, open tabs and favourites.
++// The key for it is made from a word that macOS keeps for Dia. The same word
++// protects what Dia keeps of your passwords: brow asks macOS for it only when
++// you want Dia's sidebar, uses it for this one file, and never writes it down.
++namespace brow {
++
++// Whether there is one, and which profiles have it. Asks for nothing.
++std::optional<ImportedSidebar> FindDiaSidebar(const base::FilePath& user_data);
++
++enum class DiaResult {
++  kDone,
++  // You said no when macOS asked.
++  kRefused,
++  // The file couldn't be read, for example since Dia changed it.
++  kFailed,
++};
++
++// Asks macOS for the word (it asks you), then fills in the spaces. Waits for
++// the answer, so not on the UI thread.
++DiaResult UnlockDiaSidebar(ImportedSidebar& sidebar);
++
++// The part after the question.
++std::vector<ImportedSpace> ReadDiaSpaces(const ImportedSidebar& sidebar,
++                                         const std::string& secret);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_DIA_IMPORT_H_
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/dia_import.mm
+@@ -0,0 +1,483 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// How Dia's file is locked and laid out, and its colours: after Cra's
++// DiaSidebar (https://github.com/crabrowser/cra). Copyright (c) 2026 Victor
++// Kildahl, MIT License: see third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/dia_import.h"
++
++#import <CommonCrypto/CommonCrypto.h>
++#import <Foundation/Foundation.h>
++#import <Security/Security.h>
++#include <sqlite3.h>
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <map>
++#include <string_view>
++#include <utility>
++
++#include "base/apple/bridging.h"
++#include "base/apple/foundation_util.h"
++#include "base/apple/scoped_cftyperef.h"
++#include "base/base64.h"
++#include "base/containers/fixed_flat_map.h"
++#include "base/containers/span.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/memory/raw_ptr.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/string_view_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++#include "crypto/secure_util.h"
++
++namespace brow {
++
++namespace {
++
++constexpr size_t kMaxFileSize = 256 * 1024 * 1024;
++// SQLCipher's: every page ends with 16 random bytes and a check.
++constexpr size_t kPage = 4096;
++constexpr size_t kReserve = 80;
++constexpr size_t kIv = 16;
++constexpr size_t kWalHeader = 32;
++constexpr size_t kFrameHeader = 24;
++constexpr std::string_view kSqliteHeader("SQLite format 3\0", 16);
++constexpr int kMaxDepth = 30;
++// The same in every Dia.
++constexpr char kLabelKey[] = "iOe1Ue/XtonbieE/5m1nAgewvWQlePHRcKnoU10EyOM=";
++
++using Hash = std::array<uint8_t, CC_SHA256_DIGEST_LENGTH>;
++
++Hash Sign(base::span<const uint8_t> key, base::span<const uint8_t> data) {
++  Hash hash;
++  CCHmac(kCCHmacAlgSHA256, key.data(), key.size(), data.data(), data.size(),
++         hash.data());
++  return hash;
++}
++
++// The key of one database.
++std::optional<Hash> MakeKey(const std::string& secret,
++                            const std::string& label) {
++  // First the one Chrome-like browsers make of the word...
++  std::array<uint8_t, kCCKeySizeAES128> root;
++  const base::span<const uint8_t> salt =
++      base::byte_span_from_cstring("saltysalt");
++  if (CCKeyDerivationPBKDF(kCCPBKDF2, secret.data(), secret.size(), salt.data(),
++                           salt.size(), kCCPRFHmacAlgSHA1, 1003, root.data(),
++                           root.size()) != kCCSuccess) {
++    return std::nullopt;
++  }
++  // ...then Dia's own, another one for every file (HKDF).
++  const std::optional<std::vector<uint8_t>> label_key =
++      base::Base64Decode(kLabelKey);
++  if (!label_key) {
++    return std::nullopt;
++  }
++  const Hash extracted =
++      Sign(Sign(*label_key, base::as_byte_span(label)), root);
++  std::string info = label;
++  info.push_back('\x01');
++  return Sign(extracted, base::as_byte_span(info));
++}
++
++// One page as SQLite wants it. The first begins with salt instead of SQLite's
++// own header.
++bool UnlockPage(base::span<const uint8_t> page,
++                bool first,
++                const Hash& key,
++                base::span<uint8_t> out) {
++  const size_t start = first ? kSqliteHeader.size() : 0;
++  const base::span<const uint8_t> body =
++      page.first(kPage - kReserve).subspan(start);
++  const base::span<const uint8_t> iv =
++      page.subspan(kPage - kReserve).first(kIv);
++  size_t moved = 0;
++  if (CCCrypt(kCCDecrypt, kCCAlgorithmAES, 0, key.data(), key.size(), iv.data(),
++              body.data(), body.size(), out.subspan(start).data(), body.size(),
++              &moved) != kCCSuccess ||
++      moved != body.size()) {
++    return false;
++  }
++  if (first) {
++    out.first(start).copy_from(base::as_byte_span(kSqliteHeader));
++  }
++  return true;
++}
++
++uint32_t Number(base::span<const uint8_t> data, size_t at) {
++  return base::U32FromBigEndian(data.subspan(at).first<4u>());
++}
++
++// The whole database, unlocked, with what Dia has only noted in the file beside
++// it so far. Empty if the key is wrong.
++std::vector<uint8_t> UnlockDatabase(const base::FilePath& path,
++                                    const Hash& key) {
++  std::string file;
++  if (!base::ReadFileToStringWithMaxSize(path, &file, kMaxFileSize) ||
++      file.size() < kPage) {
++    return {};
++  }
++  const base::span<const uint8_t> main = base::as_byte_span(file);
++  size_t count = main.size() / kPage;
++  std::string wal_file;
++  std::map<uint32_t, base::span<const uint8_t>> newer;
++  if (base::ReadFileToStringWithMaxSize(base::FilePath(path.value() + "-wal"),
++                                        &wal_file, kMaxFileSize)) {
++    const base::span<const uint8_t> wal = base::as_byte_span(wal_file);
++    if (wal.size() > kWalHeader && Number(wal, 8) == kPage) {
++      const base::span<const uint8_t> salt = wal.subspan(16u).first(8u);
++      std::map<uint32_t, base::span<const uint8_t>> pending;
++      for (size_t at = kWalHeader; wal.size() - at >= kFrameHeader + kPage;
++           at += kFrameHeader + kPage) {
++        // An older round of the file.
++        if (wal.subspan(at + 8).first(8u) != salt) {
++          break;
++        }
++        pending.insert_or_assign(Number(wal, at),
++                                 wal.subspan(at + kFrameHeader).first(kPage));
++        // Only what was finished counts.
++        if (const uint32_t pages = Number(wal, at + 4)) {
++          for (const auto& [number, page] : pending) {
++            newer.insert_or_assign(number, page);
++          }
++          pending.clear();
++          count = pages;
++        }
++      }
++    }
++  }
++  if (!count || count > main.size() / kPage + newer.size()) {
++    return {};
++  }
++  std::vector<uint8_t> plain(count * kPage);
++  const base::span<uint8_t> out(plain);
++  for (size_t i = 0; i < count; ++i) {
++    const auto it = newer.find(base::checked_cast<uint32_t>(i + 1));
++    base::span<const uint8_t> page;
++    if (it != newer.end()) {
++      page = it->second;
++    } else if ((i + 1) * kPage <= main.size()) {
++      page = main.subspan(i * kPage).first(kPage);
++    } else {
++      return {};
++    }
++    if (!UnlockPage(page, i == 0, key, out.subspan(i * kPage).first(kPage))) {
++      return {};
++    }
++    // What SQLite's header says about pages of this size, whatever is in them.
++    if (i == 0 && !(plain[16] == 0x10 && plain[17] == 0 && plain[21] == 64 &&
++                    plain[22] == 32 && plain[23] == 32)) {
++      return {};
++    }
++  }
++  // There is no second file any more.
++  plain[18] = plain[19] = 1;
++  return plain;
++}
++
++// macOS's own SQLite: brow's can't open a database that is only in memory, and
++// this one shouldn't be on the disk unlocked.
++class Database {
++ public:
++  explicit Database(std::vector<uint8_t> plain) : plain_(std::move(plain)) {
++    sqlite3* db = nullptr;
++    const int result =
++        sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE, nullptr);
++    db_ = db;
++    if (result != SQLITE_OK) {
++      return;
++    }
++    sqlite3_db_config(db_, SQLITE_DBCONFIG_DEFENSIVE, 1, nullptr);
++    sqlite3_db_config(db_, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, nullptr);
++    const sqlite3_int64 size = base::checked_cast<sqlite3_int64>(plain_.size());
++    open_ = sqlite3_deserialize(db_, "main", plain_.data(), size, size,
++                                SQLITE_DESERIALIZE_READONLY) == SQLITE_OK;
++  }
++  Database(const Database&) = delete;
++  Database& operator=(const Database&) = delete;
++  ~Database() { sqlite3_close(db_.ExtractAsDangling()); }
++
++  // Calls `row` for every one; false if the question can't be asked.
++  template <typename Row>
++  bool Ask(const char* question, Row row) {
++    sqlite3_stmt* statement = nullptr;
++    if (!open_ || sqlite3_prepare_v2(db_, question, -1, &statement, nullptr) !=
++                      SQLITE_OK) {
++      return false;
++    }
++    int result = SQLITE_OK;
++    while ((result = sqlite3_step(statement)) == SQLITE_ROW) {
++      row(statement);
++    }
++    sqlite3_finalize(statement);
++    return result == SQLITE_DONE;
++  }
++
++ private:
++  std::vector<uint8_t> plain_;
++  raw_ptr<sqlite3> db_ = nullptr;
++  bool open_ = false;
++};
++
++std::string Text(sqlite3_stmt* row, int column) {
++  const unsigned char* const text = sqlite3_column_text(row, column);
++  std::string result =
++      text ? std::string(reinterpret_cast<const char*>(text)) : std::string();
++  return base::IsStringUTF8(result) ? result : std::string();
++}
++
++struct Node {
++  int64_t id = 0;
++  std::string kind;
++  std::string entity;
++  int64_t parent = 0;
++  std::string space;
++};
++
++struct Pane {
++  std::string url;
++  std::string title;
++};
++
++// Two colours for each of Dia's names; "neutral" has none.
++constexpr auto kColours =
++    base::MakeFixedFlatMap<std::string_view, std::array<uint32_t, 2>>({
++        {"blue", {0x4A90E2, 0x9CC3F0}},
++        {"green", {0x5DBB63, 0xA8DCA0}},
++        {"orange", {0xF5913E, 0xF9C48F}},
++        {"pink", {0xF27BAA, 0xF8B8D0}},
++        {"purple", {0x9B6FE0, 0xC9B0F0}},
++        {"red", {0xF25C54, 0xF7A399}},
++        {"yellow", {0xF8D558, 0xFBE79E}},
++    });
++
++std::optional<SpaceLook> FindLook(const std::string& theme) {
++  const auto it = kColours.find(theme);
++  if (it == kColours.end()) {
++    return std::nullopt;
++  }
++  std::vector<Rgb> colours;
++  for (const uint32_t colour : it->second) {
++    colours.push_back({((colour >> 16) & 0xFF) / 255.0,
++                       ((colour >> 8) & 0xFF) / 255.0,
++                       (colour & 0xFF) / 255.0});
++  }
++  return MakeLook(colours, SpaceLook().strength, 0, Wheel::kNeighbours);
++}
++
++struct Reader {
++  std::map<int64_t, std::vector<const Node*>> children;
++  std::map<std::string, std::string> groups;
++  std::map<std::string, Pane> panes;
++
++  void Walk(const Node& node,
++            const std::string& folder,
++            ImportedSpace& space,
++            std::vector<ImportedTab>& tabs,
++            bool open,
++            int depth) const {
++    if (depth > kMaxDepth) {
++      return;
++    }
++    if (node.kind == "content_pane") {
++      const auto pane = panes.find(node.entity);
++      GURL url(pane == panes.end() ? std::string() : pane->second.url);
++      if (!CanComeAlong(url)) {
++        return;
++      }
++      if (tabs.size() >= (open ? kMostImportedOpenTabs : kMostImportedTabs)) {
++        ++space.left_out;
++        return;
++      }
++      tabs.push_back(
++          {std::move(url), base::UTF8ToUTF16(pane->second.title), folder});
++      return;
++    }
++    std::string inside = folder;
++    if (node.kind == "group") {
++      if (!open) {
++        Folder made;
++        made.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++        const auto name = groups.find(node.entity);
++        made.name = name == groups.end() || name->second.empty()
++                        ? u"Folder"
++                        : base::UTF8ToUTF16(name->second);
++        made.parent = folder;
++        made.open = false;
++        made.spot = static_cast<int>(tabs.size());
++        inside = made.id;
++        space.folders.push_back(std::move(made));
++      }
++    } else if (node.kind != "tab") {
++      return;
++    }
++    const size_t first = tabs.size();
++    if (const auto below = children.find(node.id); below != children.end()) {
++      for (const Node* const child : below->second) {
++        Walk(*child, inside, space, tabs, open, depth + 1);
++      }
++    }
++    // A tab with two pages is a split.
++    if (node.kind == "tab" && tabs.size() == first + 2) {
++      const int split = static_cast<int>(first) + 1;
++      tabs[first].split = tabs[first + 1].split = split;
++    }
++  }
++};
++
++std::vector<ImportedSpace> ReadSpaces(Database& db) {
++  std::vector<ImportedSpace> spaces;
++  std::vector<Node> nodes;
++  Reader reader;
++  const auto text = [](std::map<std::string, std::string>& into) {
++    return [&into](sqlite3_stmt* row) { into[Text(row, 0)] = Text(row, 1); };
++  };
++  const bool known =
++      db.Ask("SELECT id, kind, entity_id, parent_id, space_id FROM nodes "
++             "WHERE deleted_at IS NULL ORDER BY \"order\", id",
++             [&](sqlite3_stmt* row) {
++               nodes.push_back({sqlite3_column_int64(row, 0), Text(row, 1),
++                                Text(row, 2), sqlite3_column_int64(row, 3),
++                                Text(row, 4)});
++             }) &&
++      db.Ask("SELECT id, title FROM tab_groups", text(reader.groups)) &&
++      db.Ask("SELECT p.id, p.custom_title, w.url, w.title "
++             "FROM content_panes p JOIN web_contents w "
++             "ON w.content_pane_id = p.id",
++             [&](sqlite3_stmt* row) {
++               const std::string own = Text(row, 1);
++               reader.panes.insert_or_assign(
++                   Text(row, 0),
++                   Pane{Text(row, 2), own.empty() ? Text(row, 3) : own});
++             });
++  if (!known) {
++    return spaces;
++  }
++  for (const Node& node : nodes) {
++    if (node.parent) {
++      reader.children[node.parent].push_back(&node);
++    }
++  }
++  const auto fill = [&](std::string_view kind, const std::string& id,
++                        ImportedSpace& space, std::vector<ImportedTab>& tabs,
++                        bool open) {
++    for (const Node& node : nodes) {
++      const auto below = reader.children.find(node.id);
++      if (node.kind != kind || node.space != id ||
++          below == reader.children.end()) {
++        continue;
++      }
++      for (const Node* const child : below->second) {
++        reader.Walk(*child, std::string(), space, tabs, open, 0);
++      }
++    }
++  };
++  db.Ask("SELECT id, title, theme FROM spaces ORDER BY creation_date",
++         [&](sqlite3_stmt* row) {
++           const std::string id = Text(row, 0);
++           ImportedSpace space;
++           space.name = std::string(
++               base::TrimWhitespaceASCII(Text(row, 1), base::TRIM_ALL));
++           if (space.name.empty()) {
++             space.name = "From Dia";
++           }
++           space.look = FindLook(Text(row, 2));
++           ImportedSpace top;
++           fill("favorites", id, top, top.tabs, /*open=*/true);
++           for (ImportedTab& tab : top.tabs) {
++             if (!std::ranges::contains(space.pins, tab.url)) {
++               space.pins.push_back(std::move(tab.url));
++             }
++           }
++           fill("pinned_container", id, space, space.tabs, /*open=*/false);
++           fill("window", id, space, space.open, /*open=*/true);
++           if (!space.IsEmpty()) {
++             spaces.push_back(std::move(space));
++           }
++         });
++  return spaces;
++}
++
++}  // namespace
++
++std::optional<ImportedSidebar> FindDiaSidebar(const base::FilePath& user_data) {
++  std::vector<std::string> folders;
++  base::FileEnumerator files(user_data, /*recursive=*/false,
++                             base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath path = files.Next(); !path.empty(); path = files.Next()) {
++    const std::string name = path.BaseName().value();
++    if ((name == "Default" || base::StartsWith(name, "Profile ")) &&
++        base::PathExists(path.Append("tabs.db"))) {
++      folders.push_back(name);
++    }
++  }
++  if (folders.empty()) {
++    return std::nullopt;
++  }
++  std::ranges::sort(folders);
++  ImportedSidebar sidebar;
++  sidebar.browser = ImportedSidebar::Browser::kDia;
++  sidebar.user_data = user_data;
++  sidebar.profiles = ReadProfileNames(user_data, folders);
++  sidebar.locked = true;
++  return sidebar;
++}
++
++DiaResult UnlockDiaSidebar(ImportedSidebar& sidebar) {
++  base::apple::ScopedCFTypeRef<CFTypeRef> found;
++  const OSStatus status = SecItemCopyMatching(
++      base::apple::NSToCFPtrCast(@{
++        base::apple::CFToNSPtrCast(kSecClass) :
++            base::apple::CFToNSPtrCast(kSecClassGenericPassword),
++        base::apple::CFToNSPtrCast(kSecAttrService) : @"Dia Safe Storage",
++        base::apple::CFToNSPtrCast(kSecMatchLimit) :
++            base::apple::CFToNSPtrCast(kSecMatchLimitOne),
++        base::apple::CFToNSPtrCast(kSecReturnData) : @YES,
++      }),
++      found.InitializeInto());
++  if (status == errSecUserCanceled || status == errSecAuthFailed) {
++    return DiaResult::kRefused;
++  }
++  const CFDataRef data = base::apple::CFCast<CFDataRef>(found.get());
++  if (status != errSecSuccess || !data) {
++    return DiaResult::kFailed;
++  }
++  std::string secret(base::as_string_view(base::apple::CFDataToSpan(data)));
++  sidebar.spaces = ReadDiaSpaces(sidebar, secret);
++  // Gone from memory, not only from use.
++  crypto::SecureZeroBuffer(base::as_writable_byte_span(secret));
++  sidebar.locked = sidebar.spaces.empty();
++  return sidebar.locked ? DiaResult::kFailed : DiaResult::kDone;
++}
++
++std::vector<ImportedSpace> ReadDiaSpaces(const ImportedSidebar& sidebar,
++                                         const std::string& secret) {
++  std::vector<ImportedSpace> spaces;
++  for (const ImportedSidebar::Profile& profile : sidebar.profiles) {
++    const std::optional<Hash> key =
++        MakeKey(secret, "profile/" + profile.folder + "/tabs");
++    std::vector<uint8_t> plain;
++    if (key) {
++      plain = UnlockDatabase(
++          sidebar.user_data.Append(profile.folder).Append("tabs.db"), *key);
++    }
++    if (plain.empty()) {
++      continue;
++    }
++    Database db(std::move(plain));
++    for (ImportedSpace& space : ReadSpaces(db)) {
++      space.profile = profile.folder;
++      spaces.push_back(std::move(space));
++    }
++  }
++  return spaces;
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/imported_sidebar.cc
+@@ -0,0 +1,144 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/imported_sidebar.h"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/values.h"
++#include "chrome/browser/ui/views/brow/dia_import.h"
++#include "chrome/browser/ui/views/brow/zen_import.h"
++
++namespace brow {
++
++namespace {
++
++constexpr size_t kMaxLocalState = 64 * 1024 * 1024;
++// Below this a colour is a grey, and its hue means nothing.
++constexpr double kGrey = 0.06;
++
++}  // namespace
++
++ImportedSidebar::ImportedSidebar() = default;
++ImportedSidebar::ImportedSidebar(const ImportedSidebar&) = default;
++ImportedSidebar::ImportedSidebar(ImportedSidebar&&) = default;
++ImportedSidebar& ImportedSidebar::operator=(const ImportedSidebar&) = default;
++ImportedSidebar& ImportedSidebar::operator=(ImportedSidebar&&) = default;
++ImportedSidebar::~ImportedSidebar() = default;
++
++bool CanComeAlong(const GURL& url) {
++  return url.is_valid() && url.SchemeIsHTTPOrHTTPS() && !url.has_password();
++}
++
++bool IsEmoji(std::string_view text) {
++  // Not the name or the address of one of the other browser's drawings.
++  return !text.empty() && text.size() <= 32 && !base::IsStringASCII(text) &&
++         base::IsStringUTF8(text) && text.find('/') == std::string_view::npos;
++}
++
++std::optional<SpaceLook> MakeLook(const std::vector<Rgb>& colours,
++                                  double strength,
++                                  double grain,
++                                  std::optional<Wheel> wheel) {
++  if (colours.empty()) {
++    return std::nullopt;
++  }
++  SpaceLook look;
++  look.kind = SpaceLook::Kind::kColour;
++  look.first = PlaceOf(colours.front());
++  look.count = std::clamp(static_cast<int>(colours.size()), 1, 3);
++  if (look.first.saturation < kGrey) {
++    // Its neighbours on the wheel would be the same grey.
++    look.count = 1;
++  }
++  // No darker than brow's own palette goes.
++  look.first.brightness = std::clamp(look.first.brightness, 0.45, 1.0);
++  if (wheel) {
++    look.wheel = *wheel;
++  } else if (colours.size() > 1) {
++    const double turn = std::abs(
++        std::remainder(PlaceOf(colours[1]).hue - look.first.hue, 360.0));
++    look.wheel = turn > 100 ? Wheel::kOpposites : Wheel::kNeighbours;
++  }
++  look.strength = std::clamp(strength, 0.2, 1.0);
++  look.grain = std::clamp(grain, 0.0, 1.0);
++  return look;
++}
++
++std::vector<ImportedSidebar::Profile> ReadProfileNames(
++    const base::FilePath& user_data,
++    const std::vector<std::string>& folders) {
++  std::string text;
++  std::optional<base::DictValue> root;
++  if (base::ReadFileToStringWithMaxSize(user_data.Append("Local State"), &text,
++                                        kMaxLocalState)) {
++    root = base::JSONReader::ReadDict(text, base::JSON_PARSE_RFC);
++  }
++  std::vector<std::string> sorted;
++  if (const base::ListValue* const order =
++          root ? root->FindListByDottedPath("profile.profiles_order")
++               : nullptr) {
++    for (const base::Value& value : *order) {
++      if (value.is_string() &&
++          std::ranges::contains(folders, value.GetString()) &&
++          !std::ranges::contains(sorted, value.GetString())) {
++        sorted.push_back(value.GetString());
++      }
++    }
++  }
++  for (const std::string& folder : folders) {
++    if (!std::ranges::contains(sorted, folder)) {
++      sorted.push_back(folder);
++    }
++  }
++  const base::DictValue* const known =
++      root ? root->FindDictByDottedPath("profile.info_cache") : nullptr;
++  std::vector<ImportedSidebar::Profile> profiles;
++  for (const std::string& folder : sorted) {
++    const base::DictValue* const info =
++        known ? known->FindDict(folder) : nullptr;
++    const std::string* const name = info ? info->FindString("name") : nullptr;
++    std::u16string shown =
++        base::UTF8ToUTF16(name && !name->empty() ? *name : folder);
++    profiles.push_back({folder, shown.substr(0, 100)});
++  }
++  return profiles;
++}
++
++std::vector<ImportedSidebar> ReadImportedSidebars(
++    const base::FilePath& support) {
++  std::vector<ImportedSidebar> found;
++  ImportedSidebar arc;
++  arc.browser = ImportedSidebar::Browser::kArc;
++  arc.user_data = support.Append("Arc/User Data");
++  arc.spaces = ReadArcSidebar(support.Append("Arc"));
++  if (!arc.spaces.empty()) {
++    // In the order of the spaces, if Arc doesn't say.
++    std::vector<std::string> folders;
++    for (const ImportedSpace& space : arc.spaces) {
++      if (!std::ranges::contains(folders, space.profile)) {
++        folders.push_back(space.profile);
++      }
++    }
++    arc.profiles = ReadProfileNames(arc.user_data, folders);
++    found.push_back(std::move(arc));
++  }
++  if (std::optional<ImportedSidebar> zen =
++          ReadZenSidebar(support.Append("zen"))) {
++    found.push_back(std::move(*zen));
++  }
++  if (std::optional<ImportedSidebar> dia =
++          FindDiaSidebar(support.Append("Dia/User Data"))) {
++    found.push_back(std::move(*dia));
++  }
++  return found;
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/imported_sidebar.h
+@@ -0,0 +1,81 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_IMPORTED_SIDEBAR_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_IMPORTED_SIDEBAR_H_
++
++#include <cstddef>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "chrome/browser/ui/views/brow/arc_import.h"
++#include "chrome/browser/ui/views/brow/space_colour_math.h"
++#include "url/gurl.h"
++
++// brow: the sidebars of Arc, Zen and Dia, read from their files on this Mac.
++// Nothing in those files is ever changed.
++namespace brow {
++
++// More than any sidebar; every tab is there at every start, even asleep.
++inline constexpr size_t kMostImportedTabs = 1000;
++// Open ones pile up more easily.
++inline constexpr size_t kMostImportedOpenTabs = 300;
++
++struct ImportedSidebar {
++  enum class Browser { kArc, kZen, kDia };
++  // One of the other browser's profiles that has spaces.
++  struct Profile {
++    // The name of its folder.
++    std::string folder;
++    std::u16string name;
++  };
++
++  ImportedSidebar();
++  ImportedSidebar(const ImportedSidebar&);
++  ImportedSidebar(ImportedSidebar&&);
++  ImportedSidebar& operator=(const ImportedSidebar&);
++  ImportedSidebar& operator=(ImportedSidebar&&);
++  ~ImportedSidebar();
++
++  Browser browser = Browser::kArc;
++  // Where its profiles' folders are.
++  base::FilePath user_data;
++  // The first one is the main one.
++  std::vector<Profile> profiles;
++  // Empty while it is locked.
++  std::vector<ImportedSpace> spaces;
++  // Dia's: macOS has to give its key first (UnlockDiaSidebar()).
++  bool locked = false;
++  // Zen's: some of its spaces keep their logins apart, in containers.
++  bool has_containers = false;
++};
++
++// All those that are on this Mac. Reads files, so not on the UI thread.
++// `support`: the folder "Application Support".
++std::vector<ImportedSidebar> ReadImportedSidebars(
++    const base::FilePath& support);
++
++// ---- For those who read them.
++
++// A website, without a password in its address.
++bool CanComeAlong(const GURL& url);
++bool IsEmoji(std::string_view text);
++// brow's colours that come closest to these: the first one stays as it is, the
++// others are where brow's wheel has them. None: no look.
++std::optional<SpaceLook> MakeLook(const std::vector<Rgb>& colours,
++                                  double strength,
++                                  double grain,
++                                  std::optional<Wheel> wheel);
++// The profiles of a browser like Chrome by what they are called, from its Local
++// State; only the `folders`, in the order the browser shows them.
++std::vector<ImportedSidebar::Profile> ReadProfileNames(
++    const base::FilePath& user_data,
++    const std::vector<std::string>& folders);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_IMPORTED_SIDEBAR_H_
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -1507,6 +1507,12 @@ void SpacesController::UnpackTabs(Browse
+     tabs::TabInterface* const second = pair.back().Get();
+     if (pair.size() == 2 && first && second && !first->IsSplit() &&
+         !second->IsSplit()) {
++      // Both halves of the pair in front are on show. One that hasn't loaded
++      // yet would count as asleep (see KeepAsleepInSplit()).
++      if (was_empty && (first->IsActivated() || second->IsActivated())) {
++        first->GetContents()->GetController().LoadIfNecessary();
++        second->GetContents()->GetController().LoadIfNecessary();
++      }
+       model->AddToNewSplit(
+           {model->GetIndexOfTab(first), model->GetIndexOfTab(second)},
+           looks.at(number), split_tabs::SplitTabCreatedSource::kTabContextMenu);
+@@ -1532,7 +1538,11 @@ void SpacesController::OpenWindow(const
+       return !closing_.contains(it.first) &&
+              ProfileDirOf(it.first) == space->profile_dir;
+     });
+-    if (has_window) {
++    // A profile made for another browser's things has no last session.
++    const ProfileAttributesEntry* const profile =
++        manager->GetProfileAttributesStorage().GetProfileAttributesWithPath(
++            manager->user_data_dir().Append(space->profile_dir));
++    if (has_window || (profile && profile->GetActiveTime().is_null())) {
+       tabs = TakeParkedTabs(id);
+       if (!tabs.empty() && std::ranges::none_of(tabs, &MovedTab::active)) {
+         tabs.front().active = true;
+@@ -1918,7 +1928,7 @@ void SpacesController::MoveSpace(const s
+ std::vector<SpacesController::MovedTab> SpacesController::MakeSavedTabs(
+     const ImportedSpace& imported) {
+   std::vector<MovedTab> tabs;
+-  for (const ImportedTab& tab : imported.tabs) {
++  const auto add = [&](const ImportedTab& tab, int split) -> MovedTab& {
+     sessions::SerializedNavigationEntry page;
+     page.set_index(0);
+     page.set_virtual_url(tab.url);
+@@ -1928,39 +1938,69 @@ std::vector<SpacesController::MovedTab>
+     MovedTab moved;
+     moved.pages.push_back(std::move(page));
+     moved.last_active = base::Time::Now();
++    moved.split = split;
++    if (split) {
++      moved.split_look.emplace();
++    }
++    moved.active = tabs.empty();
++    return tabs.emplace_back(std::move(moved));
++  };
++  int splits = 0;
++  for (const ImportedTab& tab : imported.tabs) {
++    MovedTab& moved = add(tab, tab.split);
+     moved.marks[kSavedTabKey] = "1";
+     moved.marks[kSavedUrlKey] = tab.url.spec();
+     moved.marks[kSavedTitleKey] = base::UTF16ToUTF8(tab.title);
+     if (!tab.folder.empty()) {
+       moved.marks[kFolderKey] = tab.folder;
+     }
+-    moved.active = tabs.empty();
+-    tabs.push_back(std::move(moved));
++    splits = std::max(splits, tab.split);
++  }
++  // Below them those that were only open, as in every window. (ReadParked()
++  // and SetParkedRows() count on that.)
++  for (const ImportedTab& tab : imported.open) {
++    add(tab, tab.split ? tab.split + splits : 0);
+   }
+   return tabs;
+ }
+ 
+-void SpacesController::AddImportedSpace(BrowserWindowInterface* from,
++void SpacesController::AddImportedSpace(const base::FilePath& profile_dir,
+                                         const ImportedSpace& imported) {
+-  if (!IsSpaceWindow(from)) {
++  PrefService* const prefs = LocalState();
++  if (!prefs) {
+     return;
+   }
+-  const std::string id = NewSpace(ProfileDirOf(from));
+-  RenameSpace(id, imported.name);
+-  SetSpaceIcon(id, imported.icon);
+-  SetFoldersOfNewSpace(id, imported.folders);
+-  if (PrefService* const local_state = LocalState();
+-      local_state && !imported.pins.empty()) {
++  std::vector<Space> spaces = GetSpaces();
++  Space space = SuggestSpace(profile_dir);
++  space.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++  if (!imported.name.empty()) {
++    space.name = imported.name;
++  }
++  if (!imported.icon.empty()) {
++    space.icon = imported.icon;
++  }
++  // Not for those who said that spaces have no colours.
++  if (imported.look && (prefs->GetBoolean(kSpacesInColourPref) ||
++                        !prefs->HasPrefPath(kSpacesInColourPref))) {
++    space.look = *imported.look;
++  }
++  if (!imported.pins.empty()) {
+     // The pin service pins these when the space's window opens.
+     base::ListValue urls;
+     for (const GURL& url : imported.pins) {
+       urls.Append(url.spec());
+     }
+-    ScopedDictPrefUpdate(local_state, kIncomingPinsPref)
+-        ->Set(id, std::move(urls));
++    ScopedDictPrefUpdate(prefs, kIncomingPinsPref)
++        ->Set(space.id, std::move(urls));
+   }
+-  OpenWindow(id, from->GetWindow()->GetBounds(), MakeSavedTabs(imported),
+-             /*show=*/false, nullptr);
++  if (const std::vector<MovedTab> tabs = MakeSavedTabs(imported);
++      !tabs.empty()) {
++    ParkTabs(space.id, tabs);
++  }
++  spaces.push_back(space);
++  StoreSpaces(spaces);
++  SetFoldersOfNewSpace(space.id, imported.folders);
++  NotifyChanged();
+ }
+ 
+ void SpacesController::AddImportedTabs(BrowserWindowInterface* from,
+@@ -2119,18 +2159,28 @@ base::DictValue ToParked(const SavedRow&
+       .Set(kParkedActive, false);
+ }
+ 
++// A space that came from another browser also has tabs waiting that were only
++// open there, below the saved ones.
++bool IsParkedSaved(const base::Value& value) {
++  const base::DictValue* const dict = value.GetIfDict();
++  return dict && !FindMark(dict->FindDict(kParkedMarks), kSavedTabKey).empty();
++}
++
++// The saved ones.
+ std::vector<SavedRow> ReadParked(const base::ListValue& parked) {
+   std::vector<SavedRow> tabs;
+   for (const base::Value& value : parked) {
++    if (!IsParkedSaved(value)) {
++      continue;
++    }
+     const base::DictValue* const dict = value.GetIfDict();
+-    const base::DictValue* const marks =
+-        dict ? dict->FindDict(kParkedMarks) : nullptr;
++    const base::DictValue* const marks = dict->FindDict(kParkedMarks);
+     SavedRow& tab = tabs.emplace_back();
+     tab.url = FindMark(marks, kSavedUrlKey);
+     tab.title = base::UTF8ToUTF16(FindMark(marks, kSavedTitleKey));
+     tab.parent = FindMark(marks, kFolderKey);
+     tab.top = !FindMark(marks, kStuckTabKey).empty();
+-    tab.split = dict ? dict->FindInt(kParkedSplit).value_or(0) : 0;
++    tab.split = dict->FindInt(kParkedSplit).value_or(0);
+   }
+   return tabs;
+ }
+@@ -2294,7 +2344,14 @@ void SpacesController::SetParkedRows(con
+     return;
+   }
+   const base::ListValue* const list = prefs->GetDict(kParkedPref).FindList(id);
+-  const base::ListValue old = list ? list->Clone() : base::ListValue();
++  base::ListValue old;
++  // Those that aren't saved stay below them, as they are.
++  base::ListValue open;
++  if (list) {
++    for (const base::Value& value : *list) {
++      (IsParkedSaved(value) ? old : open).Append(value.Clone());
++    }
++  }
+   const std::vector<SavedRow> here = ReadParked(old);
+   const std::vector<std::string> names = NamesOf(here);
+   std::vector<SavedRow> tabs;
+@@ -2360,6 +2417,9 @@ void SpacesController::SetParkedRows(con
+     }
+     parked.Append(std::move(entry));
+   }
++  for (base::Value& value : open) {
++    parked.Append(std::move(value));
++  }
+   ScopedDictPrefUpdate(prefs, kParkedPref)->Set(id, std::move(parked));
+ }
+ 
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -165,9 +165,9 @@ class SpacesController {
+   Space SuggestSpace(const base::FilePath& profile_dir) const;
+   // Makes `draft` a space (its id is given here) and goes there.
+   void AddSpaceAs(BrowserWindowInterface* from, Space draft);
+-  // A space from another browser, with its saved tabs, folders and pins. It
+-  // uses `from`'s profile and waits in the background.
+-  void AddImportedSpace(BrowserWindowInterface* from,
++  // A space from another browser, with its colours, saved and open tabs,
++  // folders and pins. It has no window until you go there.
++  void AddImportedSpace(const base::FilePath& profile_dir,
+                         const ImportedSpace& imported);
+   // Its saved tabs and folders go below those of a space that is there.
+   void AddImportedTabs(BrowserWindowInterface* from,
+--- a/chrome/browser/ui/views/brow/welcome_window.mm
++++ b/chrome/browser/ui/views/brow/welcome_window.mm
+@@ -9,8 +9,10 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <string>
+ #include <string_view>
+ #include <utility>
+@@ -40,6 +42,8 @@
+ #include "chrome/browser/importer/importer_list.h"
+ #include "chrome/browser/importer/importer_progress_observer.h"
+ #include "chrome/browser/importer/profile_writer.h"
++#include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
++#include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+@@ -53,9 +57,10 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/singleton_tabs.h"
+-#include "chrome/browser/ui/views/brow/arc_import.h"
+ #include "chrome/browser/ui/views/brow/bookmarks_import.h"
++#include "chrome/browser/ui/views/brow/dia_import.h"
+ #import "chrome/browser/ui/views/brow/icon_melt.h"
++#include "chrome/browser/ui/views/brow/imported_sidebar.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/preview_data.h"
+ #import "chrome/browser/ui/views/brow/site_logos.h"
+@@ -170,6 +175,87 @@ constexpr auto kKinds = std::to_array<ui
+     {user_data_importer::FAVORITES, user_data_importer::HISTORY,
+      user_data_importer::EXTENSIONS});
+ 
++// The browsers whose sidebar can come along.
++user_data_importer::ImporterType TypeOf(const ImportedSidebar& sidebar) {
++  switch (sidebar.browser) {
++    case ImportedSidebar::Browser::kArc:
++      return user_data_importer::TYPE_ARC;
++    case ImportedSidebar::Browser::kZen:
++      return user_data_importer::TYPE_ZEN;
++    case ImportedSidebar::Browser::kDia:
++      return user_data_importer::TYPE_DIA;
++  }
++}
++
++NSString* NameOf(const ImportedSidebar& sidebar) {
++  switch (sidebar.browser) {
++    case ImportedSidebar::Browser::kArc:
++      return @"Arc";
++    case ImportedSidebar::Browser::kZen:
++      return @"Zen";
++    case ImportedSidebar::Browser::kDia:
++      return @"Dia";
++  }
++}
++
++// "3 spaces, with pinned tabs, folders and favourites"
++NSString* DescribeSidebar(const ImportedSidebar& sidebar) {
++  if (sidebar.locked) {
++    return @"Spaces, pinned tabs and folders. macOS asks for your Mac "
++           @"password";
++  }
++  bool tabs = false;
++  bool folders = false;
++  bool pins = false;
++  for (const ImportedSpace& space : sidebar.spaces) {
++    tabs |= !space.tabs.empty();
++    folders |= !space.folders.empty();
++    pins |= !space.pins.empty();
++  }
++  NSMutableArray<NSString*>* const with = [NSMutableArray array];
++  if (tabs) {
++    [with addObject:@"pinned tabs"];
++  }
++  if (folders) {
++    [with addObject:@"folders"];
++  }
++  if (pins) {
++    [with addObject:sidebar.browser == ImportedSidebar::Browser::kZen
++                        ? @"Essentials"
++                        : @"favourites"];
++  }
++  NSString* const count =
++      [NSString stringWithFormat:@"%zu %@", sidebar.spaces.size(),
++                                 sidebar.spaces.size() == 1 ? @"space"
++                                                            : @"spaces"];
++  // brow has no containers.
++  NSString* const end =
++      sidebar.has_containers ? @". They share one sign-in here" : @"";
++  if (!with.count) {
++    return [count stringByAppendingString:end];
++  }
++  NSString* const last = with.lastObject;
++  [with removeLastObject];
++  return with.count
++             ? [NSString stringWithFormat:@"%@, with %@ and %@%@", count,
++                                          [with componentsJoinedByString:@", "],
++                                          last, end]
++             : [NSString stringWithFormat:@"%@, with %@%@", count, last, end];
++}
++
++// brow's profile that is called that, or "".
++base::FilePath FindProfileNamed(const std::u16string& name) {
++  for (ProfileAttributesEntry* const entry :
++       g_browser_process->profile_manager()
++           ->GetProfileAttributesStorage()
++           .GetAllProfilesAttributes()) {
++    if (!name.empty() && !entry->IsOmitted() && entry->GetName() == name) {
++      return entry->GetPath().BaseName();
++    }
++  }
++  return base::FilePath();
++}
++
+ void Remember(const char* question, bool answer) {
+   ScopedDictPrefUpdate(g_browser_process->local_state(), kAnswersPref)
+       ->Set(question, answer);
+@@ -561,6 +647,7 @@ class WelcomeWindow : public ProfileObse
+   void OnProfileWillBeDestroyed(Profile* profile) override {
+     observation_.Reset();
+     jobs_.clear();
++    job_profile_.reset();
+     profile_ = nullptr;
+     if (BraveExternalProcessImporterHost* const host =
+             std::exchange(host_, nullptr)) {
+@@ -592,8 +679,18 @@ class WelcomeWindow : public ProfileObse
+     user_data_importer::SourceProfile profile;
+     bool chosen = false;
+   };
++  // The sidebar of another browser.
++  struct Sidebar {
++    ImportedSidebar data;
++    bool chosen = false;
++    BrowWelcomeProgress state = BrowWelcomeProgressWaiting;
++    // Its profile's folder -> the one of brow's profile; "" = to be made.
++    std::map<std::string, base::FilePath> homes;
++  };
+   struct Job {
+     user_data_importer::SourceProfile source;
++    // brow's profile it goes to, if it isn't this one.
++    base::FilePath profile_dir;
+     uint16_t items = 0;
+     NSString* __strong name = nil;
+     BrowWelcomeProgress state = BrowWelcomeProgressWaiting;
+@@ -1340,14 +1437,24 @@ class WelcomeWindow : public ProfileObse
+     if (things_ == Things::kRunning) {
+       [form title:busy_ ? @"On their way" : @"Moved in"
+              text:busy_ ? @"You can go on, this finishes by itself."
+-                        : @"Here is what came along. Bookmarks are saved "
+-                          @"tabs now."];
++                    : std::ranges::any_of(
++                          jobs_,
++                          [](const Job& job) {
++                            return job.items & user_data_importer::FAVORITES;
++                          })
++                        ? @"Here is what came along. Bookmarks are saved "
++                          @"tabs now."
++                        : @"Here is what came along."];
+       if (only_things_) {
+         form.continueTitle = @"Done";
+       }
+       [form beginBox];
+-      if (spaces_state_ != BrowWelcomeProgressWaiting) {
+-        [form addProgress:@"Spaces and folders from Arc" state:spaces_state_];
++      for (const Sidebar& sidebar : sidebars_) {
++        if (sidebar.state != BrowWelcomeProgressWaiting || sidebar.chosen) {
++          [form addProgress:[NSString stringWithFormat:@"%@: spaces and tabs",
++                                                       NameOf(sidebar.data)]
++                      state:sidebar.state];
++        }
+       }
+       if (old_state_ != BrowWelcomeProgressWaiting) {
+         [form addProgress:@"brow's old bookmarks" state:old_state_];
+@@ -1356,6 +1463,14 @@ class WelcomeWindow : public ProfileObse
+         [form addProgress:job.name state:job.state];
+       }
+       [form endBox];
++      if (dia_result_ == DiaResult::kRefused) {
++        [form addNote:@"Dia's sidebar stayed there, since brow may not use its "
++                      @"key. Bring it over once more, type your Mac password "
++                      @"when macOS asks, and choose Allow."];
++      } else if (dia_result_ == DiaResult::kFailed) {
++        [form addNote:@"brow couldn't read Dia's sidebar. Dia may keep it in "
++                      @"a new way since its last update."];
++      }
+       if (safari_closed_) {
+         [form addNote:@"macOS keeps Safari's files closed. Allow brow under "
+                       @"Full Disk Access, open brow again, then try once "
+@@ -1378,7 +1493,7 @@ class WelcomeWindow : public ProfileObse
+         [form addNote:@"brow found no bookmarks in this file. It should be the "
+                       @".html file your other browser made when you exported "
+                       @"your bookmarks, unchanged."];
+-      } else if (!busy_ && Failed()) {
++      } else if (!busy_ && JobFailed()) {
+         [form addNote:@"Something didn't come along. The other browser may "
+                       @"have to be quit first."];
+       }
+@@ -1390,6 +1505,24 @@ class WelcomeWindow : public ProfileObse
+                               @"needs a little memory.",
+                               left_out_, kMaxBookmarks]];
+       }
++      if (!busy_ && tabs_left_out_ > 0) {
++        [form addNote:[NSString
++                          stringWithFormat:
++                              @"%zu tabs stayed behind: brow takes the first "
++                              @"%zu pinned and %zu open ones of each space.",
++                              tabs_left_out_, kMostImportedTabs,
++                              kMostImportedOpenTabs]];
++      }
++      if (!busy_ && new_profiles_.count) {
++        [form addNote:[NSString
++                          stringWithFormat:
++                              new_profiles_.count == 1
++                                  ? @"%@ is a new profile. Sign in once more "
++                                    @"there."
++                                  : @"%@ are new profiles. Sign in once more "
++                                    @"there.",
++                              Listed(new_profiles_)]];
++      }
+       if (!busy_) {
+         [form addLink:@"Bring More"
+                action:^{
+@@ -1408,8 +1541,8 @@ class WelcomeWindow : public ProfileObse
+                     ? @"Choose what comes along. Nothing changes in the other "
+                       @"browser."
+                     : @"Bookmarks, history and extensions can come along from "
+-                      @"your other browsers, and from Arc your spaces and "
+-                      @"folders too."];
++                      @"your other browsers, and from Arc, Zen and Dia your "
++                      @"spaces and folders too."];
+     form.continueTitle = only_things_ ? @"Cancel" : @"Skip";
+     if (things_ == Things::kAsk) {
+       [form addButton:@"Look for My Browsers"
+@@ -1427,7 +1560,7 @@ class WelcomeWindow : public ProfileObse
+       [form addProgress:@"Looking…" state:BrowWelcomeProgressBusy];
+       return;
+     }
+-    if (sources_.empty() && arc_spaces_.empty() && old_bookmarks_.empty()) {
++    if (sources_.empty() && sidebars_.empty() && old_bookmarks_.empty()) {
+       [form addNote:@"There is nothing to bring over from another browser on "
+                     @"this Mac, but your bookmarks can come in a file."];
+       AddSpaceMenu(form);
+@@ -1435,21 +1568,19 @@ class WelcomeWindow : public ProfileObse
+       return;
+     }
+     [form beginBox];
+-    if (!arc_spaces_.empty()) {
+-      [form addSwitch:@"Arc's sidebar"
+-               detail:[NSString stringWithFormat:@"%zu %@, with pinned tabs, "
+-                                                 @"folders and favourites",
+-                                                 arc_spaces_.size(),
+-                                                 arc_spaces_.size() == 1
+-                                                     ? @"space"
+-                                                     : @"spaces"]
+-                 icon:IconOf(AppOf(user_data_importer::TYPE_ARC))
+-                   on:arc_chosen_
++    for (size_t i = 0; i < sidebars_.size(); ++i) {
++      const ImportedSidebar& sidebar = sidebars_[i].data;
++      [form addSwitch:[NSString
++                          stringWithFormat:@"%@'s sidebar", NameOf(sidebar)]
++               detail:DescribeSidebar(sidebar)
++                 icon:IconOf(AppOf(TypeOf(sidebar)))
++                   on:sidebars_[i].chosen
+               enabled:YES
+                action:^(BOOL on) {
+-                 if (weak) {
+-                   weak->arc_chosen_ = on;
+-                   weak->OnChoice();
++                 if (weak && i < weak->sidebars_.size()) {
++                   weak->sidebars_[i].chosen = on;
++                   // What is said about its profiles, and Open Tabs.
++                   weak->Reload();
+                  }
+                }];
+     }
+@@ -1485,6 +1616,7 @@ class WelcomeWindow : public ProfileObse
+                }];
+     }
+     [form endBox];
++    AddSidebarNotes(form);
+     const bool can_extend =
+         prefs()->GetBoolean(prefs::kHeliumServicesConsented) &&
+         prefs()->GetBoolean(prefs::kHeliumServicesEnabled);
+@@ -1494,12 +1626,33 @@ class WelcomeWindow : public ProfileObse
+         [on addIndex:i];
+       }
+     }
+-    NSArray<NSString*>* const names =
+-        @[ @"Bookmarks", @"History", @"Extensions" ];
+-    [form addToggles:can_extend ? names : [names subarrayWithRange:{0, 2}]
++    NSMutableArray<NSString*>* const names =
++        [NSMutableArray arrayWithObjects:@"Bookmarks", @"History", nil];
++    if (can_extend) {
++      [names addObject:@"Extensions"];
++    }
++    // Only sidebars have them.
++    const NSInteger open_tabs =
++        std::ranges::any_of(sidebars_, &Sidebar::chosen)
++            ? static_cast<NSInteger>(names.count)
++            : -1;
++    if (open_tabs >= 0) {
++      [names addObject:@"Open Tabs"];
++      [on removeIndex:static_cast<NSUInteger>(open_tabs)];
++      if (open_tabs_) {
++        [on addIndex:static_cast<NSUInteger>(open_tabs)];
++      }
++    }
++    [form addToggles:names
+                   on:on
+               action:^(NSInteger index, BOOL chosen) {
+-                if (weak && index < static_cast<NSInteger>(std::size(kKinds))) {
++                if (!weak) {
++                  return;
++                }
++                if (index == open_tabs) {
++                  weak->open_tabs_ = chosen;
++                } else if (index <
++                           static_cast<NSInteger>(std::size(kKinds))) {
+                   const uint16_t kind = kKinds[static_cast<size_t>(index)];
+                   weak->kinds_ =
+                       chosen ? weak->kinds_ | kind : weak->kinds_ & ~kind;
+@@ -1525,6 +1678,75 @@ class WelcomeWindow : public ProfileObse
+     AddFileLink(form);
+   }
+ 
++  // "Work", "Work and Client"
++  static NSString* Listed(NSArray<NSString*>* names) {
++    return names.count < 2
++               ? names.firstObject
++               : [NSString
++                     stringWithFormat:
++                         @"%@ and %@",
++                         [[names subarrayWithRange:{0, names.count - 1}]
++                             componentsJoinedByString:@", "],
++                         names.lastObject];
++  }
++
++  // Where each profile of the other browser goes: the one called like this one,
++  // or else its first, into this one; the others into one of their own.
++  void FindHomes(Sidebar& sidebar) {
++    sidebar.homes.clear();
++    const std::vector<ImportedSidebar::Profile>& profiles =
++        sidebar.data.profiles;
++    if (profiles.empty()) {
++      return;
++    }
++    const ProfileAttributesEntry* const here = ProfileEntry();
++    const std::u16string name = here ? here->GetName() : std::u16string();
++    auto main = std::ranges::find(profiles, name,
++                                  &ImportedSidebar::Profile::name);
++    if (main == profiles.end()) {
++      main = profiles.begin();
++    }
++    for (auto it = profiles.begin(); it != profiles.end(); ++it) {
++      sidebar.homes[it->folder] = it == main
++                                      ? profile_->GetPath().BaseName()
++                                      : FindProfileNamed(it->name);
++    }
++  }
++
++  // What will happen with the profiles and the logins.
++  void AddSidebarNotes(BrowWelcomePage* form) {
++    NSMutableArray<NSString*>* const made = [NSMutableArray array];
++    bool locked = false;
++    for (Sidebar& sidebar : sidebars_) {
++      if (!sidebar.chosen) {
++        continue;
++      }
++      locked |= sidebar.data.locked;
++      FindHomes(sidebar);
++      for (const ImportedSidebar::Profile& profile : sidebar.data.profiles) {
++        NSString* const name = base::SysUTF16ToNSString(profile.name);
++        if (sidebar.homes[profile.folder].empty() &&
++            ![made containsObject:name]) {
++          [made addObject:name];
++        }
++      }
++    }
++    if (made.count) {
++      [form addNote:[NSString
++                        stringWithFormat:
++                            made.count == 1
++                                ? @"%@ becomes a profile of its own in brow, "
++                                  @"so its sign-ins stay apart."
++                                : @"%@ become profiles of their own in brow, "
++                                  @"so their sign-ins stay apart.",
++                            Listed(made)]];
++    }
++    if (locked) {
++      [form addNote:@"Dia's key also opens its passwords. brow only reads "
++                    @"the sidebar and doesn't keep the key."];
++    }
++  }
++
+   // ---- Bookmarks from a file, as every browser can export them.
+ 
+   void AddFileLink(BrowWelcomePage* form) {
+@@ -1616,7 +1838,8 @@ class WelcomeWindow : public ProfileObse
+       return false;
+     }
+     if (is_new) {
+-      SpacesController::Get()->AddImportedSpace(window, made.space);
++      SpacesController::Get()->AddImportedSpace(profile_->GetPath().BaseName(),
++                                                made.space);
+     } else {
+       SpacesController::Get()->AddImportedTabs(window, bookmarks_space_,
+                                                made.space);
+@@ -1833,13 +2056,21 @@ class WelcomeWindow : public ProfileObse
+     more_ = std::move(more);
+     base::ThreadPool::PostTaskAndReplyWithResult(
+         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+-        base::BindOnce(&ReadArcSidebar),
+-        base::BindOnce(&WelcomeWindow::OnArcRead, weak_factory_.GetWeakPtr()));
++        base::BindOnce(&ReadImportedSidebars,
++                       base::apple::GetUserLibraryPath().Append(
++                           "Application Support")),
++        base::BindOnce(&WelcomeWindow::OnSidebarsRead,
++                       weak_factory_.GetWeakPtr()));
+   }
+ 
+-  void OnArcRead(std::vector<ImportedSpace> spaces) {
+-    arc_spaces_ = std::move(spaces);
+-    arc_chosen_ = !arc_spaces_.empty();
++  void OnSidebarsRead(std::vector<ImportedSidebar> sidebars) {
++    sidebars_.clear();
++    for (ImportedSidebar& sidebar : sidebars) {
++      Sidebar& added = sidebars_.emplace_back();
++      added.data = std::move(sidebar);
++      // macOS's question only comes if you want it.
++      added.chosen = !added.data.locked;
++    }
+     old_bookmarks_ = profile_ ? ReadOldBookmarks(profile_) : Bookmarks();
+     old_chosen_ = false;
+     sources_.clear();
+@@ -1863,15 +2094,27 @@ class WelcomeWindow : public ProfileObse
+         !prefs()->GetBoolean(prefs::kHeliumServicesEnabled)) {
+       items &= ~user_data_importer::EXTENSIONS;
+     }
+-    // Its sidebar comes as spaces already.
+-    if (source.importer_type == user_data_importer::TYPE_ARC && arc_chosen_) {
++    // Its sidebar comes as spaces already. (Zen has bookmarks besides.)
++    if (const Sidebar* const sidebar = SidebarOf(source);
++        sidebar && sidebar->chosen &&
++        sidebar->data.browser != ImportedSidebar::Browser::kZen) {
+       items &= ~user_data_importer::FAVORITES;
+     }
+     return items;
+   }
+ 
++  // The sidebar of the browser this is a profile of.
++  const Sidebar* SidebarOf(const user_data_importer::SourceProfile& source) {
++    for (const Sidebar& sidebar : sidebars_) {
++      if (source.source_path.DirName() == sidebar.data.user_data) {
++        return &sidebar;
++      }
++    }
++    return nullptr;
++  }
++
+   bool CanBring() {
+-    if (arc_chosen_ || old_chosen_) {
++    if (std::ranges::any_of(sidebars_, &Sidebar::chosen) || old_chosen_) {
+       return true;
+     }
+     for (const Source& source : sources_) {
+@@ -1888,14 +2131,18 @@ class WelcomeWindow : public ProfileObse
+     }
+   }
+ 
+-  bool Failed() const {
++  // Dia's sidebar has a note of its own.
++  bool JobFailed() const {
+     for (const Job& job : jobs_) {
+       if (job.state == BrowWelcomeProgressFailed) {
+         return true;
+       }
+     }
+-    return spaces_state_ == BrowWelcomeProgressFailed ||
+-           old_state_ == BrowWelcomeProgressFailed;
++    return old_state_ == BrowWelcomeProgressFailed ||
++           std::ranges::any_of(sidebars_, [](const Sidebar& sidebar) {
++             return sidebar.state == BrowWelcomeProgressFailed &&
++                    !sidebar.data.locked;
++           });
+   }
+ 
+   // What the page says about the last things that came over.
+@@ -1905,7 +2152,12 @@ class WelcomeWindow : public ProfileObse
+     extensions_left_ = nil;
+     left_out_ = 0;
+     file_empty_ = false;
+-    spaces_state_ = BrowWelcomeProgressWaiting;
++    tabs_left_out_ = 0;
++    dia_result_ = DiaResult::kDone;
++    new_profiles_ = [NSMutableArray array];
++    for (Sidebar& sidebar : sidebars_) {
++      sidebar.state = BrowWelcomeProgressWaiting;
++    }
+     old_state_ = BrowWelcomeProgressWaiting;
+   }
+ 
+@@ -1914,6 +2166,11 @@ class WelcomeWindow : public ProfileObse
+       return;
+     }
+     ForgetLastTime();
++    for (Sidebar& sidebar : sidebars_) {
++      if (sidebar.chosen) {
++        FindHomes(sidebar);
++      }
++    }
+     for (Source& source : sources_) {
+       const uint16_t items = source.chosen ? ItemsOf(source.profile) : 0;
+       source.chosen = false;
+@@ -1940,17 +2197,6 @@ class WelcomeWindow : public ProfileObse
+                                      [what componentsJoinedByString:@", "]];
+       jobs_.push_back(std::move(job));
+     }
+-    if (arc_chosen_) {
+-      BrowserWindowInterface* const window = FindWindow(profile_);
+-      for (const ImportedSpace& space : arc_spaces_) {
+-        if (window) {
+-          SpacesController::Get()->AddImportedSpace(window, space);
+-        }
+-      }
+-      spaces_state_ =
+-          window ? BrowWelcomeProgressDone : BrowWelcomeProgressFailed;
+-      arc_chosen_ = false;
+-    }
+     if (old_chosen_) {
+       old_state_ =
+           PlaceBookmarks(old_bookmarks_, u"Bookmarks", u"Old Bookmarks")
+@@ -1958,7 +2204,166 @@ class WelcomeWindow : public ProfileObse
+               : BrowWelcomeProgressFailed;
+       old_chosen_ = false;
+     }
+-    StartJobs();
++    busy_ = true;
++    things_ = Things::kRunning;
++    Reload();
++    BringNextSidebar();
++  }
++
++  // One after the other: opened, its profiles made, its spaces put there. Then
++  // the rest.
++  void BringNextSidebar() {
++    if (!profile_) {
++      return;
++    }
++    const auto next = std::ranges::find(sidebars_, true, &Sidebar::chosen);
++    if (next == sidebars_.end()) {
++      StartJobs();
++      return;
++    }
++    next->state = BrowWelcomeProgressBusy;
++    Reload();
++    if (!next->data.locked) {
++      MakeHomes();
++      return;
++    }
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE,
++        // It waits for you. Quitting doesn't wait for it.
++        {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++         base::TaskShutdownBehavior::CONTINUE_ON_SHUTDOWN},
++        base::BindOnce(
++            [](ImportedSidebar sidebar) {
++              const DiaResult result = UnlockDiaSidebar(sidebar);
++              return std::make_pair(result, std::move(sidebar));
++            },
++            next->data),
++        base::BindOnce(&WelcomeWindow::OnUnlocked,
++                       weak_factory_.GetWeakPtr()));
++  }
++
++  void OnUnlocked(std::pair<DiaResult, ImportedSidebar> unlocked) {
++    const auto sidebar = std::ranges::find(sidebars_, true, &Sidebar::chosen);
++    if (!profile_ || sidebar == sidebars_.end()) {
++      return;
++    }
++    dia_result_ = unlocked.first;
++    if (dia_result_ == DiaResult::kDone) {
++      sidebar->data = std::move(unlocked.second);
++    }
++    // Its history needs no key, but it does need its profiles.
++    MakeHomes();
++  }
++
++  // Makes the next profile the sidebar needs, or goes on if there is none.
++  void MakeHomes() {
++    const auto sidebar = std::ranges::find(sidebars_, true, &Sidebar::chosen);
++    if (!profile_ || sidebar == sidebars_.end()) {
++      return;
++    }
++    for (const ImportedSidebar::Profile& profile : sidebar->data.profiles) {
++      base::FilePath& home = sidebar->homes[profile.folder];
++      const base::FilePath folder =
++          sidebar->data.user_data.Append(profile.folder);
++      // For its spaces, or its history.
++      const bool needed =
++          std::ranges::contains(sidebar->data.spaces, profile.folder,
++                                &ImportedSpace::profile) ||
++          std::ranges::any_of(jobs_, [&](const Job& job) {
++            return job.source.source_path == folder;
++          });
++      if (!home.empty() || !needed) {
++        continue;
++      }
++      // Another sidebar may have had one of the same name.
++      home = FindProfileNamed(profile.name);
++      if (!home.empty()) {
++        continue;
++      }
++      ProfileManager::CreateMultiProfileAsync(
++          profile.name, profiles::GetPlaceholderAvatarIndex(),
++          /*is_hidden=*/false,
++          base::BindOnce(&WelcomeWindow::OnHomeMade, weak_factory_.GetWeakPtr(),
++                         profile.folder, profile.name));
++      return;
++    }
++    PlaceSidebar(*sidebar);
++  }
++
++  void OnHomeMade(std::string folder, std::u16string name, Profile* made) {
++    const auto sidebar = std::ranges::find(sidebars_, true, &Sidebar::chosen);
++    if (!profile_ || sidebar == sidebars_.end()) {
++      return;
++    }
++    if (!made) {
++      GiveUp(*sidebar);
++      return;
++    }
++    sidebar->homes[folder] = made->GetPath().BaseName();
++    [new_profiles_ addObject:base::SysUTF16ToNSString(name)];
++    // A face no other profile has yet.
++    ProfileAttributesStorage& storage =
++        g_browser_process->profile_manager()->GetProfileAttributesStorage();
++    std::set<int> taken;
++    for (ProfileAttributesEntry* const entry :
++         storage.GetAllProfilesAttributes()) {
++      if (entry->GetPath() != made->GetPath()) {
++        taken.insert(entry->GetBrowIcon());
++      }
++    }
++    int icon = 0;
++    while (icon + 1 < profiles::kBrowProfileIconCount &&
++           taken.contains(icon)) {
++      ++icon;
++    }
++    if (ProfileAttributesEntry* const entry =
++            storage.GetProfileAttributesWithPath(made->GetPath())) {
++      entry->SetBrowIcon(icon);
++      SpacesController::Get()->OnProfileLookChanged();
++    }
++    MakeHomes();
++  }
++
++  void PlaceSidebar(Sidebar& sidebar) {
++    for (const ImportedSpace& space : sidebar.data.spaces) {
++      ImportedSpace placed = space;
++      if (!open_tabs_) {
++        placed.open.clear();
++      }
++      tabs_left_out_ += placed.left_out;
++      const base::FilePath& home = sidebar.homes[space.profile];
++      SpacesController::Get()->AddImportedSpace(
++          home.empty() ? profile_->GetPath().BaseName() : home, placed);
++    }
++    sidebar.state = sidebar.data.locked ? BrowWelcomeProgressFailed
++                                        : BrowWelcomeProgressDone;
++    LeaveSidebar(sidebar);
++  }
++
++  void GiveUp(Sidebar& sidebar) {
++    sidebar.state = BrowWelcomeProgressFailed;
++    LeaveSidebar(sidebar);
++  }
++
++  void LeaveSidebar(Sidebar& sidebar) {
++    // History and extensions go to the same profiles.
++    for (Job& job : jobs_) {
++      const auto home =
++          job.source.source_path.DirName() == sidebar.data.user_data
++              ? sidebar.homes.find(job.source.source_path.BaseName().value())
++              : sidebar.homes.end();
++      if (home == sidebar.homes.end()) {
++        continue;
++      }
++      if (home->second.empty()) {
++        // It wasn't made. They don't belong in this one.
++        job.items = 0;
++      } else if (home->second != profile_->GetPath().BaseName()) {
++        job.profile_dir = home->second;
++      }
++    }
++    sidebar.chosen = false;
++    BringNextSidebar();
+   }
+ 
+   void StartJobs() {
+@@ -2015,6 +2420,10 @@ class WelcomeWindow : public ProfileObse
+   void RunJob() {
+     Job& job = jobs_[next_job_];
+     got_something_ = false;
++    if (!job.items) {
++      OnJobDone(false);
++      return;
++    }
+     // A running browser keeps its extensions' settings to itself, and the
+     // importer would wait for an answer to a question nobody sees.
+     if ((job.items & user_data_importer::EXTENSIONS) &&
+@@ -2026,18 +2435,41 @@ class WelcomeWindow : public ProfileObse
+         return;
+       }
+     }
++    if (job.profile_dir.empty()) {
++      RunJobIn(profile_);
++      return;
++    }
++    ProfileManager* const manager = g_browser_process->profile_manager();
++    manager->LoadProfileByPath(
++        manager->user_data_dir().Append(job.profile_dir), /*incognito=*/false,
++        base::BindOnce(&WelcomeWindow::RunJobIn, weak_factory_.GetWeakPtr()));
++  }
++
++  void RunJobIn(Profile* profile) {
++    if (!profile_) {
++      return;
++    }
++    if (!profile) {
++      OnJobDone(false);
++      return;
++    }
++    const Job& job = jobs_[next_job_];
++    // It may have no window.
++    job_profile_ = std::make_unique<ScopedProfileKeepAlive>(
++        profile, ProfileKeepAliveOrigin::kWaitingForBookmarksImportOnFirstRun);
+     host_ = new BraveExternalProcessImporterHost();  // Deletes itself.
+     host_->set_observer(this);
+     // No question about a running Firefox: the job fails and the page says so.
+     host_->set_headless();
+     host_->StartImportSettings(
+-        job.source, profile_, job.items,
+-        new BookmarksCatcher(profile_,
++        job.source, profile, job.items,
++        new BookmarksCatcher(profile,
+                              base::BindRepeating(&WelcomeWindow::OnBookmarks,
+                                                  weak_factory_.GetWeakPtr())));
+   }
+ 
+   void OnJobDone(bool worked) {
++    job_profile_.reset();
+     if (next_job_ >= jobs_.size()) {
+       return;
+     }
+@@ -2334,8 +2766,13 @@ class WelcomeWindow : public ProfileObse
+   std::vector<Source> sources_;
+   // Browsers Helium's importer doesn't know.
+   std::vector<user_data_importer::SourceProfile> more_;
+-  std::vector<ImportedSpace> arc_spaces_;
+-  bool arc_chosen_ = false;
++  std::vector<Sidebar> sidebars_;
++  // The tabs that are only open there come along too.
++  bool open_tabs_ = true;
++  DiaResult dia_result_ = DiaResult::kDone;
++  size_t tabs_left_out_ = 0;
++  // The names of those that were made for a sidebar.
++  NSMutableArray<NSString*>* __strong new_profiles_ = [NSMutableArray array];
+   // The old ones of this profile, from when brow had bookmarks.
+   Bookmarks old_bookmarks_;
+   bool old_chosen_ = false;
+@@ -2358,7 +2795,8 @@ class WelcomeWindow : public ProfileObse
+   bool safari_closed_ = false;
+   // The browser that was open, so that its extensions stayed there.
+   NSString* __strong extensions_left_ = nil;
+-  BrowWelcomeProgress spaces_state_ = BrowWelcomeProgressWaiting;
++  // The profile the job runs in stays open for it.
++  std::unique_ptr<ScopedProfileKeepAlive> job_profile_;
+   // Deletes itself after ImportEnded().
+   raw_ptr<BraveExternalProcessImporterHost> host_ = nullptr;
+ 
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/zen_import.cc
+@@ -0,0 +1,483 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Which Essentials belong to which workspace: after Cra's ZenImporter
++// (https://github.com/crabrowser/cra). Copyright (c) 2026 Victor Kildahl, MIT
++// License: see third_party/cra/LICENSE.
++
++#include "chrome/browser/ui/views/brow/zen_import.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <map>
++#include <set>
++#include <string_view>
++#include <utility>
++
++#include "base/containers/span.h"
++#include "base/files/file_enumerator.h"
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/numerics/byte_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
++
++namespace brow {
++
++namespace {
++
++constexpr size_t kMaxFileSize = 128 * 1024 * 1024;
++constexpr std::string_view kMagic("mozLz40\0", 8);
++constexpr int kMaxDepth = 30;
++
++// Zen writes some of its flags as words.
++bool IsOn(const base::DictValue& dict, std::string_view key) {
++  const base::Value* const value = dict.Find(key);
++  return value && (value->is_bool()
++                       ? value->GetBool()
++                       : value->is_string() && value->GetString() == "true");
++}
++
++std::string Word(const base::DictValue& dict, std::string_view key) {
++  const std::string* const word = dict.FindString(key);
++  return word ? *word : std::string();
++}
++
++int Number(const base::DictValue& dict, std::string_view key) {
++  const base::Value* const value = dict.Find(key);
++  int number = 0;
++  if (value && value->is_string()) {
++    return base::StringToInt(value->GetString(), &number) ? number : 0;
++  }
++  return value && value->is_int() ? value->GetInt() : 0;
++}
++
++struct Essential {
++  GURL url;
++  int container = 0;
++};
++
++// The page it shows; a pinned one, the page it was pinned with.
++std::optional<ImportedTab> ReadTab(const base::DictValue& stored, bool pinned) {
++  const base::DictValue* page =
++      pinned ? stored.FindDictByDottedPath("_zenPinnedInitialState.entry")
++             : nullptr;
++  if (!page || !page->FindString("url")) {
++    const base::ListValue* const entries = stored.FindList("entries");
++    if (!entries || entries->empty()) {
++      return std::nullopt;
++    }
++    // Counted from 1.
++    const int count = static_cast<int>(entries->size());
++    const int at = stored.FindInt("index").value_or(count);
++    page = (*entries)[static_cast<size_t>(std::clamp(at, 1, count) - 1)]
++               .GetIfDict();
++  }
++  const std::string* const address = page ? page->FindString("url") : nullptr;
++  GURL url(address ? *address : std::string());
++  if (!CanComeAlong(url)) {
++    return std::nullopt;
++  }
++  // A name you gave it goes first.
++  std::string title = Word(stored, "zenStaticLabel");
++  if (title.empty()) {
++    title = Word(*page, "title");
++  }
++  return ImportedTab{std::move(url), base::UTF8ToUTF16(title), std::string()};
++}
++
++std::optional<Rgb> ReadColour(const base::Value& value) {
++  const auto from = [](double r, double g, double b) {
++    return Rgb{std::clamp(r / 255, 0.0, 1.0), std::clamp(g / 255, 0.0, 1.0),
++               std::clamp(b / 255, 0.0, 1.0)};
++  };
++  if (const base::ListValue* const list = value.GetIfList()) {
++    if (list->size() < 3) {
++      return std::nullopt;
++    }
++    std::vector<double> parts;
++    for (const base::Value& part : *list) {
++      parts.push_back(part.GetIfDouble().value_or(0));
++    }
++    return from(parts[0], parts[1], parts[2]);
++  }
++  // "#aabbcc" or "rgb(1, 2, 3)".
++  const std::string* const text = value.GetIfString();
++  uint32_t number = 0;
++  if (text && text->size() == 7 && text->front() == '#' &&
++      base::HexStringToUInt(std::string_view(*text).substr(1), &number)) {
++    return from(number >> 16, (number >> 8) & 0xFF, number & 0xFF);
++  }
++  if (text && base::StartsWith(*text, "rgb")) {
++    std::vector<double> parts;
++    for (const std::string_view part :
++         base::SplitStringPiece(*text, "rgba(), ", base::TRIM_WHITESPACE,
++                                base::SPLIT_WANT_NONEMPTY)) {
++      double one = 0;
++      if (!base::StringToDouble(part, &one)) {
++        return std::nullopt;
++      }
++      parts.push_back(one);
++    }
++    if (parts.size() >= 3) {
++      return from(parts[0], parts[1], parts[2]);
++    }
++  }
++  return std::nullopt;
++}
++
++std::optional<SpaceLook> FindLook(const base::DictValue& workspace) {
++  const base::DictValue* const theme = workspace.FindDict("theme");
++  const base::ListValue* const list =
++      theme ? theme->FindList("gradientColors") : nullptr;
++  if (!list) {
++    return std::nullopt;
++  }
++  std::vector<Rgb> colours;
++  for (const base::Value& value : *list) {
++    const base::DictValue* const dict = value.GetIfDict();
++    const base::Value* const colour = dict ? dict->Find("c") : &value;
++    const std::optional<Rgb> read = colour ? ReadColour(*colour) : std::nullopt;
++    if (!read) {
++      continue;
++    }
++    // The main one goes first.
++    if (dict && IsOn(*dict, "isPrimary")) {
++      colours.insert(colours.begin(), *read);
++    } else {
++      colours.push_back(*read);
++    }
++  }
++  return MakeLook(colours,
++                  theme->FindDouble("opacity").value_or(SpaceLook().strength),
++                  theme->FindDouble("texture").value_or(0), std::nullopt);
++}
++
++// Which Essentials a workspace shows.
++bool ShowsEssential(const Essential& tab,
++                    int container,
++                    bool separate,
++                    const std::set<int>& containers) {
++  if (!separate) {
++    return true;
++  }
++  if (container) {
++    return tab.container == container;
++  }
++  return !tab.container || !containers.contains(tab.container);
++}
++
++// Zen keeps some copies; the first that can be read.
++std::optional<base::DictValue> ReadSession(const base::FilePath& profile) {
++  for (const char* const name :
++       {"zen-sessions.jsonlz4", "zen-sessions-backup/clean.jsonlz4",
++        "zen-sessions-backup/recovery.baklz4"}) {
++    std::string packed;
++    if (!base::ReadFileToStringWithMaxSize(profile.Append(name), &packed,
++                                           kMaxFileSize)) {
++      continue;
++    }
++    const std::optional<std::string> text = UnpackMozLz4(packed);
++    std::optional<base::DictValue> root =
++        text ? base::JSONReader::ReadDict(*text, base::JSON_PARSE_RFC)
++             : std::nullopt;
++    if (root && root->FindList("spaces")) {
++      return root;
++    }
++  }
++  return std::nullopt;
++}
++
++bool HasSeparateEssentials(const base::FilePath& profile) {
++  std::string prefs;
++  if (!base::ReadFileToStringWithMaxSize(profile.Append("prefs.js"), &prefs,
++                                         kMaxFileSize)) {
++    return false;
++  }
++  for (const std::string_view line : base::SplitStringPiece(
++           prefs, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    if ((base::StartsWith(line,
++                          "user_pref(\"zen.workspaces.separate-essentials\"") ||
++         base::StartsWith(line,
++                          "user_pref(\"zen.workspaces.container-specific-"
++                          "essentials-enabled\"")) &&
++        line.find("true") != std::string_view::npos) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++std::optional<std::string> UnpackMozLz4(const std::string& packed) {
++  const base::span<const uint8_t> all = base::as_byte_span(packed);
++  if (!base::StartsWith(packed, kMagic) || all.size() < kMagic.size() + 4) {
++    return std::nullopt;
++  }
++  const size_t size =
++      base::U32FromLittleEndian(all.subspan(kMagic.size()).first<4u>());
++  if (size > kMaxFileSize) {
++    return std::nullopt;
++  }
++  const base::span<const uint8_t> in = all.subspan(kMagic.size() + 4);
++  std::string out;
++  // The number in the header may be made up: room as it's needed.
++  out.reserve(std::min(size, in.size() * 8));
++  size_t at = 0;
++  // A length: the token's half, and more bytes as long as they are 255.
++  const auto read_length = [&](size_t length) -> std::optional<size_t> {
++    if (length < 15) {
++      return length;
++    }
++    uint8_t more = 255;
++    while (more == 255) {
++      if (at >= in.size() || length > kMaxFileSize) {
++        return std::nullopt;
++      }
++      more = in[at++];
++      length += more;
++    }
++    return length;
++  };
++  while (at < in.size()) {
++    const uint8_t token = in[at++];
++    const std::optional<size_t> plain = read_length(token >> 4);
++    if (!plain || *plain > in.size() - at || *plain > size - out.size()) {
++      return std::nullopt;
++    }
++    out.append(packed, kMagic.size() + 4 + at, *plain);
++    at += *plain;
++    if (at == in.size()) {
++      break;
++    }
++    if (in.size() - at < 2) {
++      return std::nullopt;
++    }
++    const size_t back = in[at] | (size_t{in[at + 1]} << 8);
++    at += 2;
++    const std::optional<size_t> copied = read_length(token & 15);
++    if (!copied || !back || back > out.size() ||
++        *copied + 4 > size - out.size()) {
++      return std::nullopt;
++    }
++    // One by one: it may overlap what it writes.
++    for (size_t i = 0; i < *copied + 4; ++i) {
++      out.push_back(out[out.size() - back]);
++    }
++  }
++  return out.size() == size ? std::make_optional(std::move(out)) : std::nullopt;
++}
++
++std::vector<ImportedSpace> ParseZenSidebar(const base::DictValue& root,
++                                           bool separate) {
++  std::vector<ImportedSpace> spaces;
++  const base::ListValue* const workspaces = root.FindList("spaces");
++  if (!workspaces) {
++    return spaces;
++  }
++  std::vector<const base::DictValue*> sorted;
++  std::set<int> containers;
++  for (const base::Value& value : *workspaces) {
++    const base::DictValue* const workspace = value.GetIfDict();
++    if (workspace && !Word(*workspace, "uuid").empty()) {
++      sorted.push_back(workspace);
++      containers.insert(Number(*workspace, "containerTabId"));
++    }
++  }
++  std::ranges::stable_sort(sorted, {}, [](const base::DictValue* workspace) {
++    return workspace->FindDouble("position").value_or(0);
++  });
++
++  // The folders: which workspace, and what is around them.
++  std::map<std::string, const base::DictValue*> folders;
++  if (const base::ListValue* const list = root.FindList("folders")) {
++    for (const base::Value& value : *list) {
++      const base::DictValue* const folder = value.GetIfDict();
++      if (folder && !Word(*folder, "id").empty()) {
++        folders[Word(*folder, "id")] = folder;
++      }
++    }
++  }
++  // Zen keeps a split in a folder as one more folder.
++  const auto real_folder = [&](std::string id) {
++    for (int depth = 0; depth < kMaxDepth; ++depth) {
++      const auto it = folders.find(id);
++      if (it == folders.end()) {
++        return std::string();
++      }
++      if (!IsOn(*it->second, "splitViewGroup")) {
++        return id;
++      }
++      id = Word(*it->second, "parentId");
++    }
++    return std::string();
++  };
++
++  const base::ListValue* const tabs = root.FindList("tabs");
++  const std::string first =
++      sorted.empty() ? std::string() : Word(*sorted.front(), "uuid");
++  std::vector<Essential> essentials;
++  std::map<std::string, ImportedSpace> made;
++  // Zen's id of a folder in one space -> brow's.
++  std::map<std::string, std::string> ids;
++  for (const base::DictValue* const workspace : sorted) {
++    ImportedSpace& space = made[Word(*workspace, "uuid")];
++    space.name = std::string(
++        base::TrimWhitespaceASCII(Word(*workspace, "name"), base::TRIM_ALL));
++    if (space.name.empty()) {
++      space.name = "From Zen";
++    }
++    const std::string icon = Word(*workspace, "icon");
++    if (IsEmoji(icon)) {
++      space.icon = icon;
++    }
++    space.look = FindLook(*workspace);
++  }
++
++  // Puts a folder where its first tab is, those around it before it.
++  const auto add_folder = [&](auto&& self, ImportedSpace& space,
++                              const std::string& zen_id,
++                              int depth) -> std::string {
++    const std::string id = real_folder(zen_id);
++    if (id.empty() || depth > kMaxDepth) {
++      return std::string();
++    }
++    if (const auto known = ids.find(id); known != ids.end()) {
++      return known->second;
++    }
++    const base::DictValue& stored = *folders[id];
++    Folder folder;
++    folder.id = base::Uuid::GenerateRandomV4().AsLowercaseString();
++    folder.parent = self(self, space, Word(stored, "parentId"), depth + 1);
++    if (const auto known = ids.find(id); known != ids.end()) {
++      // A ring of folders.
++      return known->second;
++    }
++    const std::string name = Word(stored, "name");
++    folder.name = name.empty() ? u"Folder" : base::UTF8ToUTF16(name);
++    folder.open = false;
++    if (const std::string icon = Word(stored, "userIcon"); IsEmoji(icon)) {
++      folder.icon = icon;
++    }
++    folder.spot = static_cast<int>(space.tabs.size());
++    ids[id] = folder.id;
++    space.folders.push_back(std::move(folder));
++    return ids[id];
++  };
++
++  if (tabs) {
++    for (const base::Value& value : *tabs) {
++      const base::DictValue* const stored = value.GetIfDict();
++      if (!stored || IsOn(*stored, "zenIsGlance")) {
++        continue;
++      }
++      const bool essential = IsOn(*stored, "zenEssential");
++      const bool pinned = essential || IsOn(*stored, "pinned");
++      std::string home = Word(*stored, "zenWorkspace");
++      // A folder knows better where it is.
++      const std::string group = real_folder(Word(*stored, "groupId"));
++      if (!group.empty() && !essential) {
++        if (const std::string own = Word(*folders[group], "workspaceId");
++            made.contains(own)) {
++          home = own;
++        }
++      }
++      if (!essential && !made.contains(home)) {
++        home = first;
++      }
++      if (!essential && !made.contains(home)) {
++        continue;
++      }
++      if (IsOn(*stored, "zenIsEmpty")) {
++        // Not a tab: it keeps the place of a folder without any.
++        if (!group.empty() && !essential) {
++          add_folder(add_folder, made[home], group, 0);
++        }
++        continue;
++      }
++      std::optional<ImportedTab> tab = ReadTab(*stored, pinned);
++      if (!tab) {
++        continue;
++      }
++      if (essential) {
++        essentials.push_back(
++            {std::move(tab->url), Number(*stored, "userContextId")});
++        continue;
++      }
++      ImportedSpace& space = made[home];
++      std::vector<ImportedTab>& list = pinned ? space.tabs : space.open;
++      if (list.size() >= (pinned ? kMostImportedTabs : kMostImportedOpenTabs)) {
++        ++space.left_out;
++        continue;
++      }
++      if (pinned && !group.empty()) {
++        tab->folder = add_folder(add_folder, space, group, 0);
++      }
++      list.push_back(std::move(*tab));
++    }
++  }
++
++  for (const base::DictValue* const workspace : sorted) {
++    ImportedSpace& space = made[Word(*workspace, "uuid")];
++    const int container = Number(*workspace, "containerTabId");
++    for (const Essential& tab : essentials) {
++      if (ShowsEssential(tab, container, separate, containers) &&
++          !std::ranges::contains(space.pins, tab.url)) {
++        space.pins.push_back(tab.url);
++      }
++    }
++    if (!space.IsEmpty()) {
++      spaces.push_back(std::move(space));
++    }
++  }
++  return spaces;
++}
++
++std::optional<ImportedSidebar> ReadZenSidebar(const base::FilePath& folder) {
++  // The profile whose session was written last.
++  base::FilePath newest;
++  base::Time when;
++  for (const base::FilePath& parent : {folder.Append("Profiles"), folder}) {
++    base::FileEnumerator profiles(parent, /*recursive=*/false,
++                                  base::FileEnumerator::DIRECTORIES);
++    for (base::FilePath path = profiles.Next(); !path.empty();
++         path = profiles.Next()) {
++      base::File::Info info;
++      if (base::GetFileInfo(path.Append("zen-sessions.jsonlz4"), &info) &&
++          (newest.empty() || info.last_modified > when)) {
++        newest = path;
++        when = info.last_modified;
++      }
++    }
++  }
++  if (newest.empty()) {
++    return std::nullopt;
++  }
++  const std::optional<base::DictValue> root = ReadSession(newest);
++  if (!root) {
++    return std::nullopt;
++  }
++  ImportedSidebar sidebar;
++  sidebar.browser = ImportedSidebar::Browser::kZen;
++  sidebar.user_data = newest.DirName();
++  sidebar.spaces = ParseZenSidebar(*root, HasSeparateEssentials(newest));
++  // Its containers aren't profiles: everything goes into one.
++  const std::string name = newest.BaseName().value();
++  for (ImportedSpace& space : sidebar.spaces) {
++    space.profile = name;
++  }
++  for (const base::Value& value : *root->FindList("spaces")) {
++    sidebar.has_containers |=
++        value.is_dict() && Number(value.GetDict(), "containerTabId") != 0;
++  }
++  sidebar.profiles.push_back({name, std::u16string()});
++  return sidebar.spaces.empty() ? std::nullopt
++                                : std::make_optional(std::move(sidebar));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/zen_import.h
+@@ -0,0 +1,33 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_ZEN_IMPORT_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_ZEN_IMPORT_H_
++
++#include <optional>
++#include <string>
++#include <vector>
++
++#include "base/files/file_path.h"
++#include "base/values.h"
++#include "chrome/browser/ui/views/brow/imported_sidebar.h"
++
++// brow: reads Zen's sidebar (a file on this Mac): its workspaces with their
++// colours, pinned tabs, folders and open tabs, and the Essentials, which become
++// pins.
++namespace brow {
++
++// `separate`: Zen's setting that each container has its own Essentials.
++std::vector<ImportedSpace> ParseZenSidebar(const base::DictValue& root,
++                                           bool separate);
++
++// From the profile you used last. `folder`: Zen's in "Application Support".
++std::optional<ImportedSidebar> ReadZenSidebar(const base::FilePath& folder);
++
++// Firefox's way of packing a file (LZ4 with a header). None if it is broken.
++std::optional<std::string> UnpackMozLz4(const std::string& packed);
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_ZEN_IMPORT_H_
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -625,6 +625,12 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/arc_import.h",
+       "../brow/bookmarks_import.cc",
+       "../brow/bookmarks_import.h",
++      "../brow/dia_import.h",
++      "../brow/dia_import.mm",
++      "../brow/imported_sidebar.cc",
++      "../brow/imported_sidebar.h",
++      "../brow/zen_import.cc",
++      "../brow/zen_import.h",
+       "../brow/link_rules.h",
+       "../brow/link_rules.mm",
+       "../brow/little_window.h",
+@@ -831,6 +837,7 @@ source_set("vertical_tab_strip_region_vi
+       "//components/password_manager/core/browser/ui",
+       "//components/password_manager/core/common",
+       "//components/user_data_importer/common",
++      "//crypto",
+       "//services/data_decoder/public/cpp",
+       "//services/data_decoder/public/mojom",
+       "//skia",
+@@ -866,10 +873,14 @@ source_set("vertical_tab_strip_region_vi
+       "CoreMedia.framework",
+       "PDFKit.framework",
+       "QuickLookThumbnailing.framework",
++      "Security.framework",
+       "UniformTypeIdentifiers.framework",
+       "Vision.framework",
+     ]
+ 
++    # macOS's own, for Dia's sidebar (dia_import.mm).
++    libs = [ "sqlite3" ]
++
+     # Moving SF Symbols; macOS 14.
+     weak_frameworks = [ "Symbols.framework" ]
+ 
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1128,6 +1128,7 @@ BrowserView::BrowserView(BrowserWindowIn
+   // brow: Settings opens brow's own window.
+   brow::g_show_settings_hook = &brow::ShowSettingsWindow;
+   brow::g_show_profile_settings_hook = &brow::ShowProfileSettings;
++  brow::g_show_import_hook = &brow::ShowImportWindow;
+   // brow: the key in the address bar opens the passwords pop-up.
+   brow::g_show_passwords_hook = &brow::ShowPasswordsPanel;
+   // brow: the logo in the address bar opens the panel about the page.
+--- a/third_party/cra/README.chromium
++++ b/third_party/cra/README.chromium
+@@ -26,6 +26,9 @@ screenshot_tool.mm). Where a dragged tab
+ without its pictures (brow_boost.h in Blink).
+ Which websites start in developer mode, what its bar says and the
+ stripes behind it (developer_mode.cc).
++How the sidebars of Arc, Zen and Dia are read: Arc's profiles, colours and icons
++(arc_import.cc), which of Zen's Essentials a workspace shows (zen_import.cc), and
++how Dia's file is locked and laid out, with its colours (dia_import.mm).
+ 
+ Local Modifications:
+ Rewritten for Chromium's Views and Skia, resized to fit brow.
