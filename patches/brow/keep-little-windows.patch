@@ -1,0 +1,312 @@
+--- a/chrome/browser/ui/views/brow/little_window.h
++++ b/chrome/browser/ui/views/brow/little_window.h
+@@ -22,6 +22,10 @@
+ class BrowserWindowInterface;
+ class GURL;
+ 
++namespace base {
++class FilePath;
++}
++
+ namespace gfx {
+ class Size;
+ }
+@@ -47,6 +51,9 @@ bool OpenLittleWindowAnyway(const GURL&
+ bool PutLittleWindowInCurrentSpace(BrowserWindowInterface* browser);
+ 
+ bool IsLittleWindow(const BrowserWindowInterface* browser);
++// The little windows of a profile (its folder's name).
++std::vector<BrowserWindowInterface*> GetLittleWindowsOf(
++    const base::FilePath& profile_dir);
+ 
+ // Settings, the same in every profile. The place is one of LittleWindowPlace.
+ inline constexpr char kLittleWindowPref[] = "brow.little_window.enabled";
+--- a/chrome/browser/ui/views/brow/little_window.mm
++++ b/chrome/browser/ui/views/brow/little_window.mm
+@@ -13,6 +13,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -333,6 +334,20 @@ bool IsLittleWindow(const BrowserWindowI
+   return state && state->initial_workspace() == kLittleWindowWorkspace;
+ }
+ 
++std::vector<BrowserWindowInterface*> GetLittleWindowsOf(
++    const base::FilePath& profile_dir) {
++  std::vector<BrowserWindowInterface*> windows;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (IsLittleWindow(browser) &&
++            browser->GetProfile()->GetPath().BaseName() == profile_dir) {
++          windows.push_back(browser);
++        }
++        return true;
++      });
++  return windows;
++}
++
+ void RememberLittleWindowSize(const gfx::Size& size) {
+   if (PrefService* const prefs = LocalState()) {
+     prefs->SetInteger(kWidthPref, size.width());
+--- a/chrome/browser/ui/views/brow/manage_profiles.mm
++++ b/chrome/browser/ui/views/brow/manage_profiles.mm
+@@ -31,6 +31,7 @@
+ #include "chrome/browser/profiles/profiles_state.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/views/brow/little_window.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #import "chrome/browser/ui/views/brow/profiles_panel.h"
+ #include "chrome/browser/ui/views/brow/spaces.h"
+@@ -101,6 +102,7 @@ NSArray<BrowProfileItem*>* Items() {
+     }
+     item.spaces = names;
+     item.spaceIcons = icons;
++    item.littleWindows = GetLittleWindowsOf(folder).size();
+     [items addObject:item];
+   }
+   return items;
+@@ -142,7 +144,7 @@ void Open(const base::FilePath& folder)
+ }
+ 
+ void DeleteNow(const base::FilePath& folder) {
+-  // Windows it still has (little ones, private ones) are closed by this.
++  // Windows it still has (private ones) are closed by this.
+   g_browser_process->profile_manager()
+       ->GetDeleteProfileHelper()
+       .MaybeScheduleProfileForDeletion(
+@@ -173,6 +175,13 @@ void RemoveLoaded(const base::FilePath&
+       moved = true;
+     }
+   }
++  // Pages in little windows go along too.
++  moved |= !GetLittleWindowsOf(folder).empty();
++  if (!controller->MoveLittleWindows(
++          folder, g_browser_process->profile_manager()->GetProfileByPath(
++                      PathOf(heir)))) {
++    return;
++  }
+   // The new windows are up by then.
+   base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+       FROM_HERE, base::BindOnce(&DeleteNow, folder),
+--- a/chrome/browser/ui/views/brow/profiles_panel.h
++++ b/chrome/browser/ui/views/brow/profiles_panel.h
+@@ -20,6 +20,8 @@
+ // Their names, in the order of the spaces, and their icons (see space_icons.h).
+ @property(nonatomic, copy) NSArray<NSString*>* spaces;
+ @property(nonatomic, copy) NSArray<NSString*>* spaceIcons;
++// How many little windows it has open.
++@property(nonatomic) NSUInteger littleWindows;
+ @end
+ 
+ @interface BrowProfilesActions : NSObject
+@@ -29,7 +31,7 @@
+ @property(nonatomic, copy) void (^open)(NSString* key);
+ @property(nonatomic, copy) void (^openInNewSpace)(NSString* key);
+ @property(nonatomic, copy) void (^rename)(NSString* key, NSString* name);
+-// Its spaces go on with the profile `heir`.
++// Its spaces and little windows go on with the profile `heir`.
+ @property(nonatomic, copy) void (^remove)(NSString* key, NSString* heir);
+ @property(nonatomic, copy) void (^create)(void);
+ // Nil: guest windows are not allowed.
+--- a/chrome/browser/ui/views/brow/profiles_panel.mm
++++ b/chrome/browser/ui/views/brow/profiles_panel.mm
+@@ -20,7 +20,7 @@ constexpr CGFloat kFooter = 72;
+ constexpr CGFloat kShownRows = 5;
+ constexpr CGFloat kPicture = 34;
+ // Room for the page that asks before deleting.
+-constexpr CGFloat kLeastHeight = 300;
++constexpr CGFloat kLeastHeight = 316;
+ 
+ NSTextField* Label(NSString* text, CGFloat size, NSFontWeight weight) {
+   NSTextField* const label = [NSTextField labelWithString:text];
+@@ -109,6 +109,7 @@ NSString* Listed(NSArray<NSString*>* spa
+ @synthesize current = _current;
+ @synthesize spaces = _spaces;
+ @synthesize spaceIcons = _spaceIcons;
++@synthesize littleWindows = _littleWindows;
+ @end
+ 
+ @implementation BrowProfilesActions
+@@ -487,16 +488,26 @@ NSString* Listed(NSArray<NSString*>* spa
+           // Shared tags aren't in the profile.
+           brow::TagsAreShared() ? @"notes, highlights and boosts"
+                                 : @"notes, highlights, tags and boosts"];
+-  if (_doomed.spaces.count > 0) {
++  const BOOL goesOn = _doomed.spaces.count > 0 || _doomed.littleWindows > 0;
++  if (goesOn) {
++    const NSUInteger little = _doomed.littleWindows;
++    NSString* const what = _doomed.spaces.count > 0 ? Listed(_doomed.spaces)
++                           : little == 1            ? @"Its little window"
++                                                    : @"Its little windows";
++    const BOOL one = (_doomed.spaces.count ?: little) == 1;
+     text = [text
+         stringByAppendingFormat:
+             @"\n\n%@ stay%@ with the open tabs, but the pages load again, "
+             @"signed in as the profile you choose here. Anything you typed "
+             @"into one and didn\u2019t send is lost.",
+-            Listed(_doomed.spaces), _doomed.spaces.count == 1 ? @"s" : @""];
++            what, one ? @"s" : @""];
++    if (_doomed.spaces.count > 0 && little > 0) {
++      text = [text
++          stringByAppendingString:@" The same goes for its little windows."];
++    }
+   }
+   [self addSubview:Paragraph(text, NSMakeRect(kEdge + 10, 47,
+-                                              kWidth - 2 * kEdge - 20, 146))];
++                                              kWidth - 2 * kEdge - 20, 162))];
+ 
+   _heir = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+   for (BrowProfileItem* item in _items) {
+@@ -509,10 +520,10 @@ NSString* Listed(NSArray<NSString*>* spa
+       [_heir.menu addItem:choice];
+     }
+   }
+-  if (_doomed.spaces.count > 0) {
++  if (goesOn) {
+     _heir.controlSize = NSControlSizeLarge;
+-    _heir.accessibilityLabel = @"Profile for its spaces";
+-    _heir.frame = NSMakeRect((kWidth - 200) / 2, 200, 200, 28);
++    _heir.accessibilityLabel = @"Profile for its spaces and little windows";
++    _heir.frame = NSMakeRect((kWidth - 200) / 2, 216, 200, 28);
+     [self addSubview:_heir];
+   }
+ 
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -1785,9 +1785,9 @@ class SettingsWindow : public ProfileObs
+                          stringWithFormat:
+                              @"Its logins, cookies, history and extensions are "
+                              @"deleted from this Mac for good, and so are its "
+-                             @"%@. Its spaces keep their tabs, but the pages "
+-                             @"load again: anything you typed into one and "
+-                             @"didn't send is lost.",
++                             @"%@. Its spaces and little windows keep their "
++                             @"tabs, but the pages load again: anything you "
++                             @"typed into one and didn't send is lost.",
+                              // Shared tags aren't in the profile.
+                              TagsAreShared()
+                                  ? @"notes, highlights and boosts"
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -17,6 +17,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/containers/adapters.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+@@ -1628,6 +1629,65 @@ std::optional<Space> SpacesController::G
+   return spaces.empty() ? std::nullopt : std::make_optional(spaces.front());
+ }
+ 
++// static
++std::vector<SpacesController::MovedTab> SpacesController::PackLittleWindow(
++    BrowserWindowInterface* little) {
++  std::vector<MovedTab> packed = PackTabs(little, /*with_pins=*/true);
++  content::WebContents* const contents =
++      little->GetTabStripModel()->GetActiveWebContents();
++  if (packed.empty() && contents) {
++    // Nothing has loaded yet.
++    sessions::SerializedNavigationEntry page;
++    page.set_index(0);
++    page.set_virtual_url(contents->GetVisibleURL());
++    page.set_original_request_url(contents->GetVisibleURL());
++    page.set_timestamp(base::Time::Now());
++    MovedTab moved;
++    moved.pages.push_back(std::move(page));
++    moved.last_active = base::Time::Now();
++    moved.active = true;
++    packed.push_back(std::move(moved));
++  }
++  return packed;
++}
++
++bool SpacesController::MoveLittleWindows(const base::FilePath& from,
++                                         Profile* to) {
++  const std::vector<BrowserWindowInterface*> windows = GetLittleWindowsOf(from);
++  bool all_moved = true;
++  // The one in front last, so that it is in front again.
++  for (BrowserWindowInterface* little : base::Reversed(windows)) {
++    std::vector<MovedTab> packed = PackLittleWindow(little);
++    if (packed.empty()) {
++      continue;
++    }
++    if (!to || GetBrowserWindowCreationStatusForProfile(*to) !=
++                   BrowserWindowInterface::CreationStatus::kOk) {
++      all_moved = false;
++      continue;
++    }
++    // As in little_window.mm.
++    BrowserWindowCreateParams params(BrowserWindowInterface::TYPE_POPUP, *to,
++                                     /*from_user_gesture=*/true);
++    params.initial_workspace = kLittleWindowWorkspace;
++    params.initial_bounds = little->GetWindow()->GetBounds();
++    params.initial_origin_specified =
++        BrowserWindowCreateParams::ValueSpecified::kSpecified;
++    params.omit_from_session_restore = true;
++    params.should_trigger_session_restore = false;
++    BrowserWindowInterface* const window =
++        CreateBrowserWindow(std::move(params));
++    if (!window) {
++      all_moved = false;
++      continue;
++    }
++    UnpackTabs(window, std::move(packed));
++    window->GetWindow()->ShowInactive();
++    little->GetWindow()->Close();
++  }
++  return all_moved;
++}
++
+ void SpacesController::PutInSpace(BrowserWindowInterface* little,
+                                   const std::string& id) {
+   const std::optional<Space> space = FindSpace(id);
+@@ -1650,20 +1710,7 @@ void SpacesController::PutInSpace(Browse
+ 
+   std::vector<MovedTab> packed;
+   if (!same_profile) {
+-    packed = PackTabs(little, /*with_pins=*/true);
+-    if (packed.empty()) {
+-      // Nothing has loaded yet.
+-      sessions::SerializedNavigationEntry page;
+-      page.set_index(0);
+-      page.set_virtual_url(contents->GetVisibleURL());
+-      page.set_original_request_url(contents->GetVisibleURL());
+-      page.set_timestamp(base::Time::Now());
+-      MovedTab moved;
+-      moved.pages.push_back(std::move(page));
+-      moved.last_active = base::Time::Now();
+-      moved.active = true;
+-      packed.push_back(std::move(moved));
+-    }
++    packed = PackLittleWindow(little);
+     if (!target) {
+       OpenWindow(id, bounds, std::move(packed), /*show=*/true, shown,
+                  base::BindOnce(
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -215,6 +215,9 @@ class SpacesController {
+   void SetSpaceProfile(BrowserWindowInterface* from,
+                        const std::string& id,
+                        const base::FilePath& profile_dir);
++  // The little windows of the profile `from` go on with `to`, where they stand.
++  // False if one couldn't move: it is still there then.
++  bool MoveLittleWindows(const base::FilePath& from, Profile* to);
+   // Closes the space's windows and forgets it (never the last space).
+   void DeleteSpace(BrowserWindowInterface* from, const std::string& id);
+ 
+@@ -259,6 +262,8 @@ class SpacesController {
+       BrowserWindowInterface* browser,
+       bool with_pins,
+       const std::vector<tabs::TabInterface*>* only = nullptr);
++  // A little window's page, even if it hasn't loaded yet.
++  static std::vector<MovedTab> PackLittleWindow(BrowserWindowInterface* little);
+   static std::vector<MovedTab> MakeSavedTabs(const ImportedSpace& imported);
+   static void UnpackTabs(BrowserWindowInterface* browser,
+                          std::vector<MovedTab> tabs);
