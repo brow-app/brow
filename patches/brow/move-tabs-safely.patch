@@ -1,0 +1,414 @@
+--- a/chrome/browser/ui/views/brow/manage_profiles.mm
++++ b/chrome/browser/ui/views/brow/manage_profiles.mm
+@@ -7,6 +7,7 @@
+ #import <AppKit/AppKit.h>
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -150,38 +151,53 @@ void DeleteNow(const base::FilePath& fol
+           ProfileMetrics::DELETE_PROFILE_USER_MANAGER);
+ }
+ 
++void RemoveLoaded(const base::FilePath& folder,
++                  const base::FilePath& heir,
++                  Profile* profile) {
++  SpacesController* const controller = SpacesController::Get();
++  BrowserWindowInterface* const from = SpaceWindow(folder);
++  bool moved = false;
++  for (const Space& space : controller->GetSpaces()) {
++    if (space.profile_dir != folder) {
++      continue;
++    }
++    BrowserWindowInterface* const window =
++        from ? from : controller->GetWindowOf(space.id);
++    // (Without any window there are no tabs to move, and spaces.cc gives the
++    // space another profile once this one is gone.)
++    if (window) {
++      controller->SetSpaceProfile(window, space.id, heir);
++      const std::optional<Space> now = controller->FindSpace(space.id);
++      if (now && now->profile_dir == folder) {
++        return;  // Its tabs couldn't move: they would go with the profile.
++      }
++      moved = true;
++    }
++  }
++  // The new windows are up by then.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE, base::BindOnce(&DeleteNow, folder),
++      moved ? base::Seconds(2) : base::TimeDelta());
++}
++
+ // Its spaces first go to `heir`, with their tabs; then the profile goes.
+ void Remove(const base::FilePath& folder, const base::FilePath& heir) {
+   if (folder == heir || !Storage().GetProfileAttributesWithPath(PathOf(heir)) ||
+       !Storage().GetProfileAttributesWithPath(PathOf(folder))) {
+     return;
+   }
+-  // Loaded, so that the pins of its spaces can be read.
++  // Both loaded first: the pins of its spaces have to be read, and its tabs
++  // need somewhere to go. Without that nothing is deleted.
+   g_browser_process->profile_manager()->LoadProfileByPath(
+-      PathOf(folder), /*incognito=*/false,
++      PathOf(heir), /*incognito=*/false,
+       base::BindOnce(
+           [](const base::FilePath& folder, const base::FilePath& heir,
+              Profile* profile) {
+-            SpacesController* const controller = SpacesController::Get();
+-            BrowserWindowInterface* const from = SpaceWindow(folder);
+-            bool moved = false;
+-            for (const Space& space : controller->GetSpaces()) {
+-              if (space.profile_dir != folder) {
+-                continue;
+-              }
+-              BrowserWindowInterface* const window =
+-                  from ? from : controller->GetWindowOf(space.id);
+-              // (Without any window there are no tabs to move, and spaces.cc
+-              // gives the space another profile once this one is gone.)
+-              if (window) {
+-                controller->SetSpaceProfile(window, space.id, heir);
+-                moved = true;
+-              }
++            if (profile) {
++              g_browser_process->profile_manager()->LoadProfileByPath(
++                  PathOf(folder), /*incognito=*/false,
++                  base::BindOnce(&RemoveLoaded, folder, heir));
+             }
+-            // The new windows are up by then.
+-            base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
+-                FROM_HERE, base::BindOnce(&DeleteNow, folder),
+-                moved ? base::Seconds(2) : base::TimeDelta());
+           },
+           folder, heir));
+ }
+--- a/chrome/browser/ui/views/brow/spaces.cc
++++ b/chrome/browser/ui/views/brow/spaces.cc
+@@ -1526,13 +1526,15 @@ void SpacesController::OpenWindow(const
+                                   const gfx::Rect& bounds,
+                                   std::vector<MovedTab> tabs,
+                                   bool show,
+-                                  BrowserWindowInterface* hide_after) {
++                                  BrowserWindowInterface* hide_after,
++                                  base::OnceClosure opened) {
+   std::optional<Space> space = FindSpace(id);
+   ProfileManager* manager =
+       g_browser_process ? g_browser_process->profile_manager() : nullptr;
+   if (!space || !manager) {
+     return;
+   }
++  bool with_parked = false;
+   if (tabs.empty()) {
+     // If this is going to be the profile's only window, Chromium brings back
+     // the profile's last session first, and they follow (see Tag()).
+@@ -1544,12 +1546,7 @@ void SpacesController::OpenWindow(const
+     const ProfileAttributesEntry* const profile =
+         manager->GetProfileAttributesStorage().GetProfileAttributesWithPath(
+             manager->user_data_dir().Append(space->profile_dir));
+-    if (has_window || (profile && profile->GetActiveTime().is_null())) {
+-      tabs = TakeParkedTabs(id);
+-      if (!tabs.empty() && std::ranges::none_of(tabs, &MovedTab::active)) {
+-        tabs.front().active = true;
+-      }
+-    }
++    with_parked = has_window || (profile && profile->GetActiveTime().is_null());
+   }
+   const base::FilePath path =
+       manager->user_data_dir().Append(space->profile_dir);
+@@ -1557,11 +1554,22 @@ void SpacesController::OpenWindow(const
+       path, /*incognito=*/false,
+       base::BindOnce(
+           [](SpacesController* self, std::string id, gfx::Rect bounds,
+-             std::vector<MovedTab> tabs, bool show,
+-             BrowserWindowInterface* hide_after, Profile* profile) {
+-            if (!profile) {
++             std::vector<MovedTab> tabs, bool with_parked, bool show,
++             BrowserWindowInterface* hide_after, base::OnceClosure opened,
++             Profile* profile) {
++            if (!profile ||
++                GetBrowserWindowCreationStatusForProfile(*profile) !=
++                    BrowserWindowInterface::CreationStatus::kOk) {
+               return;
+             }
++            // (Not before: they would be lost without a window.)
++            if (with_parked) {
++              tabs = TakeParkedTabs(id);
++              if (!tabs.empty() &&
++                  std::ranges::none_of(tabs, &MovedTab::active)) {
++                tabs.front().active = true;
++              }
++            }
+             BrowserWindowCreateParams params(*profile, /*user_gesture=*/true);
+             params.initial_bounds = bounds;
+             params.initial_workspace = kWorkspacePrefix + id;
+@@ -1573,6 +1581,7 @@ void SpacesController::OpenWindow(const
+                 base::BindOnce(
+                     [](SpacesController* self, std::vector<MovedTab> tabs,
+                        bool show, BrowserWindowInterface* hide_after,
++                       base::OnceClosure opened,
+                        BrowserWindowInterface* browser) {
+                       if (!browser) {
+                         return;
+@@ -1593,11 +1602,15 @@ void SpacesController::OpenWindow(const
+                         browser->GetWindow()->Hide();
+                       }
+                       self->NotifyChanged();
++                      if (opened) {
++                        std::move(opened).Run();
++                      }
+                     },
+-                    self, std::move(tabs), show, hide_after));
++                    self, std::move(tabs), show, hide_after,
++                    std::move(opened)));
+           },
+-          base::Unretained(this), id, bounds, std::move(tabs), show,
+-          hide_after));
++          base::Unretained(this), id, bounds, std::move(tabs), with_parked,
++          show, hide_after, std::move(opened)));
+ }
+ 
+ BrowserWindowInterface* SpacesController::GetWindowOf(
+@@ -1655,8 +1668,14 @@ void SpacesController::PutInSpace(Browse
+       packed.push_back(std::move(moved));
+     }
+     if (!target) {
+-      OpenWindow(id, bounds, std::move(packed), /*show=*/true, shown);
+-      little->GetWindow()->Close();
++      OpenWindow(id, bounds, std::move(packed), /*show=*/true, shown,
++                 base::BindOnce(
++                     [](base::WeakPtr<BrowserWindowInterface> little) {
++                       if (little) {
++                         little->GetWindow()->Close();
++                       }
++                     },
++                     little->GetWeakPtr()));
+       return;
+     }
+   }
+@@ -1758,6 +1777,44 @@ bool SpacesController::CarryTab(BrowserW
+   return true;
+ }
+ 
++namespace {
++// Tabs that are in a window of another profile now.
++void TakeTabsOut(base::WeakPtr<BrowserWindowInterface> from,
++                 const std::vector<tabs::TabHandle>& leaving) {
++  TabStripModel* const model = from ? from->GetTabStripModel() : nullptr;
++  if (!model) {
++    return;
++  }
++  // Its folder and its category stay here, in the space's other windows too.
++  for (const tabs::TabHandle& handle : leaving) {
++    tabs::TabInterface* const tab = handle.Get();
++    if (tab && model->GetIndexOfTab(tab) != TabStripModel::kNoTab) {
++      SetCategoryMark(tab->GetContents(), std::string());
++      SetFolderMark(tab->GetContents(), std::string());
++    }
++  }
++  std::vector<int> indices;
++  for (const tabs::TabHandle& handle : leaving) {
++    tabs::TabInterface* const tab = handle.Get();
++    const int index = tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++    if (index != TabStripModel::kNoTab) {
++      indices.push_back(index);
++    }
++  }
++  if (static_cast<int>(indices.size()) == model->count()) {
++    // A window without tabs would close; this space keeps an empty one.
++    chrome::AddTabAt(from.get(), GURL(), -1, /*foreground=*/false);
++  }
++  std::ranges::sort(indices);
++  // Taken out rather than closed: a tab that moves isn't archived.
++  for (auto index = indices.rbegin(); index != indices.rend(); ++index) {
++    ForgetInSession(from.get(), model->GetTabAtIndex(*index));
++    std::unique_ptr<tabs::TabModel> gone =
++        model->DetachTabAtForInsertion(*index);
++  }
++}
++}  // namespace
++
+ void SpacesController::MoveTabTo(BrowserWindowInterface* from,
+                                  const std::string& id) {
+   const std::optional<Space> space = FindSpace(id);
+@@ -1771,46 +1828,53 @@ void SpacesController::MoveTabTo(Browser
+     return;
+   }
+   const std::vector<tabs::TabInterface*> unit = GetSplitUnit(*model, active);
+-  // Its folder and its category stay here.
+-  for (tabs::TabInterface* tab : unit) {
+-    SetCategoryMark(tab->GetContents(), std::string());
+-    SetFolderMark(tab->GetContents(), std::string());
+-  }
+   std::vector<int> indices;
+   for (tabs::TabInterface* tab : unit) {
+     indices.push_back(model->GetIndexOfTab(tab));
+   }
+   std::ranges::sort(indices);
+   BrowserWindowInterface* target = FindWindow(id, from);
+-  const auto keep_window = [&] {
+-    if (static_cast<int>(unit.size()) == model->count()) {
+-      // A window without tabs would close; this space keeps an empty one.
+-      chrome::AddTabAt(from, GURL(), -1, /*foreground=*/false);
+-    }
+-  };
+ 
+   if (ProfileDirOf(from) != space->profile_dir) {
+     std::vector<MovedTab> packed = PackTabs(from, /*with_pins=*/false, &unit);
+     if (packed.size() != unit.size()) {
+       return;  // One hasn't loaded anything yet: it would be lost.
+     }
+-    keep_window();
+-    // Taken out rather than closed: a tab that moves isn't archived.
+-    for (auto index = indices.rbegin(); index != indices.rend(); ++index) {
+-      ForgetInSession(from, model->GetTabAtIndex(*index));
+-      std::unique_ptr<tabs::TabModel> gone =
+-          model->DetachTabAtForInsertion(*index);
+-    }
++    // Its folder and its category stay here.
++    for (MovedTab& moved : packed) {
++      moved.marks.erase(kFolderKey);
++      moved.marks.erase(kCategoryKey);
++    }
++    std::vector<tabs::TabHandle> leaving;
++    for (tabs::TabInterface* tab : unit) {
++      leaving.push_back(tab->GetHandle());
++    }
++    // Only once they have arrived: if the other profile can't be loaded, they
++    // are still here.
++    base::OnceClosure take_out =
++        base::BindOnce(&TakeTabsOut, from->GetWeakPtr(), std::move(leaving));
+     if (target) {
+       UnpackTabs(target, std::move(packed));
++      std::move(take_out).Run();
+       SwitchTo(from, id);
+     } else {
+       OpenWindow(id, from->GetWindow()->GetBounds(), std::move(packed),
+-                 /*show=*/true, from);
++                 /*show=*/true, from, std::move(take_out));
+     }
+     return;
+   }
+ 
++  // Its folder and its category stay here.
++  for (tabs::TabInterface* tab : unit) {
++    SetCategoryMark(tab->GetContents(), std::string());
++    SetFolderMark(tab->GetContents(), std::string());
++  }
++  const auto keep_window = [&] {
++    if (static_cast<int>(unit.size()) == model->count()) {
++      // A window without tabs would close; this space keeps an empty one.
++      chrome::AddTabAt(from, GURL(), -1, /*foreground=*/false);
++    }
++  };
+   if (target) {
+     keep_window();
+     // Moving tabs there shows the window, before the fade begins.
+@@ -2570,16 +2634,53 @@ void SpacesController::SetSpaceProfile(B
+   }
+   SaveSpaces(spaces);
+ 
++  if (std::ranges::none_of(
++          windows_, [&](const auto& window) { return window.second == id; })) {
++    WithProfile(old_profile_dir, base::BindOnce(
++                                     [](std::string id, Profile* profile) {
++                                       MoveSpacePinsOut(profile, id);
++                                     },
++                                     id));
++    return;
++  }
++  // (At once, if it is loaded already.)
++  manager->LoadProfileByPath(
++      manager->user_data_dir().Append(profile_dir), /*incognito=*/false,
++      base::BindOnce(
++          &SpacesController::MoveToProfile, base::Unretained(this),
++          from ? from->GetWeakPtr() : base::WeakPtr<BrowserWindowInterface>(),
++          id, old_profile_dir, profile_dir));
++}
++
++void SpacesController::MoveToProfile(base::WeakPtr<BrowserWindowInterface> from,
++                                     const std::string& id,
++                                     const base::FilePath& old_profile_dir,
++                                     const base::FilePath& profile_dir,
++                                     Profile* profile) {
++  std::vector<Space> spaces = GetSpaces();
++  const auto space = std::ranges::find(spaces, id, &Space::id);
++  if (space == spaces.end() || space->profile_dir != profile_dir) {
++    return;  // It was deleted or got yet another one meanwhile.
++  }
++  if (!profile || GetBrowserWindowCreationStatusForProfile(*profile) !=
++                      BrowserWindowInterface::CreationStatus::kOk) {
++    // No window would open for its tabs: they stay where they are.
++    space->profile_dir = old_profile_dir;
++    SaveSpaces(spaces);
++    return;
++  }
++
+   // The space's tabs move to one window of the new profile (they reload
+   // there, signed in as that profile), with their saved pages, folders and
+   // splits. Its old windows close.
+   std::vector<BrowserWindowInterface*> old_windows;
+   for (const auto& [browser, space_id] : windows_) {
+-    if (space_id == id) {
++    if (space_id == id && ProfileDirOf(browser) != profile_dir) {
+       old_windows.push_back(browser);
+     }
+   }
+   if (old_windows.empty()) {
++    // Closed meanwhile.
+     WithProfile(old_profile_dir, base::BindOnce(
+                                      [](std::string id, Profile* profile) {
+                                        MoveSpacePinsOut(profile, id);
+@@ -2595,7 +2696,8 @@ void SpacesController::SetSpaceProfile(B
+   }
+   std::vector<MovedTab> moved;
+   bool visible = false;
+-  gfx::Rect bounds = from->GetWindow()->GetBounds();
++  gfx::Rect bounds =
++      (from ? from.get() : old_windows.front())->GetWindow()->GetBounds();
+   std::set<std::pair<std::string, std::string>> saved;
+   for (BrowserWindowInterface* browser : old_windows) {
+     std::set<std::pair<std::string, std::string>> here;
+--- a/chrome/browser/ui/views/brow/spaces.h
++++ b/chrome/browser/ui/views/brow/spaces.h
+@@ -16,6 +16,7 @@
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
+@@ -29,6 +30,7 @@
+ #include "url/gurl.h"
+ 
+ class BrowserWindowInterface;
++class Profile;
+ 
+ namespace tabs {
+ class TabInterface;
+@@ -302,12 +304,22 @@ class SpacesController {
+   BrowserWindowInterface* FindWindow(const std::string& id,
+                                      BrowserWindowInterface* except) const;
+   // Opens a window for `id` at `bounds` with `tabs` (a new tab if empty),
+-  // then hides `hide_after` (if still open) when `show` is true.
++  // then hides `hide_after` (if still open) when `show` is true. `opened` runs
++  // once they are all there. If the window can't open, it never does: whoever
++  // gave the tabs away has to keep them until then.
+   void OpenWindow(const std::string& id,
+                   const gfx::Rect& bounds,
+                   std::vector<MovedTab> tabs,
+                   bool show,
+-                  BrowserWindowInterface* hide_after);
++                  BrowserWindowInterface* hide_after,
++                  base::OnceClosure opened = {});
++  // The second half of SetSpaceProfile(), once the new profile is loaded; null
++  // if it can't be: then the space keeps the old one.
++  void MoveToProfile(base::WeakPtr<BrowserWindowInterface> from,
++                     const std::string& id,
++                     const base::FilePath& old_profile_dir,
++                     const base::FilePath& profile_dir,
++                     Profile* profile);
+   void HideIfStillOpen(BrowserWindowInterface* browser);
+   // Notes that `browser` leaves (or comes back on) the screen in a space
+   // switch, and lets its playing video pop out (or go back into the page).
