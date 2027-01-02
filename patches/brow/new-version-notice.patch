@@ -1,0 +1,430 @@
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -82,6 +82,12 @@ void RegisterBrowserPrefs(PrefRegistrySi
+   // brow: their colour; 0 is the Mac's accent colour (folder_shades.mm).
+   registry->RegisterIntegerPref("brow.library.folder_colour", 0);
+   registry->RegisterStringPref("brow.settings.engine", std::string());
++  // brow: saying when there is a new version (new_version.h). Off at first:
++  // brow asks no one by itself.
++  registry->RegisterBooleanPref("brow.new_version.on", false);
++  registry->RegisterTimePref("brow.new_version.asked", base::Time());
++  registry->RegisterStringPref("brow.new_version.found", std::string());
++  registry->RegisterStringPref("brow.new_version.told", std::string());
+   // brow: what was answered in the welcome setup (welcome_window.h).
+   registry->RegisterDictionaryPref("brow.welcome.answers");
+   registry->RegisterBooleanPref(prefs::kAllowFileSelectionDialogs, true);
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/new_version.cc
+@@ -0,0 +1,272 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/views/brow/new_version.h"
++
++#include <algorithm>
++#include <string_view>
++#include <utility>
++
++#include "base/functional/bind.h"
++#include "base/json/json_reader.h"
++#include "base/strings/strcat.h"
++#include "base/values.h"
++#include "base/version.h"
++#include "base/version_info/version_info.h"
++#include "chrome/browser/browser_process.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/singleton_tabs.h"
++#include "chrome/browser/ui/views/brow/notice.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/storage_partition.h"
++#include "net/base/load_flags.h"
++#include "net/http/http_request_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/shared_url_loader_factory.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/fetch_api.mojom.h"
++#include "ui/base/base_window.h"
++#include "url/gurl.h"
++
++namespace brow {
++
++namespace {
++
++// All in Local State: one brow, whatever the profile.
++constexpr char kOnPref[] = "brow.new_version.on";
++constexpr char kAskedPref[] = "brow.new_version.asked";
++constexpr char kFoundPref[] = "brow.new_version.found";
++constexpr char kToldPref[] = "brow.new_version.told";
++
++// The last few, not only "latest": that one leaves out early releases, and
++// brow's may be marked so.
++constexpr char kAskUrl[] =
++    "https://api.github.com/repos/brow-app/brow/releases?per_page=10";
++
++constexpr base::TimeDelta kBetween = base::Days(1);
++// Not while brow is still starting.
++constexpr base::TimeDelta kAfterStart = base::Seconds(30);
++// GitHub didn't answer, or you were in the middle of something.
++constexpr base::TimeDelta kTryAgain = base::Hours(1);
++constexpr base::TimeDelta kPatience = base::Seconds(20);
++constexpr size_t kLargestAnswer = 2 * 1024 * 1024;
++
++constexpr net::NetworkTrafficAnnotationTag kAnnotation =
++    net::DefineNetworkTrafficAnnotation("brow_new_version", R"(
++      semantics {
++        sender: "brow New Version Notice"
++        description:
++          "Reads the list of brow's releases on GitHub to say when there is a "
++          "new version. Nothing is downloaded or installed."
++        trigger:
++          "Once a day, if the user turned it on in Settings > About."
++        data: "Nothing but the request itself. No cookies."
++        destination: OTHER
++        destination_other: "api.github.com"
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "Settings > About > Tell me about new versions. Off at first."
++        policy_exception_justification: "Off unless the user turns it on."
++      })");
++
++// The newest version in GitHub's list, without the "v" of its tag; not valid
++// if there is none.
++base::Version GetNewest(const base::ListValue& releases) {
++  base::Version newest;
++  for (const base::Value& value : releases) {
++    const base::DictValue* const release = value.GetIfDict();
++    if (!release || release->FindBool("draft").value_or(false)) {
++      continue;
++    }
++    const std::string* const tag = release->FindString("tag_name");
++    if (!tag) {
++      continue;
++    }
++    std::string_view name = *tag;
++    if (name.starts_with('v')) {
++      name.remove_prefix(1);
++    }
++    // Anything that isn't just numbers and dots isn't valid.
++    const base::Version version(name);
++    if (version.IsValid() &&
++        (!newest.IsValid() || version.CompareTo(newest) > 0)) {
++      newest = version;
++    }
++  }
++  return newest;
++}
++
++bool IsNewer(const base::Version& version, const base::Version& current) {
++  return version.IsValid() && current.IsValid() &&
++         version.CompareTo(current) > 0;
++}
++
++PrefService* LocalState() {
++  return g_browser_process->local_state();
++}
++
++BrowserWindowInterface* FrontWindow() {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++            browser->GetProfile()->IsRegularProfile()) {
++          found = browser;
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
++}  // namespace
++
++// static
++NewVersion* NewVersion::Get() {
++  static base::NoDestructor<NewVersion> instance;
++  return instance.get();
++}
++
++NewVersion::NewVersion() = default;
++NewVersion::~NewVersion() = default;
++
++void NewVersion::Start() {
++  if (IsOn()) {
++    Schedule(kAfterStart);
++  }
++}
++
++bool NewVersion::IsOn() const {
++  return LocalState()->GetBoolean(kOnPref);
++}
++
++void NewVersion::SetOn(bool on) {
++  LocalState()->SetBoolean(kOnPref, on);
++  if (on) {
++    Schedule(base::TimeDelta());
++  } else {
++    timer_.Stop();
++    loader_.reset();
++  }
++}
++
++std::string NewVersion::GetFound() const {
++  const base::Version found(LocalState()->GetString(kFoundPref));
++  return IsNewer(found, base::Version(version_info::GetHeliumVersionNumber()))
++             ? found.GetString()
++             : std::string();
++}
++
++void NewVersion::Schedule(base::TimeDelta soonest) {
++  const base::Time now = base::Time::Now();
++  const std::string found = GetFound();
++  base::Time next = now + soonest;
++  if (found.empty() || found == LocalState()->GetString(kToldPref)) {
++    const base::Time asked = LocalState()->GetTime(kAskedPref);
++    // (Later than now: the Mac's clock was wrong then.)
++    if (asked <= now) {
++      next = std::max(next, asked + kBetween);
++    }
++  }
++  timer_.Start(FROM_HERE, next, this, &NewVersion::OnTime);
++}
++
++void NewVersion::OnTime() {
++  if (!IsOn()) {
++    return;
++  }
++  const base::Time now = base::Time::Now();
++  const base::Time asked = LocalState()->GetTime(kAskedPref);
++  if (asked > now || now - asked >= kBetween) {
++    // The answer sets the timer again.
++    if (!Ask()) {
++      Schedule(kTryAgain);
++    }
++    return;
++  }
++  const std::string found = GetFound();
++  if (!found.empty() && found != LocalState()->GetString(kToldPref)) {
++    Tell(found);
++  }
++  Schedule(kTryAgain);
++}
++
++bool NewVersion::Ask() {
++  BrowserWindowInterface* const front = FrontWindow();
++  if (!front) {
++    return false;
++  }
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = GURL(kAskUrl);
++  request->headers.SetHeader(net::HttpRequestHeaders::kAccept,
++                             "application/vnd.github+json");
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  request->load_flags = net::LOAD_BYPASS_CACHE | net::LOAD_DISABLE_CACHE;
++  loader_ = network::SimpleURLLoader::Create(std::move(request), kAnnotation);
++  loader_->SetTimeoutDuration(kPatience);
++  // (Unretained: the loader goes with this.)
++  loader_->DownloadToString(
++      // The profile's, as it knows the way out: a proxy or a VPN.
++      front->GetProfile()
++          ->GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess()
++          .get(),
++      base::BindOnce(&NewVersion::OnAnswer, base::Unretained(this)),
++      kLargestAnswer);
++  return true;
++}
++
++void NewVersion::OnAnswer(std::optional<std::string> body) {
++  loader_.reset();
++  const std::optional<base::ListValue> releases =
++      body ? base::JSONReader::ReadList(*body, base::JSON_PARSE_RFC)
++           : std::nullopt;
++  if (!releases) {
++    Schedule(kTryAgain);
++    return;
++  }
++  LocalState()->SetTime(kAskedPref, base::Time::Now());
++  const base::Version newest = GetNewest(*releases);
++  // Also when it's an older one: a release can be taken back.
++  LocalState()->SetString(
++      kFoundPref, newest.IsValid() ? newest.GetString() : std::string());
++  const std::string found = GetFound();
++  if (!found.empty() && found != LocalState()->GetString(kToldPref)) {
++    Tell(found);
++  }
++  Schedule(kTryAgain);
++}
++
++void NewVersion::Tell(const std::string& version) {
++  BrowserWindowInterface* const front = FrontWindow();
++  // Not over another app, a film or a question.
++  if (!front || !front->GetWindow()->IsActive() ||
++      front->GetWindow()->IsFullscreen() || IsMenuOpen() ||
++      HasCardOpen(front->GetWindow()->GetNativeWindow())) {
++    return;
++  }
++  LocalState()->SetString(kToldPref, version);
++  Notice notice;
++  notice.icon = "sign.download";
++  notice.title = base::StrCat({"brow ", version, " is out"});
++  notice.text = base::StrCat(
++      {"You have ", version_info::GetHeliumVersionNumber(),
++       ". brow doesn't update itself: download the new version from its page "
++       "on GitHub and put it in place of this one."});
++  notice.buttons = {"Open Its Page", "Later"};
++  ShowNotice(front->GetWindow()->GetNativeWindow(), notice,
++             base::BindOnce([](int button, bool /*checked*/) {
++               BrowserWindowInterface* const window =
++                   button == 0 ? FrontWindow() : nullptr;
++               if (window) {
++                 ShowSingletonTab(window, GURL(kReleasesUrl));
++               }
++             }));
++}
++
++}  // namespace brow
+--- /dev/null
++++ b/chrome/browser/ui/views/brow/new_version.h
+@@ -0,0 +1,65 @@
++// Copyright 2026 The brow Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_VIEWS_BROW_NEW_VERSION_H_
++#define CHROME_BROWSER_UI_VIEWS_BROW_NEW_VERSION_H_
++
++#include <memory>
++#include <optional>
++#include <string>
++
++#include "base/no_destructor.h"
++#include "base/time/time.h"
++#include "base/timer/wall_clock_timer.h"
++
++namespace network {
++class SimpleURLLoader;
++}  // namespace network
++
++namespace brow {
++
++inline constexpr char kReleasesUrl[] =
++    "https://github.com/brow-app/brow/releases";
++
++// brow: says when there is a new version. Only if you turned it on in Settings
++// > About: brow never asks anyone by itself. Then it looks at brow's releases
++// on GitHub once a day, and tells you about each version once.
++class NewVersion {
++ public:
++  static NewVersion* Get();
++
++  NewVersion(const NewVersion&) = delete;
++  NewVersion& operator=(const NewVersion&) = delete;
++
++  // Once, when brow has started.
++  void Start();
++
++  bool IsOn() const;
++  void SetOn(bool on);
++
++  // The newest version GitHub told of, e.g. "0.3.6", or "" if this is it.
++  std::string GetFound() const;
++
++ private:
++  friend class base::NoDestructor<NewVersion>;
++
++  NewVersion();
++  ~NewVersion();
++
++  // Sets the timer for what comes next, `soonest` from now or later.
++  void Schedule(base::TimeDelta soonest);
++  void OnTime();
++  // False: there is no window to ask through.
++  bool Ask();
++  void OnAnswer(std::optional<std::string> body);
++  // Not now if something else is going on: then it stays untold.
++  void Tell(const std::string& version);
++
++  base::WallClockTimer timer_;
++  std::unique_ptr<network::SimpleURLLoader> loader_;
++};
++
++}  // namespace brow
++
++#endif  // CHROME_BROWSER_UI_VIEWS_BROW_NEW_VERSION_H_
+--- a/chrome/browser/ui/views/brow/settings_window.mm
++++ b/chrome/browser/ui/views/brow/settings_window.mm
+@@ -67,6 +67,7 @@
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/music_notes.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
++#include "chrome/browser/ui/views/brow/new_version.h"
+ #include "chrome/browser/ui/views/brow/passwords_import.h"
+ #include "chrome/browser/ui/views/brow/passwords_page.h"
+ #include "chrome/browser/ui/views/brow/peek.h"
+@@ -155,7 +156,6 @@ namespace brow {
+ 
+ namespace {
+ 
+-constexpr char kReleasesUrl[] = "https://github.com/brow-app/brow/releases";
+ constexpr char kSourceUrl[] = "https://github.com/brow-app/brow";
+ constexpr char kInstagramUrl[] = "https://www.instagram.com/efekaksa/";
+ constexpr char kTwitterUrl[] = "https://x.com/brow_app";
+@@ -2775,9 +2775,21 @@ class SettingsWindow : public ProfileObs
+                                   ToNS(version_info::GetHeliumVersionNumber()),
+                                   ToNS(version_info::GetVersionNumber())]];
+     [form beginGroup:nil];
++    const std::string found = NewVersion::Get()->GetFound();
+     AddLink(form, @"Look for a new version",
+-            @"brow never checks by itself. This opens its page on GitHub.",
++            found.empty()
++                ? @"Opens brow's page on GitHub."
++                : [NSString stringWithFormat:@"brow %@ is out. This opens its "
++                                             @"page on GitHub.",
++                                             ToNS(found)],
+             kReleasesUrl);
++    [form addSwitch:@"Tell me about new versions"
++             detail:@"brow asks GitHub once a day, without cookies. Off: it "
++                    @"never asks."
++                 on:NewVersion::Get()->IsOn()
++             action:^(BOOL on) {
++               NewVersion::Get()->SetOn(on);
++             }];
+     [form beginGroup:@"Built on Helium"];
+     AddLink(form, @"Source code", nil, kSourceUrl);
+     AddLink(form, @"Licences", nil, chrome::kChromeUICreditsURL);
+--- a/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
++++ b/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/ui/views/brow/chromium_notices.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
++#include "chrome/browser/ui/views/brow/new_version.h"
+ #include "chrome/browser/ui/views/brow/notes_page.h"
+ #endif
+ #include "chrome/browser/ui/views/bookmarks/bookmark_account_storage_move_dialog.h"
+@@ -214,6 +215,9 @@ void ChromeBrowserMainExtraPartsViews::P
+           UpgradeDetector::GetInstance());
+ 
+   infobars::RegisterInfoBars();
++#if BUILDFLAG(IS_MAC)
++  brow::NewVersion::Get()->Start();
++#endif
+ }
+ 
+ void ChromeBrowserMainExtraPartsViews::PostMainMessageLoopRun() {
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -590,6 +590,8 @@ source_set("vertical_tab_strip_region_vi
+       "../brow/cite.h",
+       "../brow/look_up.cc",
+       "../brow/look_up.h",
++      "../brow/new_version.cc",
++      "../brow/new_version.h",
+       "../brow/paper.cc",
+       "../brow/paper.h",
+       "../brow/pdf_words.h",
