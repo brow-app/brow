@@ -1,0 +1,165 @@
+--- a/chrome/browser/ui/views/brow/live_folders.mm
++++ b/chrome/browser/ui/views/brow/live_folders.mm
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/brow_folders.h"
+ #include "chrome/browser/ui/tabs/brow_same_tabs.h"
++#include "chrome/browser/ui/tabs/brow_saved_tabs.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/arc_import.h"
+ #import "chrome/browser/ui/views/brow/brow_notice.h"
+@@ -73,7 +74,7 @@ namespace brow {
+ 
+ namespace {
+ 
+-// Local State: folder id -> {feed, space, checked, seen, opened}.
++// Local State: folder id -> {feed, space, checked, seen, waiting, opened}.
+ constexpr char kLiveFoldersPref[] = "brow.live_folders";
+ 
+ constexpr base::TimeDelta kLook = base::Minutes(5);
+@@ -85,7 +86,7 @@ constexpr base::TimeDelta kEveryPullRequ
+ constexpr char kMyPullRequests[] = "https://github.com/pulls";
+ constexpr size_t kMaxAnswer = 4 * 1024 * 1024;
+ constexpr size_t kMaxItems = 100;
+-// As many arrive at a time.
++// As many arrive at a time. The others wait for the next checks.
+ constexpr size_t kMostNew = 10;
+ constexpr size_t kMostRemembered = 400;
+ 
+@@ -876,19 +877,35 @@ class LiveFolders {
+       return;
+     }
+     const std::set<std::string> seen = ReadSet(*entry, "seen");
++    // In the feed, but there were too many at a time.
++    const std::set<std::string> waited = ReadSet(*entry, "waiting");
+     std::set<std::string> opened = ReadSet(*entry, "opened");
++    const bool pull_requests = feed.url == GURL(kMyPullRequests);
++    // A website's new folder starts with its newest articles; the older ones
++    // don't follow. Of a list on GitHub all belong in it.
++    const bool all = pull_requests || feed.url.host() == "api.github.com" ||
++                     entry->FindList("seen");
+     std::set<std::string> now;
++    std::set<std::string> waiting;
++    std::vector<GURL> newest;
++    std::vector<GURL> late;
+     ImportedSpace fresh;
+     for (const Item& item : feed.items) {
+-      if (now.insert(item.url.spec()).second &&
+-          !seen.contains(item.url.spec()) && fresh.tabs.size() < kMostNew) {
++      const std::string& url = item.url.spec();
++      const bool was_waiting = waited.contains(url);
++      if (!now.insert(url).second || (seen.contains(url) && !was_waiting)) {
++        continue;
++      }
++      if (fresh.tabs.size() < kMostNew) {
+         fresh.tabs.push_back({item.url, item.title, folder});
++        (was_waiting ? late : newest).push_back(item.url);
++      } else if (all) {
++        waiting.insert(url);
+       }
+     }
+ 
+     // Those you never opened and that the feed has dropped. Pull requests that
+     // are done with go either way.
+-    const bool pull_requests = feed.url == GURL(kMyPullRequests);
+     TabStripModel* const model = browser->GetTabStripModel();
+     std::vector<base::WeakPtr<content::WebContents>> gone;
+     std::set<std::string> still_opened;
+@@ -939,6 +956,10 @@ class LiveFolders {
+         remembered.Append(url);
+       }
+     }
++    base::ListValue waiting_list;
++    for (const std::string& url : waiting) {
++      waiting_list.Append(url);
++    }
+     base::ListValue opened_list;
+     for (const std::string& url : still_opened) {
+       opened_list.Append(url);
+@@ -947,6 +968,7 @@ class LiveFolders {
+       ScopedDictPrefUpdate update(LocalState(), kLiveFoldersPref);
+       base::DictValue* const stored = update->EnsureDict(folder);
+       stored->Set("seen", std::move(remembered));
++      stored->Set("waiting", std::move(waiting_list));
+       stored->Set("opened", std::move(opened_list));
+       stored->Set("checked", base::TimeToValue(base::Time::Now()));
+     }
+@@ -955,15 +977,20 @@ class LiveFolders {
+       return;
+     }
+     std::vector<GURL> order;
+-    for (const ImportedTab& tab : fresh.tabs) {
+-      order.push_back(tab.url);
++    for (const Item& item : feed.items) {
++      order.push_back(item.url);
+     }
+     SpacesController* const spaces = SpacesController::Get();
+     spaces->AddImportedTabs(browser, spaces->GetSpaceOf(browser), fresh);
+-    // Once they have found their way into the folder: the newest on top.
++    // Once they have found their way into the folder: the newest on top, and
++    // those that had to wait below the newer ones.
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+         FROM_HERE, base::BindOnce(&LiveFolders::PutOnTop, browser->GetWeakPtr(),
+-                                  folder, std::move(order)));
++                                  folder, std::move(newest)));
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&LiveFolders::PutBelowNewer, browser->GetWeakPtr(),
++                       folder, std::move(late), std::move(order)));
+   }
+ 
+   static void PutOnTop(base::WeakPtr<BrowserWindowInterface> browser,
+@@ -988,6 +1015,53 @@ class LiveFolders {
+       }
+     }
+   }
++
++  static int FindTab(const TabStripModel& model,
++                     const std::string& folder,
++                     const GURL& url) {
++    for (int i = 0; i < model.count(); ++i) {
++      content::WebContents* const contents = model.GetWebContentsAt(i);
++      if (GetFolderOf(contents) == folder && contents->GetVisibleURL() == url) {
++        return i;
++      }
++    }
++    return TabStripModel::kNoTab;
++  }
++
++  // `order`: everything in the feed, the newest first.
++  static void PutBelowNewer(base::WeakPtr<BrowserWindowInterface> browser,
++                            const std::string& folder,
++                            const std::vector<GURL>& late,
++                            const std::vector<GURL>& order) {
++    if (!browser) {
++      return;
++    }
++    TabStripModel* const model = browser->GetTabStripModel();
++    for (const GURL& url : late) {
++      const int from = FindTab(*model, folder, url);
++      if (from == TabStripModel::kNoTab) {
++        continue;
++      }
++      // The closest newer one that is still there.
++      int newer = TabStripModel::kNoTab;
++      for (auto it = std::ranges::find(order, url);
++           it != order.begin() && newer == TabStripModel::kNoTab;) {
++        newer = FindTab(*model, folder, *--it);
++      }
++      if (newer == TabStripModel::kNoTab) {
++        continue;
++      }
++      // Not in between two tabs side by side.
++      for (tabs::TabInterface* const tab :
++           GetSplitUnit(*model, model->GetTabAtIndex(newer))) {
++        newer = std::max(newer, model->GetIndexOfTab(tab));
++      }
++      const int to = from < newer ? newer : newer + 1;
++      if (to != from) {
++        model->MoveWebContentsAt(from, to, /*select_after_move=*/false);
++      }
++    }
++  }
+ 
+   base::RepeatingTimer timer_;
+   base::OneShotTimer soon_;
