@@ -1,0 +1,309 @@
+--- a/chrome/browser/resources/brow_notes/docx.js
++++ b/chrome/browser/resources/brow_notes/docx.js
+@@ -16,12 +16,79 @@ const W = 'http://schemas.openxmlformats
+ const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+ 
+ const kMostFile = 50 * 1024 * 1024;
+-const kMostUnpacked = 80 * 1024 * 1024;
+ const kMostEntries = 4096;
++// A small file can unpack into gigabytes, by accident or on purpose. These are
++// far above what a long book needs.
++const kMostUnpacked = 80 * 1024 * 1024;
++const kMostTags = 2_000_000;
++const kMostParagraphs = 100_000;
++// (A picture counts each time it's used: each time brow keeps a copy.)
++const kMostPictures = 256 * 1024 * 1024;
++// Word's own limit. A table is drawn from a map of all its rows and columns.
++const kMostColumns = 63;
++const kMostPlaces = 1_000_000;
++
++export class TooLarge extends Error {}
++
++const take = (left, what, amount) => {
++  left[what] -= amount;
++  if (left[what] < 0) {
++    throw new TooLarge(`too many ${what}`);
++  }
++};
++
++// Unpacked a bit at a time, to stop as soon as it gets too much. Pictures
++// count as pictures, everything else as text.
++const kStep = 16 * 1024;
++async function unpack(packed, method, left, picture) {
++  let at = 0;
++  const stream = new ReadableStream({
++    pull(to) {
++      if (at < packed.length) {
++        to.enqueue(packed.slice(at, at += kStep));
++      } else {
++        to.close();
++      }
++    },
++  });
++  const parts = [];
++  for await (const part of method === 0 ? stream :
++      stream.pipeThrough(new DecompressionStream('deflate-raw'))) {
++    take(left, picture ? 'pictures' : 'text', part.length);
++    if (!picture) {
++      let tags = 0;
++      for (const byte of part) {
++        tags += byte === 0x3c ? 1 : 0;  // <
++      }
++      take(left, 'tags', tags);
++    }
++    parts.push(part);
++  }
++  return new Blob(parts);
++}
++
++// One footnote, comment or font name can be used many times over: what counts
++// is how long the document gets when it's saved.
++function checkLength(doc) {
++  const left = {text: kMostUnpacked};
++  const count = (attrs) => {
++    for (const value of Object.values(attrs)) {
++      if (typeof value === 'string') {
++        take(left, 'text', value.length);
++      }
++    }
++  };
++  count(doc.attrs);
++  doc.descendants((node) => {
++    take(left, 'text', node.text?.length ?? 0);
++    count(node.attrs);
++    node.marks.forEach((mark) => count(mark.attrs));
++  });
++}
+ 
+ async function unzip(buffer) {
+   if (buffer.byteLength > kMostFile) {
+-    throw new Error('too large');
++    throw new TooLarge('too large');
+   }
+   const view = new DataView(buffer);
+   let end = buffer.byteLength - 22;
+@@ -35,9 +102,8 @@ async function unzip(buffer) {
+   let at = view.getUint32(end + 16, true);
+   const entries = view.getUint16(end + 10, true);
+   if (entries > kMostEntries) {
+-    throw new Error('too large');
++    throw new TooLarge('too many files');
+   }
+-  let unpacked = 0;
+   for (let n = entries; n > 0; n--) {
+     if (at + 46 > buffer.byteLength) {
+       throw new Error('not a zip');
+@@ -50,7 +116,7 @@ async function unzip(buffer) {
+     }
+     const name = new TextDecoder().decode(new Uint8Array(buffer, at + 46, long));
+     const local = view.getUint32(at + 42, true);
+-    files.set(name, async () => {
++    files.set(name, async (left, picture = false) => {
+       if (local + 30 > buffer.byteLength) {
+         throw new Error('not a zip');
+       }
+@@ -59,15 +125,7 @@ async function unzip(buffer) {
+       if (start + size > buffer.byteLength) {
+         throw new Error('not a zip');
+       }
+-      const packed = new Blob([new Uint8Array(buffer, start, size)]);
+-      const blob = method === 0 ? packed : await new Response(
+-          packed.stream().pipeThrough(
+-              new DecompressionStream('deflate-raw'))).blob();
+-      unpacked += blob.size;
+-      if (blob.size > kMostUnpacked || unpacked > kMostUnpacked) {
+-        throw new Error('too large');
+-      }
+-      return blob;
++      return unpack(new Uint8Array(buffer, start, size), method, left, picture);
+     });
+     at += 46 + long + view.getUint16(at + 30, true) +
+         view.getUint16(at + 32, true);
+@@ -212,8 +270,10 @@ const kindFrom = (sect) => ({
+ // `keepPicture` gets a Blob and answers with the name of brow's copy.
+ export async function readDocx(buffer, keepPicture = () => null) {
+   const files = await unzip(buffer);
++  const left = {text: kMostUnpacked, tags: kMostTags, pictures: kMostPictures,
++                paragraphs: kMostParagraphs, places: kMostPlaces};
+   const xml = async (name) => files.has(name) ?
+-      parseXml(await (await files.get(name)()).text()).documentElement : null;
++      parseXml(await (await files.get(name)(left)).text()).documentElement : null;
+   const main = await xml('word/document.xml');
+   if (!main) {
+     throw new Error('not a Word document');
+@@ -381,6 +441,8 @@ export async function readDocx(buffer, k
+ 
+   // Bookmarks Word sets by itself, for a cross-reference: what is there.
+   const targets = new Map();
++  // (Many can stand in one place: what is there is looked up once.)
++  let [place, spot, line, said] = [null, null, null, null];
+   let [notesSeen, figures] = [0, 0];
+   for (const node of deep(main, '*')) {
+     if (node.localName === 'footnoteReference') {
+@@ -390,16 +452,26 @@ export async function readDocx(buffer, k
+     } else if (node.localName === 'bookmarkStart') {
+       const name = val(node, 'name') ?? '';
+       const p = node.closest?.('*|p') ?? null;
+-      let next = node.nextElementSibling;
+-      while (next?.localName === 'bookmarkStart') {
+-        next = next.nextElementSibling;
++      if (node !== place) {
++        let next = node.nextElementSibling;
++        while (next?.localName === 'bookmarkStart') {
++          next = next.nextElementSibling;
++        }
++        spot = Boolean(next && deep(next, 'footnoteReference').length);
++      }
++      // The one after this, if it's in the same place.
++      place = node.nextElementSibling;
++      if (!said || p !== line) {
++        line = p;
++        const {name: style} = look(val(kid(kid(p, 'pPr'), 'pStyle')) ?? normal);
++        said = {kind: STYLE.find(([like]) => like.test(style))?.[1],
++                words: wordsIn(p).trim()};
+       }
+-      const {name: style} = look(val(kid(kid(p, 'pPr'), 'pStyle')) ?? normal);
+-      const kind = STYLE.find(([like]) => like.test(style))?.[1];
++      const {kind, words} = said;
+       targets.set(name,
+-          next && deep(next, 'footnoteReference').length ?
++          spot ?
+               {targetKind: 'footnote', targetId: String(notesSeen + 1)} :
+-          /^(title|h\d)$/.test(kind) ? {targetKind: 'heading', targetId: wordsIn(p).trim()} :
++          /^(title|h\d)$/.test(kind) ? {targetKind: 'heading', targetId: words} :
+           kind === 'caption' && name.startsWith('_') ?
+               {targetKind: 'figure', targetId: String(figures + 1)} :
+               {targetKind: 'bookmark', targetId: name});
+@@ -411,8 +483,9 @@ export async function readDocx(buffer, k
+   // The width of a line or a column, in points.
+   let room = 468;
+ 
+-  const heights = [...new Set(deep(main, 'anchor').map(
+-      (a) => Number(a.getAttribute('relativeHeight')) || 0))].sort((a, b) => a - b);
++  const heights = new Map([...new Set(deep(main, 'anchor').map(
++      (a) => Number(a.getAttribute('relativeHeight')) || 0))]
++          .sort((a, b) => a - b).map((height, i) => [height, i]));
+   // A picture, a shape or a text box; `align` is the paragraph's.
+   const drawn = async (part, align, frame) => {
+     const anchor = deep(part, 'anchor')[0];
+@@ -442,7 +515,7 @@ export async function readDocx(buffer, k
+       position: down ? `${down}-${where}` : 'inline',
+       // (Which one is above which only matters where they overlap.)
+       zIndex: /^(behind|front)$/.test(wrap) ?
+-          heights.indexOf(number(anchor, 'relativeHeight')) : 0,
++          heights.get(number(anchor, 'relativeHeight')) ?? -1 : 0,
+       rotation: Math.round(number(xfrm, 'rot') / 60000) % 360,
+       flipH: xfrm?.getAttribute('flipH') === '1',
+       flipV: xfrm?.getAttribute('flipV') === '1',
+@@ -453,7 +526,7 @@ export async function readDocx(buffer, k
+       const file = target && files.get(`word/${target}`);
+       const type = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+                     gif: 'image/gif'}[target?.split('.').pop().toLowerCase()];
+-      const kept = file && type && await keepPicture(new Blob([await file()], {type}));
++      const kept = file && type && await keepPicture(new Blob([await file(left, true)], {type}));
+       return kept ? nodes.picture.create({
+         ...attrs, file: kept, alt: about?.getAttribute('descr') ?? '',
+         width: Math.max(1, Math.min(100, Math.round(width * .75 / room * 100))) || 60,
+@@ -496,6 +569,7 @@ export async function readDocx(buffer, k
+   // A paragraph can turn into several blocks: pictures and page breaks stand
+   // on their own.
+   const paragraph = async (p) => {
++    take(left, 'paragraphs', 1);
+     const pPr = kid(p, 'pPr');
+     const {name, p: byStyle, r: letters} = look(
+         val(kid(pPr, 'pStyle')) ?? normal);
+@@ -854,12 +928,14 @@ export async function readDocx(buffer, k
+             (c) => Math.round((points(val(c, 'w')) ?? 0) / .75));
+         const uneven = grid.every((w) => w > 20) &&
+             Math.max(...grid) > 1.03 * Math.min(...grid);
++        let wide = 0;
+         for (const tr of kids(part, 'tr')) {
+           const cells = [];
+           let column = 0;
+           for (const tc of kids(tr, 'tc')) {
+             const tcPr = kid(tc, 'tcPr');
+-            const span = Number(val(kid(tcPr, 'gridSpan')) ?? 1);
++            const span = Math.min(kMostColumns, Math.max(1,
++                Math.trunc(Number(val(kid(tcPr, 'gridSpan')))) || 1));
+             const merge = kid(tcPr, 'vMerge');
+             if (merge && val(merge) !== 'restart' && above.has(column)) {
+               above.get(column).rowspan++;
+@@ -876,8 +952,10 @@ export async function readDocx(buffer, k
+             }
+             column += span;
+           }
++          wide = Math.max(wide, column);
+           rows.push(cells);
+         }
++        take(left, 'places', wide * rows.length);
+         const shaded = (tr) => kids(tr, 'tc').length > 0 &&
+             kids(tr, 'tc').every((tc) => /^(?!auto|ffffff)/i.test(
+                 val(kid(kid(tc, 'tcPr'), 'shd'), 'fill') ?? 'auto'));
+@@ -1077,6 +1155,7 @@ export async function readDocx(buffer, k
+     customStyles: custom,
+   }, sections.length === 1 ? sections[0].blocks : sections.map(
+       ({page, kind, blocks}) => nodes.section.create({...page, kind}, blocks)));
++  checkLength(doc);
+   doc.check();
+   return doc;
+ }
+--- a/chrome/browser/resources/brow_notes/math.js
++++ b/chrome/browser/resources/brow_notes/math.js
+@@ -304,8 +304,11 @@ export function mathFromWord(node) {
+               `\\text{${text.replace(/[{}\\]/g, '')}}` : texOf(text);
+     }
+     case 'f': return `\\frac{${part('num')}}{${part('den')}}`;
+-    case 'rad': return part('deg') ? `\\sqrt[${part('deg')}]{${part('e')}}` :
+-                                     `\\sqrt{${part('e')}}`;
++    // (Each part is read only once: they can stand in each other.)
++    case 'rad': {
++      const deg = part('deg');
++      return `\\sqrt${deg ? `[${deg}]` : ''}{${part('e')}}`;
++    }
+     case 'sSup': return `{${part('e')}}^{${part('sup')}}`.replace(/^\{(.)\}/u, '$1');
+     case 'sSub': return `{${part('e')}}_{${part('sub')}}`.replace(/^\{(.)\}/u, '$1');
+     case 'sSubSup': return `{${part('e')}}_{${part('sub')}}^{${part('sup')}}`
+@@ -314,8 +317,9 @@ export function mathFromWord(node) {
+     case 'func': return `${part('fName')} ${part('e')}`;
+     case 'nary': {
+       const sign = TEX.get(said('naryPr', 'chr') ?? '∫') ?? '\\int ';
+-      return `${sign.trim()}${part('sub') ? `_{${part('sub')}}` : ''}${
+-          part('sup') ? `^{${part('sup')}}` : ''} ${part('e')}`;
++      const [sub, sup] = [part('sub'), part('sup')];
++      return `${sign.trim()}${sub ? `_{${sub}}` : ''}${
++          sup ? `^{${sup}}` : ''} ${part('e')}`;
+     }
+     case 'd': {
+       const sign = (name, usual) => {
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -12,7 +12,7 @@ import {formatPageNumber, pageBreakView,
+ import {Changes, track} from './changes.js';
+ import {Menus, tableLooks} from './menus.js';
+ import {choosePicture, droppedThings, isPicture, keepFile, keepPicture, makePicture, pictureAnswered, pictureKept, pictureView, readOwnPicture} from './pictures.js';
+-import {readDocx} from './docx.js';
++import {readDocx, TooLarge} from './docx.js';
+ import {kMostFile, OPENS, readFile} from './read.js';
+ import {AllSelection, EditorView, findNext, findPrev, isInTable, NodeSelection, Plugin, replaceAll, replaceNext, SearchQuery, setSearchState, TextSelection} from './prosemirror.js';
+ import {Ruler} from './ruler.js';
+@@ -937,7 +937,7 @@ class Page {
+   async openFile(file) {
+     this.saved.textContent = 'Opening…';
+     if (file.size > kMostFile) {
+-      this.saved.textContent = 'This file can’t be read.';
++      this.saved.textContent = 'This file is too large.';
+       return;
+     }
+     try {
+@@ -956,8 +956,9 @@ class Page {
+       this.open(json);
+       this.dirty = true;
+       this.save();
+-    } catch {
+-      this.saved.textContent = 'This file can’t be read.';
++    } catch (error) {
++      this.saved.textContent = error instanceof TooLarge ?
++          'This file is too large.' : 'This file can’t be read.';
+     }
+   }
+ 

@@ -1,0 +1,224 @@
+--- a/chrome/browser/app_controller_mac.mm
++++ b/chrome/browser/app_controller_mac.mm
+@@ -1381,6 +1381,19 @@ class AppControllerProfileObserver : pub
+     return;
+   }
+ 
++  // brow: Word files open as notes.
++  if (brow::g_open_word_file_hook) {
++    StartupTabs others;
++    for (auto& tab : tabs) {
++      if (!brow::g_open_word_file_hook(
++              tab.url,
++              base::BindOnce(&OpenStartupTabsInBrowser, StartupTabs{tab}))) {
++        others.push_back(std::move(tab));
++      }
++    }
++    tabs = std::move(others);
++  }
++
+   // brow: some have a rule of their own (Settings > Little Windows).
+   if (brow::g_open_by_link_rule_hook) {
+     StartupTabs others;
+--- a/chrome/browser/ui/brow_little_window_hook.h
++++ b/chrome/browser/ui/brow_little_window_hook.h
+@@ -32,6 +32,12 @@ using OpenByLinkRuleHook = bool (*)(cons
+                                     base::OnceClosure otherwise);
+ extern OpenByLinkRuleHook g_open_by_link_rule_hook;
+ 
++// A Word file opened with brow (in the Finder, say) opens as a note, as it does
++// from the Library. False for anything else; `otherwise` runs if it turns out
++// later that the file can't be read.
++using OpenWordFileHook = bool (*)(const GURL& url, base::OnceClosure otherwise);
++extern OpenWordFileHook g_open_word_file_hook;
++
+ // ⌘O in a little window puts its page in the current space. False in any
+ // other window.
+ using LittleWindowToSpaceHook = bool (*)(BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -38,6 +38,7 @@ const brow::LiveFolderHooks* brow::g_liv
+ brow::CarryTabHook brow::g_carry_tab_hook = nullptr;
+ brow::AskPageHook brow::g_ask_page_hook = nullptr;
+ brow::OpenByLinkRuleHook brow::g_open_by_link_rule_hook = nullptr;
++brow::OpenWordFileHook brow::g_open_word_file_hook = nullptr;
+ brow::LittleWindowToSpaceHook brow::g_little_window_to_space_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_settings_hook = nullptr;
+ brow::ShowSettingsHook brow::g_show_profile_settings_hook = nullptr;
+--- a/chrome/browser/ui/views/brow/open_file.h
++++ b/chrome/browser/ui/views/brow/open_file.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_BROW_OPEN_FILE_H_
+ #define CHROME_BROWSER_UI_VIEWS_BROW_OPEN_FILE_H_
+ 
++#include "base/functional/callback_forward.h"
+ #include "chrome/browser/ui/views/brow/mac_files.h"
+ #include "ui/gfx/geometry/rect.h"
+ 
+@@ -32,6 +33,9 @@ bool OpensAsNote(const base::FilePath& p
+ // if a tab was opened or shown.
+ bool OpenLibraryFile(BrowserWindowInterface* browser, const MacFile& file);
+ 
++// See brow_little_window_hook.h.
++bool OpenWordFile(const GURL& url, base::OnceClosure otherwise);
++
+ // In the tab that shows it already, else in a new one.
+ void OpenLibraryLink(BrowserWindowInterface* browser, const GURL& url);
+ 
+--- a/chrome/browser/ui/views/brow/open_file.mm
++++ b/chrome/browser/ui/views/brow/open_file.mm
+@@ -5,19 +5,30 @@
+ #include "chrome/browser/ui/views/brow/open_file.h"
+ 
+ #include <array>
++#include <optional>
++#include <utility>
+ 
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++#include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/navigator/browser_navigator.h"
+ #include "chrome/browser/ui/navigator/browser_navigator_params.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/brow/file_card.h"
+ #include "chrome/browser/ui/views/brow/notes_page.h"
++#include "chrome/browser/ui/views/brow/notes_store.h"
+ #include "chrome/browser/ui/views/brow/small_player.h"
++#include "chrome/browser/ui/views/brow/spaces.h"
+ #include "content/public/browser/web_contents.h"
+ #include "net/base/filename_util.h"
+ #include "ui/base/base_window.h"
+@@ -88,6 +99,71 @@ void OpenInItsApp(base::WeakPtr<Profile>
+   }
+ }
+ 
++// The window of a space that you used last.
++BrowserWindowInterface* FrontSpaceWindow() {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (!SpacesController::Get()->GetSpaceOf(browser).empty() &&
++            !SpacesController::Get()->IsClosing(browser) &&
++            browser->GetWindow() && browser->GetWindow()->IsVisible()) {
++          found = browser;
++        }
++        return !found;
++      });
++  return found;
++}
++
++// Once the notes have been read: only then is it known whether the file has
++// one already.
++void OpenWhenNotesAreRead(base::WeakPtr<BrowserWindowInterface> window,
++                          const base::FilePath& path,
++                          base::OnceClosure otherwise,
++                          int tries) {
++  if (!window) {
++    std::move(otherwise).Run();
++    return;
++  }
++  const NotesStore* const notes = NotesStore::Get(window->GetProfile());
++  if (notes && !notes->ready() && tries > 0) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(&OpenWhenNotesAreRead, window, path,
++                       std::move(otherwise), tries - 1),
++        base::Milliseconds(100));
++    return;
++  }
++  auto [unread, no_notes] = base::SplitOnceCallback(std::move(otherwise));
++  if (!OpenFileAsNote(window.get(), path, std::move(unread))) {
++    std::move(no_notes).Run();
++  }
++}
++
++void OpenWordFileIn(const base::FilePath& path,
++                    base::OnceClosure otherwise,
++                    Profile* profile) {
++  BrowserWindowInterface* window = FrontSpaceWindow();
++  if (!window && profile &&
++      GetBrowserWindowCreationStatusForProfile(*profile) ==
++          BrowserWindowInterface::CreationStatus::kOk) {
++    window = CreateBrowserWindow(
++        BrowserWindowCreateParams(*profile, /*from_user_gesture=*/true));
++    if (window) {
++      if (window->GetTabStripModel()->empty()) {
++        chrome::AddTabAt(window, GURL(), -1, /*foreground=*/true);
++      }
++      window->GetWindow()->Show();
++    }
++  }
++  if (!window) {
++    std::move(otherwise).Run();
++    return;
++  }
++  window->GetWindow()->Activate();
++  OpenWhenNotesAreRead(window->GetWeakPtr(), path, std::move(otherwise),
++                       /*tries=*/50);
++}
++
+ }  // namespace
+ 
+ void OpenLibraryLink(BrowserWindowInterface* browser, const GURL& url) {
+@@ -149,4 +225,27 @@ bool OpenLibraryFile(BrowserWindowInterf
+   return false;
+ }
+ 
++bool OpenWordFile(const GURL& url, base::OnceClosure otherwise) {
++  base::FilePath path;
++  if (!url.SchemeIsFile() || !net::FileURLToFilePath(url, &path) ||
++      !OpensAsNote(path)) {
++    return false;
++  }
++  if (FrontSpaceWindow()) {
++    OpenWordFileIn(path, std::move(otherwise), /*profile=*/nullptr);
++    return true;
++  }
++  // No window is open: a new one, with the profile of the space you were in.
++  ProfileManager* const manager =
++      g_browser_process ? g_browser_process->profile_manager() : nullptr;
++  const std::optional<Space> space = SpacesController::Get()->GetCurrentSpace();
++  if (!manager || !space) {
++    return false;
++  }
++  manager->LoadProfileByPath(
++      manager->user_data_dir().Append(space->profile_dir), /*incognito=*/false,
++      base::BindOnce(&OpenWordFileIn, path, std::move(otherwise)));
++  return true;
++}
++
+ }  // namespace brow
+--- a/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
++++ b/chrome/browser/ui/views/chrome_browser_main_extra_parts_views.cc
+@@ -18,11 +18,13 @@
+ #include "chrome/browser/net/system_network_context_manager.h"
+ #include "chrome/browser/ui/infobars/browser_infobar_registry.h"
+ #if BUILDFLAG(IS_MAC)
++#include "chrome/browser/ui/brow_little_window_hook.h"
+ #include "chrome/browser/ui/brow_new_profile_hook.h"
+ #include "chrome/browser/ui/views/brow/chromium_notices.h"
+ #include "chrome/browser/ui/views/brow/manage_profiles.h"
+ #include "chrome/browser/ui/views/brow/new_profile.h"
+ #include "chrome/browser/ui/views/brow/notes_page.h"
++#include "chrome/browser/ui/views/brow/open_file.h"
+ #endif
+ #include "chrome/browser/ui/views/bookmarks/bookmark_account_storage_move_dialog.h"
+ #include "chrome/browser/ui/views/chrome_constrained_window_views_client.h"
+@@ -129,6 +131,7 @@ void ChromeBrowserMainExtraPartsViews::P
+ void ChromeBrowserMainExtraPartsViews::PreProfileInit() {
+   infobars::RegisterPreProfileInitInfoBars();
+ #if BUILDFLAG(IS_MAC)
++  brow::g_open_word_file_hook = &brow::OpenWordFile;
+   // Here, not with the first window: Chromium's list of profiles can come
+   // before any window.
+   brow::RegisterNotesPage();
