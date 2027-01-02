@@ -1,0 +1,314 @@
+--- a/chrome/browser/resources/brow_notes/canvas.js
++++ b/chrome/browser/resources/brow_notes/canvas.js
+@@ -146,11 +146,26 @@ export class Canvas {
+         .filter(Boolean).join('\n\n');
+   }
+ 
++  // All items as they are now, to go back to: a text for each. Where one is as
++  // it was the last time it's the same text, so a step back costs little memory.
++  keep() {
++    const last = this.kept;
++    this.kept = new Map();
++    return this.items.map((i) => {
++      let now = JSON.stringify(i);
++      const before = last?.get(i.id);
++      if (before === now) {
++        now = before;
++      }
++      this.kept.set(i.id, now);
++      return now;
++    });
++  }
+   // Every change to the items goes through here: it can be undone.
+   change(run, same = '') {
+-    const before = JSON.stringify(this.items);
++    const before = this.keep();
+     run();
+-    if (JSON.stringify(this.items) === before) {
++    if (sameTexts(this.keep(), before)) {
+       this.draw();
+       return;
+     }
+@@ -169,12 +184,12 @@ export class Canvas {
+   }
+   // A drag: many pictures, one step.
+   begin() {
+-    this.start = JSON.stringify(this.items);
++    this.start = this.keep();
+   }
+   commit() {
+     const {start} = this;
+     this.start = null;
+-    if (start && start !== JSON.stringify(this.items)) {
++    if (start && !sameTexts(start, this.keep())) {
+       this.past.push(start);
+       this.same = '';
+       this.future = [];
+@@ -187,8 +202,8 @@ export class Canvas {
+       return;
+     }
+     this.finishWriting();
+-    to.push(JSON.stringify(this.items));
+-    this.items = JSON.parse(from.pop());
++    to.push(this.keep());
++    this.items = from.pop().map((text) => JSON.parse(text));
+     this.same = '';
+     this.picked = new Set([...this.picked].filter((id) => this.find(id)));
+     this.draw();
+@@ -260,9 +275,9 @@ export class Canvas {
+ 
+   // Where an arrow starts, ends and bends. An end that holds on to something
+   // goes to its edge.
+-  curve(i) {
++  curve(i, find = (id) => this.find(id)) {
+     const centre = (end) => {
+-      const at = end.on && this.find(end.on);
++      const at = end.on && find(end.on);
+       if (!at || at.t === 'arrow') {
+         return {p: {x: end.x, y: end.y}};
+       }
+@@ -396,51 +411,78 @@ export class Canvas {
+ 
+   // --- Drawing ---
+ 
+-  draw() {
+-    const there = new Set();
+-    this.items.forEach((i, z) => {
+-      there.add(i.id);
+-      const now = JSON.stringify(i.thing ? [i, this.live(i.thing)] : i);
+-      let node = this.nodes.get(i.id);
+-      if (!node) {
+-        node = {dom: el('div', {class: `it ${i.t}`, 'data-id': i.id})};
+-        this.nodes.set(i.id, node);
+-        this.world.append(node.dom);
+-        if (i.id === this.fresh) {
+-          node.dom.classList.add('pop');
++  // `only`: nothing else has changed. While something is dragged that is so, and
++  // the rest of the board doesn't have to be looked at for each picture.
++  // `moved`: only their places.
++  draw(only = null, moved = false) {
++    if (only?.some((i) => !this.nodes.has(i.id))) {
++      only = null;
++    }
++    const all = new Map(this.items.map((i) => [i.id, i]));
++    if (!only) {
++      for (const [id, {dom}] of this.nodes) {
++        if (!all.has(id)) {
++          dom.remove();
++          this.nodes.delete(id);
+         }
+       }
+-      if (node.now !== now && this.writing !== i.id) {
+-        node.now = now;
+-        this.fill(node.dom, i);
+-      }
+-      node.dom.style.zIndex = z;
+-    });
+-    for (const [id, {dom}] of this.nodes) {
+-      if (!there.has(id)) {
+-        dom.remove();
+-        this.nodes.delete(id);
+-      }
++      this.items.forEach((i, z) => {
++        let node = this.nodes.get(i.id);
++        if (!node) {
++          node = {dom: el('div', {class: `it ${i.t}`, 'data-id': i.id})};
++          this.nodes.set(i.id, node);
++          this.world.append(node.dom);
++          if (i.id === this.fresh) {
++            node.dom.classList.add('pop');
++          }
++        }
++        if (node.z !== z) {
++          node.z = z;
++          node.dom.style.zIndex = z;
++        }
++      });
+     }
+-    // Arrows follow what they hold on to, so they come last.
+-    for (const i of this.items) {
+-      if (i.t === 'arrow') {
+-        this.drawArrow(this.nodes.get(i.id).dom, i);
+-      }
++    for (const i of only ?? this.items) {
++      if (i.t !== 'arrow') {
++        const node = this.nodes.get(i.id);
++        only && moved ? this.place(node, i) : this.drawItem(node, i);
++      }
++    }
++    // Arrows follow what they hold on to, so they come last. (First all of them
++    // are measured: in turns, the page would be laid out again for each.)
++    const these = only && new Set(only.map((i) => i.id));
++    this.items.filter((i) => i.t === 'arrow' && (!these || these.has(i.id) ||
++        these.has(i.a.on) || these.has(i.b.on)))
++        .map((i) => [i, this.curve(i, (id) => all.get(id))])
++        .forEach(([i, curve]) => this.drawArrow(this.nodes.get(i.id), i, curve));
++    if (!only) {
++      this.hint.hidden = this.items.length > 0;
++      this.back.disabled = !this.past.length;
++      this.forth.disabled = !this.future.length;
+     }
+-    this.hint.hidden = this.items.length > 0;
+-    this.back.disabled = !this.past.length;
+-    this.forth.disabled = !this.future.length;
+     this.drawOver();
+   }
+ 
+-  fill(dom, i) {
+-    const {style} = dom;
+-    if (i.t === 'arrow') {
++  drawItem(node, i) {
++    if (this.writing === i.id) {
+       return;
+     }
+-    style.left = `${i.x}px`;
+-    style.top = `${i.y}px`;
++    this.place(node, i);
++    // Moved somewhere else it is still the same.
++    const {x, y, ...rest} = i;
++    const now = JSON.stringify(i.thing ? [rest, this.live(i.thing)] : rest);
++    if (node.now !== now) {
++      node.now = now;
++      this.fill(node.dom, i);
++    }
++  }
++  place({dom}, {x, y}) {
++    dom.style.left = `${x}px`;
++    dom.style.top = `${y}px`;
++  }
++
++  fill(dom, i) {
++    const {style} = dom;
+     style.width = i.w ? `${i.w}px` : '';
+     style[i.t === 'note' ? 'minHeight' : 'height'] = i.h ? `${i.h}px` : '';
+     style.transform = i.r ? `rotate(${i.r}deg)` : '';
+@@ -557,15 +599,19 @@ export class Canvas {
+     this.page.openThing(thing);
+   }
+ 
+-  drawArrow(dom, i) {
+-    const {a, b, c} = this.curve(i);
++  drawArrow(node, i, {a, b, c}) {
+     const angle = Math.atan2(b.y - c.y, b.x - c.x);
+     const size = 13;
+     const wing = (turn) => `${b.x - size * Math.cos(angle + turn)} ${
+         b.y - size * Math.sin(angle + turn)}`;
+     const line = `M${a.x} ${a.y}Q${c.x} ${c.y} ${b.x} ${b.y}`;
+     const ink = {stroke: INKS[i.c] ?? INKS[0], 'stroke-width': 3.5};
+-    dom.replaceChildren(svg('svg', {}, svg('path', {class: 'hit', d: line}),
++    const now = [line, ink.stroke, Boolean(i.plain)].join();
++    if (node.now === now) {
++      return;
++    }
++    node.now = now;
++    node.dom.replaceChildren(svg('svg', {}, svg('path', {class: 'hit', d: line}),
+         svg('path', {d: line, ...ink}),
+         ...(i.plain ? [] :
+             [svg('path', {d: `M${wing(.5)}L${b.x} ${b.y}L${wing(-.5)}`,
+@@ -637,13 +683,13 @@ export class Canvas {
+   // The small bar over what is picked: colors and what it can be made into.
+   drawBar() {
+     const chosen = this.chosen();
+-    const key = JSON.stringify([chosen.map(
+-        (i) => [i.id, i.c, i.bold, i.size, i.shape, i.plain])]);
+     this.bar.hidden = !chosen.length || Boolean(this.busy) ||
+         Boolean(this.writing);
+     if (this.bar.hidden) {
+       return;
+     }
++    const key = JSON.stringify([chosen.map(
++        (i) => [i.id, i.c, i.bold, i.size, i.shape, i.plain])]);
+     if (key !== this.barKey) {
+       this.barKey = key;
+       const paper = chosen.every((i) => i.t === 'note');
+@@ -1317,11 +1363,11 @@ export class Canvas {
+       // A little bow looks drawn, not ruled.
+       const {a: from, b: to} = i;
+       i.bend = round(clamp(Math.hypot(to.x - from.x, to.y - from.y) * .1, 0, 40));
+-      this.draw();
++      this.draw([i]);
+     }, () => {
+       const {a: from, b: to} = this.curve(i);
+       if (Math.hypot(to.x - from.x, to.y - from.y) < 12) {
+-        this.items = JSON.parse(this.start);
++        this.items = this.start.map((text) => JSON.parse(text));
+         this.picked.clear();
+       } else {
+         this.setTool('select');
+@@ -1342,7 +1388,7 @@ export class Canvas {
+       } else {
+         i[grip] = this.endAt(p);
+       }
+-      this.draw();
++      this.draw([i]);
+     }, () => this.commit());
+   }
+ 
+@@ -1356,7 +1402,7 @@ export class Canvas {
+       const [x, y] = points.at(-1);
+       if (Math.hypot(p.x - x, p.y - y) > 1.5 / this.cam.z) {
+         points.push([p.x, p.y]);
+-        this.draw();
++        this.draw([i]);
+       }
+     }, () => {
+       const x = Math.min(...points.map((p) => p[0]));
+@@ -1383,7 +1429,7 @@ export class Canvas {
+       Object.assign(i, {x: round(p.x < at.x ? at.x - w : at.x),
+                         y: round(p.y < at.y ? at.y - h : at.y),
+                         w: round(Math.max(1, w)), h: round(Math.max(1, h))});
+-      this.draw();
++      this.draw([i]);
+     }, () => {
+       if (i.w < 12 && i.h < 12) {
+         // A click: one of a usual size.
+@@ -1423,11 +1469,11 @@ export class Canvas {
+         i.w = round(w);
+         i.h = round(h);
+       }
+-      this.draw();
++      this.draw([i]);
+       const box = this.box(i);
+       i.x = round(left ? fixed.x - box.w : fixed.x);
+       i.y = round(top ? fixed.y - box.h : fixed.y);
+-      this.draw();
++      this.draw([i]);
+     }, () => this.commit());
+   }
+ 
+@@ -1475,7 +1521,7 @@ export class Canvas {
+         if (e.altKey) {
+           this.insert(this.copies(this.chosen(), 0));
+         }
+-        was = new Map(this.chosen().map((i) => [i.id, structuredClone(i)]));
++        was = new Map(this.chosen().map((i) => [i.id, placeOf(i)]));
+         whole = this.bounds(this.chosen());
+         lines = this.lines();
+       }
+@@ -1486,11 +1532,12 @@ export class Canvas {
+       if (!now.metaKey) {
+         [dx, dy] = this.snap(whole, dx, dy, lines);
+       }
+-      for (const i of this.chosen()) {
++      const chosen = this.chosen();
++      for (const i of chosen) {
+         Object.assign(i, structuredClone(was.get(i.id)));
+         moveBy(i, dx, dy);
+       }
+-      this.draw();
++      this.draw(chosen, true);
+     }, () => {
+       if (!moving && had && !e.shiftKey && this.picked.size > 1) {
+         this.picked = new Set([id]);
+@@ -1628,6 +1675,11 @@ export class Canvas {
+   }
+ }
+ 
++const sameTexts = (a, b) => a.length === b.length &&
++    a.every((text, n) => text === b[n]);
++const placeOf = (i) => structuredClone(i.t === 'arrow' ? {a: i.a, b: i.b} :
++                                                          {x: i.x, y: i.y});
++
+ function moveBy(i, x, y) {
+   if (i.t === 'arrow') {
+     for (const end of [i.a, i.b]) {
