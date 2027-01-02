@@ -1,0 +1,599 @@
+--- a/chrome/browser/resources/brow_notes/editor.js
++++ b/chrome/browser/resources/brow_notes/editor.js
+@@ -864,6 +864,23 @@ export const plainText = (doc) =>
+ export const countWords = (text) =>
+     text.match(/[\p{L}\p{N}]+(?:['’.\-][\p{L}\p{N}]+)*/gu)?.length ?? 0;
+ 
++// The same for a whole document, at every key: only what changed since the
++// last time is counted again. (No word goes on from one block to the next.)
++const counted = new WeakMap();
++export function wordsIn(node) {
++  let all = counted.get(node);
++  if (all === undefined) {
++    all = 0;
++    if (node.isTextblock) {
++      all = countWords(node.textBetween(0, node.content.size, '\n', ' '));
++    } else {
++      node.forEach((child) => all += wordsIn(child));
++    }
++    counted.set(node, all);
++  }
++  return all;
++}
++
+ 
+ // --- Word view commands ---
+ 
+--- a/chrome/browser/resources/brow_notes/marker.js
++++ b/chrome/browser/resources/brow_notes/marker.js
+@@ -86,12 +86,18 @@ function strokePaths(box, fontSize, shad
+   });
+ }
+ 
++// The strokes in each layer, by what they look like. Most stay as they are when
++// something is written, or only move up or down.
++const drawn = new WeakMap();
++
+ // Draws the strokes of every <mark> in `text` into `layer`, which lies behind
+ // it. Both share a parent.
+ export function drawMarks(text, layer) {
+   const origin = layer.getBoundingClientRect();
+   const scale = origin.width / (layer.clientWidth || 1) || 1;
+-  const paths = [];
++  const before = drawn.get(layer) ?? new Map();
++  const now = new Map();
++  const all = [];
+   const [red, green, blue] =
+       getComputedStyle(text).color.match(/[\d.]+/g).map(Number);
+   const palette = red + green + blue > 384 ? DEEP : SHADES;
+@@ -111,20 +117,42 @@ export function drawMarks(text, layer) {
+       }
+     }
+     for (const l of lines) {
+-      paths.push(...strokePaths({
++      const box = {
+         left: (l.left - origin.left) / scale,
+-        top: (l.top - origin.top) / scale,
++        top: 0,
+         width: (l.right - l.left) / scale,
+         height: (l.bottom - l.top) / scale,
+-      }, size, palette[Number(mark.dataset.colour) || 0], seed));
++      };
++      const shades = palette[Number(mark.dataset.colour) || 0];
++      const key = [box.left, box.width, box.height, size, shades[0], seed]
++          .join();
++      const strokes = before.get(key)?.shift() ??
++          strokePaths(box, size, shades, seed).map(draw);
++      now.set(key, [...now.get(key) ?? [], strokes]);
++      const move = `translate(0 ${((l.top - origin.top) / scale).toFixed(2)})`;
++      strokes.forEach((path) => all.push([path, move]));
+     }
+     seed += 7;
+   }
+-  layer.replaceChildren(...paths.map(([fill, d]) => {
+-    const path = document.createElementNS(SVG, 'path');
+-    path.setAttribute('d', d);
+-    path.setAttribute('fill', fill);
+-    path.setAttribute('fill-rule', 'evenodd');
+-    return path;
+-  }));
++  drawn.set(layer, now);
++  // (Only now that everything is measured: in turns, each look would have to
++  // wait for the page to be laid out again.)
++  for (const [path, move] of all) {
++    if (path.getAttribute('transform') !== move) {
++      path.setAttribute('transform', move);
++    }
++  }
++  const there = [...layer.childNodes];
++  if (all.length !== there.length ||
++      all.some(([path], i) => path !== there[i])) {
++    layer.replaceChildren(...all.map(([path]) => path));
++  }
++}
++
++function draw([fill, d]) {
++  const path = document.createElementNS(SVG, 'path');
++  path.setAttribute('d', d);
++  path.setAttribute('fill', fill);
++  path.setAttribute('fill-rule', 'evenodd');
++  return path;
+ }
+--- a/chrome/browser/resources/brow_notes/notes.js
++++ b/chrome/browser/resources/brow_notes/notes.js
+@@ -32,6 +32,18 @@ if (location.pathname === '/') {
+ }
+ const send = (name, ...args) => window.chrome?.send?.(name, args);
+ 
++const sameList = (a, b) => a.length === b?.length &&
++    a.every((one, i) => one === b[i]);
++// (Saying the same again would have its paragraph laid out again.)
++const say = (dom, text, title) => {
++  if (dom.textContent !== text) {
++    dom.textContent = text;
++  }
++  if (dom.title !== title) {
++    dom.title = title;
++  }
++};
++
+ class Page {
+   constructor() {
+     this.id = location.pathname.replace(/^\/+/, '');
+@@ -547,7 +559,8 @@ class Page {
+       this.saved.textContent = '';
+       this.saveSoon();
+       this.afterChange();
+-    } else {
++    } else if (!this.pages.showing) {
++      // (Not each time the notes of one more page have got their room.)
+       this.toolbar.update(this.state);
+       this.ruler.update();
+       this.syncSlashMenu();
+@@ -588,7 +601,7 @@ class Page {
+     this.material.fill();
+     this.drawSoon();
+     this.called(edit.titleOf(doc) || 'New Note');
+-    const n = edit.countWords(edit.plainText(doc));
++    const n = edit.wordsIn(doc);
+     this.words.textContent = `${n.toLocaleString('en-US')} ${n === 1 ? 'word' : 'words'}`;
+   }
+ 
+@@ -1472,13 +1485,8 @@ class Page {
+   footnoteView(node, view, getPos) {
+     const dom = el('span', {class: 'footnote'});
+     const forget = this.keep(() => {
+-      let number = 1;
+-      const here = getPos();
+-      this.state.doc.nodesBetween(0, here ?? 0, (other) => {
+-        number += other.type === nodes.footnote ? 1 : 0;
+-      });
+-      dom.textContent = String(number);
+-      dom.title = node.attrs.text;
++      say(dom, String(this.notesBefore(nodes.footnote, getPos() ?? 0) + 1),
++          node.attrs.text);
+     });
+     dom.addEventListener('click', () => this.editNote(getPos(), dom));
+     return {
+@@ -1533,15 +1541,45 @@ class Page {
+     };
+   }
+ 
+-  showFootnotes() {
+-    const all = [];
+-    this.state.doc.descendants((node) => {
+-      if (node.type === nodes.footnote) {
+-        all.push(el('li', {}, node.attrs.text));
++  // Where the footnotes (or endnotes) are, looked up once per change.
++  allNotes(type) {
++    const {doc} = this.state;
++    if (this.noted?.doc !== doc) {
++      const footnotes = [];
++      const endnotes = [];
++      doc.descendants((node, pos) => {
++        if (node.type === nodes.footnote) {
++          footnotes.push({node, pos});
++        } else if (node.type === nodes.endnote) {
++          endnotes.push({node, pos});
++        }
++      });
++      this.noted = {doc, footnotes, endnotes};
++    }
++    return type === nodes.footnote ? this.noted.footnotes : this.noted.endnotes;
++  }
++  notesBefore(type, pos) {
++    const all = this.allNotes(type);
++    let low = 0;
++    let high = all.length;
++    while (low < high) {
++      const middle = (low + high) >> 1;
++      if (all[middle].pos < pos) {
++        low = middle + 1;
++      } else {
++        high = middle;
+       }
+-    });
+-    this.footnotes.replaceChildren(...all);
+-    this.footnotes.hidden = !all.length;
++    }
++    return low;
++  }
++
++  showFootnotes() {
++    const texts = this.allNotes(nodes.footnote).map(({node}) => node.attrs.text);
++    if (!sameList(texts, this.footnotesShown)) {
++      this.footnotesShown = texts;
++      this.footnotes.replaceChildren(...texts.map((text) => el('li', {}, text)));
++    }
++    this.footnotes.hidden = !texts.length;
+   }
+ 
+   // Highlighter Mode's shortcut, here: the strokes go, the words and what they
+@@ -1617,7 +1655,7 @@ class Page {
+     const forget = this.keep(() => {
+       const {sources, cite} = this.state.doc.attrs;
+       const text = citationText(sources[node.attrs.key], cite, node.attrs.page);
+-      dom.replaceChildren(text);
++      say(dom, text, dom.title);
+       dom.classList.toggle('unknown', text.includes('[Unknown'));
+     });
+     dom.addEventListener('click', () => {
+@@ -2916,13 +2954,9 @@ class Page {
+   endnoteView(node, view, getPos) {
+     const dom = el('span', {class: 'endnote'});
+     const forget = this.keep(() => {
+-      let number = 1;
+-      const here = getPos();
+-      this.state.doc.nodesBetween(0, here ?? 0, (other) => {
+-        number += other.type === nodes.endnote ? 1 : 0;
+-      });
+-      dom.textContent = formatPageNumber(number, 'i');
+-      dom.title = node.attrs.text;
++      say(dom, formatPageNumber(
++          this.notesBefore(nodes.endnote, getPos() ?? 0) + 1, 'i'),
++          node.attrs.text);
+     });
+     dom.addEventListener('click', () => this.editNote(getPos(), dom));
+     return {
+@@ -2938,22 +2972,17 @@ class Page {
+   }
+ 
+   showEndnotes() {
+-    const all = [];
+-    let idx = 0;
+-    this.state.doc.descendants((node, pos) => {
+-      if (node.type === nodes.endnote) {
+-        idx++;
+-        const rom = formatPageNumber(idx, 'i');
+-        all.push(el('li', {},
+-            el('button', {
+-              type: 'button', class: 'note-jump',
+-              title: 'Jump to reference in text',
+-              onclick: () => this.jumpToPos(pos),
+-            }, `${rom}.`), ' ', node.attrs.text));
+-      }
+-    });
+-    this.endnotes.replaceChildren(...all);
+-    this.endnotes.hidden = !all.length;
++    const texts = this.allNotes(nodes.endnote).map(({node}) => node.attrs.text);
++    if (!sameList(texts, this.endnotesShown)) {
++      this.endnotesShown = texts;
++      this.endnotes.replaceChildren(...texts.map((text, i) => el('li', {},
++          el('button', {
++            type: 'button', class: 'note-jump',
++            title: 'Jump to reference in text',
++            onclick: () => this.jumpToPos(this.allNotes(nodes.endnote)[i]?.pos),
++          }, `${formatPageNumber(i + 1, 'i')}.`), ' ', text)));
++    }
++    this.endnotes.hidden = !texts.length;
+   }
+ 
+   nextNote(kind = 'footnote', dir = 1) {
+--- a/chrome/browser/resources/brow_notes/pages.js
++++ b/chrome/browser/resources/brow_notes/pages.js
+@@ -128,6 +128,134 @@ const notesIn = (doc) => {
+   return notes;
+ };
+ 
++// While the notes of a long document are put on their pages, only the pages
++// around them are there: everything else would be laid out again, page by page.
++// The text before `first` is left out and the text from `end` on, too; `above`
++// is how many pages that makes at the top.
++class Nearby {
++  constructor(pages, parts) {
++    this.pages = pages;
++    this.parts = parts;
++    this.view = pages.page.view;
++    this.starts = [];
++    this.view.state.doc.forEach((node, pos) => this.starts.push(pos));
++    this.first = 0;
++    this.end = this.starts.length;
++    this.above = 0;
++    this.pad = 0;
++    this.away = new Set();
++  }
++  blockAt(pos) {
++    return this.view.state.doc.content.findIndex(pos).index;
++  }
++  dom(block) {
++    return this.view.nodeDOM(this.starts[block]);
++  }
++  shows(pos) {
++    return this.blockAt(pos) < this.end;
++  }
++  apply() {
++    const box = this.view.dom;
++    box.style.paddingTop = this.first ? `${this.pad}px` : '';
++    const [first, end] = [this.dom(this.first), this.dom(this.end)];
++    let away = Boolean(this.first);
++    const hide = [];
++    const show = [];
++    for (const dom of box.children) {
++      if (dom === first) {
++        away = false;
++      } else if (dom === end) {
++        away = true;
++      }
++      if (away !== this.away.has(dom)) {
++        (away ? hide : show).push(dom);
++      }
++    }
++    if (hide.length + show.length) {
++      // (The editor mustn't take it for a change of the text.)
++      this.view.domObserver.stopped(() => {
++        for (const dom of hide) {
++          dom.style.setProperty('display', 'none', 'important');
++          this.away.add(dom);
++        }
++        show.forEach((dom) => this.bringBack(dom));
++      });
++    }
++  }
++  bringBack(dom) {
++    dom.style.removeProperty('display');
++    if (!dom.getAttribute('style')) {
++      dom.removeAttribute('style');
++    }
++    this.away.delete(dom);
++  }
++  arrange() {
++    this.apply();
++    this.pages.arrange(this.parts);
++  }
++  // Where a block starts: {leaf, down: how far below the top of its text}.
++  top(block) {
++    const rect = this.dom(block)?.getClientRects?.()[0];
++    if (!rect) {
++      return null;
++    }
++    const {top} = this.pages.spot(rect);
++    const leaf = this.pages.leaves.find(({y, h}) => top < y + h);
++    return leaf && {leaf, down: top - leaf.y - leaf.m.marginTopPx};
++  }
++  // The text from the note at `pos` to a good way below its page.
++  cover(pos, settled) {
++    const block = this.blockAt(pos);
++    const {length} = this.starts;
++    if (block >= this.end - 1 || this.end - block > 200 || this.end === length) {
++      this.end = Math.min(length, block + 40);
++      this.arrange();
++    }
++    const at = this.view.nodeDOM(pos);
++    const page = () => this.pages.leafAt(0,
++        this.pages.spot(at.getBoundingClientRect()).top).index;
++    if (page() > 8) {
++      this.leave(settled);
++    }
++    while (this.end < length &&
++           (this.top(this.end - 1)?.leaf.index ?? 0) < page() + 3) {
++      this.end = Math.min(length, this.end + 40);
++      this.arrange();
++    }
++  }
++  // Leaves out the pages above the one `settled` is on.
++  leave(settled) {
++    const from = this.blockAt(Math.min(settled, this.starts.at(-1)));
++    for (let block = from; block > this.first && block > from - 30; block--) {
++      const at = this.top(block);
++      // (At the very top of a page there are no margins; it has to be below.)
++      if (!at || at.down < 80) {
++        continue;
++      }
++      if (!at.leaf.index) {
++        return;
++      }
++      const {first, pad} = this;
++      this.first = block;
++      this.pad = 0;
++      this.arrange();
++      this.pad = at.down - (this.top(block)?.down ?? Infinity);
++      if (this.pad >= 0) {
++        this.above += at.leaf.index;
++        this.arrange();
++        return;
++      }
++      Object.assign(this, {first, pad});
++      this.arrange();
++    }
++  }
++  done() {
++    this.view.dom.style.paddingTop = '';
++    this.view.domObserver.stopped(
++        () => [...this.away].forEach((dom) => this.bringBack(dom)));
++  }
++}
++
+ const BREAKS = new Set(['page_break', 'column_break']);
+ const lineHeight = (dom) => parseFloat(getComputedStyle(dom).lineHeight) || 0;
+ 
+@@ -401,7 +529,8 @@ export class Pages {
+     const list = el('ol', {class: 'page-notes', start: notes[0].number,
+                            style: `width:${width}px`},
+         notes.map((note) => el('li', {value: note.number,
+-            onclick: (e) => this.page.editNote(note.pos, e.currentTarget)},
++            onclick: (e) => this.page.editNote(
++                this.laid.notes[note.number - 1].pos, e.currentTarget)},
+             note.text)));
+     this.measure.replaceChildren(list);
+     const height = list.offsetHeight + 1;
+@@ -536,7 +665,6 @@ export class Pages {
+       set.push({pos: doc.content.size - (hasSections(doc) ? 1 : 0),
+                 dom: this.page.endnotes, side: 9, key: 'endnotes'});
+     }
+-    let last = -1;
+     let i = 0;
+     // What lies above the first change stays as it is.
+     const from = this.changeSince(doc);
+@@ -544,16 +672,87 @@ export class Pages {
+       if (old.notes && old.end < from && this.laid.set.some(
+               (next) => next.notes && next.pos > old.pos && next.pos < from)) {
+         set.push(old);
+-        last = old.page;
+-        i = notes.indexOf(notes.find((note) => note.number > old.notes));
++        i = notes.findIndex((note) => note.number > old.notes);
+         i = i < 0 ? notes.length : i;
+       }
+     }
+     this.show(set, view);
+     this.arrange(parts);
++    const [part] = parts;
++    const long = parts.length === 1 && !part.used && part.columns === 1 &&
++        this.across === 1 && doc.childCount > 60;
++    for (let turn = 0; long && turn < 8 && notes.length - i > 2; turn++) {
++      const near = new Nearby(this, parts);
++      try {
++        this.placeNotes(parts, notes, i, set,
++                        turn ? null : this.laterNotes(from, notes), near);
++      } finally {
++        near.done();
++      }
++      this.arrange(parts);
++      // Everything has to be where it was when only some of the text was there.
++      const wrong = set.findIndex((one) => one.at && !this.isAt(part, one));
++      if (wrong < 0) {
++        i = notes.length;
++        break;
++      }
++      // The page where it isn't is done with all of the text there.
++      i = set.slice(0, wrong).findLast((one) => one.notes)?.notes ?? 0;
++      set.length = wrong;
++      this.show(set, view);
++      this.arrange(parts);
++      i = this.placeNotes(parts, notes, i, set, null, null, 1);
++    }
++    this.placeNotes(parts, notes, i, set);
++    this.laid = {doc, set, notes, across: this.across, attrs: doc.attrs,
++                 marks: this.landmarks(parts)};
++  }
++
++  whereIs(part, dom) {
++    const {key, top, leaf} = this.place(part, dom.getBoundingClientRect());
++    return {key, down: top - leaf.y};
++  }
++  isAt(part, {dom, at}) {
++    const {key, down} = this.whereIs(part, dom);
++    return key === at.key && Math.abs(down - at.down) < 1;
++  }
++  // The notes below everything that changed, by their new place. Where a page
++  // ends at one of these again, all that follow are as before.
++  laterNotes(from, notes) {
++    const later = new Map();
++    const {laid} = this;
++    if (from === null || laid.notes.length !== notes.length) {
++      return later;
++    }
++    const {doc} = this.page.view.state;
++    const end = laid.doc.content.findDiffEnd(doc.content);
++    const by = doc.content.size - laid.doc.content.size;
++    const changed = Math.max(end.a, end.a - by, from, from - by);
++    laid.set.forEach((old, i) => {
++      if (old.notes && old.pos > changed && old.end > changed &&
++          notes[old.notes - 1].pos === old.end + by) {
++        later.set(old.pos + by, {
++          old, rest: () => laid.set.slice(i + 1).map(
++              (one) => ({...one, pos: one.pos + by, end: one.end + by})),
++        });
++      }
++    });
++    return later;
++  }
++
++  // Puts the notes from the one at `i` on into `set`, for at most `most` pages;
++  // returns where it stopped. `near`: see Nearby.
++  placeNotes(parts, notes, i, set, later = null, near = null, most = 2000) {
++    const {view} = this.page;
++    let last = set.findLast((one) => one.notes)?.page ?? -1;
+     let begin = set.findLast((one) => one.notes)?.pos ?? 0;
+-    for (let round = 0; i < notes.length && round < 2000; round++) {
++    for (let round = 0; i < notes.length && round < most; round++) {
++      near?.cover(notes[i].pos, begin);
++      const above = (near?.above ?? 0) * 10;
+       const spotOf = (note) => {
++        if (near && !near.shows(note.pos)) {
++          return {key: -1};
++        }
+         const part = this.partAt(note.pos);
+         const at = this.place(part, view.nodeDOM(note.pos).getBoundingClientRect());
+         // Where several sections share a page, the last one has the notes.
+@@ -570,12 +769,12 @@ export class Pages {
+         }
+       }
+       const {key, end, floor, leaf} = spots[0];
+-      if (key <= last) {
++      if (key + above <= last) {
+         // Can't happen; never go round in circles.
+         i++;
+         continue;
+       }
+-      last = key;
++      last = key + above;
+       const [left, right] = this.columnsOf(end, leaf)[key % 10] ?? [0, end.wide];
+       let n = spots.findIndex((spot) => spot.key !== key);
+       n = n < 0 ? spots.length : n;
+@@ -608,20 +807,37 @@ export class Pages {
+       hold.append(made.list);
+       hold.style.height = `${made.height - .5}px`;
+       begin = at.pos;
+-      set.push({pos: at.pos, dom: box, side: at.side ?? -1, page: key,
+-                notes: notes[i + n - 1].number, end: notes[i + n - 1].pos,
+-                key: `notes${key}.${this.rounds++}`});
++      const one = {pos: at.pos, dom: box, side: at.side ?? -1, page: last,
++                   notes: notes[i + n - 1].number, end: notes[i + n - 1].pos,
++                   key: `notes${last}.${this.rounds++}`};
++      set.push(one);
+       this.show(set, view);
+-      this.arrange(parts);
++      near ? near.arrange() : this.arrange(parts);
+       const top = this.spot(box.getBoundingClientRect()).top;
+       if (floor - top > made.height && floor - top <= end.room + 1) {
+         hold.style.height = `${floor - top - .5}px`;
+         this.arrange(parts);
+       }
++      if (near) {
++        one.at = this.whereIs(end, box);
++        one.at.key += above;
++      }
+       i += n;
++      const same = later?.get(at.pos);
++      if (same && same.old.notes === one.notes && same.old.side === one.side &&
++          same.old.dom.localName === at.tag) {
++        const by = one.page - same.old.page;
++        const rest = same.rest().filter((old) => old.notes);
++        rest.forEach((old) => {
++          old.page += by;
++          old.at &&= {...old.at, key: old.at.key + by};
++        });
++        set.push(...rest);
++        this.show(set, view);
++        return notes.length;
++      }
+     }
+-    this.laid = {doc, set, notes, across: this.across, attrs: doc.attrs,
+-                 marks: this.landmarks(parts)};
++    return i;
+   }
+ 
+   // Where the document first differs from what was laid out last, taken back to
+@@ -700,12 +916,14 @@ export class Pages {
+       return;
+     }
+     this.shown = set.length;
++    this.showing = true;
+     view.dispatch(view.state.tr.setMeta(this.plugin, DecorationSet.create(
+         view.state.doc, set.map(({pos, dom, side, key}) => Decoration.widget(
+             pos, (to) => to === view ? dom : el(dom.localName, {hidden: true}),
+             {side, key, ignoreSelection: true,
+                        stopEvent: () => true}))))
+         .setMeta('addToHistory', false));
++    this.showing = false;
+   }
+ 
+   // --- Numbers beside the lines ---
+@@ -872,6 +1090,7 @@ export class Pages {
+     this.printRules(parts);
+     this.showWhere();
+     page.ruler.update();
++    page.updateBubbleBar();
+   }
+ 
+   showWhere() {
